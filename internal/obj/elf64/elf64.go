@@ -1,0 +1,556 @@
+// Package elf64 implements a zero-dependency Pure Go ELF64 relocatable object (`.o`) writer
+// targeting x86-64 Linux (System V AMD64 psABI).
+package elf64
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+)
+
+// ELF64 format constants per System V ABI and x86-64 psABI.
+const (
+	elfMagic0 byte = 0x7F
+	elfMagic1 byte = 'E'
+	elfMagic2 byte = 'L'
+	elfMagic3 byte = 'F'
+
+	elfClass64   byte = 2
+	elfData2LSB  byte = 1
+	elfVersion1  byte = 1
+	elfOSABISysV byte = 0
+
+	etRel     uint16 = 1
+	emX8664   uint16 = 62
+	evCurrent uint32 = 1
+
+	elfHeaderSize uint16 = 64
+	shdrEntrySize uint16 = 64
+	symEntrySize  uint64 = 24
+	relaEntrySize uint64 = 24
+	shdrAlign     uint64 = 8
+	codeAlign     uint64 = 16
+	rodataAlign   uint64 = 16
+	tableAlign    uint64 = 8
+	byteAlign     uint64 = 1
+
+	shtNull     uint32 = 0
+	shtProgbits uint32 = 1
+	shtSymtab   uint32 = 2
+	shtStrtab   uint32 = 3
+	shtRela     uint32 = 4
+	shtNobits   uint32 = 8
+
+	shfWrite     uint64 = 0x1
+	shfAlloc     uint64 = 0x2
+	shfExecInstr uint64 = 0x4
+	shfInfoLink  uint64 = 0x40
+
+	shnUndef uint16 = 0
+
+	stbLocal  uint8 = 0
+	stbGlobal uint8 = 1
+
+	sttNotype  uint8 = 0
+	sttObject  uint8 = 1
+	sttFunc    uint8 = 2
+	sttSection uint8 = 3
+
+	symInfoBindShift = 4
+	symInfoTypeMask  = 0x0F
+	relocSymShift    = 32
+
+	// RelocType64 is x86-64 psABI R_X86_64_64 (direct 64-bit address relocation).
+	RelocType64 uint32 = 1
+	// RelocTypePC32 is x86-64 psABI R_X86_64_PC32 (PC-relative 32-bit signed displacement).
+	RelocTypePC32 uint32 = 2
+	// RelocTypePLT32 is x86-64 psABI R_X86_64_PLT32 (32-bit PLT/PC-relative call relocation).
+	RelocTypePLT32 uint32 = 4
+
+	secIdxNull    uint16 = 0
+	secIdxText    uint16 = 1
+	secIdxRodata  uint16 = 2
+	secIdxBss     uint16 = 3
+	secIdxRela    uint16 = 4
+	secIdxSymtab  uint16 = 5
+	secIdxStrtab  uint16 = 6
+	secIdxShstr   uint16 = 7
+	secIdxGnuStck uint16 = 8
+	sectionCount  uint16 = 9
+)
+
+// ErrInvalidObject indicates malformed input passed to WriteObject.
+var ErrInvalidObject = errors.New("invalid ELF64 object specification")
+
+// SectionKind identifies the owning section of a Symbol.
+type SectionKind uint8
+
+const (
+	// SectionUndef marks an undefined external symbol.
+	SectionUndef SectionKind = iota
+	// SectionText marks a symbol defined in `.text`.
+	SectionText
+	// SectionRodata marks a symbol defined in `.rodata`.
+	SectionRodata
+	// SectionBss marks a symbol defined in `.bss`.
+	SectionBss
+)
+
+// Symbol describes a single symbol definition or reference in an Object.
+type Symbol struct {
+	Name    string
+	Section SectionKind
+	Offset  uint64
+	Size    uint64
+	Global  bool
+	IsFunc  bool
+}
+
+// Reloc describes a single `.rela.text` relocation entry.
+type Reloc struct {
+	Offset uint64
+	Symbol string
+	Type   uint32
+	Addend int64
+}
+
+// Object holds raw section payloads, symbols, and relocations to serialize as an ELF64 `.o` file.
+type Object struct {
+	Text    []byte
+	Rodata  []byte
+	BssSize uint64
+	Symbols []Symbol
+	Relocs  []Reloc
+}
+
+type stringTable struct {
+	buf     []byte
+	offsets map[string]uint32
+}
+
+func newStringTable() *stringTable {
+	return &stringTable{
+		buf:     []byte{0},
+		offsets: map[string]uint32{"": 0},
+	}
+}
+
+func (tab *stringTable) add(str string) uint32 {
+	if off, ok := tab.offsets[str]; ok {
+		return off
+	}
+
+	off := clampUint32(len(tab.buf))
+	tab.buf = append(tab.buf, str...)
+	tab.buf = append(tab.buf, 0)
+	tab.offsets[str] = off
+
+	return off
+}
+
+type elfSym struct {
+	name  uint32
+	info  uint8
+	other uint8
+	shndx uint16
+	value uint64
+	size  uint64
+}
+
+type elfRela struct {
+	offset uint64
+	info   uint64
+	addend int64
+}
+
+type elfShdr struct {
+	name      uint32
+	typ       uint32
+	flags     uint64
+	addr      uint64
+	offset    uint64
+	size      uint64
+	link      uint32
+	info      uint32
+	addralign uint64
+	entsize   uint64
+}
+
+type sectionNames struct {
+	text     uint32
+	rodata   uint32
+	bss      uint32
+	relaText uint32
+	symtab   uint32
+	strtab   uint32
+	shstrtab uint32
+	gnuStack uint32
+}
+
+type sectionOffsets struct {
+	text     uint64
+	rodata   uint64
+	bss      uint64
+	relaText uint64
+	symtab   uint64
+	strtab   uint64
+	shstrtab uint64
+	gnuStack uint64
+}
+
+// WriteObject serializes obj into a valid ELF64 x86-64 relocatable object file.
+func WriteObject(obj *Object) ([]byte, error) {
+	if obj == nil {
+		return nil, fmt.Errorf("%w: nil object", ErrInvalidObject)
+	}
+
+	shstrtab := newStringTable()
+	names := internSectionNames(shstrtab)
+
+	strtab := newStringTable()
+	syms, symIndexByName, firstGlobal := buildSymtab(obj, strtab)
+
+	relas, err := buildRelaTable(obj.Relocs, symIndexByName)
+	if err != nil {
+		return nil, err
+	}
+
+	symtabBytes := encodeSymtab(syms)
+	relaBytes := encodeRelas(relas)
+
+	var out bytes.Buffer
+
+	out.Write(make([]byte, elfHeaderSize))
+
+	offsets := sectionOffsets{
+		text:     writeSectionAligned(&out, obj.Text, codeAlign),
+		rodata:   writeSectionAligned(&out, obj.Rodata, rodataAlign),
+		bss:      clampUint64(out.Len()),
+		relaText: writeSectionAligned(&out, relaBytes, tableAlign),
+		symtab:   writeSectionAligned(&out, symtabBytes, tableAlign),
+		strtab:   writeSectionAligned(&out, strtab.buf, byteAlign),
+		shstrtab: writeSectionAligned(&out, shstrtab.buf, byteAlign),
+		gnuStack: clampUint64(out.Len()),
+	}
+
+	padTo(&out, shdrAlign)
+	shoff := clampUint64(out.Len())
+
+	shdrs := buildSectionHeaders(names, offsets, obj, relaBytes, symtabBytes, strtab.buf, shstrtab.buf, firstGlobal)
+	for idx := range shdrs {
+		writeShdr(&out, shdrs[idx])
+	}
+
+	raw := out.Bytes()
+	writeELFHeader(raw[:elfHeaderSize], shoff)
+
+	return raw, nil
+}
+
+func internSectionNames(shstrtab *stringTable) sectionNames {
+	return sectionNames{
+		text:     shstrtab.add(".text"),
+		rodata:   shstrtab.add(".rodata"),
+		bss:      shstrtab.add(".bss"),
+		relaText: shstrtab.add(".rela.text"),
+		symtab:   shstrtab.add(".symtab"),
+		strtab:   shstrtab.add(".strtab"),
+		shstrtab: shstrtab.add(".shstrtab"),
+		gnuStack: shstrtab.add(".note.GNU-stack"),
+	}
+}
+
+func buildSectionHeaders(
+	names sectionNames,
+	offsets sectionOffsets,
+	obj *Object,
+	relaBytes, symtabBytes, strtabBytes, shstrtabBytes []byte,
+	firstGlobal uint32,
+) [sectionCount]elfShdr {
+	return [sectionCount]elfShdr{
+		secIdxNull: {
+			name: 0, typ: shtNull, flags: 0, addr: 0, offset: 0, size: 0,
+			link: 0, info: 0, addralign: 0, entsize: 0,
+		},
+		secIdxText: {
+			name: names.text, typ: shtProgbits, flags: shfAlloc | shfExecInstr, addr: 0,
+			offset: offsets.text, size: clampUint64(len(obj.Text)),
+			link: 0, info: 0, addralign: codeAlign, entsize: 0,
+		},
+		secIdxRodata: {
+			name: names.rodata, typ: shtProgbits, flags: shfAlloc, addr: 0,
+			offset: offsets.rodata, size: clampUint64(len(obj.Rodata)),
+			link: 0, info: 0, addralign: rodataAlign, entsize: 0,
+		},
+		secIdxBss: {
+			name: names.bss, typ: shtNobits, flags: shfAlloc | shfWrite, addr: 0,
+			offset: offsets.bss, size: obj.BssSize,
+			link: 0, info: 0, addralign: rodataAlign, entsize: 0,
+		},
+		secIdxRela: {
+			name: names.relaText, typ: shtRela, flags: shfInfoLink, addr: 0,
+			offset: offsets.relaText, size: clampUint64(len(relaBytes)),
+			link: uint32(secIdxSymtab), info: uint32(secIdxText), addralign: tableAlign, entsize: relaEntrySize,
+		},
+		secIdxSymtab: {
+			name: names.symtab, typ: shtSymtab, flags: 0, addr: 0,
+			offset: offsets.symtab, size: clampUint64(len(symtabBytes)),
+			link: uint32(secIdxStrtab), info: firstGlobal, addralign: tableAlign, entsize: symEntrySize,
+		},
+		secIdxStrtab: {
+			name: names.strtab, typ: shtStrtab, flags: 0, addr: 0,
+			offset: offsets.strtab, size: clampUint64(len(strtabBytes)),
+			link: 0, info: 0, addralign: byteAlign, entsize: 0,
+		},
+		secIdxShstr: {
+			name: names.shstrtab, typ: shtStrtab, flags: 0, addr: 0,
+			offset: offsets.shstrtab, size: clampUint64(len(shstrtabBytes)),
+			link: 0, info: 0, addralign: byteAlign, entsize: 0,
+		},
+		secIdxGnuStck: {
+			name: names.gnuStack, typ: shtProgbits, flags: 0, addr: 0,
+			offset: offsets.gnuStack, size: 0,
+			link: 0, info: 0, addralign: byteAlign, entsize: 0,
+		},
+	}
+}
+
+func buildSymtab(obj *Object, strtab *stringTable) ([]elfSym, map[string]uint32, uint32) {
+	// ELF requires all STB_LOCAL symbols to precede all STB_GLOBAL symbols.
+	syms := []elfSym{
+		{name: 0, info: 0, other: 0, shndx: shnUndef, value: 0, size: 0},
+		{name: 0, info: symInfo(stbLocal, sttSection), other: 0, shndx: secIdxText, value: 0, size: 0},
+		{name: 0, info: symInfo(stbLocal, sttSection), other: 0, shndx: secIdxRodata, value: 0, size: 0},
+		{name: 0, info: symInfo(stbLocal, sttSection), other: 0, shndx: secIdxBss, value: 0, size: 0},
+	}
+
+	symIndex := make(map[string]uint32, len(obj.Symbols))
+
+	var globals []Symbol
+
+	for _, sym := range obj.Symbols {
+		if sym.Global {
+			globals = append(globals, sym)
+
+			continue
+		}
+
+		idx := clampUint32(len(syms))
+		syms = append(syms, toElfSym(sym, strtab))
+		symIndex[sym.Name] = idx
+	}
+
+	firstGlobal := clampUint32(len(syms))
+
+	for _, sym := range globals {
+		idx := clampUint32(len(syms))
+		syms = append(syms, toElfSym(sym, strtab))
+		symIndex[sym.Name] = idx
+	}
+
+	// Ensure any relocation referencing an external undefined symbol gets a GLOBAL UNDEF entry.
+	for _, rel := range obj.Relocs {
+		if _, exists := symIndex[rel.Symbol]; exists {
+			continue
+		}
+
+		idx := clampUint32(len(syms))
+		syms = append(syms, elfSym{
+			name:  strtab.add(rel.Symbol),
+			info:  symInfo(stbGlobal, sttNotype),
+			other: 0,
+			shndx: shnUndef,
+			value: 0,
+			size:  0,
+		})
+		symIndex[rel.Symbol] = idx
+	}
+
+	return syms, symIndex, firstGlobal
+}
+
+func toElfSym(sym Symbol, strtab *stringTable) elfSym {
+	bind := stbLocal
+	if sym.Global {
+		bind = stbGlobal
+	}
+
+	typ := sttObject
+	if sym.IsFunc {
+		typ = sttFunc
+	} else if sym.Section == SectionUndef {
+		typ = sttNotype
+	}
+
+	shndx := shnUndef
+
+	switch sym.Section {
+	case SectionText:
+		shndx = secIdxText
+	case SectionRodata:
+		shndx = secIdxRodata
+	case SectionBss:
+		shndx = secIdxBss
+	case SectionUndef:
+		shndx = shnUndef
+	}
+
+	return elfSym{
+		name:  strtab.add(sym.Name),
+		info:  symInfo(bind, typ),
+		other: 0,
+		shndx: shndx,
+		value: sym.Offset,
+		size:  sym.Size,
+	}
+}
+
+func symInfo(bind, typ uint8) uint8 {
+	return (bind << symInfoBindShift) | (typ & symInfoTypeMask)
+}
+
+func buildRelaTable(relocs []Reloc, symIndex map[string]uint32) ([]elfRela, error) {
+	relas := make([]elfRela, 0, len(relocs))
+
+	for _, rel := range relocs {
+		idx, ok := symIndex[rel.Symbol]
+		if !ok {
+			return nil, fmt.Errorf("%w: relocation symbol %q not in symtab", ErrInvalidObject, rel.Symbol)
+		}
+
+		relas = append(relas, elfRela{
+			offset: rel.Offset,
+			info:   (uint64(idx) << relocSymShift) | uint64(rel.Type),
+			addend: rel.Addend,
+		})
+	}
+
+	return relas, nil
+}
+
+func encodeSymtab(syms []elfSym) []byte {
+	buf := make([]byte, len(syms)*int(symEntrySize))
+
+	for idx, sym := range syms {
+		off := idx * int(symEntrySize)
+		binary.LittleEndian.PutUint32(buf[off:off+4], sym.name)
+		buf[off+4] = sym.info
+		buf[off+5] = sym.other
+		binary.LittleEndian.PutUint16(buf[off+6:off+8], sym.shndx)
+		binary.LittleEndian.PutUint64(buf[off+8:off+16], sym.value)
+		binary.LittleEndian.PutUint64(buf[off+16:off+24], sym.size)
+	}
+
+	return buf
+}
+
+func encodeRelas(relas []elfRela) []byte {
+	buf := make([]byte, len(relas)*int(relaEntrySize))
+
+	for idx, rel := range relas {
+		off := idx * int(relaEntrySize)
+		binary.LittleEndian.PutUint64(buf[off:off+8], rel.offset)
+		binary.LittleEndian.PutUint64(buf[off+8:off+16], rel.info)
+		binary.LittleEndian.PutUint64(buf[off+16:off+24], signedToRaw64(rel.addend))
+	}
+
+	return buf
+}
+
+func writeSectionAligned(out *bytes.Buffer, payload []byte, align uint64) uint64 {
+	padTo(out, align)
+	offset := clampUint64(out.Len())
+	out.Write(payload)
+
+	return offset
+}
+
+func padTo(out *bytes.Buffer, align uint64) {
+	if align <= 1 {
+		return
+	}
+
+	rem := clampUint64(out.Len()) % align
+	if rem == 0 {
+		return
+	}
+
+	out.Write(make([]byte, align-rem))
+}
+
+func writeShdr(out *bytes.Buffer, shdr elfShdr) {
+	var buf [shdrEntrySize]byte
+
+	binary.LittleEndian.PutUint32(buf[0:4], shdr.name)
+	binary.LittleEndian.PutUint32(buf[4:8], shdr.typ)
+	binary.LittleEndian.PutUint64(buf[8:16], shdr.flags)
+	binary.LittleEndian.PutUint64(buf[16:24], shdr.addr)
+	binary.LittleEndian.PutUint64(buf[24:32], shdr.offset)
+	binary.LittleEndian.PutUint64(buf[32:40], shdr.size)
+	binary.LittleEndian.PutUint32(buf[40:44], shdr.link)
+	binary.LittleEndian.PutUint32(buf[44:48], shdr.info)
+	binary.LittleEndian.PutUint64(buf[48:56], shdr.addralign)
+	binary.LittleEndian.PutUint64(buf[56:64], shdr.entsize)
+
+	out.Write(buf[:])
+}
+
+func writeELFHeader(dst []byte, shoff uint64) {
+	dst[0] = elfMagic0
+	dst[1] = elfMagic1
+	dst[2] = elfMagic2
+	dst[3] = elfMagic3
+	dst[4] = elfClass64
+	dst[5] = elfData2LSB
+	dst[6] = elfVersion1
+	dst[7] = elfOSABISysV
+
+	binary.LittleEndian.PutUint16(dst[16:18], etRel)
+	binary.LittleEndian.PutUint16(dst[18:20], emX8664)
+	binary.LittleEndian.PutUint32(dst[20:24], evCurrent)
+	binary.LittleEndian.PutUint64(dst[24:32], 0)
+	binary.LittleEndian.PutUint64(dst[32:40], 0)
+	binary.LittleEndian.PutUint64(dst[40:48], shoff)
+	binary.LittleEndian.PutUint32(dst[48:52], 0)
+	binary.LittleEndian.PutUint16(dst[52:54], elfHeaderSize)
+	binary.LittleEndian.PutUint16(dst[54:56], 0)
+	binary.LittleEndian.PutUint16(dst[56:58], 0)
+	binary.LittleEndian.PutUint16(dst[58:60], shdrEntrySize)
+	binary.LittleEndian.PutUint16(dst[60:62], sectionCount)
+	binary.LittleEndian.PutUint16(dst[62:64], secIdxShstr)
+}
+
+func clampUint32(val int) uint32 {
+	if val <= 0 {
+		return 0
+	}
+
+	if uint64(val) > math.MaxUint32 {
+		return math.MaxUint32
+	}
+
+	return uint32(val)
+}
+
+func clampUint64(val int) uint64 {
+	if val <= 0 {
+		return 0
+	}
+
+	return uint64(val)
+}
+
+func signedToRaw64(val int64) uint64 {
+	if val >= 0 {
+		return uint64(val)
+	}
+
+	neg := -(val + 1)
+	if neg < 0 {
+		return 0
+	}
+
+	return ^uint64(neg)
+}
