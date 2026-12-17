@@ -21,6 +21,7 @@ func buildBenchMainObject(b *testing.B) []byte {
 	obj, err := elf64.WriteObject(&elf64.Object{
 		Text:    mainCode,
 		Rodata:  []byte("benchmark payload\n"),
+		Data:    nil,
 		BssSize: 0,
 		Symbols: []elf64.Symbol{
 			{
@@ -29,12 +30,15 @@ func buildBenchMainObject(b *testing.B) []byte {
 				Offset:  0,
 				Size:    uint64(len(mainCode)),
 				Global:  true,
+				Weak:    false,
 				IsFunc:  true,
 			},
 		},
 		Relocs: []elf64.Reloc{
 			{Offset: 1, Symbol: "bench_helper", Type: elf64.RelocTypePLT32, Addend: -4},
 		},
+		RodataRelocs: nil,
+		DataRelocs:   nil,
 	})
 	if err != nil {
 		b.Fatalf("WriteObject main failed: %v", err)
@@ -54,6 +58,7 @@ func buildBenchHelperObject(b *testing.B) []byte {
 	obj, err := elf64.WriteObject(&elf64.Object{
 		Text:    helperCode,
 		Rodata:  nil,
+		Data:    nil,
 		BssSize: 64,
 		Symbols: []elf64.Symbol{
 			{
@@ -62,6 +67,7 @@ func buildBenchHelperObject(b *testing.B) []byte {
 				Offset:  0,
 				Size:    uint64(len(helperCode)),
 				Global:  true,
+				Weak:    false,
 				IsFunc:  true,
 			},
 			{
@@ -70,12 +76,15 @@ func buildBenchHelperObject(b *testing.B) []byte {
 				Offset:  0,
 				Size:    64,
 				Global:  true,
+				Weak:    false,
 				IsFunc:  false,
 			},
 		},
 		Relocs: []elf64.Reloc{
 			{Offset: 3, Symbol: "bench_state", Type: elf64.RelocTypePC32, Addend: -4},
 		},
+		RodataRelocs: nil,
+		DataRelocs:   nil,
 	})
 	if err != nil {
 		b.Fatalf("WriteObject helper failed: %v", err)

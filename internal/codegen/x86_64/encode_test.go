@@ -113,12 +113,13 @@ func writeDiffProbeObject(t *testing.T) string {
 
 	elfSyms := make([]elf64.Symbol, 0, 1+len(syms))
 	elfSyms = append(elfSyms, elf64.Symbol{
-		Name: probeMsgSym, Section: elf64.SectionRodata, Offset: 0, Size: 3, Global: false, IsFunc: false,
+		Name: probeMsgSym, Section: elf64.SectionRodata, Offset: 0, Size: 3, Global: false, Weak: false, IsFunc: false,
 	})
 
 	for _, sym := range syms {
 		elfSyms = append(elfSyms, elf64.Symbol{
-			Name: sym.Name, Section: elf64.SectionText, Offset: sym.Offset, Size: sym.Size, Global: sym.Global, IsFunc: true,
+			Name: sym.Name, Section: elf64.SectionText, Offset: sym.Offset,
+			Size: sym.Size, Global: sym.Global, Weak: false, IsFunc: true,
 		})
 	}
 
@@ -134,7 +135,8 @@ func writeDiffProbeObject(t *testing.T) string {
 	}
 
 	objBytes, err := elf64.WriteObject(&elf64.Object{
-		Text: text, Rodata: []byte("abc"), BssSize: 0, Symbols: elfSyms, Relocs: elfRelocs,
+		Text: text, Rodata: []byte("abc"), Data: nil, BssSize: 0,
+		Symbols: elfSyms, Relocs: elfRelocs, RodataRelocs: nil, DataRelocs: nil,
 	})
 	if err != nil {
 		t.Fatalf("WriteObject failed: %v", err)

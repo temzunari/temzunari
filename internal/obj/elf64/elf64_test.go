@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	testObjPerm  = 0o600
-	testMsgLabel = ".Lmsg"
+	testObjPerm    = 0o600
+	testMsgLabel   = ".Lmsg"
+	testEntryLabel = "_start"
 )
 
 func TestWriteObjectVerifiedByReadelf(t *testing.T) {
@@ -36,8 +37,8 @@ func TestWriteObjectVerifiedByReadelf(t *testing.T) {
 	report := string(output)
 	for _, want := range []string{
 		"ELF64", "REL (Relocatable file)", "Advanced Micro Devices X86-64",
-		".text", ".rodata", ".rela.text", ".note.GNU-stack",
-		"R_X86_64_PC32", "R_X86_64_PLT32", "_start", testMsgLabel, "external_fn",
+		".text", ".rodata", ".data", ".rela.text", ".rela.data", ".note.GNU-stack",
+		"R_X86_64_PC32", "R_X86_64_PLT32", "R_X86_64_64", testEntryLabel, testMsgLabel, "external_fn", "weak_var",
 	} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("readelf report missing %q:\n%s", want, report)
@@ -54,21 +55,34 @@ func writeSampleObject(t *testing.T) string {
 		0xC3,
 	}
 	rodata := []byte("hello\n")
+	data := make([]byte, 8)
 
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text:    text,
 		Rodata:  rodata,
+		Data:    data,
 		BssSize: 0,
 		Symbols: []elf64.Symbol{
 			{
 				Name: testMsgLabel, Section: elf64.SectionRodata, Offset: 0,
-				Size: uint64(len(rodata)), Global: false, IsFunc: false,
+				Size: uint64(len(rodata)), Global: false, Weak: false, IsFunc: false,
 			},
-			{Name: "_start", Section: elf64.SectionText, Offset: 0, Size: uint64(len(text)), Global: true, IsFunc: true},
+			{
+				Name: testEntryLabel, Section: elf64.SectionText, Offset: 0,
+				Size: uint64(len(text)), Global: true, Weak: false, IsFunc: true,
+			},
+			{
+				Name: "weak_var", Section: elf64.SectionData, Offset: 0,
+				Size: uint64(len(data)), Global: false, Weak: true, IsFunc: false,
+			},
 		},
 		Relocs: []elf64.Reloc{
 			{Offset: 3, Symbol: testMsgLabel, Type: elf64.RelocTypePC32, Addend: -4},
 			{Offset: 8, Symbol: "external_fn", Type: elf64.RelocTypePLT32, Addend: -4},
+		},
+		RodataRelocs: nil,
+		DataRelocs: []elf64.Reloc{
+			{Offset: 0, Symbol: testEntryLabel, Type: elf64.RelocType64, Addend: 0},
 		},
 	})
 	if err != nil {

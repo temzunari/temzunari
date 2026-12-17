@@ -267,6 +267,84 @@ func TestCompileFileMissingReturnsError(t *testing.T) {
 	}
 }
 
+const (
+	driverAsmSampleS = `.text
+.globl ext_add
+.type ext_add, @function
+ext_add:
+	movl %edi, %eax
+	addl %esi, %eax
+	ret
+.size ext_add, .-ext_add
+
+.section .rodata
+.align 4
+.globl ext_bias
+.type ext_bias, @object
+ext_bias:
+	.long 2
+.size ext_bias, .-ext_bias
+`
+	driverAsmSampleTmznr = `import std.fmt;
+import std.io;
+
+import asm "calc.s" as raw {
+    function add(a: Int32, b: Int32): Int32 from "ext_add";
+    const bias: Int32 from "ext_bias";
+}
+
+function main() {
+    const out = io.stdout();
+    fmt.write(to: out, format: "{}\n", value: raw.add(a: 20i32, b: 20i32) + raw.bias);
+}
+`
+)
+
+func TestCompileImportAsmWithoutExternalToolchain(t *testing.T) {
+	t.Setenv("PATH", "")
+
+	workDir := t.TempDir()
+	asmPath := filepath.Join(workDir, "calc.s")
+	srcPath := filepath.Join(workDir, "main.tmznr")
+	binPath := filepath.Join(workDir, "calc_bin")
+
+	const testFilePerm = 0o600
+
+	writeAsmErr := os.WriteFile(asmPath, []byte(driverAsmSampleS), testFilePerm)
+	if writeAsmErr != nil {
+		t.Fatalf("write asm file: %v", writeAsmErr)
+	}
+
+	writeSrcErr := os.WriteFile(srcPath, []byte(driverAsmSampleTmznr), testFilePerm)
+	if writeSrcErr != nil {
+		t.Fatalf("write tmznr file: %v", writeSrcErr)
+	}
+
+	var stderr bytes.Buffer
+
+	compErr := driver.CompileFile(srcPath, driver.CompileOptions{
+		OutputPath: binPath,
+		Mode:       mir.ModeReleaseFast,
+		Emit:       driver.EmitNone,
+		Stdout:     nil,
+		Stderr:     &stderr,
+		Color:      false,
+	})
+	if compErr != nil {
+		t.Fatalf("CompileFile with empty PATH failed: %v\nstderr:\n%s", compErr, stderr.String())
+	}
+
+	// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
+	out, runErr := exec.CommandContext(t.Context(), binPath).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("execute compiled binary: %v\noutput:\n%s", runErr, string(out))
+	}
+
+	if string(out) != "42\n" {
+		t.Fatalf("output = %q, want %q", string(out), "42\n")
+	}
+}
+
 func buildDriverBenchSource(targetBytes int) string {
 	const estimatedFuncBytes = 240
 

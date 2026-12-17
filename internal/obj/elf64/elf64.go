@@ -52,6 +52,7 @@ const (
 
 	stbLocal  uint8 = 0
 	stbGlobal uint8 = 1
+	stbWeak   uint8 = 2
 
 	sttNotype  uint8 = 0
 	sttObject  uint8 = 1
@@ -68,17 +69,26 @@ const (
 	RelocTypePC32 uint32 = 2
 	// RelocTypePLT32 is x86-64 psABI R_X86_64_PLT32 (32-bit PLT/PC-relative call relocation).
 	RelocTypePLT32 uint32 = 4
+	// RelocType32 is x86-64 psABI R_X86_64_32 (unsigned 32-bit direct address relocation).
+	RelocType32 uint32 = 10
+	// RelocType32S is x86-64 psABI R_X86_64_32S (signed 32-bit direct address relocation).
+	RelocType32S uint32 = 11
+	// RelocTypePC64 is x86-64 psABI R_X86_64_PC64 (PC-relative 64-bit signed displacement).
+	RelocTypePC64 uint32 = 24
 
-	secIdxNull    uint16 = 0
-	secIdxText    uint16 = 1
-	secIdxRodata  uint16 = 2
-	secIdxBss     uint16 = 3
-	secIdxRela    uint16 = 4
-	secIdxSymtab  uint16 = 5
-	secIdxStrtab  uint16 = 6
-	secIdxShstr   uint16 = 7
-	secIdxGnuStck uint16 = 8
-	sectionCount  uint16 = 9
+	secIdxNull       uint16 = 0
+	secIdxText       uint16 = 1
+	secIdxRodata     uint16 = 2
+	secIdxData       uint16 = 3
+	secIdxBss        uint16 = 4
+	secIdxRelaText   uint16 = 5
+	secIdxRelaRodata uint16 = 6
+	secIdxRelaData   uint16 = 7
+	secIdxSymtab     uint16 = 8
+	secIdxStrtab     uint16 = 9
+	secIdxShstr      uint16 = 10
+	secIdxGnuStck    uint16 = 11
+	sectionCount     uint16 = 12
 )
 
 // ErrInvalidObject indicates malformed input passed to WriteObject.
@@ -94,6 +104,8 @@ const (
 	SectionText
 	// SectionRodata marks a symbol defined in `.rodata`.
 	SectionRodata
+	// SectionData marks a symbol defined in `.data`.
+	SectionData
 	// SectionBss marks a symbol defined in `.bss`.
 	SectionBss
 )
@@ -105,10 +117,11 @@ type Symbol struct {
 	Offset  uint64
 	Size    uint64
 	Global  bool
+	Weak    bool
 	IsFunc  bool
 }
 
-// Reloc describes a single `.rela.text` relocation entry.
+// Reloc describes a single ELF64 relocation entry with explicit addend.
 type Reloc struct {
 	Offset uint64
 	Symbol string
@@ -118,11 +131,14 @@ type Reloc struct {
 
 // Object holds raw section payloads, symbols, and relocations to serialize as an ELF64 `.o` file.
 type Object struct {
-	Text    []byte
-	Rodata  []byte
-	BssSize uint64
-	Symbols []Symbol
-	Relocs  []Reloc
+	Text         []byte
+	Rodata       []byte
+	Data         []byte
+	BssSize      uint64
+	Symbols      []Symbol
+	Relocs       []Reloc
+	RodataRelocs []Reloc
+	DataRelocs   []Reloc
 }
 
 type stringTable struct {
@@ -179,25 +195,40 @@ type elfShdr struct {
 }
 
 type sectionNames struct {
-	text     uint32
-	rodata   uint32
-	bss      uint32
-	relaText uint32
-	symtab   uint32
-	strtab   uint32
-	shstrtab uint32
-	gnuStack uint32
+	text       uint32
+	rodata     uint32
+	data       uint32
+	bss        uint32
+	relaText   uint32
+	relaRodata uint32
+	relaData   uint32
+	symtab     uint32
+	strtab     uint32
+	shstrtab   uint32
+	gnuStack   uint32
 }
 
 type sectionOffsets struct {
-	text     uint64
-	rodata   uint64
-	bss      uint64
-	relaText uint64
-	symtab   uint64
-	strtab   uint64
-	shstrtab uint64
-	gnuStack uint64
+	text       uint64
+	rodata     uint64
+	data       uint64
+	bss        uint64
+	relaText   uint64
+	relaRodata uint64
+	relaData   uint64
+	symtab     uint64
+	strtab     uint64
+	shstrtab   uint64
+	gnuStack   uint64
+}
+
+type encodedMetaSections struct {
+	relaText   []byte
+	relaRodata []byte
+	relaData   []byte
+	symtab     []byte
+	strtab     []byte
+	shstrtab   []byte
 }
 
 // WriteObject serializes obj into a valid ELF64 x86-64 relocatable object file.
@@ -212,33 +243,21 @@ func WriteObject(obj *Object) ([]byte, error) {
 	strtab := newStringTable()
 	syms, symIndexByName, firstGlobal := buildSymtab(obj, strtab)
 
-	relas, err := buildRelaTable(obj.Relocs, symIndexByName)
+	meta, err := encodeMetaSections(obj, syms, symIndexByName, strtab.buf, shstrtab.buf)
 	if err != nil {
 		return nil, err
 	}
-
-	symtabBytes := encodeSymtab(syms)
-	relaBytes := encodeRelas(relas)
 
 	var out bytes.Buffer
 
 	out.Write(make([]byte, elfHeaderSize))
 
-	offsets := sectionOffsets{
-		text:     writeSectionAligned(&out, obj.Text, codeAlign),
-		rodata:   writeSectionAligned(&out, obj.Rodata, rodataAlign),
-		bss:      clampUint64(out.Len()),
-		relaText: writeSectionAligned(&out, relaBytes, tableAlign),
-		symtab:   writeSectionAligned(&out, symtabBytes, tableAlign),
-		strtab:   writeSectionAligned(&out, strtab.buf, byteAlign),
-		shstrtab: writeSectionAligned(&out, shstrtab.buf, byteAlign),
-		gnuStack: clampUint64(out.Len()),
-	}
+	offsets := writeAllSections(&out, obj, meta)
 
 	padTo(&out, shdrAlign)
 	shoff := clampUint64(out.Len())
 
-	shdrs := buildSectionHeaders(names, offsets, obj, relaBytes, symtabBytes, strtab.buf, shstrtab.buf, firstGlobal)
+	shdrs := buildSectionHeaders(names, offsets, obj, meta, firstGlobal)
 	for idx := range shdrs {
 		writeShdr(&out, shdrs[idx])
 	}
@@ -249,16 +268,66 @@ func WriteObject(obj *Object) ([]byte, error) {
 	return raw, nil
 }
 
+func encodeMetaSections(
+	obj *Object,
+	syms []elfSym,
+	symIndexByName map[string]uint32,
+	strtabBytes, shstrtabBytes []byte,
+) (encodedMetaSections, error) {
+	relaText, err := buildRelaTable(obj.Relocs, symIndexByName)
+	if err != nil {
+		return encodedMetaSections{}, err
+	}
+
+	relaRodata, err := buildRelaTable(obj.RodataRelocs, symIndexByName)
+	if err != nil {
+		return encodedMetaSections{}, err
+	}
+
+	relaData, err := buildRelaTable(obj.DataRelocs, symIndexByName)
+	if err != nil {
+		return encodedMetaSections{}, err
+	}
+
+	return encodedMetaSections{
+		relaText:   encodeRelas(relaText),
+		relaRodata: encodeRelas(relaRodata),
+		relaData:   encodeRelas(relaData),
+		symtab:     encodeSymtab(syms),
+		strtab:     strtabBytes,
+		shstrtab:   shstrtabBytes,
+	}, nil
+}
+
+func writeAllSections(out *bytes.Buffer, obj *Object, meta encodedMetaSections) sectionOffsets {
+	return sectionOffsets{
+		text:       writeSectionAligned(out, obj.Text, codeAlign),
+		rodata:     writeSectionAligned(out, obj.Rodata, rodataAlign),
+		data:       writeSectionAligned(out, obj.Data, rodataAlign),
+		bss:        clampUint64(out.Len()),
+		relaText:   writeSectionAligned(out, meta.relaText, tableAlign),
+		relaRodata: writeSectionAligned(out, meta.relaRodata, tableAlign),
+		relaData:   writeSectionAligned(out, meta.relaData, tableAlign),
+		symtab:     writeSectionAligned(out, meta.symtab, tableAlign),
+		strtab:     writeSectionAligned(out, meta.strtab, byteAlign),
+		shstrtab:   writeSectionAligned(out, meta.shstrtab, byteAlign),
+		gnuStack:   clampUint64(out.Len()),
+	}
+}
+
 func internSectionNames(shstrtab *stringTable) sectionNames {
 	return sectionNames{
-		text:     shstrtab.add(".text"),
-		rodata:   shstrtab.add(".rodata"),
-		bss:      shstrtab.add(".bss"),
-		relaText: shstrtab.add(".rela.text"),
-		symtab:   shstrtab.add(".symtab"),
-		strtab:   shstrtab.add(".strtab"),
-		shstrtab: shstrtab.add(".shstrtab"),
-		gnuStack: shstrtab.add(".note.GNU-stack"),
+		text:       shstrtab.add(".text"),
+		rodata:     shstrtab.add(".rodata"),
+		data:       shstrtab.add(".data"),
+		bss:        shstrtab.add(".bss"),
+		relaText:   shstrtab.add(".rela.text"),
+		relaRodata: shstrtab.add(".rela.rodata"),
+		relaData:   shstrtab.add(".rela.data"),
+		symtab:     shstrtab.add(".symtab"),
+		strtab:     shstrtab.add(".strtab"),
+		shstrtab:   shstrtab.add(".shstrtab"),
+		gnuStack:   shstrtab.add(".note.GNU-stack"),
 	}
 }
 
@@ -266,63 +335,79 @@ func buildSectionHeaders(
 	names sectionNames,
 	offsets sectionOffsets,
 	obj *Object,
-	relaBytes, symtabBytes, strtabBytes, shstrtabBytes []byte,
+	meta encodedMetaSections,
 	firstGlobal uint32,
 ) [sectionCount]elfShdr {
-	return [sectionCount]elfShdr{
-		secIdxNull: {
-			name: 0, typ: shtNull, flags: 0, addr: 0, offset: 0, size: 0,
-			link: 0, info: 0, addralign: 0, entsize: 0,
-		},
-		secIdxText: {
-			name: names.text, typ: shtProgbits, flags: shfAlloc | shfExecInstr, addr: 0,
-			offset: offsets.text, size: clampUint64(len(obj.Text)),
-			link: 0, info: 0, addralign: codeAlign, entsize: 0,
-		},
-		secIdxRodata: {
-			name: names.rodata, typ: shtProgbits, flags: shfAlloc, addr: 0,
-			offset: offsets.rodata, size: clampUint64(len(obj.Rodata)),
-			link: 0, info: 0, addralign: rodataAlign, entsize: 0,
-		},
-		secIdxBss: {
-			name: names.bss, typ: shtNobits, flags: shfAlloc | shfWrite, addr: 0,
-			offset: offsets.bss, size: obj.BssSize,
-			link: 0, info: 0, addralign: rodataAlign, entsize: 0,
-		},
-		secIdxRela: {
-			name: names.relaText, typ: shtRela, flags: shfInfoLink, addr: 0,
-			offset: offsets.relaText, size: clampUint64(len(relaBytes)),
-			link: uint32(secIdxSymtab), info: uint32(secIdxText), addralign: tableAlign, entsize: relaEntrySize,
-		},
-		secIdxSymtab: {
-			name: names.symtab, typ: shtSymtab, flags: 0, addr: 0,
-			offset: offsets.symtab, size: clampUint64(len(symtabBytes)),
-			link: uint32(secIdxStrtab), info: firstGlobal, addralign: tableAlign, entsize: symEntrySize,
-		},
-		secIdxStrtab: {
-			name: names.strtab, typ: shtStrtab, flags: 0, addr: 0,
-			offset: offsets.strtab, size: clampUint64(len(strtabBytes)),
-			link: 0, info: 0, addralign: byteAlign, entsize: 0,
-		},
-		secIdxShstr: {
-			name: names.shstrtab, typ: shtStrtab, flags: 0, addr: 0,
-			offset: offsets.shstrtab, size: clampUint64(len(shstrtabBytes)),
-			link: 0, info: 0, addralign: byteAlign, entsize: 0,
-		},
-		secIdxGnuStck: {
-			name: names.gnuStack, typ: shtProgbits, flags: 0, addr: 0,
-			offset: offsets.gnuStack, size: 0,
-			link: 0, info: 0, addralign: byteAlign, entsize: 0,
-		},
+	shdrs := buildPayloadSectionHeaders(names, offsets, obj)
+	shdrs[secIdxRelaText] = relaShdr(names.relaText, offsets.relaText, meta.relaText, secIdxText)
+	shdrs[secIdxRelaRodata] = relaShdr(names.relaRodata, offsets.relaRodata, meta.relaRodata, secIdxRodata)
+	shdrs[secIdxRelaData] = relaShdr(names.relaData, offsets.relaData, meta.relaData, secIdxData)
+	shdrs[secIdxSymtab] = elfShdr{
+		name: names.symtab, typ: shtSymtab, flags: 0, addr: 0,
+		offset: offsets.symtab, size: clampUint64(len(meta.symtab)),
+		link: uint32(secIdxStrtab), info: firstGlobal, addralign: tableAlign, entsize: symEntrySize,
+	}
+	shdrs[secIdxStrtab] = elfShdr{
+		name: names.strtab, typ: shtStrtab, flags: 0, addr: 0,
+		offset: offsets.strtab, size: clampUint64(len(meta.strtab)),
+		link: 0, info: 0, addralign: byteAlign, entsize: 0,
+	}
+	shdrs[secIdxShstr] = elfShdr{
+		name: names.shstrtab, typ: shtStrtab, flags: 0, addr: 0,
+		offset: offsets.shstrtab, size: clampUint64(len(meta.shstrtab)),
+		link: 0, info: 0, addralign: byteAlign, entsize: 0,
+	}
+	shdrs[secIdxGnuStck] = elfShdr{
+		name: names.gnuStack, typ: shtProgbits, flags: 0, addr: 0,
+		offset: offsets.gnuStack, size: 0,
+		link: 0, info: 0, addralign: byteAlign, entsize: 0,
+	}
+
+	return shdrs
+}
+
+func buildPayloadSectionHeaders(names sectionNames, offsets sectionOffsets, obj *Object) [sectionCount]elfShdr {
+	var shdrs [sectionCount]elfShdr
+
+	shdrs[secIdxText] = elfShdr{
+		name: names.text, typ: shtProgbits, flags: shfAlloc | shfExecInstr, addr: 0,
+		offset: offsets.text, size: clampUint64(len(obj.Text)),
+		link: 0, info: 0, addralign: codeAlign, entsize: 0,
+	}
+	shdrs[secIdxRodata] = elfShdr{
+		name: names.rodata, typ: shtProgbits, flags: shfAlloc, addr: 0,
+		offset: offsets.rodata, size: clampUint64(len(obj.Rodata)),
+		link: 0, info: 0, addralign: rodataAlign, entsize: 0,
+	}
+	shdrs[secIdxData] = elfShdr{
+		name: names.data, typ: shtProgbits, flags: shfAlloc | shfWrite, addr: 0,
+		offset: offsets.data, size: clampUint64(len(obj.Data)),
+		link: 0, info: 0, addralign: rodataAlign, entsize: 0,
+	}
+	shdrs[secIdxBss] = elfShdr{
+		name: names.bss, typ: shtNobits, flags: shfAlloc | shfWrite, addr: 0,
+		offset: offsets.bss, size: obj.BssSize,
+		link: 0, info: 0, addralign: rodataAlign, entsize: 0,
+	}
+
+	return shdrs
+}
+
+func relaShdr(name uint32, offset uint64, raw []byte, targetSec uint16) elfShdr {
+	return elfShdr{
+		name: name, typ: shtRela, flags: shfInfoLink, addr: 0,
+		offset: offset, size: clampUint64(len(raw)),
+		link: uint32(secIdxSymtab), info: uint32(targetSec), addralign: tableAlign, entsize: relaEntrySize,
 	}
 }
 
 func buildSymtab(obj *Object, strtab *stringTable) ([]elfSym, map[string]uint32, uint32) {
-	// ELF requires all STB_LOCAL symbols to precede all STB_GLOBAL symbols.
+	// ELF requires all STB_LOCAL symbols to precede all STB_GLOBAL / STB_WEAK symbols.
 	syms := []elfSym{
 		{name: 0, info: 0, other: 0, shndx: shnUndef, value: 0, size: 0},
 		{name: 0, info: symInfo(stbLocal, sttSection), other: 0, shndx: secIdxText, value: 0, size: 0},
 		{name: 0, info: symInfo(stbLocal, sttSection), other: 0, shndx: secIdxRodata, value: 0, size: 0},
+		{name: 0, info: symInfo(stbLocal, sttSection), other: 0, shndx: secIdxData, value: 0, size: 0},
 		{name: 0, info: symInfo(stbLocal, sttSection), other: 0, shndx: secIdxBss, value: 0, size: 0},
 	}
 
@@ -331,7 +416,7 @@ func buildSymtab(obj *Object, strtab *stringTable) ([]elfSym, map[string]uint32,
 	var globals []Symbol
 
 	for _, sym := range obj.Symbols {
-		if sym.Global {
+		if sym.Global || sym.Weak {
 			globals = append(globals, sym)
 
 			continue
@@ -350,8 +435,20 @@ func buildSymtab(obj *Object, strtab *stringTable) ([]elfSym, map[string]uint32,
 		symIndex[sym.Name] = idx
 	}
 
-	// Ensure any relocation referencing an external undefined symbol gets a GLOBAL UNDEF entry.
-	for _, rel := range obj.Relocs {
+	syms = appendUndefRelocSyms(syms, symIndex, strtab, obj.Relocs)
+	syms = appendUndefRelocSyms(syms, symIndex, strtab, obj.RodataRelocs)
+	syms = appendUndefRelocSyms(syms, symIndex, strtab, obj.DataRelocs)
+
+	return syms, symIndex, firstGlobal
+}
+
+func appendUndefRelocSyms(
+	syms []elfSym,
+	symIndex map[string]uint32,
+	strtab *stringTable,
+	relocs []Reloc,
+) []elfSym {
+	for _, rel := range relocs {
 		if _, exists := symIndex[rel.Symbol]; exists {
 			continue
 		}
@@ -368,12 +465,14 @@ func buildSymtab(obj *Object, strtab *stringTable) ([]elfSym, map[string]uint32,
 		symIndex[rel.Symbol] = idx
 	}
 
-	return syms, symIndex, firstGlobal
+	return syms
 }
 
 func toElfSym(sym Symbol, strtab *stringTable) elfSym {
 	bind := stbLocal
-	if sym.Global {
+	if sym.Weak {
+		bind = stbWeak
+	} else if sym.Global {
 		bind = stbGlobal
 	}
 
@@ -391,6 +490,8 @@ func toElfSym(sym Symbol, strtab *stringTable) elfSym {
 		shndx = secIdxText
 	case SectionRodata:
 		shndx = secIdxRodata
+	case SectionData:
+		shndx = secIdxData
 	case SectionBss:
 		shndx = secIdxBss
 	case SectionUndef:

@@ -12,11 +12,14 @@ func FuzzLinkInMemoryObject(f *testing.F) {
 	validObj, err := elf64.WriteObject(&elf64.Object{
 		Text:    []byte{0xc3},
 		Rodata:  []byte("ok"),
+		Data:    nil,
 		BssSize: 8,
 		Symbols: []elf64.Symbol{
-			{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 1, Global: true, IsFunc: true},
+			{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 1, Global: true, Weak: false, IsFunc: true},
 		},
-		Relocs: nil,
+		Relocs:       nil,
+		RodataRelocs: nil,
+		DataRelocs:   nil,
 	})
 	if err != nil {
 		f.Fatalf("seed WriteObject failed: %v", err)

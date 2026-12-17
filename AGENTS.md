@@ -6,7 +6,7 @@ Instructions for AI coding agents working on Temzunari.
 
 - **Scope & Ownership**: Temzunari is a solo-authored personal hobby programming language and native compiler maintained solely by `drumato`. External contributions are not accepted.
 - **Implementation**: Pure Go (`go.mod` has **zero external Go module dependencies** — do not add third-party Go dependencies unless explicitly requested).
-- **Target**: Generates statically linked, no-libc Linux x86-64 ELF64 executables directly via a custom backend, ELF64 writer, and in-process static linker. External `import asm` uses GNU `as`.
+- **Target**: Generates statically linked, no-libc Linux x86-64 ELF64 executables directly via a custom backend, Pure Go x86-64 assembler (`internal/asm` for external `import asm`), ELF64 writer, and in-process static linker with **zero external toolchain dependencies**.
 
 ## Toolchain & Commands
 
@@ -43,6 +43,7 @@ Source (internal/source, internal/diag)
   -> MIR (internal/mir)               # Place-based CFG, desugaring, safety checks + Verifier
   -> SSA IR (internal/ir)             # Braun SSA + block arguments, Opt passes + Verifier
   -> Codegen (internal/codegen/x86_64)# MachIR, SysV AMD64 ABI, SSA Linear Scan, Windmill copies, encoder
+  -> Assembler (internal/asm)         # Pure Go x86-64 assembler (AT&T + Intel syntax) for `import asm`
   -> ELF64 & Linker (internal/obj/elf64, internal/linker) # Pure Go ELF64 .o writer & static linker
   -> Driver & CLI (internal/driver, main.go, cli.go)
 ```

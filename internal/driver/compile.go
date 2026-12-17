@@ -1,15 +1,13 @@
 package driver
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 
+	"github.com/temzunari/temzunari/internal/asm"
 	"github.com/temzunari/temzunari/internal/ast"
 	"github.com/temzunari/temzunari/internal/codegen/x86_64"
 	"github.com/temzunari/temzunari/internal/diag"
@@ -260,34 +258,21 @@ func emitObjectAndLink(
 		return fmt.Errorf("encode ELF64 object for %q: %w", displayPath, err)
 	}
 
-	tempDir, objectPaths, err := prepareExternalAsmObjects(displayPath, semaProg)
+	asmObjects, err := assembleExternalAsm(displayPath, semaProg)
 	if err != nil {
 		return err
 	}
 
+	inMem := make([]linker.NamedObject, 0, 1+len(asmObjects))
+	inMem = append(inMem, linker.NamedObject{Name: displayPath, Bytes: objBytes})
+	inMem = append(inMem, asmObjects...)
+
 	linkErr := linker.Link(linker.Options{
-		InMemoryObjects: []linker.NamedObject{
-			{Name: displayPath, Bytes: objBytes},
-		},
-		ObjectPaths: objectPaths,
-		OutputPath:  opts.OutputPath,
-		EntrySymbol: compiled.EntrySymbol,
+		InMemoryObjects: inMem,
+		ObjectPaths:     nil,
+		OutputPath:      opts.OutputPath,
+		EntrySymbol:     compiled.EntrySymbol,
 	})
-
-	if tempDir != "" {
-		removeErr := os.RemoveAll(tempDir)
-
-		if linkErr != nil {
-			return fmt.Errorf("link %q: %w", displayPath, linkErr)
-		}
-
-		if removeErr != nil {
-			return fmt.Errorf("cleanup temp dir %q: %w", tempDir, removeErr)
-		}
-
-		return nil
-	}
-
 	if linkErr != nil {
 		return fmt.Errorf("link %q: %w", displayPath, linkErr)
 	}
@@ -295,49 +280,14 @@ func emitObjectAndLink(
 	return nil
 }
 
-func prepareExternalAsmObjects(displayPath string, semaProg *sema.Program) (string, []string, error) {
-	if !hasExternalAsm(semaProg) {
-		return "", nil, nil
-	}
-
-	tempDir, err := os.MkdirTemp("", "temzunari-asm-*")
-	if err != nil {
-		return "", nil, fmt.Errorf("create temp dir for asm objects: %w", err)
-	}
-
-	asmObjs, asmErr := assembleExternalAsm(displayPath, semaProg, tempDir)
-	if asmErr != nil {
-		_ = os.RemoveAll(tempDir)
-
-		return "", nil, asmErr
-	}
-
-	return tempDir, asmObjs, nil
-}
-
-func hasExternalAsm(semaProg *sema.Program) bool {
-	if semaProg == nil {
-		return false
-	}
-
-	for _, mod := range semaProg.Modules {
-		if mod != nil && len(mod.AsmImports) > 0 {
-			return true
-		}
-	}
-
-	return false
-}
-
-func assembleExternalAsm(displayPath string, semaProg *sema.Program, tempDir string) ([]string, error) {
+func assembleExternalAsm(displayPath string, semaProg *sema.Program) ([]linker.NamedObject, error) {
 	if semaProg == nil {
 		return nil, nil
 	}
 
 	var (
-		objPaths []string
-		seen     = make(map[string]bool)
-		idx      int
+		objects []linker.NamedObject
+		seen    = make(map[string]bool)
 	)
 
 	entryDir := filepath.Dir(displayPath)
@@ -357,17 +307,30 @@ func assembleExternalAsm(displayPath string, semaProg *sema.Program, tempDir str
 
 			seen[asmPath] = true
 
-			outObj, err := runAssembler(asmPath, tempDir, idx)
+			rawObj, err := assembleExternalAsmFile(asmPath)
 			if err != nil {
 				return nil, err
 			}
 
-			objPaths = append(objPaths, outObj)
-			idx++
+			objects = append(objects, linker.NamedObject{Name: asmPath, Bytes: rawObj})
 		}
 	}
 
-	return objPaths, nil
+	return objects, nil
+}
+
+func assembleExternalAsmFile(asmPath string) ([]byte, error) {
+	src, err := readEntryFile(filepath.Dir(asmPath), filepath.Base(asmPath), asmPath)
+	if err != nil {
+		return nil, err
+	}
+
+	rawObj, err := asm.AssembleELF64(asmPath, src)
+	if err != nil {
+		return nil, fmt.Errorf("assemble %q: %w", asmPath, err)
+	}
+
+	return rawObj, nil
 }
 
 func resolveModuleBaseDir(mod *sema.Module, fallback string) string {
@@ -391,25 +354,6 @@ func resolveAsmPath(baseDir, sourcePath string) string {
 	return filepath.Join(baseDir, sourcePath)
 }
 
-func runAssembler(asmPath, tempDir string, idx int) (string, error) {
-	asBin, err := exec.LookPath("as")
-	if err != nil {
-		return "", fmt.Errorf("locate GNU assembler `as` for %q: %w", asmPath, err)
-	}
-
-	outObj := filepath.Join(tempDir, fmt.Sprintf("asm_%d.o", idx))
-
-	// #nosec G204 -- asBin is resolved via LookPath("as") and asmPath is from source `import asm`.
-	cmd := exec.CommandContext(context.Background(), asBin, "-o", outObj, asmPath)
-
-	output, runErr := cmd.CombinedOutput()
-	if runErr != nil {
-		return "", fmt.Errorf("assemble %q: %w\n%s", asmPath, runErr, strings.TrimSpace(string(output)))
-	}
-
-	return outObj, nil
-}
-
 func buildELFObject(compiled *x86_64.CompiledObject) *elf64.Object {
 	symbols := make([]elf64.Symbol, 0, len(compiled.Rodata)+len(compiled.Bss)+len(compiled.TextSymbols))
 	rodataBuf, symbols := appendRodataSymbols(compiled.Rodata, symbols)
@@ -418,11 +362,14 @@ func buildELFObject(compiled *x86_64.CompiledObject) *elf64.Object {
 	relocs := convertELFRelocs(compiled.TextRelocs)
 
 	return &elf64.Object{
-		Text:    compiled.Text,
-		Rodata:  rodataBuf,
-		BssSize: bssSize,
-		Symbols: symbols,
-		Relocs:  relocs,
+		Text:         compiled.Text,
+		Rodata:       rodataBuf,
+		Data:         nil,
+		BssSize:      bssSize,
+		Symbols:      symbols,
+		Relocs:       relocs,
+		RodataRelocs: nil,
+		DataRelocs:   nil,
 	}
 }
 
@@ -445,6 +392,7 @@ func appendRodataSymbols(blobs []x86_64.DataBlob, symbols []elf64.Symbol) ([]byt
 			Offset:  offset,
 			Size:    uint64(len(blob.Bytes)),
 			Global:  false,
+			Weak:    false,
 			IsFunc:  false,
 		})
 	}
@@ -473,6 +421,7 @@ func appendBssSymbols(blobs []x86_64.BssBlob, symbols []elf64.Symbol) (uint64, [
 			Offset:  offset,
 			Size:    size,
 			Global:  bssBlob.Global,
+			Weak:    false,
 			IsFunc:  false,
 		})
 	}
@@ -488,6 +437,7 @@ func appendTextSymbols(textSyms []x86_64.TextSymbol, symbols []elf64.Symbol) []e
 			Offset:  sym.Offset,
 			Size:    sym.Size,
 			Global:  sym.Global,
+			Weak:    false,
 			IsFunc:  true,
 		})
 	}

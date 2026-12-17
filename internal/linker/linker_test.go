@@ -32,6 +32,7 @@ func TestLinkAndRunMinimalStaticExecutable(t *testing.T) {
 	rawObj, err := elf64.WriteObject(&elf64.Object{
 		Text:    code,
 		Rodata:  nil,
+		Data:    nil,
 		BssSize: 0,
 		Symbols: []elf64.Symbol{
 			{
@@ -40,10 +41,13 @@ func TestLinkAndRunMinimalStaticExecutable(t *testing.T) {
 				Offset:  0,
 				Size:    uint64(len(code)),
 				Global:  true,
+				Weak:    false,
 				IsFunc:  true,
 			},
 		},
-		Relocs: nil,
+		Relocs:       nil,
+		RodataRelocs: nil,
+		DataRelocs:   nil,
 	})
 	if err != nil {
 		t.Fatalf("WriteObject failed: %v", err)
@@ -174,6 +178,7 @@ func buildMultiObjectMain(t *testing.T) []byte {
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text:    obj1Code,
 		Rodata:  []byte("ok!\n"),
+		Data:    nil,
 		BssSize: 0,
 		Symbols: []elf64.Symbol{
 			{
@@ -182,14 +187,17 @@ func buildMultiObjectMain(t *testing.T) []byte {
 				Offset:  0,
 				Size:    uint64(len(obj1Code)),
 				Global:  true,
+				Weak:    false,
 				IsFunc:  true,
 			},
-			{Name: ".Lmsg", Section: elf64.SectionRodata, Offset: 0, Size: 4, Global: false, IsFunc: false},
+			{Name: ".Lmsg", Section: elf64.SectionRodata, Offset: 0, Size: 4, Global: false, Weak: false, IsFunc: false},
 		},
 		Relocs: []elf64.Reloc{
 			{Offset: 1, Symbol: "helper", Type: elf64.RelocTypePLT32, Addend: -4},
 			{Offset: 11, Symbol: ".Lmsg", Type: elf64.RelocTypePC32, Addend: -4},
 		},
+		RodataRelocs: nil,
+		DataRelocs:   nil,
 	})
 	if err != nil {
 		t.Fatalf("WriteObject 1 failed: %v", err)
@@ -216,14 +224,20 @@ func buildMultiObjectHelper(t *testing.T) []byte {
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text:    obj2Code,
 		Rodata:  nil,
+		Data:    nil,
 		BssSize: 8,
 		Symbols: []elf64.Symbol{
-			{Name: "helper", Section: elf64.SectionText, Offset: 0, Size: uint64(len(obj2Code)), Global: true, IsFunc: true},
-			{Name: "g_val", Section: elf64.SectionBss, Offset: 0, Size: 4, Global: true, IsFunc: false},
+			{
+				Name: "helper", Section: elf64.SectionText, Offset: 0,
+				Size: uint64(len(obj2Code)), Global: true, Weak: false, IsFunc: true,
+			},
+			{Name: "g_val", Section: elf64.SectionBss, Offset: 0, Size: 4, Global: true, Weak: false, IsFunc: false},
 		},
 		Relocs: []elf64.Reloc{
 			{Offset: 3, Symbol: "g_val", Type: elf64.RelocTypePC32, Addend: -4},
 		},
+		RodataRelocs: nil,
+		DataRelocs:   nil,
 	})
 	if err != nil {
 		t.Fatalf("WriteObject 2 failed: %v", err)
@@ -235,62 +249,62 @@ func buildMultiObjectHelper(t *testing.T) []byte {
 func TestLinkErrorsUndefinedAndDuplicateSymbols(t *testing.T) {
 	t.Parallel()
 
-	t.Run("undefined_symbol", func(t *testing.T) {
-		t.Parallel()
+	t.Run("undefined_symbol", testLinkUndefinedSymbol)
+	t.Run("duplicate_strong_symbol", testLinkDuplicateStrongSymbol)
+}
 
-		raw, err := elf64.WriteObject(&elf64.Object{
-			Text:    []byte{0xe8, 0, 0, 0, 0, 0xc3},
-			Rodata:  nil,
-			BssSize: 0,
-			Symbols: []elf64.Symbol{
-				{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 6, Global: true, IsFunc: true},
-			},
-			Relocs: []elf64.Reloc{
-				{Offset: 1, Symbol: "missing_fn", Type: elf64.RelocTypePLT32, Addend: -4},
-			},
-		})
-		if err != nil {
-			t.Fatalf("WriteObject failed: %v", err)
-		}
+func testLinkUndefinedSymbol(t *testing.T) {
+	t.Parallel()
 
-		err = linker.Link(linker.Options{
-			InMemoryObjects: []linker.NamedObject{{Name: "u.o", Bytes: raw}},
-			ObjectPaths:     nil,
-			OutputPath:      filepath.Join(t.TempDir(), "out"),
-			EntrySymbol:     testEntrySymbol,
-		})
-		if !errors.Is(err, linker.ErrUndefinedSymbol) {
-			t.Fatalf("err = %v, want ErrUndefinedSymbol", err)
-		}
+	raw, err := elf64.WriteObject(&elf64.Object{
+		Text: []byte{0xe8, 0, 0, 0, 0, 0xc3}, Rodata: nil, Data: nil, BssSize: 0,
+		Symbols: []elf64.Symbol{
+			{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 6, Global: true, Weak: false, IsFunc: true},
+		},
+		Relocs: []elf64.Reloc{
+			{Offset: 1, Symbol: "missing_fn", Type: elf64.RelocTypePLT32, Addend: -4},
+		},
+		RodataRelocs: nil, DataRelocs: nil,
 	})
+	if err != nil {
+		t.Fatalf("WriteObject failed: %v", err)
+	}
 
-	t.Run("duplicate_strong_symbol", func(t *testing.T) {
-		t.Parallel()
-
-		raw, err := elf64.WriteObject(&elf64.Object{
-			Text:    []byte{0xc3},
-			Rodata:  nil,
-			BssSize: 0,
-			Symbols: []elf64.Symbol{
-				{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 1, Global: true, IsFunc: true},
-			},
-			Relocs: nil,
-		})
-		if err != nil {
-			t.Fatalf("WriteObject failed: %v", err)
-		}
-
-		err = linker.Link(linker.Options{
-			InMemoryObjects: []linker.NamedObject{
-				{Name: "a.o", Bytes: raw},
-				{Name: "b.o", Bytes: raw},
-			},
-			ObjectPaths: nil,
-			OutputPath:  filepath.Join(t.TempDir(), "out"),
-			EntrySymbol: testEntrySymbol,
-		})
-		if !errors.Is(err, linker.ErrDuplicateSymbol) {
-			t.Fatalf("err = %v, want ErrDuplicateSymbol", err)
-		}
+	err = linker.Link(linker.Options{
+		InMemoryObjects: []linker.NamedObject{{Name: "u.o", Bytes: raw}},
+		ObjectPaths:     nil,
+		OutputPath:      filepath.Join(t.TempDir(), "out"),
+		EntrySymbol:     testEntrySymbol,
 	})
+	if !errors.Is(err, linker.ErrUndefinedSymbol) {
+		t.Fatalf("err = %v, want ErrUndefinedSymbol", err)
+	}
+}
+
+func testLinkDuplicateStrongSymbol(t *testing.T) {
+	t.Parallel()
+
+	raw, err := elf64.WriteObject(&elf64.Object{
+		Text: []byte{0xc3}, Rodata: nil, Data: nil, BssSize: 0,
+		Symbols: []elf64.Symbol{
+			{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 1, Global: true, Weak: false, IsFunc: true},
+		},
+		Relocs: nil, RodataRelocs: nil, DataRelocs: nil,
+	})
+	if err != nil {
+		t.Fatalf("WriteObject failed: %v", err)
+	}
+
+	err = linker.Link(linker.Options{
+		InMemoryObjects: []linker.NamedObject{
+			{Name: "a.o", Bytes: raw},
+			{Name: "b.o", Bytes: raw},
+		},
+		ObjectPaths: nil,
+		OutputPath:  filepath.Join(t.TempDir(), "out"),
+		EntrySymbol: testEntrySymbol,
+	})
+	if !errors.Is(err, linker.ErrDuplicateSymbol) {
+		t.Fatalf("err = %v, want ErrDuplicateSymbol", err)
+	}
 }

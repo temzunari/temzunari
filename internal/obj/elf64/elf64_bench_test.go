@@ -25,56 +25,48 @@ func buildBenchELFObject() *elf64.Object {
 		rodata[idx] = byte('a' + (idx % 26))
 	}
 
+	symbols, relocs := buildBenchSymbolsAndRelocs(uint64(len(rodata)))
+
+	return &elf64.Object{
+		Text:         text,
+		Rodata:       rodata,
+		Data:         nil,
+		BssSize:      elfBenchBssSize,
+		Symbols:      symbols,
+		Relocs:       relocs,
+		RodataRelocs: nil,
+		DataRelocs:   nil,
+	}
+}
+
+func buildBenchSymbolsAndRelocs(rodataLen uint64) ([]elf64.Symbol, []elf64.Reloc) {
 	symbols := make([]elf64.Symbol, 0, elfBenchFuncCount+2)
 	symbols = append(symbols,
 		elf64.Symbol{
-			Name:    ".Lbench_rodata",
-			Section: elf64.SectionRodata,
-			Offset:  0,
-			Size:    uint64(len(rodata)),
-			Global:  false,
-			IsFunc:  false,
+			Name: ".Lbench_rodata", Section: elf64.SectionRodata, Offset: 0,
+			Size: rodataLen, Global: false, Weak: false, IsFunc: false,
 		},
 		elf64.Symbol{
-			Name:    "bench_bss",
-			Section: elf64.SectionBss,
-			Offset:  0,
-			Size:    elfBenchBssSize,
-			Global:  true,
-			IsFunc:  false,
+			Name: "bench_bss", Section: elf64.SectionBss, Offset: 0,
+			Size: elfBenchBssSize, Global: true, Weak: false, IsFunc: false,
 		},
 	)
 
 	relocs := make([]elf64.Reloc, 0, elfBenchFuncCount)
 
 	for idx := range elfBenchFuncCount {
-		name := "fn_" + strconv.Itoa(idx)
 		offset := uint64(idx * elfBenchFuncSize)
-
 		symbols = append(symbols, elf64.Symbol{
-			Name:    name,
-			Section: elf64.SectionText,
-			Offset:  offset,
-			Size:    elfBenchFuncSize,
-			Global:  idx == 0,
-			IsFunc:  true,
+			Name: "fn_" + strconv.Itoa(idx), Section: elf64.SectionText, Offset: offset,
+			Size: elfBenchFuncSize, Global: idx == 0, Weak: false, IsFunc: true,
 		})
 
 		relocs = append(relocs, elf64.Reloc{
-			Offset: offset + 4,
-			Symbol: ".Lbench_rodata",
-			Type:   elf64.RelocTypePC32,
-			Addend: -4,
+			Offset: offset + 4, Symbol: ".Lbench_rodata", Type: elf64.RelocTypePC32, Addend: -4,
 		})
 	}
 
-	return &elf64.Object{
-		Text:    text,
-		Rodata:  rodata,
-		BssSize: elfBenchBssSize,
-		Symbols: symbols,
-		Relocs:  relocs,
-	}
+	return symbols, relocs
 }
 
 func BenchmarkWriteObject(b *testing.B) {
