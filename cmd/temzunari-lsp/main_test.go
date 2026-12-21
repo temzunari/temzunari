@@ -30,3 +30,18 @@ func TestRunServerStdioInitializeShutdownExit(t *testing.T) {
 		t.Fatalf("unexpected LSP stdio response:\n%s", out)
 	}
 }
+
+func TestRunCLIVersion(t *testing.T) {
+	t.Parallel()
+
+	var stdout bytes.Buffer
+
+	err := runCLI(t.Context(), []string{"--version"}, strings.NewReader(""), &stdout)
+	if err != nil {
+		t.Fatalf("runCLI(--version) failed: %v", err)
+	}
+
+	if !strings.HasPrefix(stdout.String(), "temzunari-lsp ") {
+		t.Fatalf("unexpected version output: %q", stdout.String())
+	}
+}

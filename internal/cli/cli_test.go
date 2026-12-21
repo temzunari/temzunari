@@ -24,6 +24,7 @@ const (
 	testCmdTree       = "tree"
 	testCmdExplain    = "explain"
 	testCmdHelp       = "help"
+	testCmdVersion    = "version"
 	testCmdCompletion = "completion"
 	testFlagBin       = "--bin"
 	testFlagJSON      = "--json"
@@ -256,7 +257,8 @@ func TestSingleFileShebangRunAndMetaSubcommands(t *testing.T) {
 	for _, cmd := range [][]string{
 		{testCmdExplain, "E0307"},
 		{testCmdExplain, "--list"},
-		{"version", testFlagVerbose},
+		{testCmdVersion, testFlagVerbose},
+		{testCmdVersion, testFlagJSON},
 		{testCmdCompletion, "bash"},
 		{testCmdCompletion, "zsh"},
 		{testCmdCompletion, "fish"},
@@ -274,6 +276,30 @@ func TestSingleFileShebangRunAndMetaSubcommands(t *testing.T) {
 
 	if code := cli.ExitCode(cli.Run([]string{testCmdCompletion, "invalid"}, &stdout, &stderr)); code != cli.ExitCodeUsage {
 		t.Fatalf("usage error exit code = %d, want %d", code, cli.ExitCodeUsage)
+	}
+}
+
+func TestVersionJSONAndVerbose(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+
+	mustRunCLI(t, []string{testCmdVersion, testFlagJSON}, &stdout, &stderr)
+
+	for _, needle := range []string{`"schema_version": 1`, `"build_stage"`, `"bootstrap_origin"`} {
+		if !strings.Contains(stdout.String(), needle) {
+			t.Fatalf("version --json missing %s:\n%s", needle, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	mustRunCLI(t, []string{testCmdVersion, testFlagVerbose}, &stdout, &stderr)
+
+	for _, needle := range []string{"commit:", "build_date:", "stage:", "bootstrap_origin:"} {
+		if !strings.Contains(stdout.String(), needle) {
+			t.Fatalf("version --verbose missing %s:\n%s", needle, stdout.String())
+		}
 	}
 }
 
@@ -656,7 +682,7 @@ func TestUniversalSubcommandHelpAndZshCompletion(t *testing.T) {
 		testCmdTest, "bench", "fuzz",
 		testCmdFmt, testCmdFix, testCmdDoc,
 		testCmdInit, "vendor", testCmdTree, "verify",
-		testCmdCompletion, testCmdExplain, "version", testCmdHelp,
+		testCmdCompletion, testCmdExplain, testCmdVersion, testCmdHelp,
 	}
 
 	for _, subcmd := range subcommands {

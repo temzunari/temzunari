@@ -508,7 +508,7 @@ func resolveProjectManifestDeps(
 	parsed buildFlags,
 ) (resolvedBuildInputs, error) {
 	minErr := project.CheckMinVersion(
-		project.CurrentCompilerVersion,
+		project.CompilerVersion(),
 		manifest.Package.MinimumTemzunariVersion,
 		parsed.ignoreMinVersion,
 	)

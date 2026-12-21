@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/temzunari/temzunari/internal/buildinfo"
 )
 
 const (
@@ -16,9 +18,12 @@ const (
 	LockFileName = "temzunari.lock"
 	// BuildScriptFileName is the opt-in Temzunari build script file name.
 	BuildScriptFileName = "build.tmznr"
-	// CurrentCompilerVersion is the semantic version of this Temzunari toolchain.
-	CurrentCompilerVersion = "0.1.0"
 )
+
+// CompilerVersion returns the semantic version of the running Temzunari toolchain.
+func CompilerVersion() string {
+	return buildinfo.Current().Version
+}
 
 var (
 	// ErrManifestNotFound indicates no `temzunari.toml` exists in the target directory.

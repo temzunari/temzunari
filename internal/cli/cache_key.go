@@ -86,7 +86,7 @@ func computeBuildCacheKey(
 	extraFlags := encodeCacheFlags(parsed, opts)
 
 	return project.ComputeArtifactKey(
-		project.CurrentCompilerVersion,
+		project.CompilerVersion(),
 		opts.Target.Name,
 		opts.Mode.String(),
 		extraFlags,

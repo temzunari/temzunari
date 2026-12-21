@@ -467,9 +467,10 @@ func metaCommandSpecs() []CommandSpec {
 		{
 			Name:    subcmdVersion,
 			Summary: "Print Temzunari version and toolchain information",
-			Usage:   "temzunari version [--verbose]",
+			Usage:   "temzunari version [--verbose] [--json]",
 			Flags: []FlagSpec{
-				{Name: flagVerbose, Description: "Show host target, Go runtime, and supported backends", HasValue: false},
+				{Name: flagVerbose, Description: "Show build provenance, host target, runtime, and backends", HasValue: false},
+				{Name: flagJSON, Description: "Output machine-readable JSON with schema_version", HasValue: false},
 			},
 		},
 		{

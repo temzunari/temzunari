@@ -293,7 +293,7 @@ func compileAndRunNativeBuildScript(
 func compileBuildScriptBinary(scriptPath, cacheKey, cacheDir string) (string, error) {
 	cache := OpenBuildCache(cacheDir)
 	binKey := ComputeArtifactKey(
-		CurrentCompilerVersion,
+		CompilerVersion(),
 		"x86_64-linux-buildscript",
 		"debug",
 		"",

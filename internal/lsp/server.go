@@ -9,6 +9,8 @@ import (
 	"io"
 	"strings"
 	"sync"
+
+	"github.com/temzunari/temzunari/internal/buildinfo"
 )
 
 const (
@@ -264,7 +266,7 @@ func (srv *Server) handleInitialize(msg *RPCMessage) {
 		"capabilities": capabilities,
 		"serverInfo": map[string]any{
 			"name":    "temzunari-lsp",
-			"version": "0.2.0",
+			"version": buildinfo.Current().Version,
 		},
 	})
 }

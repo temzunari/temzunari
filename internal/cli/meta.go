@@ -1,23 +1,22 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"strings"
 
+	"github.com/temzunari/temzunari/internal/buildinfo"
 	"github.com/temzunari/temzunari/internal/diag"
 	"github.com/temzunari/temzunari/internal/project"
 	"github.com/temzunari/temzunari/internal/target"
 )
 
 const (
-	initDirPerm        = 0o755
-	initFilePerm       = 0o644
-	shortCommitHashLen = 7
+	initDirPerm  = 0o755
+	initFilePerm = 0o644
 )
 
 type initFlags struct {
@@ -137,7 +136,7 @@ func renderInitTOML(name, kind, entryRel, targetRaw string) string {
 	builder.WriteString("license = \"MIT\"\n")
 	fmt.Fprintf(&builder, "kind = %q\n", kind)
 	fmt.Fprintf(&builder, "entry = %q\n", entryRel)
-	fmt.Fprintf(&builder, "minimum_temzunari_version = %q\n", project.CurrentCompilerVersion)
+	fmt.Fprintf(&builder, "minimum_temzunari_version = %q\n", project.CompilerVersion())
 
 	if targetRaw != "" {
 		fmt.Fprintf(&builder, "target = %q\n", targetRaw)
@@ -238,37 +237,47 @@ func runExplain(args []string, stdout io.Writer) error {
 
 func runVersion(args []string, stdout io.Writer) error {
 	verbose := false
+	asJSON := false
 
 	for _, arg := range args {
-		if arg == flagVerbose || arg == "-v" {
+		switch arg {
+		case flagVerbose, "-v":
 			verbose = true
-		} else {
+		case flagJSON:
+			asJSON = true
+		default:
 			return fmt.Errorf("%w: unknown version flag %q", ErrUsage, arg)
 		}
 	}
 
-	var builder strings.Builder
-
-	fmt.Fprintf(&builder, "temzunari %s\n", project.CurrentCompilerVersion)
-
-	if verbose {
-		commit := "unknown"
-
-		if info, ok := debug.ReadBuildInfo(); ok {
-			for _, setting := range info.Settings {
-				if setting.Key == "vcs.revision" && len(setting.Value) >= shortCommitHashLen {
-					commit = setting.Value[:shortCommitHashLen]
-				}
-			}
+	info := buildinfo.Current()
+	if asJSON {
+		raw, err := json.MarshalIndent(info.ToMap(), "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal version json: %w", err)
 		}
 
-		fmt.Fprintf(&builder, "commit: %s\n", commit)
-		fmt.Fprintf(&builder, "go: %s\n", runtime.Version())
-		fmt.Fprintf(&builder, "host: %s-%s\n", runtime.GOARCH, runtime.GOOS)
-		builder.WriteString("targets: x86_64-linux, x86_64-freestanding, x86_64-uefi, " +
-			"x86_64-windows, aarch64-linux, aarch64-freestanding, aarch64-macos, wasm32-freestanding, wasm32-wasi\n")
-		builder.WriteString("backends: pure-go x86_64/aarch64/wasm32, elf64/macho/pe, " +
-			"dwarf5, sframe-v3 (zero external dependencies)\n")
+		_, writeErr := io.WriteString(stdout, string(raw)+"\n")
+		if writeErr != nil {
+			return fmt.Errorf("write version json: %w", writeErr)
+		}
+
+		return nil
+	}
+
+	var builder strings.Builder
+
+	fmt.Fprintf(&builder, "temzunari %s\n", info.Version)
+
+	if verbose {
+		fmt.Fprintf(&builder, "commit: %s\n", info.Commit)
+		fmt.Fprintf(&builder, "build_date: %s\n", info.BuildDate)
+		fmt.Fprintf(&builder, "stage: %s\n", info.BuildStage)
+		fmt.Fprintf(&builder, "bootstrap_origin: %s\n", info.BootstrapOrigin)
+		fmt.Fprintf(&builder, "runtime: %s\n", info.Runtime)
+		fmt.Fprintf(&builder, "host: %s\n", info.Host)
+		fmt.Fprintf(&builder, "targets: %s\n", strings.Join(info.Targets, ", "))
+		fmt.Fprintf(&builder, "backends: %s (zero external dependencies)\n", strings.Join(info.Backends, ", "))
 	}
 
 	_, err := io.WriteString(stdout, builder.String())
@@ -448,7 +457,7 @@ func runHelp(args []string, stdout io.Writer) error {
 
 	fmt.Fprintf(&builder,
 		"Temzunari Compiler & Toolchain (%s)\n\nUsage:\n  temzunari <command> [arguments]\n\nCommands:\n",
-		project.CurrentCompilerVersion)
+		project.CompilerVersion())
 
 	for _, spec := range specs {
 		fmt.Fprintf(&builder, "  %-12s %s\n", spec.Name, spec.Summary)
