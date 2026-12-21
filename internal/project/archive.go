@@ -163,21 +163,18 @@ func extractTarGz(data []byte, destDir string) error {
 }
 
 func extractTarEntry(reader io.Reader, hdr *tar.Header, destDir string, remainingBytes int64) (int64, error) {
-	if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
-		return 0, fmt.Errorf("%w: symlink/hardlink %q is forbidden in dependency archives", ErrPathTraversal, hdr.Name)
+	skipHeader, hdrErr := validateTarHeaderType(hdr)
+	if hdrErr != nil || skipHeader {
+		return 0, hdrErr
 	}
 
-	if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
-		return 0, nil
+	if strings.Contains(hdr.Name, "..") {
+		return 0, fmt.Errorf("%w: %q", ErrPathTraversal, hdr.Name)
 	}
 
 	targetPath, skip, err := safeArchiveEntryPath(destDir, hdr.Name)
-	if err != nil {
+	if err != nil || skip {
 		return 0, err
-	}
-
-	if skip {
-		return 0, nil
 	}
 
 	if hdr.Typeflag == tar.TypeDir {
@@ -189,11 +186,23 @@ func extractTarEntry(reader io.Reader, hdr *tar.Header, destDir string, remainin
 		return 0, nil
 	}
 
-	if hdr.Typeflag != tar.TypeReg {
-		return 0, nil
+	return writeBoundedArchiveFile(reader, targetPath, remainingBytes)
+}
+
+func validateTarHeaderType(hdr *tar.Header) (bool, error) {
+	if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+		return false, fmt.Errorf("%w: symlink/hardlink %q is forbidden in dependency archives", ErrPathTraversal, hdr.Name)
 	}
 
-	return writeBoundedArchiveFile(reader, targetPath, remainingBytes)
+	if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
+		return true, nil
+	}
+
+	if hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg {
+		return true, nil
+	}
+
+	return false, nil
 }
 
 func extractZip(data []byte, destDir string) error {
@@ -223,6 +232,10 @@ func extractZip(data []byte, destDir string) error {
 func extractZipEntry(file *zip.File, destDir string, remainingBytes int64) (int64, error) {
 	if file.Mode()&os.ModeSymlink != 0 {
 		return 0, fmt.Errorf("%w: symlink %q is forbidden in dependency archives", ErrPathTraversal, file.Name)
+	}
+
+	if strings.Contains(file.Name, "..") {
+		return 0, fmt.Errorf("%w: %q", ErrPathTraversal, file.Name)
 	}
 
 	targetPath, skip, err := safeArchiveEntryPath(destDir, file.Name)
@@ -279,7 +292,7 @@ func writeBoundedArchiveFile(reader io.Reader, targetPath string, remainingBytes
 
 func safeArchiveEntryPath(destDir, rawName string) (string, bool, error) {
 	normalized := strings.ReplaceAll(rawName, "\\", "/")
-	if strings.HasPrefix(normalized, "/") || strings.Contains(normalized, "\x00") {
+	if strings.HasPrefix(normalized, "/") || strings.Contains(normalized, "\x00") || strings.Contains(normalized, "..") {
 		return "", false, fmt.Errorf("%w: %q", ErrPathTraversal, rawName)
 	}
 
@@ -292,19 +305,33 @@ func safeArchiveEntryPath(destDir, rawName string) (string, bool, error) {
 		return "", false, fmt.Errorf("%w: %q", ErrPathTraversal, rawName)
 	}
 
+	targetPath, err := joinWithinDestDir(destDir, cleaned, rawName)
+	if err != nil {
+		return "", false, err
+	}
+
+	return targetPath, false, nil
+}
+
+func joinWithinDestDir(destDir, cleaned, rawName string) (string, error) {
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
-		return "", false, fmt.Errorf("resolve dest dir %q: %w", destDir, err)
+		return "", fmt.Errorf("resolve dest dir %q: %w", destDir, err)
 	}
 
 	targetPath := filepath.Join(absDest, cleaned)
 
-	rel, relErr := filepath.Rel(absDest, targetPath)
-	if relErr != nil || isEscapingRelativePath(rel) {
-		return "", false, fmt.Errorf("%w: %q", ErrPathTraversal, rawName)
+	destPrefix := absDest + string(filepath.Separator)
+	if !strings.HasPrefix(targetPath, destPrefix) {
+		return "", fmt.Errorf("%w: %q", ErrPathTraversal, rawName)
 	}
 
-	return targetPath, false, nil
+	rel, relErr := filepath.Rel(absDest, targetPath)
+	if relErr != nil || isEscapingRelativePath(rel) {
+		return "", fmt.Errorf("%w: %q", ErrPathTraversal, rawName)
+	}
+
+	return targetPath, nil
 }
 
 func isEscapingRelativePath(rel string) bool {

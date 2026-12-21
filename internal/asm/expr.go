@@ -600,11 +600,11 @@ func evalConstArithBit(opKind tokenKind, lhs, rhs int64) (int64, bool) {
 	}
 
 	if opKind == tokLShift {
-		return lhs << uint(max(rhs, 0)), true
+		return lhs << clampShiftAmount(rhs), true
 	}
 
 	if opKind == tokRShift {
-		return lhs >> uint(max(rhs, 0)), true
+		return lhs >> clampShiftAmount(rhs), true
 	}
 
 	if opKind == tokAmp {
@@ -620,6 +620,20 @@ func evalConstArithBit(opKind tokenKind, lhs, rhs int64) (int64, bool) {
 	}
 
 	return 0, false
+}
+
+func clampShiftAmount(rhs int64) uint64 {
+	const maxInt64Shift = 64
+
+	if rhs <= 0 {
+		return 0
+	}
+
+	if rhs >= maxInt64Shift {
+		return maxInt64Shift
+	}
+
+	return uint64(rhs)
 }
 
 func evalConstCompare(opKind tokenKind, lhs, rhs int64) (int64, bool) {

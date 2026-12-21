@@ -147,8 +147,8 @@ func runSingleBenchmark(binPath string, idx int, item DiscoveredItem, opts RunOp
 
 	nsPerOp := float64(elapsedNs) / float64(iters)
 
-	iterCount := math.MaxInt
-	if iters <= uint64(math.MaxInt) {
+	iterCount := math.MaxInt32
+	if iters <= math.MaxInt32 {
 		iterCount = int(iters)
 	}
 
