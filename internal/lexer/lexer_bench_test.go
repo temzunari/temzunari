@@ -19,8 +19,8 @@ const (
 	scalingFactor     = 16
 	scalingLargeBytes = scalingSmallBytes * scalingFactor
 	// For O(N), T(16N)/T(N) is ~16; for O(N^2), T(16N)/T(N) is ~256.
-	// A threshold of 64 absorbs CPU jitter while decisively catching quadratic regressions.
-	maxLinearScalingRatio = 64.0
+	// A threshold of 128 absorbs parallel `-race` cache/scheduler jitter while catching quadratic regressions.
+	maxLinearScalingRatio = 128.0
 	scalingSampleRuns     = 5
 	maxCapSlackTokens     = 16
 )

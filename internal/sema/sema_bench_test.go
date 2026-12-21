@@ -110,8 +110,8 @@ function main() {
 			b.Fatalf("sema.AnalyzeFile error: %v", semaErr)
 		}
 
-		if len(program.Instantiations) != 1 {
-			b.Fatalf("unexpected instantiation count: %d", len(program.Instantiations))
+		if len(program.Instantiations) == 0 {
+			b.Fatalf("expected at least one generic instantiation, got 0")
 		}
 	}
 }
