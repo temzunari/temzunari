@@ -26,6 +26,13 @@ go test -race ./...
 go test -run=^$ -bench=. -benchmem ./...
 ```
 
+## Documentation & Security
+
+- [Self-Hosting Roadmap](./docs/ROADMAP.md) — Release Train (`v0.1.0` -> `v1.0.0`) and Go/No-Go gates
+- [Release Runbook](./docs/RELEASE.md) — Reproducible builds, SLSA v1.2 Build L3, and Immutable Releases
+- [Key Management & Rotation](./docs/KEY_MANAGEMENT.md) — Minisign keyring, rotation/revocation, and zero-exposure 1Password CLI signing
+- [Artifact Verification Guide](./VERIFY.md) & [Security Policy](./SECURITY.md)
+
 ## Development & Contributions
 
 This project is developed solely by `drumato` as a personal hobby project. **External contributions (issues, pull requests, and patches) are not accepted.** See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.
