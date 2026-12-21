@@ -10,10 +10,10 @@ Before cutting `v0.1.0`, verify these settings in GitHub Repository Settings:
 
 - [x] **Immutable Releases**: Settings → General → Releases → Enable **Immutable releases**.
 - [x] **Actions Default Permissions & Exact SHA Allowlist**: Settings → Actions → General → Workflow permissions → **Read repository contents and packages permissions**, **Require actions to be pinned to a full-length commit SHA**, and restrict third-party actions in `selected-actions` to **exact commit SHAs** (no `@*` wildcards).
-  - Note: When updating third-party actions via `pinact run -u`, update the exact SHA entries in Organization/Repository `selected-actions` before pushing.
+  - Note: When updating third-party actions via `pinact run -u` or merging a Dependabot `github-actions` update PR, update the exact SHA entries in Organization/Repository `selected-actions` before pushing/merging.
 - [x] **Branch & Tag Rulesets (`protect-main`, `protect-tags`)**: `main` enforces deletion/force-push protection and linear history (`bypass_actors: []`); all tags (`~ALL`) enforce deletion/update/force-push protection (`bypass_actors: []`).
 - [x] **Secret Scanning & Private Vulnerability Reporting**: Enable Secret Scanning, Push Protection, Dependabot Security Updates, and Private Vulnerability Reporting *(non-provider patterns & validity checks require GitHub Secret Protection if enabled later)*.
-- [ ] **Public Repository Note for Scorecard**: `.github/workflows/scorecard.yml` uses `publish_results: true`, which requires the repository to be **public** (with Code Scanning enabled). Disable `publish_results` if testing in a private fork.
+- [x] **Public Repository Note for Scorecard**: `.github/workflows/scorecard.yml` uses `publish_results: true`, which requires the repository to be **public** (with Code Scanning enabled). Disable `publish_results` if testing in a private fork.
 - [x] **Minisign Key Initialization**: Gen 1 public key (`31625A40C7DDE146`) initialized via zero-exposure `op` flow and registered in `keys/minisign/keyring.json` & `SECURITY.md`.
 
 ---
