@@ -44,4 +44,4 @@ For full key lifecycle, scheduled overlap rotation, emergency revocation, and ze
 
 Because this repository is a personal project with public Issues and Pull Requests disabled, formal vulnerability response is provided on a best-effort basis only.
 
-If you discover a critical security issue (for example, an accidental credential exposure, key compromise, or repository supply-chain issue), please avoid disclosing exploit details publicly and contact the repository owner directly via GitHub.
+If you discover a critical security issue (for example, an accidental credential exposure, key compromise, or repository supply-chain issue), please avoid disclosing exploit details publicly and report it via **GitHub Private Vulnerability Reporting** (under the repository's **Security → Advisories** tab) or contact the repository owner directly via GitHub.

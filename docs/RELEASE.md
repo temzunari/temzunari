@@ -8,9 +8,11 @@ This runbook documents the end-to-end process for cutting a reproducible, **SLSA
 
 Before cutting `v0.1.0`, verify these settings in GitHub Repository Settings:
 
-- [ ] **Immutable Releases**: Settings → General → Releases → Enable **Immutable releases**.
-- [ ] **Actions Default Permissions**: Settings → Actions → General → Workflow permissions → **Read repository contents and packages permissions**.
-- [ ] **Branch Protection (`main`)**: Require status checks (`CI / check`, `Zizmor`), disallow force-push, disallow branch deletion, recommend signed commits.
+- [x] **Immutable Releases**: Settings → General → Releases → Enable **Immutable releases**.
+- [x] **Actions Default Permissions & Exact SHA Allowlist**: Settings → Actions → General → Workflow permissions → **Read repository contents and packages permissions**, **Require actions to be pinned to a full-length commit SHA**, and restrict third-party actions in `selected-actions` to **exact commit SHAs** (no `@*` wildcards).
+  - Note: When updating third-party actions via `pinact run -u`, update the exact SHA entries in Organization/Repository `selected-actions` before pushing.
+- [x] **Branch & Tag Rulesets (`protect-main`, `protect-tags`)**: `main` enforces deletion/force-push protection and linear history (`bypass_actors: []`); all tags (`~ALL`) enforce deletion/update/force-push protection (`bypass_actors: []`).
+- [x] **Secret Scanning & Private Vulnerability Reporting**: Enable Secret Scanning, Push Protection, Dependabot Security Updates, and Private Vulnerability Reporting *(non-provider patterns & validity checks require GitHub Secret Protection if enabled later)*.
 - [ ] **Public Repository Note for Scorecard**: `.github/workflows/scorecard.yml` uses `publish_results: true`, which requires the repository to be **public** (with Code Scanning enabled). Disable `publish_results` if testing in a private fork.
 - [ ] **Minisign Key Initialization**: Copy `.env.op.example` to `.env.op`, set `TEMZUNARI_OP_VAULT`, and run `./scripts/key-ops.sh doctor` then `./scripts/key-ops.sh init --generation 1 --valid-from-tag v0.1.0` (see [`docs/KEY_MANAGEMENT.md`](./KEY_MANAGEMENT.md)).
 
@@ -43,12 +45,16 @@ mise exec -- pinact run -u --check
 ./scripts/verify-repro.sh --version 0.1.0-rc.1
 ```
 
-### Step 2: Tag & Trigger Isolated Build (Draft Release)
+### Step 2: Dry-Run via `workflow_dispatch`, then Tag & Trigger Draft Release
 
-Always rehearse with a `-rc.1` tag first, then cut the final tag:
+> [!IMPORTANT]
+> Because the `protect-tags` ruleset enforces `~ALL` tag immutability with zero bypass actors, **any pushed tag (including `-rc.1`) is permanent and cannot be deleted or moved**. Always dry-run via `workflow_dispatch` first before pushing a tag.
+
+1. Run a tag-free dry-run via GitHub Actions `workflow_dispatch` on `Release` (e.g. `version = 0.1.0-rc.1`) and verify tests, 2x reproducibility, and SLSA attestation succeed.
+2. Once the dry-run is green, push the release tag (`v0.1.0-rc.1` for full Draft/Minisign rehearsal, then `v0.1.0`):
 
 ```bash
-git tag -s v0.1.0 -m "Temzunari v0.1.0"
+git tag -a v0.1.0 -m "Temzunari v0.1.0"
 git push origin main v0.1.0
 ```
 
