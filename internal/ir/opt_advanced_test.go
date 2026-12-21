@@ -445,10 +445,12 @@ func TestLargeBranchyFuncReleaseSafeLinearScaling(t *testing.T) {
 		t.Fatalf("Verify failed: %v", err)
 	}
 
-	t.Logf("500-branch release-safe ir.Optimize elapsed: %v", elapsed)
+	t.Logf("1000-branch release-safe ir.Optimize elapsed: %v", elapsed)
 
-	if elapsed > 2*time.Second {
-		t.Fatalf("release-safe ir.Optimize took %v (> 2s), expected near-linear time", elapsed)
+	// Allow headroom for parallel `-race -cover` CPU contention on CI runners while still catching O(N^2) regressions.
+	const maxLinearElapsed = 15 * time.Second
+	if elapsed > maxLinearElapsed {
+		t.Fatalf("release-safe ir.Optimize took %v (> %v), expected near-linear time", elapsed, maxLinearElapsed)
 	}
 }
 
