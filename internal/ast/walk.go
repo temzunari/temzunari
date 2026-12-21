@@ -212,6 +212,10 @@ func walkDeclChildren(node Node, visit func(Node) bool) bool {
 		walkTypeDecl(typed, visit)
 
 		return true
+	case *TypeParam:
+		Walk(typed.Default, visit)
+
+		return true
 	case *Param:
 		Walk(typed.Type, visit)
 
@@ -243,11 +247,13 @@ func walkAsmItem(item *AsmItem, visit func(Node) bool) {
 func walkBindingDeclChildren(node Node, visit func(Node) bool) bool {
 	switch typed := node.(type) {
 	case *VarDecl:
+		Walk(typed.BindingPattern, visit)
 		Walk(typed.Type, visit)
 		Walk(typed.Init, visit)
 
 		return true
 	case *ConstDecl:
+		Walk(typed.BindingPattern, visit)
 		Walk(typed.Type, visit)
 		Walk(typed.Init, visit)
 
@@ -338,12 +344,17 @@ func walkControlStmtChildren(node Node, visit func(Node) bool) bool {
 		walkForStmt(typed, visit)
 
 		return true
+	case *BreakStmt:
+		Walk(typed.Value, visit)
+
+		return true
 	default:
 		return false
 	}
 }
 
 func walkIfStmt(stmt *IfStmt, visit func(Node) bool) {
+	Walk(stmt.Pattern, visit)
 	Walk(stmt.Cond, visit)
 
 	if stmt.Then != nil {

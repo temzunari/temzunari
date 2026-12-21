@@ -2,6 +2,7 @@ package ir_test
 
 import (
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,9 +15,10 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
-func buildIRForTest(t *testing.T, src string, mode mir.BuildMode) *ir.Module {
+func buildIRForTest(t *testing.T, src string) *ir.Module {
 	t.Helper()
 
 	fileSet := source.NewFileSet()
@@ -37,6 +39,9 @@ func buildIRForTest(t *testing.T, src string, mode mir.BuildMode) *ir.Module {
 		Loader:          nil,
 		EntryModulePath: testEntryModule,
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if err != nil {
 		t.Fatalf("sema failed: %v", err)
@@ -53,7 +58,7 @@ func buildIRForTest(t *testing.T, src string, mode mir.BuildMode) *ir.Module {
 
 	layouts := layout.NewEngine(layout.TargetLinuxAMD64())
 
-	mirProg, err := mir.Build(unit, layouts, mode)
+	mirProg, err := mir.Build(unit, layouts, mir.ModeReleaseFast)
 	if err != nil {
 		t.Fatalf("mir build failed: %v", err)
 	}
@@ -88,11 +93,11 @@ func TestPassInlining(t *testing.T) {
 }
 
 function main() {
-    const a = add_one(x: 41i32);
+    const _a = add_one(x: 41i32);
 }
 `
 
-	mod := buildIRForTest(t, src, mir.ModeReleaseFast)
+	mod := buildIRForTest(t, src)
 	mainFn := mod.Funcs[mod.EntryFunc]
 
 	hasCall := func(irFunc *ir.Func) bool {
@@ -131,7 +136,9 @@ func newTestFunc(name string, params, rets []ir.Type) *ir.Func {
 		LinkName:    name,
 		DisplayName: name,
 		IsExtern:    false,
+		IsVariadic:  false,
 		ParamTypes:  params,
+		ParamABI:    nil,
 		ReturnTypes: rets,
 		EntryBlock:  0,
 		Blocks:      nil,
@@ -226,11 +233,11 @@ func TestPassSCCPAndSimplifyCFG(t *testing.T) {
 }
 
 function main() {
-    const v = compute();
+    const _v = compute();
 }
 `
 
-	mod := buildIRForTest(t, src, mir.ModeReleaseFast)
+	mod := buildIRForTest(t, src)
 
 	err := ir.OptimizeAndVerify(mod, ir.OptRelease)
 	if err != nil {
@@ -425,7 +432,7 @@ function main() {
 }
 `
 
-	mod := buildIRForTest(t, src, mir.ModeReleaseFast)
+	mod := buildIRForTest(t, src)
 
 	before := 0
 
@@ -471,6 +478,9 @@ func buildBenchMIRFromSource(b *testing.B, path, src string) (*mir.Program, *lay
 		Loader:          nil,
 		EntryModulePath: testEntryModule,
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if err != nil || bag.HasErrors() {
 		b.Fatalf("sema failed: err=%v diags=%v", err, bag.Diagnostics())
@@ -529,38 +539,72 @@ func BenchmarkOptimizePipeline(b *testing.B) {
 	}
 }
 
-func BenchmarkOptimizeLargeModule(b *testing.B) {
-	const src = `function combine(a: Int32, b: Int32): Int32 {
+func buildLargeOptBenchSource(funcCount int) string {
+	var builder strings.Builder
+
+	builder.WriteString(`function combine(a: Int32, b: Int32): Int32 {
     const k = (a + b) + (b + a);
-    return k * 2i32;
+    return (k * 4i32) + 0i32;
 }
 
-function kernel(n: Int32, factor: Int32): Int32 {
-    var acc = 0i32;
-    for (var i = 0i32; i < n; i++) {
-        const inv = factor * factor;
-        const step = combine(a: i, b: inv);
-        acc = acc + step;
-    }
-    return acc;
+`)
+
+	for idx := range funcCount {
+		idText := strconv.Itoa(idx)
+
+		builder.WriteString("function kernel_")
+		builder.WriteString(idText)
+		builder.WriteString("(n: Int32, factor: Int32): Int32 {\n")
+		builder.WriteString("    var acc = 0i32;\n")
+		builder.WriteString("    var dead = factor * 7i32;\n")
+		builder.WriteString("    for (var i = 0i32; i < n; i++) {\n")
+		builder.WriteString("        const inv = factor * factor;\n")
+		builder.WriteString("        const step = combine(a: i, b: inv);\n")
+		builder.WriteString("        if (i >= 0i32) {\n")
+		builder.WriteString("            acc = acc + step;\n")
+		builder.WriteString("        } else {\n")
+		builder.WriteString("            dead = dead + 1i32;\n")
+		builder.WriteString("        }\n")
+		builder.WriteString("    }\n")
+		builder.WriteString("    return acc;\n")
+		builder.WriteString("}\n\n")
+	}
+
+	builder.WriteString("function main() {\n    var total = 0i32;\n")
+
+	for idx := range funcCount {
+		idText := strconv.Itoa(idx)
+
+		builder.WriteString("    total += kernel_")
+		builder.WriteString(idText)
+		builder.WriteString("(n: 64i32, factor: ")
+		builder.WriteString(strconv.Itoa(idx + 3))
+		builder.WriteString("i32);\n")
+	}
+
+	builder.WriteString("}\n")
+
+	return builder.String()
 }
 
-function main() {
-    const a = kernel(n: 100i32, factor: 3i32);
-    const b = kernel(n: 200i32, factor: 5i32);
-    const total = a + b;
-}
-`
+func BenchmarkOptimizeLargeModule(b *testing.B) {
+	const largeFuncCount = 16
 
+	src := buildLargeOptBenchSource(largeFuncCount)
 	mirProg, layouts := buildBenchMIRFromSource(b, "opt_large.tmznr", src)
 
+	b.SetBytes(int64(len(src)))
 	b.ReportAllocs()
 
 	for b.Loop() {
+		b.StopTimer()
+
 		irMod, irErr := ir.LowerFromMIR(mirProg, layouts)
 		if irErr != nil {
 			b.Fatalf("ir lower failed: %v", irErr)
 		}
+
+		b.StartTimer()
 
 		optErr := ir.Optimize(irMod, ir.OptRelease)
 		if optErr != nil {

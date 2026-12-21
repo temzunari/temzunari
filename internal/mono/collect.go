@@ -14,6 +14,7 @@ type collector struct {
 	unit         *Unit
 	funcInfoByID map[sema.SymbolID]*sema.FuncInfo
 	instanceMap  map[string]InstanceID
+	vtableMap    map[string]*VTableInfo
 	usedLinkName map[string]int
 	worklist     []InstanceID
 }
@@ -38,16 +39,20 @@ func Collect(prog *sema.Program) (*Unit, error) {
 	col := &collector{
 		prog: prog,
 		unit: &Unit{
-			Program:          prog,
-			Entry:            NoInstanceID,
-			Instances:        nil,
-			Globals:          nil,
-			AsmImports:       nil,
-			GlobalCalls:      make(map[*ast.CallExpr]ResolvedCall),
-			GlobalFuncValues: make(map[ast.Expr]InstanceID),
+			Program:            prog,
+			Entry:              NoInstanceID,
+			Instances:          nil,
+			VTables:            nil,
+			Globals:            nil,
+			AsmImports:         nil,
+			GlobalCalls:        make(map[*ast.CallExpr]ResolvedCall),
+			GlobalFuncValues:   make(map[ast.Expr]InstanceID),
+			GlobalTraitOps:     make(map[*ast.BinaryExpr]ResolvedCall),
+			GlobalDynCoercions: make(map[ast.Expr]string),
 		},
 		funcInfoByID: make(map[sema.SymbolID]*sema.FuncInfo),
 		instanceMap:  make(map[string]InstanceID),
+		vtableMap:    make(map[string]*VTableInfo),
 		usedLinkName: make(map[string]int),
 		worklist:     nil,
 	}
@@ -60,6 +65,11 @@ func Collect(prog *sema.Program) (*Unit, error) {
 	}
 
 	col.unit.Entry = entryID
+
+	err = col.collectExportedCFuncs()
+	if err != nil {
+		return nil, err
+	}
 
 	err = col.collectGlobalInits()
 	if err != nil {
@@ -89,6 +99,8 @@ func (col *collector) indexModules() {
 	}
 }
 
+const maxMonoInstances = 16384
+
 func (col *collector) ensureInstance(
 	fnSym *sema.Symbol,
 	typeArgs []*sema.Type,
@@ -103,6 +115,13 @@ func (col *collector) ensureInstance(
 		return existing, nil
 	}
 
+	if len(col.unit.Instances) >= maxMonoInstances {
+		return NoInstanceID, fmt.Errorf(
+			"%w: monomorphization limit (%d) exceeded while instantiating `%s` (possible polymorphic recursion)",
+			ErrInvariant, maxMonoInstances, fnSym.Name,
+		)
+	}
+
 	fnInfo, hasInfo := col.funcInfoByID[fnSym.ID]
 	if !hasInfo {
 		return NoInstanceID, fmt.Errorf("%w: missing FuncInfo for `%s`", ErrInvariant, fnSym.Name)
@@ -114,29 +133,8 @@ func (col *collector) ensureInstance(
 	}
 
 	bindings := mergeBindings(extraBindings, fnSym, typeArgs)
-	linkName, displayName := col.resolveInstanceNames(ownerMod, fnInfo, typeArgs, bindings)
-	paramTypes, returnType := instantiateSignature(col.prog.Types, fnInfo, bindings)
-	captureTypes := instantiateCaptureTypes(col.prog.Types, fnInfo, bindings)
-
 	instID := nextInstanceID(len(col.unit.Instances))
-	inst := &Instance{
-		ID:           instID,
-		LinkName:     linkName,
-		DisplayName:  displayName,
-		Module:       ownerMod,
-		FuncInfo:     fnInfo,
-		IsExtern:     fnInfo.IsExtern,
-		ExternSymbol: fnInfo.ExternSymbol,
-		TypeArgs:     append([]*sema.Type(nil), typeArgs...),
-		TypeBindings: bindings,
-		ParamTypes:   paramTypes,
-		CaptureTypes: captureTypes,
-		ReturnType:   returnType,
-		Calls:        make(map[*ast.CallExpr]ResolvedCall),
-		FuncValues:   make(map[ast.Expr]InstanceID),
-		ForInNext:    make(map[*ast.ForInStmt]InstanceID),
-		TraitOps:     make(map[*ast.BinaryExpr]ResolvedCall),
-	}
+	inst := col.buildInstance(instID, ownerMod, fnInfo, typeArgs, bindings)
 
 	col.unit.Instances = append(col.unit.Instances, inst)
 	col.instanceMap[key] = instID
@@ -145,19 +143,88 @@ func (col *collector) ensureInstance(
 	return instID, nil
 }
 
+func (col *collector) buildInstance(
+	instID InstanceID,
+	ownerMod *sema.Module,
+	fnInfo *sema.FuncInfo,
+	typeArgs []*sema.Type,
+	bindings map[*sema.Type]*sema.Type,
+) *Instance {
+	linkName, displayName := col.resolveInstanceNames(ownerMod, fnInfo, typeArgs, bindings)
+	paramTypes, returnType := instantiateSignature(col.prog.Types, fnInfo, bindings)
+	captureTypes := instantiateCaptureTypes(col.prog.Types, fnInfo, bindings)
+
+	return &Instance{
+		ID:           instID,
+		LinkName:     linkName,
+		DisplayName:  displayName,
+		Module:       ownerMod,
+		FuncInfo:     fnInfo,
+		IsExtern:     fnInfo.IsExtern,
+		IsVariadic:   fnInfo.IsVariadic,
+		ExternSymbol: fnInfo.ExternSymbol,
+		TypeArgs:     append([]*sema.Type(nil), typeArgs...),
+		TypeBindings: bindings,
+		ParamTypes:   paramTypes,
+		CaptureTypes: captureTypes,
+		ReturnType:    returnType,
+		Calls:         make(map[*ast.CallExpr]ResolvedCall),
+		FuncValues:    make(map[ast.Expr]InstanceID),
+		ForInNext:     make(map[*ast.ForInStmt]InstanceID),
+		TraitOps:      make(map[*ast.BinaryExpr]ResolvedCall),
+		TryFromCalls:  make(map[*ast.TryExpr]ResolvedCall),
+		IndexCalls:    make(map[*ast.IndexExpr]ResolvedCall),
+		IndexMutCalls: make(map[*ast.IndexExpr]ResolvedCall),
+		DynCoercions:  make(map[ast.Expr]string),
+	}
+}
+
 func (col *collector) resolveInstanceNames(
 	ownerMod *sema.Module,
 	fnInfo *sema.FuncInfo,
 	typeArgs []*sema.Type,
 	bindings map[*sema.Type]*sema.Type,
 ) (string, string) {
-	if fnInfo.IsExtern {
+	if fnInfo.IsExtern || (fnInfo.ExternABI != "" && fnInfo.ExternSymbol != "") {
 		return fnInfo.ExternSymbol, fnInfo.ExternSymbol
 	}
 
 	linkName, displayName := mangleInstanceName(ownerMod, fnInfo, typeArgs, bindings, col.prog.Types)
 
 	return col.deduplicateLinkName(linkName), displayName
+}
+
+func (col *collector) collectExportedCFuncs() error {
+	for _, mod := range col.prog.Modules {
+		if mod == nil || mod.ID == sema.BuiltinModuleID {
+			continue
+		}
+
+		for _, fnInfo := range mod.Funcs {
+			if !isExportedNonGenericCFunc(fnInfo) {
+				continue
+			}
+
+			_, err := col.ensureInstance(fnInfo.Symbol, nil, nil)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func isExportedNonGenericCFunc(fnInfo *sema.FuncInfo) bool {
+	if fnInfo == nil || fnInfo.IsExtern || fnInfo.ExternABI == "" || fnInfo.Symbol == nil {
+		return false
+	}
+
+	if fnInfo.Symbol.Type != nil && fnInfo.Symbol.Type.Func != nil && len(fnInfo.Symbol.Type.Func.TypeParams) > 0 {
+		return false
+	}
+
+	return true
 }
 
 func (col *collector) deduplicateLinkName(base string) string {
@@ -217,16 +284,21 @@ func (col *collector) collectGlobalInits() error {
 			Module:       ownerMod,
 			FuncInfo:     nil,
 			IsExtern:     false,
+			IsVariadic:   false,
 			ExternSymbol: "",
 			TypeArgs:     nil,
 			TypeBindings: nil,
 			ParamTypes:   nil,
 			CaptureTypes: nil,
 			ReturnType:   nil,
-			Calls:        col.unit.GlobalCalls,
-			FuncValues:   col.unit.GlobalFuncValues,
-			ForInNext:    make(map[*ast.ForInStmt]InstanceID),
-			TraitOps:     make(map[*ast.BinaryExpr]ResolvedCall),
+			Calls:         col.unit.GlobalCalls,
+			FuncValues:    col.unit.GlobalFuncValues,
+			ForInNext:     make(map[*ast.ForInStmt]InstanceID),
+			TraitOps:      col.unit.GlobalTraitOps,
+			TryFromCalls:  make(map[*ast.TryExpr]ResolvedCall),
+			IndexCalls:    make(map[*ast.IndexExpr]ResolvedCall),
+			IndexMutCalls: make(map[*ast.IndexExpr]ResolvedCall),
+			DynCoercions:  col.unit.GlobalDynCoercions,
 		}
 
 		err := col.collectRefsInNode(dummyInst, initExpr)
@@ -255,27 +327,59 @@ func (col *collector) collectRefsInNode(inst *Instance, root ast.Node) error {
 			return false
 		}
 
-		switch typed := node.(type) {
-		case *ast.CallExpr:
-			walkErr = col.resolveCall(inst, typed)
-		case *ast.FuncLitExpr:
-			walkErr = col.resolveFuncLit(inst, typed)
-			// Do not walk into closure body here; it will be walked as its own Instance.
+		walkErr = col.maybeResolveDynCoercion(inst, node)
+		if walkErr != nil {
 			return false
-		case *ast.IdentExpr:
-			walkErr = col.resolveFuncValueExpr(inst, typed)
-		case *ast.SelectorExpr:
-			walkErr = col.resolveFuncValueExpr(inst, typed)
-		case *ast.ForInStmt:
-			walkErr = col.resolveForInNext(inst, typed)
-		case *ast.BinaryExpr:
-			walkErr = col.resolveTraitOp(inst, typed)
 		}
 
-		return walkErr == nil
+		walkErr = col.collectRefNode(inst, node)
+		if walkErr != nil {
+			return false
+		}
+
+		_, isFuncLit := node.(*ast.FuncLitExpr)
+
+		return !isFuncLit
 	})
 
 	return walkErr
+}
+
+func (col *collector) collectRefNode(inst *Instance, node ast.Node) error {
+	switch typed := node.(type) {
+	case *ast.CallExpr:
+		return col.resolveCall(inst, typed)
+	case *ast.FuncLitExpr:
+		return col.resolveFuncLit(inst, typed)
+	case *ast.IdentExpr:
+		return col.resolveFuncValueExpr(inst, typed)
+	case *ast.SelectorExpr:
+		return col.resolveFuncValueExpr(inst, typed)
+	case *ast.ForInStmt:
+		return col.resolveForInNext(inst, typed)
+	case *ast.BinaryExpr:
+		return col.resolveTraitOp(inst, typed)
+	case *ast.TryExpr:
+		return col.resolveTryFromCall(inst, typed)
+	case *ast.IndexExpr:
+		return col.resolveIndexCalls(inst, typed)
+	default:
+		return nil
+	}
+}
+
+func (col *collector) maybeResolveDynCoercion(inst *Instance, node ast.Node) error {
+	expr, isExpr := node.(ast.Expr)
+	if !isExpr {
+		return nil
+	}
+
+	dstType, hasDyn := inst.Module.Info.DynCoercions[expr]
+	if !hasDyn {
+		return nil
+	}
+
+	return col.resolveDynCoercion(inst, expr, dstType)
 }
 
 func (col *collector) resolveFuncLit(inst *Instance, lit *ast.FuncLitExpr) error {
@@ -342,6 +446,8 @@ func (col *collector) resolveForInNext(inst *Instance, stmt *ast.ForInStmt) erro
 		TargetType:  inst.ResolveType(col.prog.Types, nextInfo.TargetType),
 		ReturnType:  inst.ResolveType(col.prog.Types, nextInfo.ReturnType),
 		EnumVariant: nil,
+		Trait:       nil,
+		TraitMethod: "",
 		Receiver:    nil,
 		AutoAddr:    false,
 		AutoDeref:   false,
@@ -364,6 +470,83 @@ func (col *collector) resolveForInNext(inst *Instance, stmt *ast.ForInStmt) erro
 	inst.ForInNext[stmt] = resolved.Callee
 
 	return nil
+}
+
+func (col *collector) resolveTryFromCall(inst *Instance, tryExpr *ast.TryExpr) error {
+	info, ok := inst.Module.Info.TryFromCalls[tryExpr]
+	if !ok || info == nil {
+		return nil
+	}
+
+	resolved := ResolvedCall{
+		Kind:        info.Kind,
+		Callee:      NoInstanceID,
+		Builtin:     info.Builtin,
+		TypeArgs:    resolveTypeSlice(col.prog.Types, info.TypeArgs, inst.TypeBindings),
+		TargetType:  inst.ResolveType(col.prog.Types, info.TargetType),
+		ReturnType:  inst.ResolveType(col.prog.Types, info.ReturnType),
+		EnumVariant: nil,
+		Trait:       info.Trait,
+		TraitMethod: info.TraitMethod,
+		Receiver:    nil,
+		AutoAddr:    false,
+		AutoDeref:   false,
+	}
+
+	err := col.resolveTraitCall(inst, info, &resolved)
+	if err != nil {
+		return err
+	}
+
+	inst.TryFromCalls[tryExpr] = resolved
+
+	return nil
+}
+
+func (col *collector) resolveIndexCalls(inst *Instance, idxExpr *ast.IndexExpr) error {
+	if info, ok := inst.Module.Info.IndexCalls[idxExpr]; ok && info != nil {
+		resolved, err := col.resolveStoredTraitCall(inst, info)
+		if err != nil {
+			return err
+		}
+
+		inst.IndexCalls[idxExpr] = resolved
+	}
+
+	if info, ok := inst.Module.Info.IndexMutCalls[idxExpr]; ok && info != nil {
+		resolved, err := col.resolveStoredTraitCall(inst, info)
+		if err != nil {
+			return err
+		}
+
+		inst.IndexMutCalls[idxExpr] = resolved
+	}
+
+	return nil
+}
+
+func (col *collector) resolveStoredTraitCall(inst *Instance, info *sema.CallInfo) (ResolvedCall, error) {
+	resolved := ResolvedCall{
+		Kind:        info.Kind,
+		Callee:      NoInstanceID,
+		Builtin:     info.Builtin,
+		TypeArgs:    resolveTypeSlice(col.prog.Types, info.TypeArgs, inst.TypeBindings),
+		TargetType:  inst.ResolveType(col.prog.Types, info.TargetType),
+		ReturnType:  inst.ResolveType(col.prog.Types, info.ReturnType),
+		EnumVariant: nil,
+		Trait:       info.Trait,
+		TraitMethod: info.TraitMethod,
+		Receiver:    info.Receiver,
+		AutoAddr:    info.AutoAddr,
+		AutoDeref:   info.AutoDeref,
+	}
+
+	err := col.resolveTraitCall(inst, info, &resolved)
+	if err != nil {
+		return resolved, err
+	}
+
+	return resolved, nil
 }
 
 func (col *collector) resolveTraitOp(inst *Instance, binExpr *ast.BinaryExpr) error {
@@ -391,6 +574,7 @@ func (col *collector) resolveTraitOp(inst *Instance, binExpr *ast.BinaryExpr) er
 		AutoDeref:     false,
 		EnumVariant:   nil,
 		Trait:         traitOp.Trait,
+		TraitArgs:     nil,
 		TraitMethod:   traitOp.MethodName,
 		TraitSelfType: selfType,
 	}
@@ -403,6 +587,8 @@ func (col *collector) resolveTraitOp(inst *Instance, binExpr *ast.BinaryExpr) er
 		TargetType:  nil,
 		ReturnType:  nil,
 		EnumVariant: nil,
+		Trait:       nil,
+		TraitMethod: "",
 		Receiver:    nil,
 		AutoAddr:    false,
 		AutoDeref:   false,
@@ -432,6 +618,8 @@ func (col *collector) resolveCall(inst *Instance, callExpr *ast.CallExpr) error 
 		TargetType:  inst.ResolveType(col.prog.Types, info.TargetType),
 		ReturnType:  inst.ResolveType(col.prog.Types, info.ReturnType),
 		EnumVariant: info.EnumVariant,
+		Trait:       info.Trait,
+		TraitMethod: info.TraitMethod,
 		Receiver:    info.Receiver,
 		AutoAddr:    info.AutoAddr,
 		AutoDeref:   info.AutoDeref,
@@ -450,8 +638,10 @@ func (col *collector) resolveCall(inst *Instance, callExpr *ast.CallExpr) error 
 		if err != nil {
 			return err
 		}
+	case sema.CallDynMethod:
+		// Dispatched dynamically via vtable slot lookup in MIR/IR.
 	case sema.CallBuiltin, sema.CallStructCtor, sema.CallEnumCtor,
-		sema.CallIntCast, sema.CallDistinctCast, sema.CallIndirect:
+		sema.CallIntCast, sema.CallFloatCast, sema.CallVoidLit, sema.CallDistinctCast, sema.CallIndirect:
 		// Resolved metadata already captured above.
 	case sema.CallInvalid:
 		return fmt.Errorf("%w: invalid call in `%s`", ErrInvariant, inst.DisplayName)
@@ -488,7 +678,9 @@ func (col *collector) resolveTraitCall(inst *Instance, info *sema.CallInfo, out 
 		return nil
 	}
 
-	impl, implBindings := col.prog.LookupTraitImpl(info.Trait, selfType)
+	traitArgs := resolveTypeSlice(col.prog.Types, info.TraitArgs, inst.TypeBindings)
+
+	impl, implBindings := col.lookupTraitImplForMethodWithArgs(info.Trait, traitArgs, selfType, info.TraitMethod)
 	if impl == nil {
 		return fmt.Errorf(
 			"%w: no impl of trait `%s` for `%s`",
@@ -522,16 +714,70 @@ func (col *collector) resolveTraitCall(inst *Instance, info *sema.CallInfo, out 
 	return nil
 }
 
+func (col *collector) lookupTraitImplForMethodWithArgs(
+	traitInfo *sema.TraitInfo,
+	traitArgs []*sema.Type,
+	selfType *sema.Type,
+	methodName string,
+) (*sema.ImplInfo, map[*sema.Type]*sema.Type) {
+	if impl, bindings := col.prog.LookupTraitImplWithArgs(traitInfo, traitArgs, selfType); impl != nil {
+		if impl.Methods[methodName] != nil {
+			return impl, bindings
+		}
+	}
+
+	// Fallback: search supertrait chain when calling a supertrait method through a subtrait bound.
+	visited := make(map[*sema.TraitInfo]bool)
+
+	return col.lookupSuperTraitImpl(traitInfo, selfType, methodName, visited)
+}
+
+func (col *collector) lookupSuperTraitImpl(
+	traitInfo *sema.TraitInfo,
+	selfType *sema.Type,
+	methodName string,
+	visited map[*sema.TraitInfo]bool,
+) (*sema.ImplInfo, map[*sema.Type]*sema.Type) {
+	if traitInfo == nil || visited[traitInfo] {
+		return nil, nil
+	}
+
+	visited[traitInfo] = true
+
+	for _, superBound := range traitInfo.SuperTraits {
+		if superBound == nil || superBound.Trait == nil {
+			continue
+		}
+
+		if impl, bindings := col.prog.LookupTraitImpl(superBound.Trait, selfType); impl != nil {
+			if impl.Methods[methodName] != nil {
+				return impl, bindings
+			}
+		}
+
+		if impl, bindings := col.lookupSuperTraitImpl(superBound.Trait, selfType, methodName, visited); impl != nil {
+			return impl, bindings
+		}
+	}
+
+	return nil, nil
+}
+
+func isPrimitiveTraitSelfType(builtins *sema.BuiltinTraits, selfType *sema.Type) bool {
+	return selfType.IsInt() || selfType.IsFloat() || selfType.IsBool() || selfType == builtins.Ordering
+}
+
 func resolvePrimitiveTraitBuiltin(
 	builtins *sema.BuiltinTraits,
 	info *sema.CallInfo,
 	selfType *sema.Type,
 ) (sema.BuiltinID, bool) {
-	if builtins == nil || (!selfType.IsInt() && !selfType.IsFloat() && !selfType.IsBool()) {
+	if builtins == nil || !isPrimitiveTraitSelfType(builtins, selfType) {
 		return sema.BuiltinNone, false
 	}
 
-	if info.Trait == builtins.Ord && info.TraitMethod == "compare" {
+	if (info.Trait == builtins.Ord && info.TraitMethod == "compare") ||
+		(info.Trait == builtins.PartialOrd && info.TraitMethod == "partial_compare") {
 		return sema.BuiltinPrimCompare, true
 	}
 
@@ -559,13 +805,30 @@ func mergeBindings(
 	merged := make(map[*sema.Type]*sema.Type, len(extra)+len(fnParams))
 	maps.Copy(merged, extra)
 
-	for idx, typeParam := range fnParams {
-		if idx < len(typeArgs) {
-			merged[typeParam] = typeArgs[idx]
-		}
-	}
+	bindRemainingTypeParams(merged, fnParams, typeArgs, len(extra) > 0 && len(typeArgs) < len(fnParams))
 
 	return merged
+}
+
+func bindRemainingTypeParams(
+	merged map[*sema.Type]*sema.Type,
+	fnParams, typeArgs []*sema.Type,
+	skipBound bool,
+) {
+	argIdx := 0
+
+	for _, typeParam := range fnParams {
+		if skipBound {
+			if _, alreadyBound := merged[typeParam]; alreadyBound {
+				continue
+			}
+		}
+
+		if argIdx < len(typeArgs) {
+			merged[typeParam] = typeArgs[argIdx]
+			argIdx++
+		}
+	}
 }
 
 func buildParamMap(params, args []*sema.Type) map[*sema.Type]*sema.Type {

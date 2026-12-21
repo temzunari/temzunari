@@ -16,9 +16,12 @@ const (
 	radixDecimal = 10
 	radixHex     = 16
 
-	radixPrefixWidth     = 2
-	minQuotedStringLen   = 2
-	hexEscapeDigits      = 2
+	radixPrefixWidth      = 2
+	minQuotedStringLen    = 2
+	minMultilineStringLen = 6
+	multilineDelimiterLen = 3
+	crlfLen               = 2
+	hexEscapeDigits       = 2
 	hexNibbleShift       = 4
 	maxUnicodeEscapeHex  = 6
 	singleByteEscapeStep = 2
@@ -299,12 +302,80 @@ func (lower *lowerer) lowerStringLit(tok *cst.Token, syntax *cst.Node) Expr {
 	raw := lower.tokenText(tok)
 	litSpan := tok.Span()
 
+	if len(raw) >= 1 && raw[0] == 'r' {
+		return lower.lowerRawStringLit(raw, litSpan, syntax)
+	}
+
+	if isMultilineString(raw) {
+		return lower.lowerMultilineStringLit(raw, litSpan, syntax)
+	}
+
 	if len(raw) < minQuotedStringLen || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		// Unterminated string literals are already diagnosed by the lexer (E0002).
 		return &BadExpr{Base: newBase(litSpan, syntax)}
 	}
 
 	inner := raw[1 : len(raw)-1]
+
+	return lower.decodeEscapedStringLit(raw, inner, 1, litSpan, syntax)
+}
+
+func isMultilineString(raw string) bool {
+	return len(raw) >= minMultilineStringLen &&
+		strings.HasPrefix(raw, `"""`) &&
+		strings.HasSuffix(raw, `"""`)
+}
+
+func (lower *lowerer) lowerRawStringLit(raw string, litSpan source.Span, syntax *cst.Node) Expr {
+	hashes := 0
+	for 1+hashes < len(raw) && raw[1+hashes] == '#' {
+		hashes++
+	}
+
+	openQuote := 1 + hashes
+	closeStart := len(raw) - 1 - hashes
+
+	if openQuote >= closeStart || raw[openQuote] != '"' || raw[closeStart] != '"' {
+		return &BadExpr{Base: newBase(litSpan, syntax)}
+	}
+
+	for idx := closeStart + 1; idx < len(raw); idx++ {
+		if raw[idx] != '#' {
+			return &BadExpr{Base: newBase(litSpan, syntax)}
+		}
+	}
+
+	inner := raw[openQuote+1 : closeStart]
+
+	return &StringLit{
+		Base:  newBase(litSpan, syntax),
+		Raw:   raw,
+		Value: []byte(inner),
+	}
+}
+
+func (lower *lowerer) lowerMultilineStringLit(raw string, litSpan source.Span, syntax *cst.Node) Expr {
+	innerOffset := multilineDelimiterLen
+	inner := raw[multilineDelimiterLen : len(raw)-multilineDelimiterLen]
+
+	if len(inner) >= crlfLen && inner[0] == '\r' && inner[1] == '\n' {
+		inner = inner[crlfLen:]
+		innerOffset += crlfLen
+	} else if len(inner) >= 1 && inner[0] == '\n' {
+		inner = inner[1:]
+		innerOffset++
+	}
+
+	return lower.decodeEscapedStringLit(raw, inner, innerOffset, litSpan, syntax)
+}
+
+func (lower *lowerer) decodeEscapedStringLit(
+	raw string,
+	inner string,
+	innerOffset int,
+	litSpan source.Span,
+	syntax *cst.Node,
+) Expr {
 	decoded := make([]byte, 0, len(inner))
 	hasErr := false
 	idx := 0
@@ -317,7 +388,7 @@ func (lower *lowerer) lowerStringLit(tok *cst.Token, syntax *cst.Node) Expr {
 			continue
 		}
 
-		nextDecoded, nextIdx, ok := lower.decodeEscape(inner, idx, litSpan)
+		nextDecoded, nextIdx, ok := lower.decodeEscape(inner, idx, innerOffset, litSpan)
 		if !ok {
 			hasErr = true
 		} else {
@@ -338,9 +409,14 @@ func (lower *lowerer) lowerStringLit(tok *cst.Token, syntax *cst.Node) Expr {
 	}
 }
 
-func (lower *lowerer) decodeEscape(inner string, escIdx int, litSpan source.Span) ([]byte, int, bool) {
+func (lower *lowerer) decodeEscape(
+	inner string,
+	escIdx int,
+	innerOffset int,
+	litSpan source.Span,
+) ([]byte, int, bool) {
 	if escIdx+1 >= len(inner) {
-		badSpan := subSpan(litSpan, 1+escIdx, 1+len(inner))
+		badSpan := subSpan(litSpan, innerOffset+escIdx, innerOffset+len(inner))
 		lower.reportError(
 			diagCodeInvalidEscape,
 			"incomplete escape sequence in string literal",
@@ -358,15 +434,15 @@ func (lower *lowerer) decodeEscape(inner string, escIdx int, litSpan source.Span
 	}
 
 	if escChar == 'x' {
-		return lower.decodeHexEscape(inner, escIdx, litSpan)
+		return lower.decodeHexEscape(inner, escIdx, innerOffset, litSpan)
 	}
 
 	if escChar == 'u' {
-		return lower.decodeUnicodeEscape(inner, escIdx, litSpan)
+		return lower.decodeUnicodeEscape(inner, escIdx, innerOffset, litSpan)
 	}
 
 	badRune, width := utf8.DecodeRuneInString(inner[escIdx+1:])
-	badSpan := subSpan(litSpan, 1+escIdx, 1+escIdx+1+width)
+	badSpan := subSpan(litSpan, innerOffset+escIdx, innerOffset+escIdx+1+width)
 	lower.reportError(
 		diagCodeInvalidEscape,
 		fmt.Sprintf("unknown escape sequence `\\%c` in string literal", badRune),
@@ -397,12 +473,17 @@ func simpleEscapeByte(escChar byte) (byte, bool) {
 	}
 }
 
-func (lower *lowerer) decodeHexEscape(inner string, escIdx int, litSpan source.Span) ([]byte, int, bool) {
+func (lower *lowerer) decodeHexEscape(
+	inner string,
+	escIdx int,
+	innerOffset int,
+	litSpan source.Span,
+) ([]byte, int, bool) {
 	digitsStart := escIdx + singleByteEscapeStep
 	digitsEnd := min(digitsStart+hexEscapeDigits, len(inner))
 
 	if digitsEnd-digitsStart < hexEscapeDigits {
-		badSpan := subSpan(litSpan, 1+escIdx, 1+digitsEnd)
+		badSpan := subSpan(litSpan, innerOffset+escIdx, innerOffset+digitsEnd)
 		lower.reportError(
 			diagCodeInvalidEscape,
 			"incomplete hexadecimal escape sequence in string literal",
@@ -418,7 +499,7 @@ func (lower *lowerer) decodeHexEscape(inner string, escIdx int, litSpan source.S
 	lowByte := inner[digitsStart+1]
 
 	if !isHexDigitByte(highByte) || !isHexDigitByte(lowByte) {
-		badSpan := subSpan(litSpan, 1+escIdx, 1+escIdx+hexEscapeTotalLen)
+		badSpan := subSpan(litSpan, innerOffset+escIdx, innerOffset+escIdx+hexEscapeTotalLen)
 		lower.reportError(
 			diagCodeInvalidEscape,
 			fmt.Sprintf("invalid hexadecimal escape sequence `%s`", inner[escIdx:escIdx+hexEscapeTotalLen]),
@@ -435,10 +516,15 @@ func (lower *lowerer) decodeHexEscape(inner string, escIdx int, litSpan source.S
 	return []byte{value}, escIdx + hexEscapeTotalLen, true
 }
 
-func (lower *lowerer) decodeUnicodeEscape(inner string, escIdx int, litSpan source.Span) ([]byte, int, bool) {
+func (lower *lowerer) decodeUnicodeEscape(
+	inner string,
+	escIdx int,
+	innerOffset int,
+	litSpan source.Span,
+) ([]byte, int, bool) {
 	braceStart := escIdx + singleByteEscapeStep
 	if braceStart >= len(inner) || inner[braceStart] != '{' {
-		badSpan := subSpan(litSpan, 1+escIdx, 1+braceStart)
+		badSpan := subSpan(litSpan, innerOffset+escIdx, innerOffset+braceStart)
 		lower.reportError(
 			diagCodeInvalidEscape,
 			"malformed Unicode escape sequence in string literal",
@@ -452,7 +538,7 @@ func (lower *lowerer) decodeUnicodeEscape(inner string, escIdx int, litSpan sour
 
 	closeRel := strings.IndexByte(inner[braceStart+1:], '}')
 	if closeRel < 0 {
-		badSpan := subSpan(litSpan, 1+escIdx, 1+len(inner))
+		badSpan := subSpan(litSpan, innerOffset+escIdx, innerOffset+len(inner))
 		lower.reportError(
 			diagCodeInvalidEscape,
 			"unterminated Unicode escape sequence in string literal",
@@ -466,7 +552,7 @@ func (lower *lowerer) decodeUnicodeEscape(inner string, escIdx int, litSpan sour
 
 	hexPart := inner[braceStart+1 : braceStart+1+closeRel]
 	nextIdx := escIdx + unicodePrefixLen + closeRel + 1
-	fullSpan := subSpan(litSpan, 1+escIdx, 1+nextIdx)
+	fullSpan := subSpan(litSpan, innerOffset+escIdx, innerOffset+nextIdx)
 
 	decodedRune, ok := lower.parseUnicodeScalar(hexPart, fullSpan)
 	if !ok {

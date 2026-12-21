@@ -8,6 +8,19 @@ import (
 )
 
 func (parser *parser) parseBlock() {
+	parser.parseBlockMode(false)
+}
+
+func (parser *parser) parseBlockMode(allowTailExpr bool) {
+	if !parser.enterNesting() {
+		parser.leaveNesting()
+		parser.bumpErrorToken()
+
+		return
+	}
+
+	defer parser.leaveNesting()
+
 	parser.startNode(cst.NodeBlock)
 
 	if !parser.expect(lexer.TokenLBrace, "open block with `{`") {
@@ -19,7 +32,7 @@ func (parser *parser) parseBlock() {
 	for !parser.at(lexer.TokenRBrace) && !parser.atEOF() {
 		before := parser.mark()
 
-		parser.parseStmt()
+		parser.parseStmtMode(allowTailExpr)
 
 		if parser.mark() == before {
 			parser.skipIntoErrorNode(isStmtSync)
@@ -41,34 +54,24 @@ func (parser *parser) parseExpectedBlock(help string) {
 }
 
 func (parser *parser) parseStmt() {
+	parser.parseStmtMode(false)
+}
+
+func (parser *parser) parseStmtMode(allowTailExpr bool) {
 	kind := parser.peekKind()
 
-	if kind == lexer.TokenLBrace {
-		parser.parseBlock()
-
-		return
-	}
-
-	if kind == lexer.TokenKeywordVar {
-		parser.parseBindingDecl(cst.NodeVarDecl, lexer.TokenKeywordVar, true)
-
-		return
-	}
-
-	if kind == lexer.TokenKeywordConst {
-		parser.parseBindingDecl(cst.NodeConstDecl, lexer.TokenKeywordConst, true)
-
-		return
-	}
-
-	if parser.isLabeledForAhead() {
-		parser.parseLabeledForStmt()
-
+	if parser.parseDeclOrLoopPrefixStmt(kind) {
 		return
 	}
 
 	if kind == lexer.TokenDollar && parser.looksLikeMetaVarStmt() {
 		parser.parseMetaVarStmt()
+
+		return
+	}
+
+	if kind == lexer.TokenKeywordStatic {
+		parser.parseStaticStmt()
 
 		return
 	}
@@ -84,7 +87,140 @@ func (parser *parser) parseStmt() {
 		return
 	}
 
-	parser.parseSimpleStmt(true)
+	parser.parseSimpleStmtMode(true, allowTailExpr)
+}
+
+func (parser *parser) parseDeclOrLoopPrefixStmt(kind lexer.TokenKind) bool {
+	if kind == lexer.TokenLBrace {
+		parser.parseBlock()
+
+		return true
+	}
+
+	if kind == lexer.TokenKeywordVar {
+		parser.parseBindingDecl(cst.NodeVarDecl, lexer.TokenKeywordVar, true)
+
+		return true
+	}
+
+	if kind == lexer.TokenKeywordConst {
+		parser.parseBindingDecl(cst.NodeConstDecl, lexer.TokenKeywordConst, true)
+
+		return true
+	}
+
+	if parser.isLabeledForAhead() {
+		parser.parseLabeledForStmt()
+
+		return true
+	}
+
+	if parser.isLabeledWhileLetAhead() {
+		parser.parseLabeledWhileLetStmt()
+
+		return true
+	}
+
+	if parser.isWhileLetAhead() {
+		parser.parseWhileLetStmt(parser.checkpoint(), false)
+
+		return true
+	}
+
+	return false
+}
+
+func (parser *parser) parseStaticStmt() {
+	nextKind := parser.peekNthKind(1)
+
+	if nextKind == lexer.TokenKeywordIf {
+		parser.parseStaticIfStmt()
+
+		return
+	}
+
+	if nextKind == lexer.TokenKeywordFor {
+		parser.parseStaticForStmt()
+
+		return
+	}
+
+	if nextKind == lexer.TokenKeywordSwitch {
+		parser.parseStaticSwitchStmt()
+
+		return
+	}
+
+	parser.reportExpected(
+		diagCodeExpectedStmt,
+		"`if`, `for`, or `switch` after `static`",
+		"use `static if (...) { ... }`, `static for (...) { ... }`, or `static switch (...) { ... }`",
+	)
+	parser.skipIntoErrorNode(isStmtSync)
+}
+
+func (parser *parser) parseStaticIfStmt() {
+	parser.startNode(cst.NodeStaticIfStmt)
+	parser.bump() // Consume `static`.
+	parser.bump() // Consume `if`.
+	parser.expect(lexer.TokenLParen, "wrap `static if` condition in `(...)`")
+	parser.parseExpr()
+	parser.expect(lexer.TokenRParen, "close `static if` condition with `)`")
+	parser.parseExpectedBlock("add `{ ... }` body for `static if`")
+
+	if parser.eat(lexer.TokenKeywordElse) {
+		if parser.at(lexer.TokenKeywordStatic) && parser.peekNthKind(1) == lexer.TokenKeywordIf {
+			parser.parseStaticIfStmt()
+		} else {
+			parser.parseExpectedBlock("add `{ ... }` body after `else`")
+		}
+	}
+
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseStaticForStmt() {
+	parser.startNode(cst.NodeStaticForStmt)
+	parser.bump() // Consume `static`.
+	parser.bump() // Consume `for`.
+	parser.expect(lexer.TokenLParen, "wrap `static for` header in `(...)`")
+	parser.expect(lexer.TokenKeywordConst, "use `const <ident> in <expr>` in `static for`")
+	parser.expect(lexer.TokenIdent, "provide a loop binding identifier in `static for`")
+	parser.expect(lexer.TokenKeywordIn, "expected `in` in `static for`")
+	parser.parseExpr()
+	parser.expect(lexer.TokenRParen, "close `static for` header with `)`")
+	parser.parseExpectedBlock("add `{ ... }` body for `static for`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseStaticSwitchStmt() {
+	parser.startNode(cst.NodeStaticSwitchStmt)
+	parser.bump() // Consume `static`.
+	parser.bump() // Consume `switch`.
+	parser.expect(lexer.TokenLParen, "wrap `static switch` target in `(...)`")
+	parser.parseExpr()
+	parser.expect(lexer.TokenRParen, "close `static switch` target with `)`")
+
+	if parser.expect(lexer.TokenLBrace, "add `{ ... }` body for `static switch`") {
+		for !parser.at(lexer.TokenRBrace) && !parser.atEOF() {
+			before := parser.mark()
+
+			if parser.at(lexer.TokenKeywordCase) || parser.at(lexer.TokenKeywordDefault) {
+				parser.parseSwitchStmtCase()
+			} else {
+				parser.reportExpected(diagCodeExpectedStmt, "`case` or `default`", "add `case <pattern>:` or `default:`")
+				parser.skipIntoErrorNode(isStmtSync)
+			}
+
+			if parser.mark() == before {
+				parser.skipIntoErrorNode(isStmtSync)
+			}
+		}
+
+		parser.expect(lexer.TokenRBrace, "close `static switch` body with `}`")
+	}
+
+	parser.builder.FinishNode()
 }
 
 func (parser *parser) isLabeledForAhead() bool {
@@ -164,8 +300,13 @@ func (parser *parser) parseBindingDeclAt(
 	}
 
 	keywordTok := parser.bump() // Consume `var` or `const`.
-	parser.eat(lexer.TokenDollar)
-	parser.expect(lexer.TokenIdent, "provide a binding name")
+
+	if parser.at(lexer.TokenLParen) {
+		parser.parseTuplePattern()
+	} else {
+		parser.eat(lexer.TokenDollar)
+		parser.expect(lexer.TokenIdent, "provide a binding name")
+	}
 
 	hasType := false
 	if parser.eat(lexer.TokenColon) {
@@ -229,13 +370,78 @@ func (parser *parser) parseReturnStmt() {
 	parser.builder.FinishNode()
 }
 
+func (parser *parser) isLabeledWhileLetAhead() bool {
+	const labeledWhileOffset = 2
+
+	return parser.at(lexer.TokenIdent) &&
+		parser.peekNthKind(1) == lexer.TokenColon &&
+		parser.peekNthContextualIdent(labeledWhileOffset, "while")
+}
+
+func (parser *parser) isWhileLetAhead() bool {
+	if !parser.atContextualIdent("while") {
+		return false
+	}
+
+	if parser.peekNthContextualIdent(1, "let") {
+		return true
+	}
+
+	const parenLetOffset = 2
+
+	return parser.peekNthKind(1) == lexer.TokenLParen &&
+		parser.peekNthContextualIdent(parenLetOffset, "let")
+}
+
+func (parser *parser) peekNthContextualIdent(offset int, want string) bool {
+	tok := parser.peekNthToken(offset)
+	if tok.Kind != lexer.TokenIdent {
+		return false
+	}
+
+	text, err := parser.file.Slice(tok.Span)
+
+	return err == nil && text == want
+}
+
+func (parser *parser) parseLabeledWhileLetStmt() {
+	checkpoint := parser.checkpoint()
+	parser.bump() // Consume label identifier.
+	parser.bump() // Consume `:`.
+	parser.parseWhileLetStmt(checkpoint, true)
+}
+
+func (parser *parser) parseWhileLetStmt(checkpoint cst.Checkpoint, hasLabel bool) {
+	parser.startDeclNode(cst.NodeWhileLetStmt, checkpoint, hasLabel)
+	parser.bump() // Consume `while`.
+	parser.parseLetPatternCondition()
+	parser.parseExpectedBlock("add `{ ... }` body for `while let`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseLetPatternCondition() {
+	hasParen := parser.eat(lexer.TokenLParen)
+	parser.bump() // Consume `let`.
+	parser.parsePattern()
+	parser.expect(lexer.TokenEqual, "use `=` between pattern and target expression in `let` condition")
+	parser.parseExpr()
+
+	if hasParen {
+		parser.expect(lexer.TokenRParen, "close `let` condition with `)`")
+	}
+}
+
 func (parser *parser) parseIfStmt() {
 	parser.startNode(cst.NodeIfStmt)
 	parser.bump() // Consume `if`.
 
-	parser.expect(lexer.TokenLParen, "wrap the `if` condition in parentheses `(...)`")
-	parser.parseExpr()
-	parser.expect(lexer.TokenRParen, "close the `if` condition with `)`")
+	if parser.atIfLetHeader() {
+		parser.parseLetPatternCondition()
+	} else {
+		parser.expect(lexer.TokenLParen, "wrap the `if` condition in parentheses `(...)`")
+		parser.parseExpr()
+		parser.expect(lexer.TokenRParen, "close the `if` condition with `)`")
+	}
 
 	parser.parseExpectedBlock("add a `{ ... }` block for the `if` branch")
 
@@ -244,6 +450,14 @@ func (parser *parser) parseIfStmt() {
 	}
 
 	parser.builder.FinishNode()
+}
+
+func (parser *parser) atIfLetHeader() bool {
+	if parser.atContextualIdent("let") {
+		return true
+	}
+
+	return parser.at(lexer.TokenLParen) && parser.peekNthContextualIdent(1, "let")
 }
 
 func (parser *parser) parseElseClause() {
@@ -514,7 +728,20 @@ func (parser *parser) parseSwitchStmtCase() {
 func (parser *parser) parseBreakStmt() {
 	parser.startNode(cst.NodeBreakStmt)
 	parser.bump() // Consume `break`.
-	parser.eat(lexer.TokenIdent)
+
+	switch {
+	case parser.eat(lexer.TokenColon):
+		parser.expect(lexer.TokenIdent, "provide a label name after `:` in `break`")
+
+		if !parser.at(lexer.TokenSemicolon) && !parser.at(lexer.TokenRBrace) && !parser.atEOF() {
+			parser.parseExpr()
+		}
+	case parser.at(lexer.TokenIdent) && parser.peekNthKind(1) == lexer.TokenSemicolon:
+		parser.bump() // Legacy `break label;` or single-ident value break (disambiguated in sema).
+	case !parser.at(lexer.TokenSemicolon) && !parser.at(lexer.TokenRBrace) && !parser.atEOF():
+		parser.parseExpr()
+	}
+
 	parser.expectSemicolon()
 	parser.builder.FinishNode()
 }
@@ -522,6 +749,7 @@ func (parser *parser) parseBreakStmt() {
 func (parser *parser) parseContinueStmt() {
 	parser.startNode(cst.NodeContinueStmt)
 	parser.bump() // Consume `continue`.
+	parser.eat(lexer.TokenColon)
 	parser.eat(lexer.TokenIdent)
 	parser.expectSemicolon()
 	parser.builder.FinishNode()
@@ -534,12 +762,19 @@ func (parser *parser) looksLikeMetaVarStmt() bool {
 
 	const metaVarAfterOffset = 2
 
-	return isMetaVarStmtFollow(parser.peekNthKind(metaVarAfterOffset))
+	nextKind := parser.peekNthKind(metaVarAfterOffset)
+	if nextKind == lexer.TokenIdent {
+		return !parser.peekNthContextualIdent(metaVarAfterOffset, "is")
+	}
+
+	return isMetaVarStmtFollow(nextKind)
 }
 
 func isMetaVarStmtFollow(kind lexer.TokenKind) bool {
-	return slices.Contains([]lexer.TokenKind{
+	followKinds := [...]lexer.TokenKind{
+		lexer.TokenSemicolon,
 		lexer.TokenRBrace,
+		lexer.TokenLBrace,
 		lexer.TokenEOF,
 		lexer.TokenKeywordVar,
 		lexer.TokenKeywordConst,
@@ -547,12 +782,17 @@ func isMetaVarStmtFollow(kind lexer.TokenKind) bool {
 		lexer.TokenKeywordIf,
 		lexer.TokenKeywordFor,
 		lexer.TokenKeywordSwitch,
+		lexer.TokenKeywordCase,
+		lexer.TokenKeywordDefault,
+		lexer.TokenKeywordStatic,
 		lexer.TokenKeywordDefer,
 		lexer.TokenKeywordErrdefer,
 		lexer.TokenKeywordBreak,
 		lexer.TokenKeywordContinue,
 		lexer.TokenDollar,
-	}, kind)
+	}
+
+	return slices.Contains(followKinds[:], kind)
 }
 
 func (parser *parser) parseMetaVarStmt() {
@@ -564,6 +804,10 @@ func (parser *parser) parseMetaVarStmt() {
 }
 
 func (parser *parser) parseSimpleStmt(requireSemicolon bool) {
+	parser.parseSimpleStmtMode(requireSemicolon, false)
+}
+
+func (parser *parser) parseSimpleStmtMode(requireSemicolon bool, allowTailExpr bool) {
 	checkpoint := parser.checkpoint()
 
 	if !parser.parseExpr() {
@@ -600,12 +844,20 @@ func (parser *parser) parseSimpleStmt(requireSemicolon bool) {
 	}
 
 	parser.builder.StartNodeAt(checkpoint, cst.NodeExprStmt)
+	parser.maybeExpectSimpleStmtSemi(requireSemicolon, allowTailExpr)
+	parser.builder.FinishNode()
+}
 
-	if requireSemicolon && !parser.lastExprEndedWithBlock {
-		parser.expectSemicolon()
+func (parser *parser) maybeExpectSimpleStmtSemi(requireSemicolon bool, allowTailExpr bool) {
+	if !requireSemicolon || parser.lastExprEndedWithBlock {
+		return
 	}
 
-	parser.builder.FinishNode()
+	if allowTailExpr && parser.at(lexer.TokenRBrace) {
+		return
+	}
+
+	parser.expectSemicolon()
 }
 
 func (parser *parser) expectSemicolon() {

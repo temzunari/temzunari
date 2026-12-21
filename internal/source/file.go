@@ -165,19 +165,40 @@ func (file *File) validateSpan(span Span) error {
 
 // FileSet owns the collection of source files in a compilation or evaluation session.
 type FileSet struct {
-	files []*File
+	baseID FileID
+	nextID FileID
+	files  []*File
+	byID   map[FileID]*File
 }
 
-// NewFileSet creates an empty FileSet.
+// NewFileSet creates an empty FileSet whose FileIDs start at 1.
 func NewFileSet() *FileSet {
 	return &FileSet{
-		files: nil,
+		baseID: 1,
+		nextID: 1,
+		files:  nil,
+		byID:   nil,
+	}
+}
+
+// NewFileSetWithBaseID creates an empty FileSet whose FileIDs start at baseID.
+// If baseID is invalid (0), it defaults to 1.
+func NewFileSetWithBaseID(baseID FileID) *FileSet {
+	if !baseID.IsValid() {
+		baseID = 1
+	}
+
+	return &FileSet{
+		baseID: baseID,
+		nextID: baseID,
+		files:  nil,
+		byID:   nil,
 	}
 }
 
 // Add registers a new immutable source file in fileSet and returns it.
 func (fileSet *FileSet) Add(path, content string) *File {
-	nextID := FileID(len(fileSet.files) + 1)
+	nextID := fileSet.allocateID()
 	file := &File{
 		id:      nextID,
 		path:    path,
@@ -186,8 +207,35 @@ func (fileSet *FileSet) Add(path, content string) *File {
 	}
 
 	fileSet.files = append(fileSet.files, file)
+	if fileSet.byID != nil {
+		fileSet.byID[nextID] = file
+	}
 
 	return file
+}
+
+// AttachFile registers an existing immutable File (e.g. from a shared module cache)
+// into fileSet under its original FileID so spans referencing it resolve cleanly.
+// Attaching the same File more than once is a no-op; attaching a different File
+// whose FileID is already occupied is ignored to prevent ID collision corruption.
+func (fileSet *FileSet) AttachFile(file *File) {
+	if file == nil || !file.id.IsValid() {
+		return
+	}
+
+	if fileSet.byID == nil {
+		fileSet.byID = make(map[FileID]*File, len(fileSet.files)+1)
+		for _, existing := range fileSet.files {
+			fileSet.byID[existing.id] = existing
+		}
+	}
+
+	if _, exists := fileSet.byID[file.id]; exists {
+		return
+	}
+
+	fileSet.byID[file.id] = file
+	fileSet.files = append(fileSet.files, file)
 }
 
 // File returns the File registered under fileID, or (nil, false) if not found.
@@ -196,20 +244,30 @@ func (fileSet *FileSet) File(fileID FileID) (*File, bool) {
 		return nil, false
 	}
 
-	idx := int(fileID) - 1
-	if idx >= len(fileSet.files) {
-		return nil, false
+	if fileSet.byID != nil {
+		file, ok := fileSet.byID[fileID]
+
+		return file, ok
 	}
 
-	return fileSet.files[idx], true
+	base := fileSet.effectiveBaseID()
+	if fileID >= base {
+		idx := int(fileID - base)
+		if idx < len(fileSet.files) {
+			return fileSet.files[idx], true
+		}
+	}
+
+	return nil, false
 }
 
-// Len returns the number of files registered in fileSet.
+// Len returns the number of files registered in fileSet (including attached files).
 func (fileSet *FileSet) Len() int {
 	return len(fileSet.files)
 }
 
-// Files returns a shallow copy of all registered files in registration order.
+// Files returns a shallow copy of all registered files (including attached files)
+// in registration order.
 func (fileSet *FileSet) Files() []*File {
 	return slices.Clone(fileSet.files)
 }
@@ -254,4 +312,33 @@ func (fileSet *FileSet) lookupFile(fileID FileID) (*File, error) {
 	}
 
 	return file, nil
+}
+
+func (fileSet *FileSet) effectiveBaseID() FileID {
+	if !fileSet.baseID.IsValid() {
+		return 1
+	}
+
+	return fileSet.baseID
+}
+
+func (fileSet *FileSet) allocateID() FileID {
+	nextID := fileSet.nextID
+	if !nextID.IsValid() {
+		nextID = fileSet.effectiveBaseID()
+	}
+
+	if fileSet.byID != nil {
+		for {
+			if _, taken := fileSet.byID[nextID]; !taken {
+				break
+			}
+
+			nextID++
+		}
+	}
+
+	fileSet.nextID = nextID + 1
+
+	return nextID
 }

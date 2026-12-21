@@ -193,7 +193,7 @@ func (p *parser) parseATTIndexScale(mem *memOperand, line int) error {
 	}
 
 	res, err := evalExpr(scaleExpr, evalContext{
-		filename: p.filename, section: 0, dot: 0, stmtIdx: 0, lookupSym: nil, lookupNumLabel: nil,
+		filename: p.filename, secIdx: secIdxUndef, dot: 0, stmtIdx: 0, lookupSym: nil, lookupNumLabel: nil,
 	})
 	if err != nil || !res.isConst() {
 		return asmErr(ErrOperand, p.filename, line, "memory scale must be a constant 1, 2, 4, or 8")
@@ -273,12 +273,18 @@ func (p *parser) tryParseIntelMemOrOffset() (operand, bool, error) {
 }
 
 func isExprContinuation(kind tokenKind) bool {
-	continuations := map[tokenKind]bool{
-		tokPlus: true, tokMinus: true, tokStar: true, tokSlash: true, tokPercent: true,
-		tokLShift: true, tokRShift: true, tokAmp: true, tokPipe: true, tokCaret: true,
+	continuations := [...]tokenKind{
+		tokPlus, tokMinus, tokStar, tokSlash, tokPercent,
+		tokLShift, tokRShift, tokAmp, tokPipe, tokCaret,
 	}
 
-	return continuations[kind]
+	for idx := range continuations {
+		if continuations[idx] == kind {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (p *parser) parseIntelSizePrefix() uint8 {
@@ -286,16 +292,7 @@ func (p *parser) parseIntelSizePrefix() uint8 {
 		return sizeNone
 	}
 
-	sizes := map[string]uint8{
-		"byte":    size8,
-		"word":    size16,
-		"dword":   size32,
-		"qword":   size64,
-		"xmmword": size128,
-		"oword":   size128,
-	}
-
-	sizeHint, ok := sizes[strings.ToLower(p.peek().text)]
+	sizeHint, ok := lookupIntelSizeHint(strings.ToLower(p.peek().text))
 	if !ok {
 		return sizeNone
 	}
@@ -315,6 +312,25 @@ func (p *parser) parseIntelSizePrefix() uint8 {
 	}
 
 	return sizeNone
+}
+
+func lookupIntelSizeHint(name string) (uint8, bool) {
+	switch name {
+	case "byte":
+		return size8, true
+	case "word":
+		return size16, true
+	case "dword":
+		return size32, true
+	case "qword":
+		return size64, true
+	case "xmmword", "oword":
+		return size128, true
+	case "ymmword":
+		return size256, true
+	default:
+		return sizeNone, false
+	}
 }
 
 func (p *parser) parseIntelMem(sizeHint uint8) (memOperand, error) {
@@ -530,44 +546,59 @@ func normalizeMnemonic(raw string, mode syntaxMode) (string, uint8, uint8) {
 }
 
 func lookupMnemonicAlias(raw string) (string, bool) {
-	aliases := map[string]string{
-		"retq": mnemRet,
-		"cltd": mnemCdq,
-		"cqto": mnemCqo,
-		"cltq": mnemCdqe,
-		"cwtl": mnemCwde,
-		"cbtw": mnemCbw,
-		"cwtd": mnemCwd,
+	switch raw {
+	case "retq":
+		return mnemRet, true
+	case "cltd":
+		return mnemCdq, true
+	case "cqto":
+		return mnemCqo, true
+	case "cltq":
+		return mnemCdqe, true
+	case "cwtl":
+		return mnemCwde, true
+	case "cbtw":
+		return mnemCbw, true
+	case "cwtd":
+		return mnemCwd, true
+	default:
+		return "", false
 	}
-
-	alias, ok := aliases[raw]
-
-	return alias, ok
 }
 
 func lookupExtendMnemonic(raw string) (string, uint8, uint8, bool) {
-	table := map[string][2]uint8{
-		"movzbw": {size16, size8}, "movzbl": {size32, size8}, "movzbq": {size64, size8},
-		"movzwl": {size32, size16}, "movzwq": {size64, size16},
-		"movsbw": {size16, size8}, "movsbl": {size32, size8}, "movsbq": {size64, size8},
-		"movswl": {size32, size16}, "movswq": {size64, size16},
-		"movslq": {size64, size32},
+	type extEntry struct {
+		raw string
+		dst uint8
+		src uint8
 	}
 
-	pair, ok := table[raw]
-	if !ok {
-		return "", sizeNone, sizeNone, false
+	entries := [...]extEntry{
+		{raw: "movzbw", dst: size16, src: size8}, {raw: "movzbl", dst: size32, src: size8},
+		{raw: "movzbq", dst: size64, src: size8}, {raw: "movzwl", dst: size32, src: size16},
+		{raw: "movzwq", dst: size64, src: size16}, {raw: "movsbw", dst: size16, src: size8},
+		{raw: "movsbl", dst: size32, src: size8}, {raw: "movsbq", dst: size64, src: size8},
+		{raw: "movswl", dst: size32, src: size16}, {raw: "movswq", dst: size64, src: size16},
+		{raw: "movslq", dst: size64, src: size32},
 	}
 
-	if strings.HasPrefix(raw, "movz") {
-		return mnemMovZX, pair[0], pair[1], true
+	for idx := range entries {
+		if entries[idx].raw != raw {
+			continue
+		}
+
+		if strings.HasPrefix(raw, "movz") {
+			return mnemMovZX, entries[idx].dst, entries[idx].src, true
+		}
+
+		if raw == "movslq" {
+			return mnemMovSXD, entries[idx].dst, entries[idx].src, true
+		}
+
+		return mnemMovSX, entries[idx].dst, entries[idx].src, true
 	}
 
-	if raw == "movslq" {
-		return mnemMovSXD, pair[0], pair[1], true
-	}
-
-	return mnemMovSX, pair[0], pair[1], true
+	return "", sizeNone, sizeNone, false
 }
 
 func isUnsuffixedMnemonic(raw string) bool {
@@ -587,29 +618,47 @@ func isUnsuffixedMnemonic(raw string) bool {
 		}
 	}
 
-	exact := map[string]bool{
-		"nop": true, mnemRet: true, "ud2": true, "int3": true, "syscall": true,
-		"hlt": true, "pause": true, "cpuid": true, "rdtsc": true,
-		"lfence": true, "sfence": true, "mfence": true,
-		"cld": true, "std": true, "clc": true, "stc": true, "cmc": true,
-		mnemCbw: true, mnemCwde: true, mnemCdqe: true, mnemCwd: true, mnemCdq: true, mnemCqo: true,
-		"movsb": true, "movsw": true, "movsl": true, mnemMovSD: true, "movsq": true,
-		"stosb": true, "stosw": true, "stosl": true, "stosd": true, "stosq": true,
-		"scasb": true, "scasw": true, "scasl": true, "scasd": true, "scasq": true,
-		"cmpsb": true, "cmpsw": true, "cmpsl": true, "cmpsd": true, "cmpsq": true,
-		mnemMovZX: true, mnemMovSX: true, mnemMovSXD: true, mnemMovAbs: true,
-		"movd": true, mnemMovQ: true, "movss": true,
-		"movaps": true, "movups": true, "movapd": true, "movupd": true,
-		"movdqa": true, "movdqu": true,
-		"addss": true, "addsd": true, "subss": true, "subsd": true,
-		"mulss": true, "mulsd": true, "divss": true, "divsd": true,
-		"sqrtss": true, "sqrtsd": true, "ucomiss": true, "ucomisd": true,
-		"pxor": true, "por": true, "pand": true, "xorps": true, "xorpd": true,
-		mnemCvtSI2SS: true, mnemCvtSI2SD: true, mnemCvtTTSS2I: true, mnemCvtTTSD2I: true,
-		"cvtss2sd": true, "cvtsd2ss": true,
-	}
+	return isUnsuffixedCore(raw) || isUnsuffixedSIMD(raw)
+}
 
-	return exact[raw]
+func isUnsuffixedCore(raw string) bool {
+	switch raw {
+	case "nop", mnemRet, "ud2", "int3", "syscall",
+		"hlt", "pause", "cpuid", "rdtsc", mnemEndbr64, mnemEndbr32,
+		"lfence", "sfence", "mfence",
+		"cld", "std", "clc", "stc", "cmc",
+		mnemCbw, mnemCwde, mnemCdqe, mnemCwd, mnemCdq, mnemCqo,
+		"movsb", "movsw", "movsl", mnemMovSD, "movsq",
+		"stosb", "stosw", "stosl", "stosd", "stosq",
+		"scasb", "scasw", "scasl", "scasd", "scasq",
+		"cmpsb", "cmpsw", "cmpsl", "cmpsd", "cmpsq",
+		mnemMovZX, mnemMovSX, mnemMovSXD, mnemMovAbs:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUnsuffixedSIMD(raw string) bool {
+	switch raw {
+	case "movd", mnemMovQ, "movss",
+		"movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
+		"addss", "addsd", "subss", "subsd", "mulss", "mulsd", "divss", "divsd",
+		"sqrtss", "sqrtsd", "ucomiss", "ucomisd",
+		"pxor", "por", "pand", "xorps", "xorpd",
+		mnemCvtSI2SS, mnemCvtSI2SD, mnemCvtTTSS2I, mnemCvtTTSD2I, "cvtss2sd", "cvtsd2ss",
+		"pminsd", "pmaxsd", "pminud", "pmaxud", "pmulld", "roundss", "roundsd",
+		"pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm",
+		"vzeroupper", "vzeroall",
+		"vmovdqu", "vmovdqa", "vmovaps", "vmovups", "vmovapd", "vmovupd",
+		"vpaddb", "vpaddw", "vpaddd", "vpaddq", "vpsubb", "vpsubw", "vpsubd", "vpsubq",
+		"vpmulld", "vpminsd", "vpmaxsd", "vpand", "vpor", "vpxor",
+		"vaddps", "vaddpd", "vsubps", "vsubpd", "vmulps", "vmulpd", "vdivps", "vdivpd",
+		"vxorps", "vxorpd", "vaddss", "vaddsd", "vsubss", "vsubsd", "vmulss", "vmulsd", "vdivss", "vdivsd":
+		return true
+	default:
+		return false
+	}
 }
 
 func stripSizeSuffix(raw string) (string, uint8, bool) {
@@ -649,22 +698,24 @@ func stripSizeSuffix(raw string) (string, uint8, bool) {
 }
 
 func isSuffixedBase(base string) bool {
-	allowed := map[string]bool{
-		"mov": true, mnemMovAbs: true, "lea": true, "xchg": true,
-		"push": true, "pop": true, "bswap": true,
-		"add": true, "adc": true, "sub": true, "sbb": true,
-		"and": true, "or": true, "xor": true, "cmp": true, "test": true,
-		"inc": true, "dec": true, "neg": true, "not": true,
-		"imul": true, "mul": true, "idiv": true, "div": true,
-		"shl": true, "sal": true, "shr": true, "sar": true, "rol": true, "ror": true,
-		mnemBt: true, mnemBts: true, mnemBtr: true, mnemBtc: true,
-		mnemBsf: true, mnemBsr: true, mnemLzcnt: true, mnemTzcnt: true, mnemPopcnt: true,
-		"xadd": true, "cmpxchg": true,
-		mnemCvtSI2SS: true, mnemCvtSI2SD: true, mnemCvtTTSS2I: true, mnemCvtTTSD2I: true,
-		mnemJmp: true, mnemCall: true,
+	switch base {
+	case "mov", mnemMovAbs, "lea", "xchg",
+		"push", "pop", "bswap",
+		"add", "adc", "sub", "sbb",
+		"and", "or", "xor", "cmp", "test",
+		"inc", "dec", "neg", "not",
+		"imul", "mul", "idiv", "div",
+		"shl", "sal", "shr", "sar", "rol", "ror",
+		mnemBt, mnemBts, mnemBtr, mnemBtc,
+		mnemBsf, mnemBsr, mnemLzcnt, mnemTzcnt, mnemPopcnt, mnemCrc32,
+		"xadd", "cmpxchg",
+		mnemCvtSI2SS, mnemCvtSI2SD, mnemCvtTTSS2I, mnemCvtTTSD2I,
+		mnemJmp, mnemCall,
+		"bzhi", "pdep", "pext", "rorx", "sarx", "shlx", "shrx", "mulx":
+		return true
+	default:
+		return false
 	}
-
-	return allowed[base]
 }
 
 func lookupCondCode(suffix string) (byte, bool) {
@@ -687,24 +738,33 @@ func lookupCondCode(suffix string) (byte, bool) {
 		ccG  byte = 0xF
 	)
 
-	table := map[string]byte{
-		"o": ccO, "no": ccNO,
-		"b": ccB, "c": ccB, "nae": ccB,
-		"ae": ccAE, "nc": ccAE, "nb": ccAE,
-		"e": ccE, "z": ccE,
-		"ne": ccNE, "nz": ccNE,
-		"be": ccBE, "na": ccBE,
-		"a": ccA, "nbe": ccA,
-		"s": ccS, "ns": ccNS,
-		"p": ccP, "pe": ccP,
-		"np": ccNP, "po": ccNP,
-		"l": ccL, "nge": ccL,
-		"ge": ccGE, "nl": ccGE,
-		"le": ccLE, "ng": ccLE,
-		"g": ccG, "nle": ccG,
+	type ccEntry struct {
+		name string
+		code byte
 	}
 
-	code, ok := table[suffix]
+	entries := [...]ccEntry{
+		{name: "o", code: ccO}, {name: "no", code: ccNO},
+		{name: "b", code: ccB}, {name: "c", code: ccB}, {name: "nae", code: ccB},
+		{name: "ae", code: ccAE}, {name: "nc", code: ccAE}, {name: "nb", code: ccAE},
+		{name: "e", code: ccE}, {name: "z", code: ccE},
+		{name: "ne", code: ccNE}, {name: "nz", code: ccNE},
+		{name: "be", code: ccBE}, {name: "na", code: ccBE},
+		{name: "a", code: ccA}, {name: "nbe", code: ccA},
+		{name: "s", code: ccS}, {name: "ns", code: ccNS},
+		{name: "p", code: ccP}, {name: "pe", code: ccP},
+		{name: "np", code: ccNP}, {name: "po", code: ccNP},
+		{name: "l", code: ccL}, {name: "nge", code: ccL},
+		{name: "ge", code: ccGE}, {name: "nl", code: ccGE},
+		{name: "le", code: ccLE}, {name: "ng", code: ccLE},
+		{name: "g", code: ccG}, {name: "nle", code: ccG},
+	}
 
-	return code, ok
+	for idx := range entries {
+		if entries[idx].name == suffix {
+			return entries[idx].code, true
+		}
+	}
+
+	return 0, false
 }

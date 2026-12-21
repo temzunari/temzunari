@@ -132,9 +132,11 @@ func (parser *parser) parseCommaSeparated(
 func isTopLevelSync(kind lexer.TokenKind) bool {
 	syncKinds := [...]lexer.TokenKind{
 		lexer.TokenEOF,
+		lexer.TokenRBrace,
 		lexer.TokenAt,
 		lexer.TokenKeywordImport,
 		lexer.TokenKeywordPublic,
+		lexer.TokenKeywordExtern,
 		lexer.TokenKeywordFunction,
 		lexer.TokenKeywordType,
 		lexer.TokenKeywordTrait,
@@ -161,6 +163,7 @@ func isStmtSync(kind lexer.TokenKind) bool {
 		lexer.TokenKeywordSwitch,
 		lexer.TokenKeywordCase,
 		lexer.TokenKeywordDefault,
+		lexer.TokenKeywordStatic,
 		lexer.TokenKeywordDefer,
 		lexer.TokenKeywordErrdefer,
 		lexer.TokenKeywordBreak,
@@ -201,6 +204,8 @@ func isTypeArgSync(kind lexer.TokenKind) bool {
 		lexer.TokenComma,
 		lexer.TokenGreater,
 		lexer.TokenGreaterGreater,
+		lexer.TokenGreaterEqual,
+		lexer.TokenGreaterGreaterEqual,
 		lexer.TokenLParen,
 		lexer.TokenRParen,
 		lexer.TokenSemicolon,

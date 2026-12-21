@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	diagCodeInvalidChar        = "E0001"
-	diagCodeUnterminatedString = "E0002"
+	diagCodeInvalidChar         = "E0001"
+	diagCodeUnterminatedString  = "E0002"
+	diagCodeUnterminatedComment = "E0003"
 
 	// estimatedBytesPerToken approximates average token width (including trivia)
 	// to pre-size the output slice in Tokenize for a single allocation on typical code.
@@ -80,8 +81,18 @@ func (lexer *Lexer) Next() Token {
 
 	current := lexer.src[lexer.offset]
 
+	if lexer.isAtShebang() {
+		return lexer.scanShebang()
+	}
+
 	if trivia, matched := lexer.scanTrivia(current); matched {
 		return trivia
+	}
+
+	if current == 'r' {
+		if rawTok, matched := lexer.tryScanRawString(); matched {
+			return rawTok
+		}
 	}
 
 	if isIdentStart(current) {
@@ -92,15 +103,23 @@ func (lexer *Lexer) Next() Token {
 		return lexer.scanInt()
 	}
 
-	if current == '"' {
-		return lexer.scanQuoted('"', TokenString, lexer.reportUnterminatedString)
+	if current == '"' || current == '\'' {
+		return lexer.scanStringOrByteLiteral(current)
 	}
 
+	return lexer.scanPunctOrOperator()
+}
+
+func (lexer *Lexer) scanStringOrByteLiteral(current byte) Token {
 	if current == '\'' {
 		return lexer.scanQuoted('\'', TokenByte, lexer.reportUnterminatedByteLit)
 	}
 
-	return lexer.scanPunctOrOperator()
+	if lexer.peekAt(1) == '"' && lexer.peekAt(thirdByteLookahead) == '"' {
+		return lexer.scanMultilineString()
+	}
+
+	return lexer.scanQuoted('"', TokenString, lexer.reportUnterminatedString)
 }
 
 func (lexer *Lexer) scanTrivia(current byte) (Token, bool) {
@@ -114,6 +133,10 @@ func (lexer *Lexer) scanTrivia(current byte) (Token, bool) {
 
 	if current == '/' && lexer.peekAt(1) == '/' {
 		return lexer.scanLineComment(), true
+	}
+
+	if current == '/' && lexer.peekAt(1) == '*' {
+		return lexer.scanBlockComment(), true
 	}
 
 	return Token{Kind: TokenInvalid, Span: source.Span{File: source.NoFileID, Start: 0, End: 0}}, false
@@ -166,6 +189,26 @@ func (lexer *Lexer) scanNewline() Token {
 	return lexer.makeToken(TokenNewline, start, lexer.offset)
 }
 
+func (lexer *Lexer) isAtShebang() bool {
+	return lexer.offset == 0 && lexer.src[0] == '#' && lexer.peekAt(1) == '!'
+}
+
+func (lexer *Lexer) scanShebang() Token {
+	start := lexer.offset
+	lexer.offset += twoCharTokenWidth
+
+	for lexer.offset < len(lexer.src) {
+		current := lexer.src[lexer.offset]
+		if current == '\n' || current == '\r' {
+			break
+		}
+
+		lexer.offset++
+	}
+
+	return lexer.makeToken(TokenShebang, start, lexer.offset)
+}
+
 func (lexer *Lexer) scanLineComment() Token {
 	start := lexer.offset
 	lexer.offset += 2
@@ -180,6 +223,130 @@ func (lexer *Lexer) scanLineComment() Token {
 	}
 
 	return lexer.makeToken(TokenLineComment, start, lexer.offset)
+}
+
+func (lexer *Lexer) scanBlockComment() Token {
+	start := lexer.offset
+	lexer.offset += twoCharTokenWidth
+	depth := 1
+
+	for lexer.offset < len(lexer.src) && depth > 0 {
+		current := lexer.src[lexer.offset]
+		if current == '/' && lexer.peekAt(1) == '*' {
+			depth++
+			lexer.offset += twoCharTokenWidth
+
+			continue
+		}
+
+		if current == '*' && lexer.peekAt(1) == '/' {
+			depth--
+			lexer.offset += twoCharTokenWidth
+
+			continue
+		}
+
+		lexer.offset++
+	}
+
+	if depth > 0 {
+		lexer.reportUnterminatedBlockComment(start, lexer.offset)
+	}
+
+	return lexer.makeToken(TokenBlockComment, start, lexer.offset)
+}
+
+func (lexer *Lexer) reportUnterminatedBlockComment(start, end int) {
+	if lexer.bag == nil {
+		return
+	}
+
+	span := source.Span{
+		File:  lexer.fileID,
+		Start: start,
+		End:   end,
+	}
+
+	diagnostic := diag.New(diag.SeverityError, "unterminated block comment").
+		WithCode(diagCodeUnterminatedComment).
+		WithPrimaryLabel(span, "missing closing `*/`").
+		WithHelp("close every nested `/*` with a matching `*/`")
+
+	lexer.bag.Add(diagnostic)
+}
+
+func (lexer *Lexer) tryScanRawString() (Token, bool) {
+	start := lexer.offset
+	pos := start + 1
+
+	for pos < len(lexer.src) && lexer.src[pos] == '#' {
+		pos++
+	}
+
+	if pos >= len(lexer.src) || lexer.src[pos] != '"' {
+		return Token{Kind: TokenInvalid, Span: source.Span{File: source.NoFileID, Start: 0, End: 0}}, false
+	}
+
+	hashes := pos - (start + 1)
+	lexer.offset = pos + 1
+
+	for lexer.offset < len(lexer.src) {
+		if lexer.src[lexer.offset] != '"' {
+			lexer.offset++
+
+			continue
+		}
+
+		lexer.offset++
+
+		if lexer.consumeClosingHashes(hashes) {
+			return lexer.makeToken(TokenString, start, lexer.offset), true
+		}
+	}
+
+	lexer.reportUnterminatedString(start, lexer.offset)
+
+	return lexer.makeToken(TokenString, start, lexer.offset), true
+}
+
+func (lexer *Lexer) consumeClosingHashes(hashes int) bool {
+	matchedHashes := 0
+
+	for matchedHashes < hashes && lexer.offset < len(lexer.src) && lexer.src[lexer.offset] == '#' {
+		matchedHashes++
+		lexer.offset++
+	}
+
+	return matchedHashes == hashes
+}
+
+func (lexer *Lexer) scanMultilineString() Token {
+	start := lexer.offset
+	lexer.offset += threeCharTokenWidth
+
+	for lexer.offset < len(lexer.src) {
+		current := lexer.src[lexer.offset]
+		if current == '\\' {
+			lexer.offset++
+			if lexer.offset < len(lexer.src) {
+				lexer.offset++
+			}
+
+			continue
+		}
+
+		if current == '"' && lexer.peekAt(1) == '"' && lexer.peekAt(thirdByteLookahead) == '"' {
+			lexer.offset += threeCharTokenWidth
+
+			return lexer.makeToken(TokenString, start, lexer.offset)
+		}
+
+		lexer.offset++
+	}
+
+	lexer.reportUnterminatedString(start, lexer.offset)
+
+	return lexer.makeToken(TokenString, start, lexer.offset)
 }
 
 func (lexer *Lexer) scanIdentOrKeyword() Token {
@@ -211,13 +378,33 @@ func (lexer *Lexer) scanInt() Token {
 
 	lexer.consumeDecimalDigits()
 
-	if lexer.peekAt(0) == '.' && isDecimalDigit(lexer.peekAt(1)) {
+	if lexer.hasFloatFraction() {
 		return lexer.scanFloatTail(start)
+	}
+
+	if lexer.hasFloatExponent() {
+		lexer.consumeFloatExponent()
+		lexer.consumeIdentTail()
+
+		return lexer.makeToken(TokenFloat, start, lexer.offset)
 	}
 
 	lexer.consumeIdentTail()
 
 	return lexer.makeToken(TokenInt, start, lexer.offset)
+}
+
+func (lexer *Lexer) hasFloatFraction() bool {
+	if lexer.peekAt(0) != '.' {
+		return false
+	}
+
+	next := lexer.peekAt(1)
+	if isDecimalDigit(next) {
+		return true
+	}
+
+	return next == '_' && isDecimalDigit(lexer.peekAt(thirdByteLookahead))
 }
 
 func (lexer *Lexer) consumeDecimalDigits() {
@@ -231,17 +418,41 @@ func (lexer *Lexer) consumeDecimalDigits() {
 	}
 }
 
+func (lexer *Lexer) hasFloatExponent() bool {
+	marker := lexer.peekAt(0)
+	if marker != 'e' && marker != 'E' {
+		return false
+	}
+
+	next := lexer.peekAt(1)
+	if isDecimalDigit(next) || next == '_' {
+		return true
+	}
+
+	if next == '+' || next == '-' {
+		afterSign := lexer.peekAt(thirdByteLookahead)
+
+		return isDecimalDigit(afterSign) || afterSign == '_'
+	}
+
+	return false
+}
+
+func (lexer *Lexer) consumeFloatExponent() {
+	lexer.offset++ // Consume 'e' or 'E'.
+	if sign := lexer.peekAt(0); sign == '+' || sign == '-' {
+		lexer.offset++
+	}
+
+	lexer.consumeDecimalDigits()
+}
+
 func (lexer *Lexer) scanFloatTail(start int) Token {
 	lexer.offset++ // Consume '.'
 	lexer.consumeDecimalDigits()
 
 	if next := lexer.peekAt(0); next == 'e' || next == 'E' {
-		lexer.offset++
-		if sign := lexer.peekAt(0); sign == '+' || sign == '-' {
-			lexer.offset++
-		}
-
-		lexer.consumeDecimalDigits()
+		lexer.consumeFloatExponent()
 	}
 
 	lexer.consumeIdentTail()

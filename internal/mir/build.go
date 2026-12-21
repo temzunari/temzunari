@@ -21,9 +21,13 @@ const (
 
 type loopTargets struct {
 	label      string
+	isBlock    bool
 	breakBB    BlockID
 	continueBB BlockID
 	deferDepth int
+	hasResult  bool
+	resLocal   LocalID
+	resType    *sema.Type
 }
 
 type deferItem struct {
@@ -54,12 +58,18 @@ func Build(unit *mono.Unit, layouts *layout.Engine, mode BuildMode) (*Program, e
 	globals, globalBySym := buildGlobals(unit)
 	instToFuncID, entryFunc := indexFuncInstances(unit)
 
+	vtables, err := buildVTables(unit, layouts, instToFuncID)
+	if err != nil {
+		return nil, err
+	}
+
 	prog := &Program{
 		Mode:        mode,
 		EntryFunc:   entryFunc,
 		HasInitFunc: false,
 		InitFunc:    0,
 		Funcs:       make([]*Func, len(unit.Instances)),
+		VTables:     vtables,
 		Globals:     globals,
 		Types:       unit.Program.Types,
 	}
@@ -88,7 +98,62 @@ func Build(unit *mono.Unit, layouts *layout.Engine, mode BuildMode) (*Program, e
 		prog.Funcs = append(prog.Funcs, initFn)
 	}
 
+	err = analyzeEscapes(prog)
+	if err != nil {
+		return nil, err
+	}
+
 	return prog, nil
+}
+
+func buildVTables(
+	unit *mono.Unit,
+	layouts *layout.Engine,
+	instToFuncID map[mono.InstanceID]FuncID,
+) ([]VTable, error) {
+	if len(unit.VTables) == 0 {
+		return nil, nil
+	}
+
+	vtables := make([]VTable, 0, len(unit.VTables))
+
+	for _, vtable := range unit.VTables {
+		if vtable == nil {
+			continue
+		}
+
+		var size, align uint64
+
+		if layouts != nil && vtable.ConcreteType != nil {
+			lay, err := layouts.LayoutOf(vtable.ConcreteType)
+			if err != nil {
+				return nil, fmt.Errorf("vtable layout for %s: %w", vtable.ConcreteType.String(), err)
+			}
+
+			size = lay.Size
+			align = lay.Align
+		}
+
+		methods := make([]FuncID, len(vtable.Methods))
+
+		for idx, instID := range vtable.Methods {
+			fnID, ok := instToFuncID[instID]
+			if !ok {
+				return nil, fmt.Errorf("%w: vtable `%s` references unknown method instance %d", ErrInvariant, vtable.Symbol, instID)
+			}
+
+			methods[idx] = fnID
+		}
+
+		vtables = append(vtables, VTable{
+			Symbol:  vtable.Symbol,
+			Size:    size,
+			Align:   align,
+			Methods: methods,
+		})
+	}
+
+	return vtables, nil
 }
 
 func buildGlobals(unit *mono.Unit) ([]Global, map[sema.SymbolID]GlobalID) {
@@ -105,12 +170,13 @@ func buildGlobals(unit *mono.Unit) ([]Global, map[sema.SymbolID]GlobalID) {
 		}
 
 		globals = append(globals, Global{
-			ID:           gid,
-			LinkName:     linkName,
-			Type:         sym.Type,
-			Mutable:      sym.Mutable,
-			IsExtern:     sym.IsExtern,
-			ExternSymbol: sym.ExternSymbol,
+			ID:            gid,
+			LinkName:      linkName,
+			Type:          sym.Type,
+			Mutable:       sym.Mutable,
+			IsExtern:      sym.IsExtern,
+			IsThreadLocal: sym.IsThreadLocal,
+			ExternSymbol:  sym.ExternSymbol,
 		})
 	}
 
@@ -206,10 +272,13 @@ func buildGlobalInitFunc(
 		LinkName:      initGlobalsLinkName,
 		DisplayName:   initGlobalsLinkName,
 		IsExtern:      false,
+		IsVariadic:    false,
 		ExternSymbol:  "",
 		HasClosureEnv: false,
 		ParamCount:    0,
+		ParamNames:    nil,
 		ReturnType:    unit.Program.Types.Void(),
+		ReturnCapture: nil,
 		Locals:        nil,
 		Blocks:        nil,
 		EntryBlock:    0,
@@ -265,24 +334,7 @@ func lowerGlobalInit(
 		return nil
 	}
 
-	builder.inst = &mono.Instance{
-		ID:           mono.NoInstanceID,
-		LinkName:     "",
-		DisplayName:  "",
-		Module:       mod,
-		FuncInfo:     nil,
-		IsExtern:     false,
-		ExternSymbol: "",
-		TypeArgs:     nil,
-		TypeBindings: nil,
-		ParamTypes:   nil,
-		CaptureTypes: nil,
-		ReturnType:   nil,
-		Calls:        unit.GlobalCalls,
-		FuncValues:   unit.GlobalFuncValues,
-		ForInNext:    make(map[*ast.ForInStmt]mono.InstanceID),
-		TraitOps:     make(map[*ast.BinaryExpr]mono.ResolvedCall),
-	}
+	builder.inst = newGlobalInitInstance(mod, unit)
 
 	val, err := builder.lowerExpr(initExpr)
 	if err != nil {
@@ -292,6 +344,82 @@ func lowerGlobalInit(
 	builder.emitAssign(GlobalPlace(gid), useRvalue(val, sym.Type), initExpr.Span())
 
 	return nil
+}
+
+func newGlobalInitInstance(mod *sema.Module, unit *mono.Unit) *mono.Instance {
+	return &mono.Instance{
+		ID:            mono.NoInstanceID,
+		LinkName:      "",
+		DisplayName:   "",
+		Module:        mod,
+		FuncInfo:      nil,
+		IsExtern:      false,
+		IsVariadic:    false,
+		ExternSymbol:  "",
+		TypeArgs:      nil,
+		TypeBindings:  nil,
+		ParamTypes:    nil,
+		CaptureTypes:  nil,
+		ReturnType:    nil,
+		Calls:         unit.GlobalCalls,
+		FuncValues:    unit.GlobalFuncValues,
+		ForInNext:     make(map[*ast.ForInStmt]mono.InstanceID),
+		TraitOps:      unit.GlobalTraitOps,
+		TryFromCalls:  nil,
+		IndexCalls:    nil,
+		IndexMutCalls: nil,
+		DynCoercions:  unit.GlobalDynCoercions,
+	}
+}
+
+func extractInstReturnCapture(inst *mono.Instance) *sema.CaptureSet {
+	if inst.FuncInfo == nil || inst.FuncInfo.Symbol == nil ||
+		inst.FuncInfo.Symbol.Type == nil || inst.FuncInfo.Symbol.Type.Func == nil {
+		return nil
+	}
+
+	return inst.FuncInfo.Symbol.Type.Func.ReturnCapture
+}
+
+func collectInstParamNames(inst *mono.Instance, paramCount int, hasEnv bool) []string {
+	paramNames := make([]string, 0, paramCount)
+	if hasEnv {
+		paramNames = append(paramNames, "$env")
+	}
+
+	if inst.FuncInfo == nil {
+		return paramNames
+	}
+
+	for _, pSym := range inst.FuncInfo.Params {
+		if pSym != nil {
+			paramNames = append(paramNames, pSym.Name)
+		} else {
+			paramNames = append(paramNames, "")
+		}
+	}
+
+	return paramNames
+}
+
+func newMIRFunc(inst *mono.Instance, fnID FuncID, paramCount int, hasEnv bool) *Func {
+	return &Func{
+		ID:            fnID,
+		InstanceID:    inst.ID,
+		LinkName:      inst.LinkName,
+		DisplayName:   inst.DisplayName,
+		IsExtern:      inst.IsExtern,
+		IsVariadic:    inst.IsVariadic,
+		ExternSymbol:  inst.ExternSymbol,
+		HasClosureEnv: hasEnv,
+		ParamCount:    paramCount,
+		ParamNames:    collectInstParamNames(inst, paramCount, hasEnv),
+		ReturnType:    inst.ReturnType,
+		ReturnCapture: extractInstReturnCapture(inst),
+		Locals:        nil,
+		Blocks:        nil,
+		EntryBlock:    0,
+	}
 }
 
 func buildFunc(
@@ -310,20 +438,7 @@ func buildFunc(
 		paramCount++
 	}
 
-	mirFunc := &Func{
-		ID:            fnID,
-		InstanceID:    inst.ID,
-		LinkName:      inst.LinkName,
-		DisplayName:   inst.DisplayName,
-		IsExtern:      inst.IsExtern,
-		ExternSymbol:  inst.ExternSymbol,
-		HasClosureEnv: hasEnv,
-		ParamCount:    paramCount,
-		ReturnType:    inst.ReturnType,
-		Locals:        nil,
-		Blocks:        nil,
-		EntryBlock:    0,
-	}
+	mirFunc := newMIRFunc(inst, fnID, paramCount, hasEnv)
 
 	builder := newFuncBuilder(unit, layouts, mode, inst, mirFunc, instToFuncID, globalBySym)
 
@@ -434,6 +549,8 @@ func newBaseTerm(kind TermKind, span source.Span) Terminator {
 		Callee:      0,
 		CalleeOp:    emptyOperand(),
 		IsClosure:   false,
+		VTableSlot:  0,
+		DynRetType:  nil,
 		Builtin:     sema.BuiltinNone,
 		TypeArgs:    nil,
 		Args:        nil,
@@ -577,13 +694,22 @@ func (builder *funcBuilder) popDeferScope() []deferItem {
 	return items
 }
 
+func (builder *funcBuilder) lowerDeferredStmt(stmt ast.Stmt) error {
+	saved := builder.deferScopes
+	builder.deferScopes = nil
+	err := builder.lowerStmt(stmt)
+	builder.deferScopes = saved
+
+	return err
+}
+
 func (builder *funcBuilder) emitDeferList(items []deferItem, includeErr bool) error {
 	for _, item := range slices.Backward(items) {
 		if item.isErr && !includeErr {
 			continue
 		}
 
-		err := builder.lowerStmt(item.stmt)
+		err := builder.lowerDeferredStmt(item.stmt)
 		if err != nil {
 			return err
 		}
@@ -643,14 +769,19 @@ func (builder *funcBuilder) emitAllDefersOnReturn(hasVal bool, retOp Operand, fo
 }
 
 func (builder *funcBuilder) emitDynamicErrDefers(retOp Operand, span source.Span) error {
-	// Dynamic check: execute errdefer iff returned Result/Option has tag == 1 (Err/None).
+	// Dynamic check: execute errdefer iff returned std Result/Option has its Err/None variant tag.
+	errTag, ok := fallibleErrVariantTag(builder.fn.ReturnType)
+	if !ok {
+		return builder.emitDeferScopes(false)
+	}
+
 	u16Type := builder.unit.Program.Types.Int(sema.UInt16)
 	boolType := builder.unit.Program.Types.Bool()
 	tagLocal := builder.newTemp(u16Type, span)
 	builder.emitAssign(LocalPlace(tagLocal), enumTagRvalue(retOp, u16Type), span)
 
 	tagOp := PlaceOperand(LocalPlace(tagLocal), u16Type)
-	isErrOp := builder.emitBinaryTemp(ast.BinaryEq, tagOp, IntOperand(1, u16Type), boolType, span)
+	isErrOp := builder.emitBinaryTemp(ast.BinaryEq, tagOp, IntOperand(uint64(errTag), u16Type), boolType, span)
 
 	for _, scope := range slices.Backward(builder.deferScopes) {
 		for _, item := range slices.Backward(scope) {
@@ -666,7 +797,7 @@ func (builder *funcBuilder) emitDynamicErrDefers(retOp Operand, span source.Span
 
 func (builder *funcBuilder) emitDynamicDeferItem(item deferItem, isErrOp Operand) error {
 	if !item.isErr {
-		return builder.lowerStmt(item.stmt)
+		return builder.lowerDeferredStmt(item.stmt)
 	}
 
 	runBB := builder.newBlock()
@@ -675,7 +806,7 @@ func (builder *funcBuilder) emitDynamicDeferItem(item deferItem, isErrOp Operand
 
 	builder.curBlock = runBB
 
-	err := builder.lowerStmt(item.stmt)
+	err := builder.lowerDeferredStmt(item.stmt)
 	if err != nil {
 		return err
 	}
@@ -689,12 +820,61 @@ func (builder *funcBuilder) emitDynamicDeferItem(item deferItem, isErrOp Operand
 	return nil
 }
 
-func isFallibleEnumType(typ *sema.Type) bool {
+func unwrapDistinct(typ *sema.Type) *sema.Type {
+	for typ != nil && typ.IsDistinct() && typ.Distinct != nil {
+		typ = typ.Distinct.Underlying
+	}
+
+	return typ
+}
+
+func isStdResultType(typ *sema.Type) bool {
+	typ = unwrapDistinct(typ)
 	if typ == nil || !typ.IsEnum() || typ.Enum == nil {
 		return false
 	}
 
-	return typ.Enum.Name == "Result" || typ.Enum.Name == "Option"
+	return typ.Enum.Name == "Result" && (typ.Enum.ModulePath == "std.result" || typ.Enum.ModulePath == "")
+}
+
+func isStdOptionType(typ *sema.Type) bool {
+	typ = unwrapDistinct(typ)
+	if typ == nil || !typ.IsEnum() || typ.Enum == nil {
+		return false
+	}
+
+	return typ.Enum.Name == "Option" && (typ.Enum.ModulePath == "std.option" || typ.Enum.ModulePath == "")
+}
+
+func enumVariantByName(typ *sema.Type, name string) (*sema.VariantInfo, bool) {
+	typ = unwrapDistinct(typ)
+	if typ == nil || !typ.IsEnum() || typ.Enum == nil {
+		return nil, false
+	}
+
+	return typ.Enum.Variant(name)
+}
+
+func fallibleErrVariantTag(typ *sema.Type) (uint16, bool) {
+	if isStdResultType(typ) {
+		if variant, ok := enumVariantByName(typ, "Err"); ok {
+			return variant.Tag, true
+		}
+	}
+
+	if isStdOptionType(typ) {
+		if variant, ok := enumVariantByName(typ, "None"); ok {
+			return variant.Tag, true
+		}
+	}
+
+	return 0, false
+}
+
+func isFallibleEnumType(typ *sema.Type) bool {
+	_, ok := fallibleErrVariantTag(typ)
+
+	return ok
 }
 
 func (builder *funcBuilder) lowerBlock(block *ast.BlockStmt) error {
@@ -745,16 +925,25 @@ func (builder *funcBuilder) lowerControlStmt(stmt ast.Stmt) (bool, error) {
 		return true, builder.lowerReturn(typed)
 	case *ast.IfStmt:
 		return true, builder.lowerIf(typed)
-	case *ast.ForStmt:
-		return true, builder.lowerFor(typed)
-	case *ast.ForInStmt:
-		return true, builder.lowerForIn(typed)
 	case *ast.SwitchStmt:
 		return true, builder.lowerSwitchStmt(typed)
 	case *ast.BreakStmt:
 		return true, builder.lowerBreak(typed)
 	case *ast.ContinueStmt:
 		return true, builder.lowerContinue(typed)
+	default:
+		return builder.lowerLoopControlStmt(stmt)
+	}
+}
+
+func (builder *funcBuilder) lowerLoopControlStmt(stmt ast.Stmt) (bool, error) {
+	switch typed := stmt.(type) {
+	case *ast.ForStmt:
+		return true, builder.lowerFor(typed)
+	case *ast.ForInStmt:
+		return true, builder.lowerForIn(typed)
+	case *ast.WhileLetStmt:
+		return true, builder.lowerWhileLet(typed)
 	default:
 		return false, nil
 	}
@@ -775,8 +964,16 @@ func (builder *funcBuilder) lowerDeferStmt(stmt *ast.DeferStmt) {
 func (builder *funcBuilder) lowerSimpleStmt(stmt ast.Stmt) error {
 	switch typed := stmt.(type) {
 	case *ast.VarDecl:
+		if typed.BindingPattern != nil {
+			return builder.lowerDestructBinding(typed.BindingPattern, typed.Init, true, typed.Span())
+		}
+
 		return builder.lowerBinding(typed, typed.Init, true)
 	case *ast.ConstDecl:
+		if typed.BindingPattern != nil {
+			return builder.lowerDestructBinding(typed.BindingPattern, typed.Init, false, typed.Span())
+		}
+
 		return builder.lowerBinding(typed, typed.Init, false)
 	case *ast.AssignStmt:
 		return builder.lowerAssign(typed)
@@ -791,6 +988,86 @@ func (builder *funcBuilder) lowerSimpleStmt(stmt ast.Stmt) error {
 	default:
 		return fmt.Errorf("%w: statement %T in `%s`", ErrUnsupportedNode, stmt, builder.inst.DisplayName)
 	}
+}
+
+func (builder *funcBuilder) lowerDestructBinding(
+	pat *ast.Pattern,
+	initExpr ast.Expr,
+	mutable bool,
+	span source.Span,
+) error {
+	val, err := builder.lowerExpr(initExpr)
+	if err != nil {
+		return err
+	}
+
+	if builder.isTerminated(builder.curBlock) {
+		return nil
+	}
+
+	rhsType := val.Type
+	tmpLocal := builder.newTemp(rhsType, span)
+	builder.emitAssign(LocalPlace(tmpLocal), useRvalue(val, rhsType), span)
+
+	return builder.lowerDestructAssign(LocalPlace(tmpLocal), rhsType, pat, mutable)
+}
+
+func (builder *funcBuilder) lowerDestructAssign(
+	place Place,
+	typ *sema.Type,
+	pat *ast.Pattern,
+	mutable bool,
+) error {
+	if pat == nil || pat.Kind == ast.PatternWildcard {
+		return nil
+	}
+
+	if pat.Kind == ast.PatternIdent {
+		return builder.lowerDestructIdent(place, pat, mutable)
+	}
+
+	if pat.Kind == ast.PatternTuple && typ != nil && typ.IsTuple() {
+		return builder.lowerDestructTupleElems(place, typ, pat, mutable)
+	}
+
+	return fmt.Errorf("%w: unsupported destructuring pattern kind %d", ErrUnsupportedNode, pat.Kind)
+}
+
+func (builder *funcBuilder) lowerDestructIdent(place Place, pat *ast.Pattern, mutable bool) error {
+	sym, ok := builder.inst.Module.Info.PatternBindings[pat]
+	if !ok || sym == nil {
+		return fmt.Errorf("%w: missing destructuring binding symbol", ErrInvariant)
+	}
+
+	bindType := builder.resolveType(sym.Type)
+	localID := builder.addLocal(sym.Name, bindType, false, mutable, sym.Span)
+	builder.localBySym[sym.ID] = localID
+	builder.emitAssign(LocalPlace(localID), useRvalue(PlaceOperand(place, bindType), bindType), pat.Span())
+
+	return nil
+}
+
+func (builder *funcBuilder) lowerDestructTupleElems(
+	place Place,
+	typ *sema.Type,
+	pat *ast.Pattern,
+	mutable bool,
+) error {
+	for idx, elemPat := range pat.TupleElems {
+		if idx >= len(typ.Struct.Fields) {
+			break
+		}
+
+		elemType := builder.resolveType(typ.Struct.Fields[idx].Type)
+		elemPlace := appendPlaceProj(place, fieldProj(idx, elemType))
+
+		err := builder.lowerDestructAssign(elemPlace, elemType, elemPat, mutable)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (builder *funcBuilder) lowerBinding(decl ast.Node, initExpr ast.Expr, mutable bool) error {
@@ -812,6 +1089,10 @@ func (builder *funcBuilder) lowerBinding(decl ast.Node, initExpr ast.Expr, mutab
 	val, err := builder.lowerExpr(initExpr)
 	if err != nil {
 		return err
+	}
+
+	if builder.isTerminated(builder.curBlock) {
+		return nil
 	}
 
 	builder.emitAssign(LocalPlace(localID), useRvalue(val, localType), initExpr.Span())
@@ -836,8 +1117,23 @@ func (builder *funcBuilder) lowerReturn(stmt *ast.ReturnStmt) error {
 		return err
 	}
 
-	// Preserve return value in a temporary before running defers.
+	if builder.isTerminated(builder.curBlock) {
+		return nil
+	}
+
 	retType := builder.fn.ReturnType
+	if retType == nil || retType.IsVoid() || retType.IsNever() {
+		err = builder.emitAllDefersOnReturn(false, emptyOperand(), false, stmt.Span())
+		if err != nil {
+			return err
+		}
+
+		builder.setTerm(newReturnTerm(false, emptyOperand(), stmt.Span()))
+
+		return nil
+	}
+
+	// Preserve return value in a temporary before running defers.
 	retTmp := builder.newTemp(retType, stmt.Span())
 	builder.emitAssign(LocalPlace(retTmp), useRvalue(val, retType), stmt.Span())
 	retOp := PlaceOperand(LocalPlace(retTmp), retType)
@@ -853,11 +1149,6 @@ func (builder *funcBuilder) lowerReturn(stmt *ast.ReturnStmt) error {
 }
 
 func (builder *funcBuilder) lowerIf(stmt *ast.IfStmt) error {
-	cond, err := builder.lowerExpr(stmt.Cond)
-	if err != nil {
-		return err
-	}
-
 	thenBB := builder.newBlock()
 	mergeBB := builder.newBlock()
 
@@ -866,11 +1157,23 @@ func (builder *funcBuilder) lowerIf(stmt *ast.IfStmt) error {
 		elseBB = builder.newBlock()
 	}
 
-	builder.emitBranch(cond, thenBB, elseBB, stmt.Cond.Span())
+	if stmt.Pattern != nil {
+		err := builder.lowerPatternCondition(stmt.Cond, stmt.Pattern, thenBB, elseBB)
+		if err != nil {
+			return err
+		}
+	} else {
+		cond, err := builder.lowerExpr(stmt.Cond)
+		if err != nil {
+			return err
+		}
+
+		builder.emitBranch(cond, thenBB, elseBB, stmt.Cond.Span())
+	}
 
 	builder.curBlock = thenBB
 
-	err = builder.lowerBlock(stmt.Then)
+	err := builder.lowerBlock(stmt.Then)
 	if err != nil {
 		return err
 	}
@@ -895,6 +1198,23 @@ func (builder *funcBuilder) lowerIf(stmt *ast.IfStmt) error {
 	builder.curBlock = mergeBB
 
 	return nil
+}
+
+func (builder *funcBuilder) lowerPatternCondition(
+	targetExpr ast.Expr,
+	pat *ast.Pattern,
+	matchedBB, failBB BlockID,
+) error {
+	targetOp, err := builder.lowerExpr(targetExpr)
+	if err != nil {
+		return err
+	}
+
+	targetType := builder.exprType(targetExpr)
+	targetLocal := builder.newTemp(targetType, targetExpr.Span())
+	builder.emitAssign(LocalPlace(targetLocal), useRvalue(targetOp, targetType), targetExpr.Span())
+
+	return builder.lowerPatternMatch(LocalPlace(targetLocal), targetType, pat, matchedBB, failBB)
 }
 
 func (builder *funcBuilder) lowerFor(stmt *ast.ForStmt) error {
@@ -956,9 +1276,13 @@ func (builder *funcBuilder) lowerForBodyAndPost(
 
 	builder.loops = append(builder.loops, loopTargets{
 		label:      label,
+		isBlock:    false,
 		breakBB:    exitBB,
 		continueBB: postBB,
 		deferDepth: len(builder.deferScopes),
+		hasResult:  false,
+		resLocal:   0,
+		resType:    nil,
 	})
 
 	builder.curBlock = bodyBB
@@ -991,9 +1315,13 @@ func (builder *funcBuilder) lowerForBodyAndPost(
 func emptyLoopTargets() loopTargets {
 	return loopTargets{
 		label:      "",
+		isBlock:    false,
 		breakBB:    NoBlockID,
 		continueBB: NoBlockID,
 		deferDepth: 0,
+		hasResult:  false,
+		resLocal:   0,
+		resType:    nil,
 	}
 }
 
@@ -1005,9 +1333,37 @@ func (builder *funcBuilder) pushLoop(labelIdent *ast.Ident, breakBB, continueBB 
 
 	builder.loops = append(builder.loops, loopTargets{
 		label:      label,
+		isBlock:    false,
 		breakBB:    breakBB,
 		continueBB: continueBB,
 		deferDepth: len(builder.deferScopes),
+		hasResult:  false,
+		resLocal:   0,
+		resType:    nil,
+	})
+}
+
+func (builder *funcBuilder) pushValueTarget(
+	labelIdent *ast.Ident,
+	isBlock bool,
+	breakBB, continueBB BlockID,
+	resLocal LocalID,
+	resType *sema.Type,
+) {
+	label := ""
+	if labelIdent != nil {
+		label = labelIdent.Name
+	}
+
+	builder.loops = append(builder.loops, loopTargets{
+		label:      label,
+		isBlock:    isBlock,
+		breakBB:    breakBB,
+		continueBB: continueBB,
+		deferDepth: len(builder.deferScopes),
+		hasResult:  true,
+		resLocal:   resLocal,
+		resType:    resType,
 	})
 }
 
@@ -1021,7 +1377,13 @@ func (builder *funcBuilder) findLoop(label *ast.Ident) (loopTargets, error) {
 	}
 
 	if label == nil || !label.IsValid() {
-		return builder.loops[len(builder.loops)-1], nil
+		for _, target := range slices.Backward(builder.loops) {
+			if !target.isBlock {
+				return target, nil
+			}
+		}
+
+		return emptyLoopTargets(), fmt.Errorf("%w: break/continue outside loop", ErrInvariant)
 	}
 
 	for _, target := range slices.Backward(builder.loops) {
@@ -1034,7 +1396,24 @@ func (builder *funcBuilder) findLoop(label *ast.Ident) (loopTargets, error) {
 }
 
 func (builder *funcBuilder) lowerBreak(stmt *ast.BreakStmt) error {
-	target, err := builder.findLoop(stmt.Label)
+	valSym := builder.inst.Module.Info.BreakValueSyms[stmt]
+
+	var (
+		target loopTargets
+		err    error
+	)
+
+	if valSym != nil {
+		target, err = builder.findLoop(nil)
+	} else {
+		target, err = builder.findLoop(stmt.Label)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	err = builder.lowerBreakResult(stmt, valSym, target)
 	if err != nil {
 		return err
 	}
@@ -1045,6 +1424,38 @@ func (builder *funcBuilder) lowerBreak(stmt *ast.BreakStmt) error {
 	}
 
 	builder.emitGoto(target.breakBB, stmt.Span())
+
+	return nil
+}
+
+func (builder *funcBuilder) lowerBreakResult(stmt *ast.BreakStmt, valSym *sema.Symbol, target loopTargets) error {
+	if !target.hasResult || target.resType == nil || target.resType.IsVoid() || target.resType.IsNever() {
+		return nil
+	}
+
+	if valSym != nil {
+		place, typ, err := builder.resolveCapturePlace(valSym)
+		if err != nil {
+			return err
+		}
+
+		builder.emitAssign(LocalPlace(target.resLocal), useRvalue(PlaceOperand(place, typ), target.resType), stmt.Span())
+
+		return nil
+	}
+
+	if stmt.Value == nil {
+		return nil
+	}
+
+	val, err := builder.lowerExpr(stmt.Value)
+	if err != nil {
+		return err
+	}
+
+	if !builder.isTerminated(builder.curBlock) {
+		builder.emitAssign(LocalPlace(target.resLocal), useRvalue(val, target.resType), stmt.Value.Span())
+	}
 
 	return nil
 }
@@ -1065,11 +1476,35 @@ func (builder *funcBuilder) lowerContinue(stmt *ast.ContinueStmt) error {
 	return nil
 }
 
+func (builder *funcBuilder) pinProjectedPlace(place Place, typ *sema.Type, span source.Span) Place {
+	if len(place.Projections) == 0 {
+		return place
+	}
+
+	if !place.IsGlobal && !placeStartsWithIndirect(builder.fn, place) {
+		builder.markAddrTaken(place)
+	}
+
+	ptrType := builder.unit.Program.Types.Pointer(typ, false)
+	ptrLocal := builder.newTemp(ptrType, span)
+	builder.emitAssign(LocalPlace(ptrLocal), addrOfRvalue(place, ptrType), span)
+
+	return localPlaceWithProjs(ptrLocal, derefProj(typ))
+}
+
 func (builder *funcBuilder) lowerAssign(stmt *ast.AssignStmt) error {
+	if builder.inst.Module.Info.DiscardStmts[stmt] {
+		_, err := builder.lowerExpr(stmt.Value)
+
+		return err
+	}
+
 	dstPlace, dstType, err := builder.lowerPlace(stmt.Target)
 	if err != nil {
 		return err
 	}
+
+	dstPlace = builder.pinProjectedPlace(dstPlace, dstType, stmt.Target.Span())
 
 	rhsVal, err := builder.lowerExpr(stmt.Value)
 	if err != nil {
@@ -1082,6 +1517,15 @@ func (builder *funcBuilder) lowerAssign(stmt *ast.AssignStmt) error {
 		return nil
 	}
 
+	return builder.lowerCompoundAssign(stmt, dstPlace, dstType, rhsVal)
+}
+
+func (builder *funcBuilder) lowerCompoundAssign(
+	stmt *ast.AssignStmt,
+	dstPlace Place,
+	dstType *sema.Type,
+	rhsVal Operand,
+) error {
 	binOp, ok := stmt.Op.BinaryOp()
 	if !ok {
 		return fmt.Errorf("%w: invalid compound assignment operator %v", ErrInvariant, stmt.Op)
@@ -1092,7 +1536,17 @@ func (builder *funcBuilder) lowerAssign(stmt *ast.AssignStmt) error {
 
 	lhsOp := PlaceOperand(LocalPlace(lhsTmp), dstType)
 
-	resOp, err := builder.emitCheckedBinaryOp(binOp, lhsOp, rhsVal, dstType, stmt.Span())
+	var (
+		resOp Operand
+		err   error
+	)
+
+	if dstType != nil && dstType.IsMultiPointer() && (binOp == ast.BinaryAdd || binOp == ast.BinarySub) {
+		resOp, err = builder.lowerMultiPtrBinaryOp(binOp, lhsOp, rhsVal, dstType, stmt.Span())
+	} else {
+		resOp, err = builder.emitCheckedBinaryOp(binOp, lhsOp, rhsVal, dstType, stmt.Span())
+	}
+
 	if err != nil {
 		return err
 	}
@@ -1107,6 +1561,8 @@ func (builder *funcBuilder) lowerIncDec(stmt *ast.IncDecStmt) error {
 	if err != nil {
 		return err
 	}
+
+	dstPlace = builder.pinProjectedPlace(dstPlace, dstType, stmt.Target.Span())
 
 	binOp := ast.BinaryAdd
 	if stmt.Op == ast.Dec {
@@ -1170,6 +1626,7 @@ func newBaseRvalue(kind RvalueKind, resType *sema.Type) Rvalue {
 		CastKind:   CastIntWiden,
 		VariantTag: 0,
 		FuncID:     0,
+		DynVTable:  "",
 		Checked:    false,
 		Operands:   nil,
 		ResultType: resType,
@@ -1250,6 +1707,14 @@ func closureRvalue(fnID FuncID, captures []Operand, resType *sema.Type) Rvalue {
 	rval := newBaseRvalue(RvalueClosure, resType)
 	rval.FuncID = fnID
 	rval.Operands = captures
+
+	return rval
+}
+
+func makeDynRvalue(dataPtr Operand, vtableSym string, resType *sema.Type) Rvalue {
+	rval := newBaseRvalue(RvalueMakeDyn, resType)
+	rval.Operand = dataPtr
+	rval.DynVTable = vtableSym
 
 	return rval
 }
@@ -1363,10 +1828,88 @@ func (builder *funcBuilder) operandToPlace(operand Operand, span source.Span) Pl
 	return LocalPlace(tmp)
 }
 
+func (builder *funcBuilder) canLowerAsPlace(expr ast.Expr) bool {
+	switch typed := expr.(type) {
+	case *ast.ParenExpr:
+		return builder.canLowerAsPlace(typed.Expr)
+	case *ast.IdentExpr:
+		return builder.canLowerIdentAsPlace(typed)
+	case *ast.SelectorExpr:
+		return builder.canLowerSelectorAsPlace(typed)
+	case *ast.DerefExpr:
+		ptrType := builder.exprType(typed.Target)
+
+		return ptrType != nil && ptrType.IsPointer()
+	case *ast.IndexExpr:
+		return builder.canLowerIndexAsPlace(typed)
+	default:
+		return false
+	}
+}
+
+func (builder *funcBuilder) canLowerIdentAsPlace(ident *ast.IdentExpr) bool {
+	sym, ok := builder.inst.Module.Info.Uses[ident]
+	if !ok || sym == nil {
+		return false
+	}
+
+	if sym.IsGlobal {
+		_, exists := builder.globalBySym[sym.ID]
+
+		return exists
+	}
+
+	_, exists := builder.localBySym[sym.ID]
+
+	return exists
+}
+
+func (builder *funcBuilder) canLowerSelectorAsPlace(sel *ast.SelectorExpr) bool {
+	if sym, ok := builder.inst.Module.Info.Uses[sel]; ok && sym != nil && sym.IsGlobal {
+		_, exists := builder.globalBySym[sym.ID]
+
+		return exists
+	}
+
+	if !builder.canLowerAsPlace(sel.BaseExpr) {
+		return false
+	}
+
+	baseType := builder.exprType(sel.BaseExpr)
+	if baseType != nil && baseType.IsPointer() {
+		baseType = builder.resolveType(baseType.PtrElem)
+	}
+
+	if baseType == nil || baseType.Kind != sema.TypeStruct || baseType.Struct == nil {
+		return false
+	}
+
+	_, hasField := baseType.Struct.Field(sel.Member.Name)
+
+	return hasField
+}
+
+func (builder *funcBuilder) canLowerIndexAsPlace(idxExpr *ast.IndexExpr) bool {
+	if _, ok := builder.inst.IndexMutCalls[idxExpr]; ok {
+		return true
+	}
+
+	if _, ok := builder.inst.IndexCalls[idxExpr]; ok {
+		return true
+	}
+
+	targetType := builder.exprType(idxExpr.Target)
+	if targetType != nil && targetType.IsMultiPointer() {
+		return true
+	}
+
+	return builder.canLowerAsPlace(idxExpr.Target) &&
+		targetType != nil && (targetType.IsSlice() || targetType.IsArray())
+}
+
 func (builder *funcBuilder) materializePlace(expr ast.Expr) (Place, *sema.Type, error) {
-	place, typ, err := builder.lowerPlace(expr)
-	if err == nil {
-		return place, typ, nil
+	if builder.canLowerAsPlace(expr) {
+		return builder.lowerPlace(expr)
 	}
 
 	val, exprErr := builder.lowerExpr(expr)

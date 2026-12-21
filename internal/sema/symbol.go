@@ -90,15 +90,81 @@ const (
 	BuiltinPrimCompare
 	// BuiltinPrimEq represents built-in `PartialEq.eq` on primitive types.
 	BuiltinPrimEq
+	// BuiltinMultiFromSingle converts `*T` to `[*]T` (or `*const T` to `[*]const T`).
+	BuiltinMultiFromSingle
+	// BuiltinPtrFromAddr converts a `USize` address into `[*]T`.
+	BuiltinPtrFromAddr
+	// BuiltinPtrToAddr converts `[*]const T` or `*const T` into `USize`.
+	BuiltinPtrToAddr
+	// BuiltinTypeInfo returns compile-time type reflection metadata for `T`.
+	BuiltinTypeInfo
+	// BuiltinVolatileLoad performs a volatile memory load from `*const T`.
+	BuiltinVolatileLoad
+	// BuiltinVolatileStore performs a volatile memory store to `*T`.
+	BuiltinVolatileStore
+	// BuiltinAtomicLoad performs an atomic load with RC11 ordering.
+	BuiltinAtomicLoad
+	// BuiltinAtomicStore performs an atomic store with RC11 ordering.
+	BuiltinAtomicStore
+	// BuiltinAtomicRmwAdd performs an atomic fetch-add.
+	BuiltinAtomicRmwAdd
+	// BuiltinAtomicRmwSub performs an atomic fetch-sub.
+	BuiltinAtomicRmwSub
+	// BuiltinAtomicRmwAnd performs an atomic fetch-and.
+	BuiltinAtomicRmwAnd
+	// BuiltinAtomicRmwOr performs an atomic fetch-or.
+	BuiltinAtomicRmwOr
+	// BuiltinAtomicRmwXor performs an atomic fetch-xor.
+	BuiltinAtomicRmwXor
+	// BuiltinAtomicXchg performs an atomic exchange.
+	BuiltinAtomicXchg
+	// BuiltinAtomicCmpXchg performs an atomic compare-and-exchange.
+	BuiltinAtomicCmpXchg
+	// BuiltinAtomicFence emits an RC11 atomic memory fence.
+	BuiltinAtomicFence
+	// BuiltinF64ToBits bitcasts Float64 to UInt64.
+	BuiltinF64ToBits
+	// BuiltinF64FromBits bitcasts UInt64 to Float64.
+	BuiltinF64FromBits
+	// BuiltinF32ToBits bitcasts Float32 to UInt32.
+	BuiltinF32ToBits
+	// BuiltinF32FromBits bitcasts UInt32 to Float32.
+	BuiltinF32FromBits
+	// BuiltinF64ToU64 truncates Float64 to UInt64.
+	BuiltinF64ToU64
+	// BuiltinF64ToI64 truncates Float64 to Int64.
+	BuiltinF64ToI64
+	// BuiltinF64FromU64 converts UInt64 to Float64.
+	BuiltinF64FromU64
+	// BuiltinF64FromI64 converts Int64 to Float64.
+	BuiltinF64FromI64
+	// BuiltinF64FromF32 widens Float32 to Float64.
+	BuiltinF64FromF32
+	// BuiltinF32FromF64 narrows Float64 to Float32.
+	BuiltinF32FromF64
+	// BuiltinUnsafeCellNew constructs `UnsafeCell<T>` from an initial value.
+	BuiltinUnsafeCellNew
+	// BuiltinUnsafeCellGet returns a mutable `*T` to the interior value of `UnsafeCell<T>`.
+	BuiltinUnsafeCellGet
+	// BuiltinUnsafeCellIntoInner extracts the inner `T` value from `UnsafeCell<T>`.
+	BuiltinUnsafeCellIntoInner
 )
 
 // String returns the canonical builtin function name for id.
 func (id BuiltinID) String() string {
+	if name, ok := coreBuiltinName(id); ok {
+		return name
+	}
+
+	return lowLevelBuiltinName(id)
+}
+
+func coreBuiltinName(builtinID BuiltinID) (string, bool) {
 	names := [...]string{
 		BuiltinNone:             "",
-		BuiltinLen:              "len",
-		BuiltinSizeOf:           "size_of",
-		BuiltinAlignOf:          "align_of",
+		BuiltinLen:              builtinNameLen,
+		BuiltinSizeOf:           builtinNameSizeOf,
+		BuiltinAlignOf:          builtinNameAlignOf,
 		BuiltinSyscall0:         "syscall0",
 		BuiltinSyscall1:         "syscall1",
 		BuiltinSyscall2:         "syscall2",
@@ -124,11 +190,47 @@ func (id BuiltinID) String() string {
 		BuiltinPrimEq:           "eq",
 	}
 
-	if int(id) >= len(names) {
-		return ""
+	if int(builtinID) < len(names) {
+		return names[builtinID], true
 	}
 
-	return names[id]
+	return "", false
+}
+
+func lowLevelBuiltinName(builtinID BuiltinID) string {
+	names := map[BuiltinID]string{
+		BuiltinMultiFromSingle: "multi_from_single",
+		BuiltinPtrFromAddr:     "ptr_from_addr",
+		BuiltinPtrToAddr:       "ptr_to_addr",
+		BuiltinTypeInfo:        builtinNameTypeInfo,
+		BuiltinVolatileLoad:    "volatile_load",
+		BuiltinVolatileStore:   "volatile_store",
+		BuiltinAtomicLoad:      "atomic_load",
+		BuiltinAtomicStore:     "atomic_store",
+		BuiltinAtomicRmwAdd:    "atomic_rmw_add",
+		BuiltinAtomicRmwSub:    "atomic_rmw_sub",
+		BuiltinAtomicRmwAnd:    "atomic_rmw_and",
+		BuiltinAtomicRmwOr:     "atomic_rmw_or",
+		BuiltinAtomicRmwXor:    "atomic_rmw_xor",
+		BuiltinAtomicXchg:      "atomic_xchg",
+		BuiltinAtomicCmpXchg:   "atomic_cmpxchg",
+		BuiltinAtomicFence:     "atomic_fence",
+		BuiltinF64ToBits:       "f64_to_bits",
+		BuiltinF64FromBits:     "f64_from_bits",
+		BuiltinF32ToBits:       "f32_to_bits",
+		BuiltinF32FromBits:     "f32_from_bits",
+		BuiltinF64ToU64:        "f64_to_u64",
+		BuiltinF64ToI64:        "f64_to_i64",
+		BuiltinF64FromU64:      "f64_from_u64",
+		BuiltinF64FromI64:      "f64_from_i64",
+		BuiltinF64FromF32:      "f64_from_f32",
+		BuiltinF32FromF64:          "f32_from_f64",
+		BuiltinUnsafeCellNew:       "new",
+		BuiltinUnsafeCellGet:       "get",
+		BuiltinUnsafeCellIntoInner: "into_inner",
+	}
+
+	return names[builtinID]
 }
 
 // SymbolKind classifies what a Symbol represents.
@@ -161,22 +263,27 @@ const (
 
 // Symbol represents a single resolved named entity in a Temzunari program.
 type Symbol struct {
-	ID           SymbolID
-	Kind         SymbolKind
-	Name         string
-	Module       ModuleID
-	Public       bool
-	Mutable      bool
-	Type         *Type
-	Span         source.Span
-	Decl         ast.Node
-	IsGlobal     bool
-	IsExtern     bool
-	ExternSymbol string
-	Builtin      BuiltinID
-	TargetModule ModuleID
-	IsConstFunc  bool
-	OwnerImpl    *ImplInfo
+	ID            SymbolID
+	Kind          SymbolKind
+	Name          string
+	Module         ModuleID
+	Public         bool
+	PackageVisible bool
+	Mutable        bool
+	Type          *Type
+	Span          source.Span
+	Decl          ast.Node
+	IsGlobal      bool
+	IsExtern      bool
+	ExternSymbol  string
+	Builtin       BuiltinID
+	TargetModule  ModuleID
+	IsConstFunc   bool
+	IsThreadLocal bool
+	CanIgnoreUse  bool
+	OwnerImpl     *ImplInfo
+	Used          bool
+	DocComment    string
 }
 
 // Scope represents a lexical scope mapping identifier names to Symbols.
@@ -207,11 +314,17 @@ func (scope *Scope) Parent() *Scope {
 // Define inserts sym into scope. If a symbol with the same name already exists in scope,
 // Define leaves scope unchanged and returns the existing symbol and false.
 func (scope *Scope) Define(sym *Symbol) (*Symbol, bool) {
-	if existing, exists := scope.symbols[sym.Name]; exists {
+	return scope.DefineAs(sym.Name, sym)
+}
+
+// DefineAs inserts sym into scope under name. If name already exists in scope,
+// DefineAs leaves scope unchanged and returns the existing symbol and false.
+func (scope *Scope) DefineAs(name string, sym *Symbol) (*Symbol, bool) {
+	if existing, exists := scope.symbols[name]; exists {
 		return existing, false
 	}
 
-	scope.symbols[sym.Name] = sym
+	scope.symbols[name] = sym
 	scope.order = append(scope.order, sym)
 
 	return nil, true
@@ -230,6 +343,19 @@ func (scope *Scope) LookupLocal(name string) (*Symbol, bool) {
 
 // Lookup searches for name in scope and then recursively in enclosing scopes.
 func (scope *Scope) Lookup(name string) (*Symbol, bool) {
+	for current := scope; current != nil; current = current.parent {
+		if sym, ok := current.symbols[name]; ok {
+			sym.Used = true
+
+			return sym, true
+		}
+	}
+
+	return nil, false
+}
+
+// LookupReadOnly searches for name without marking the symbol as used.
+func (scope *Scope) LookupReadOnly(name string) (*Symbol, bool) {
 	for current := scope; current != nil; current = current.parent {
 		if sym, ok := current.symbols[name]; ok {
 			return sym, true

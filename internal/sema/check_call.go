@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/temzunari/temzunari/internal/ast"
@@ -13,13 +14,24 @@ func (state *analyzer) checkCallExpr(call *ast.CallExpr) *Type {
 }
 
 func (state *analyzer) checkCallExprWithExpected(call *ast.CallExpr, expected *Type) *Type {
-	if sel, isSel := call.Callee.(*ast.SelectorExpr); isSel {
-		if retType, handled := state.checkMethodCallExpr(call, sel, expected); handled {
-			return retType
-		}
+	if ld, isLD := call.Callee.(*ast.LeadingDotExpr); isLD {
+		return state.checkLeadingDotCall(call, ld, expected)
 	}
 
-	calleeType := state.checkExprWithExpected(call.Callee, expected)
+	var calleeType *Type
+
+	if sel, isSel := call.Callee.(*ast.SelectorExpr); isSel {
+		retType, baseType, handled := state.checkMethodCallExpr(call, sel, expected)
+		if handled {
+			return retType
+		}
+
+		calleeType = state.checkSelectorExprWithBase(sel, baseType, expected)
+		state.currentMod.Info.ExprTypes[sel] = calleeType
+	} else {
+		calleeType = state.checkExprWithExpected(call.Callee, expected)
+	}
+
 	calleeSym := state.currentMod.Info.Uses[call.Callee]
 
 	if sel, isSel := call.Callee.(*ast.SelectorExpr); isSel {
@@ -35,6 +47,8 @@ func (state *analyzer) checkCallExprWithExpected(call *ast.CallExpr, expected *T
 	}
 
 	if retType, handled := state.dispatchValueOrMetaCall(call, calleeType, calleeSym, expected); handled {
+		state.checkConstFuncPurity(call, state.currentMod.Info.Calls[call])
+
 		return retType
 	}
 
@@ -70,6 +84,14 @@ func (state *analyzer) checkSelectorCalleeCall(
 	}
 
 	if isBuiltinMetaTarget(calleeSym, calleeType) {
+		if calleeSym.Builtin == BuiltinUnsafeCellNew {
+			return state.checkUnsafeCellNewCall(call, calleeType.MetaTarget, expected), true
+		}
+
+		if calleeType.MetaTarget.IsFloat() {
+			return state.checkFloatAssocMethodCall(call, calleeType.MetaTarget, calleeSym.Builtin), true
+		}
+
 		return state.checkIntAssocMethodCall(call, calleeType.MetaTarget, calleeSym.Builtin), true
 	}
 
@@ -108,7 +130,7 @@ func (state *analyzer) dispatchValueOrMetaCall(
 	}
 
 	if calleeType.Kind == TypeMeta && calleeType.MetaTarget != nil {
-		return state.checkMetaCalleeCall(call, calleeSym, calleeType.MetaTarget)
+		return state.checkMetaCalleeCall(call, calleeSym, calleeType.MetaTarget, expected)
 	}
 
 	return nil, false
@@ -118,16 +140,21 @@ func (state *analyzer) checkMetaCalleeCall(
 	call *ast.CallExpr,
 	calleeSym *Symbol,
 	target *Type,
+	expected *Type,
 ) (*Type, bool) {
 	switch target.Kind {
 	case TypeStruct:
-		return state.checkStructCtorCall(call, calleeSym, target), true
+		return state.checkStructCtorCall(call, calleeSym, target, expected), true
 	case TypeInt:
 		return state.checkIntCastCall(call, target), true
+	case TypeFloat:
+		return state.checkFloatCastCall(call, target), true
+	case TypeVoid:
+		return state.checkVoidLitCall(call), true
 	case TypeDistinct:
 		return state.checkDistinctCastCall(call, target), true
-	case TypeInvalid, TypeVoid, TypeBool, TypeFloat, TypeSlice, TypeArray, TypePointer,
-		TypeEnum, TypeFunc, TypeTypeParam, TypeTrait, TypeModule, TypeMeta:
+	case TypeInvalid, TypeNever, TypeBool, TypeSlice, TypeArray, TypePointer,
+		TypeEnum, TypeFunc, TypeTypeParam, TypeTrait, TypeDynTrait, TypeConstVal, TypeModule, TypeMeta:
 		return nil, false
 	}
 
@@ -144,6 +171,26 @@ func (state *analyzer) checkCallArgsOnly(call *ast.CallExpr) {
 	}
 }
 
+func (state *analyzer) checkLeadingDotCall(
+	call *ast.CallExpr,
+	leadingDot *ast.LeadingDotExpr,
+	expected *Type,
+) *Type {
+	calleeType := state.checkLeadingDotExpr(leadingDot, expected)
+	state.currentMod.Info.ExprTypes[leadingDot] = calleeType
+
+	variant, isEnumVal := state.currentMod.Info.EnumValues[leadingDot]
+	enumTarget := unwrapMetaTarget(calleeType)
+
+	if isEnumVal && enumTarget != nil && enumTarget.IsEnum() && enumTarget.Enum != nil {
+		return state.checkEnumVariantCall(call, leadingDot, enumTarget, variant, expected)
+	}
+
+	state.checkCallArgsOnly(call)
+
+	return state.types.Invalid()
+}
+
 func (state *analyzer) checkFuncCallWithExpected(
 	call *ast.CallExpr,
 	calleeSym *Symbol,
@@ -151,15 +198,17 @@ func (state *analyzer) checkFuncCallWithExpected(
 	expected *Type,
 ) *Type {
 	calleeName := "function"
+	calleeSpan := zeroSpan()
+
 	if calleeSym != nil {
 		calleeName = calleeSym.Name
+		calleeSpan = calleeSym.Span
 	}
 
-	argTypes := state.evaluateCallArgs(call)
 	explicitTypeArgs := state.resolveCallTypeArgs(call, fnType, calleeName)
-
-	countMatch := state.checkArgCount(call, len(fnType.Params), calleeName)
-	state.checkNamedArgLabels(call, fnType.Params, calleeName)
+	preBindings := state.precomputeCallParamBindings(fnType, explicitTypeArgs, expected)
+	argTypes := state.evaluateCallArgsWithExpected(call, fnType.Params, preBindings)
+	countMatch := state.checkCallArgCountAndLabels(call, fnType, calleeName, calleeSpan)
 
 	bindings, resolvedArgs, typeArgsOK := state.bindFuncCallTypes(
 		call,
@@ -171,7 +220,7 @@ func (state *analyzer) checkFuncCallWithExpected(
 	)
 
 	if countMatch && typeArgsOK {
-		state.checkFuncArgTypes(call, fnType.Params, argTypes, bindings)
+		state.checkCallArgTypesForSignature(call, fnType, argTypes, bindings)
 		state.checkCallBounds(fnType.Bounds, bindings, call.Span())
 	}
 
@@ -196,10 +245,58 @@ func (state *analyzer) checkFuncCallWithExpected(
 	callInfo.Target = calleeSym
 	callInfo.Builtin = builtinID
 	callInfo.TypeArgs = resolvedArgs
+	callInfo.ImplTypeArgs = state.resolveStaticMethodImplArgs(call, calleeSym)
 	callInfo.Instantiation = instID
 	state.currentMod.Info.Calls[call] = callInfo
 
 	return retType
+}
+
+func (state *analyzer) resolveStaticMethodImplArgs(call *ast.CallExpr, calleeSym *Symbol) []*Type {
+	if calleeSym == nil || calleeSym.OwnerImpl == nil || len(calleeSym.OwnerImpl.TypeParams) == 0 {
+		return nil
+	}
+
+	metaTarget := state.callSelectorMetaTarget(call)
+	if metaTarget == nil {
+		return nil
+	}
+
+	return extractImplTypeArgs(state.types, calleeSym.OwnerImpl, metaTarget)
+}
+
+func (state *analyzer) callSelectorMetaTarget(call *ast.CallExpr) *Type {
+	sel, isSel := call.Callee.(*ast.SelectorExpr)
+	if !isSel {
+		return nil
+	}
+
+	baseType := state.currentMod.Info.ExprTypes[sel.BaseExpr]
+	if baseType == nil || baseType.Kind != TypeMeta {
+		return nil
+	}
+
+	return baseType.MetaTarget
+}
+
+func extractImplTypeArgs(types *TypeTable, implInfo *ImplInfo, target *Type) []*Type {
+	bindings := make(map[*Type]*Type, len(implInfo.TypeParams))
+	if !matchTypePattern(types, implInfo.Target, target, bindings) {
+		return nil
+	}
+
+	implArgs := make([]*Type, len(implInfo.TypeParams))
+
+	for idx, typeParam := range implInfo.TypeParams {
+		bound, ok := bindings[typeParam]
+		if !ok {
+			return nil
+		}
+
+		implArgs[idx] = bound
+	}
+
+	return implArgs
 }
 
 func (state *analyzer) bindFuncCallTypes(
@@ -226,10 +323,53 @@ func resolveCallDispatchKind(calleeSym *Symbol) (CallKind, BuiltinID) {
 }
 
 func (state *analyzer) evaluateCallArgs(call *ast.CallExpr) []*Type {
+	return state.evaluateCallArgsWithExpected(call, nil, nil)
+}
+
+func (state *analyzer) precomputeCallParamBindings(
+	fnType *FuncTypeInfo,
+	explicitTypeArgs []*Type,
+	expected *Type,
+) map[*Type]*Type {
+	if len(fnType.TypeParams) == 0 {
+		return nil
+	}
+
+	bindings := make(map[*Type]*Type, len(fnType.TypeParams))
+
+	if len(explicitTypeArgs) == len(fnType.TypeParams) {
+		for idx, tp := range fnType.TypeParams {
+			bindings[tp] = explicitTypeArgs[idx]
+		}
+
+		return bindings
+	}
+
+	if expected != nil && !expected.IsInvalid() {
+		_ = state.unifyTypeParam(fnType.Return, expected, bindings, zeroSpan())
+	}
+
+	return bindings
+}
+
+func (state *analyzer) evaluateCallArgsWithExpected(
+	call *ast.CallExpr,
+	params []*ParamInfo,
+	bindings map[*Type]*Type,
+) []*Type {
 	argTypes := make([]*Type, len(call.Args))
 
 	for idx, arg := range call.Args {
-		argType := state.checkExpr(arg.Value)
+		var argExpected *Type
+
+		if idx < len(params) && params[idx] != nil && params[idx].Type != nil {
+			cand := state.types.Substitute(params[idx].Type, bindings)
+			if !cand.ContainsTypeParam() && !cand.IsInvalid() {
+				argExpected = cand
+			}
+		}
+
+		argType := state.checkExprWithExpected(arg.Value, argExpected)
 		argTypes[idx] = state.rejectNonValueType(argType, arg.Value.Span())
 	}
 
@@ -247,10 +387,11 @@ func (state *analyzer) resolveCallTypeArgs(
 
 	resolved := make([]*Type, len(call.TypeArgs))
 	for idx, typeArg := range call.TypeArgs {
-		resolved[idx] = state.resolveValueTypeExpr(typeArg, state.currentScope)
+		resolved[idx] = state.resolveTypeArgExpr(typeArg, state.currentScope)
 	}
 
-	if len(call.TypeArgs) != len(fnType.TypeParams) {
+	filled, ok := state.fillDefaultTypeArgs(fnType.TypeParams, resolved)
+	if !ok {
 		state.reportError(
 			diagCodeWrongArgCount,
 			fmt.Sprintf("`%s` expects %d type argument(s), got %d", calleeName, len(fnType.TypeParams), len(call.TypeArgs)),
@@ -262,20 +403,35 @@ func (state *analyzer) resolveCallTypeArgs(
 		return nil
 	}
 
-	return resolved
+	if !state.validateGenericTypeArgs(fnType.TypeParams, filled, call.TypeArgs, call.Span()) {
+		return nil
+	}
+
+	return filled
 }
 
 func (state *analyzer) checkArgCount(call *ast.CallExpr, wantCount int, targetName string) bool {
+	return state.checkArgCountWithDecl(call, wantCount, targetName, zeroSpan())
+}
+
+func (state *analyzer) checkArgCountWithDecl(
+	call *ast.CallExpr,
+	wantCount int,
+	targetName string,
+	declSpan source.Span,
+) bool {
 	if len(call.Args) == wantCount {
 		return true
 	}
 
-	state.reportError(
+	state.reportErrorWithSecondary(
 		diagCodeWrongArgCount,
 		fmt.Sprintf("`%s` expects %d argument(s), got %d", targetName, wantCount, len(call.Args)),
 		fmt.Sprintf("expected %d argument(s)", wantCount),
 		"",
 		call.Span(),
+		declSpan,
+		fmt.Sprintf("`%s` defined here", targetName),
 	)
 
 	return false
@@ -286,8 +442,21 @@ func (state *analyzer) checkNamedArgLabels(call *ast.CallExpr, params []*ParamIn
 		arg := call.Args[idx]
 		param := params[idx]
 
-		// Parser already diagnosed missing positional labels (E0106).
 		if arg.Label == nil || !arg.Label.IsValid() {
+			if param.OmitLabel {
+				continue
+			}
+
+			state.reportErrorWithSecondary(
+				diagCodePositionalArg,
+				fmt.Sprintf("argument %d of `%s` requires label `%s:`", idx+1, targetName, param.Name),
+				fmt.Sprintf("expected `%s: <expr>`", param.Name),
+				fmt.Sprintf("add label `%s:` or mark parameter `_%s` in the declaration", param.Name, " "+param.Name),
+				arg.Span(),
+				param.Span,
+				fmt.Sprintf("parameter `%s` declared here", param.Name),
+			)
+
 			continue
 		}
 
@@ -299,12 +468,14 @@ func (state *analyzer) checkNamedArgLabels(call *ast.CallExpr, params []*ParamIn
 				param.Name,
 				arg.Label.Name,
 			)
-			state.reportError(
+			state.reportErrorWithSecondary(
 				diagCodeArgLabelMismatch,
 				msg,
 				fmt.Sprintf("expected label `%s`", param.Name),
 				"named arguments must match parameter names in definition order",
 				arg.Label.Span,
+				param.Span,
+				fmt.Sprintf("parameter `%s` declared here", param.Name),
 			)
 		}
 	}
@@ -419,7 +590,7 @@ func (state *analyzer) unifyCompoundTypeParam(
 	case TypeSlice:
 		return state.unifyTypeParam(pattern.SliceElem, actual.SliceElem, bindings, argSpan)
 	case TypeArray:
-		return state.unifyTypeParam(pattern.ArrayElem, actual.ArrayElem, bindings, argSpan)
+		return state.unifyArrayTypeParam(pattern, actual, bindings, argSpan)
 	case TypePointer:
 		return state.unifyTypeParam(pattern.PtrElem, actual.PtrElem, bindings, argSpan)
 	case TypeStruct:
@@ -428,12 +599,96 @@ func (state *analyzer) unifyCompoundTypeParam(
 		return state.unifyEnumTypeArgs(pattern.Enum, actual.Enum, bindings, argSpan)
 	case TypeFunc:
 		return state.unifyFuncType(pattern.Func, actual.Func, bindings, argSpan)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat,
-		TypeDistinct, TypeTypeParam, TypeTrait, TypeModule, TypeMeta:
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat,
+		TypeDistinct, TypeTypeParam, TypeTrait, TypeDynTrait, TypeConstVal, TypeModule, TypeMeta:
 		return true
 	}
 
 	return true
+}
+
+func (state *analyzer) checkCallArgCountAndLabels(
+	call *ast.CallExpr,
+	fnType *FuncTypeInfo,
+	calleeName string,
+	calleeSpan source.Span,
+) bool {
+	if !fnType.IsVariadic {
+		countMatch := state.checkArgCountWithDecl(call, len(fnType.Params), calleeName, calleeSpan)
+		state.checkNamedArgLabels(call, fnType.Params, calleeName)
+
+		return countMatch
+	}
+
+	countMatch := len(call.Args) >= len(fnType.Params)
+	if !countMatch {
+		state.reportErrorWithSecondary(
+			diagCodeWrongArgCount,
+			fmt.Sprintf(
+				"variadic function `%s` expects at least %d argument(s), got %d",
+				calleeName,
+				len(fnType.Params),
+				len(call.Args),
+			),
+			fmt.Sprintf("expected at least %d argument(s)", len(fnType.Params)),
+			"",
+			call.Span(),
+			calleeSpan,
+			fmt.Sprintf("`%s` defined here", calleeName),
+		)
+	}
+
+	fixedCall := *call
+	if len(call.Args) > len(fnType.Params) {
+		fixedCall.Args = call.Args[:len(fnType.Params)]
+	}
+
+	state.checkNamedArgLabels(&fixedCall, fnType.Params, calleeName)
+
+	return countMatch
+}
+
+func (state *analyzer) checkCallArgTypesForSignature(
+	call *ast.CallExpr,
+	fnType *FuncTypeInfo,
+	argTypes []*Type,
+	bindings map[*Type]*Type,
+) {
+	checkedArgs := argTypes
+	if fnType.IsVariadic && len(argTypes) > len(fnType.Params) {
+		checkedArgs = argTypes[:len(fnType.Params)]
+	}
+
+	state.checkFuncArgTypes(call, fnType.Params, checkedArgs, bindings)
+}
+
+func (state *analyzer) unifyArrayTypeParam(
+	pattern *Type,
+	actual *Type,
+	bindings map[*Type]*Type,
+	argSpan source.Span,
+) bool {
+	elemOK := state.unifyTypeParam(pattern.ArrayElem, actual.ArrayElem, bindings, argSpan)
+
+	if pattern.ArrayLenParam != nil && actual.ArrayLenParam == nil {
+		var signedLen int64
+		if actual.ArrayLen <= math.MaxInt64 {
+			signedLen = int64(actual.ArrayLen)
+		}
+
+		constVal := state.types.NewConstVal(&ConstValInfo{
+			Type:     state.types.Int(USize),
+			IntVal:   signedLen,
+			UintVal:  actual.ArrayLen,
+			BoolVal:  false,
+			IsSigned: false,
+		})
+		if !state.bindInferredTypeParam(pattern.ArrayLenParam, constVal, bindings, argSpan) {
+			elemOK = false
+		}
+	}
+
+	return elemOK
 }
 
 func (state *analyzer) bindInferredTypeParam(
@@ -470,7 +725,27 @@ func (state *analyzer) unifyStructTypeArgs(
 	bindings map[*Type]*Type,
 	argSpan source.Span,
 ) bool {
-	if pattern == nil || actual == nil || pattern.Origin != actual.Origin {
+	if pattern == nil || actual == nil {
+		return true
+	}
+
+	if pattern.IsTuple && actual.IsTuple {
+		if len(pattern.TypeArgs) != len(actual.TypeArgs) {
+			return true
+		}
+
+		matched := true
+
+		for idx := range pattern.TypeArgs {
+			if !state.unifyTypeParam(pattern.TypeArgs[idx], actual.TypeArgs[idx], bindings, argSpan) {
+				matched = false
+			}
+		}
+
+		return matched
+	}
+
+	if pattern.Origin != actual.Origin {
 		return true
 	}
 
@@ -536,19 +811,21 @@ func (state *analyzer) checkFuncArgTypes(
 		expected := state.types.Substitute(param.Type, bindings)
 		actual := argTypes[idx]
 
-		if !state.types.Assignable(expected, actual) {
+		if !state.checkAssignableExpr(expected, actual, call.Args[idx].Value) {
 			msg := fmt.Sprintf(
 				"type mismatch: argument `%s` expects type `%s`, found `%s`",
 				param.Name,
 				expected.String(),
 				actual.String(),
 			)
-			state.reportError(
+			state.reportErrorWithSecondary(
 				diagCodeTypeMismatch,
 				msg,
 				fmt.Sprintf("expected `%s`, found `%s`", expected.String(), actual.String()),
 				"",
 				call.Args[idx].Value.Span(),
+				param.Span,
+				fmt.Sprintf("parameter `%s` declared here", param.Name),
 			)
 		}
 	}
@@ -647,16 +924,34 @@ func (state *analyzer) checkStructCtorCall(
 	call *ast.CallExpr,
 	calleeSym *Symbol,
 	structType *Type,
+	expected *Type,
 ) *Type {
-	argTypes := state.evaluateCallArgs(call)
-	structType = state.resolveStructCtorType(call, structType, argTypes)
+	if len(call.TypeArgs) > 0 {
+		structType = state.instantiateStructWithExplicitArgs(call, structType, structType.Struct)
+		if structType.IsInvalid() {
+			state.checkCallArgsOnly(call)
+
+			return state.types.Invalid()
+		}
+	}
+
+	fieldParams := buildStructFieldParams(structType.Struct, call.Span())
+	argTypes := state.evaluateCallArgsWithExpected(call, fieldParams, nil)
+
+	if len(call.TypeArgs) == 0 && len(structType.Struct.TypeParams) > 0 && structType.ContainsTypeParam() {
+		structType = state.inferStructCtorType(call, structType, structType.Struct, argTypes, expected)
+		if structType.IsInvalid() {
+			return state.types.Invalid()
+		}
+	}
+
 	info := structType.Struct
 
-	if info.Module != state.currentMod.ID && info.HasPrivateFields() {
+	if state.hasInaccessibleFields(info) {
 		state.reportError(
 			diagCodePrivateStructCtor,
 			fmt.Sprintf("cannot directly construct `%s` because it has private fields", info.Name),
-			"struct has non-public fields",
+			"struct has inaccessible fields",
 			fmt.Sprintf("use a public constructor function from module `%s`", info.ModulePath),
 			call.Callee.Span(),
 		)
@@ -664,16 +959,13 @@ func (state *analyzer) checkStructCtorCall(
 		return state.types.Invalid()
 	}
 
-	params := make([]*ParamInfo, len(info.Fields))
-	for idx, field := range info.Fields {
-		params[idx] = &ParamInfo{
-			Name: field.Name,
-			Type: field.Type,
-			Span: field.Decl.Name.Span,
-		}
+	declSpan := zeroSpan()
+	if info.Origin != nil {
+		declSpan = info.Origin.Span
 	}
 
-	countMatch := state.checkArgCount(call, len(params), info.Name)
+	params := buildStructFieldParams(info, call.Span())
+	countMatch := state.checkArgCountWithDecl(call, len(params), info.Name, declSpan)
 	state.checkNamedArgLabels(call, params, info.Name)
 
 	if countMatch {
@@ -688,21 +980,42 @@ func (state *analyzer) checkStructCtorCall(
 	return structType
 }
 
-func (state *analyzer) resolveStructCtorType(
-	call *ast.CallExpr,
-	structType *Type,
-	argTypes []*Type,
-) *Type {
-	info := structType.Struct
-	if len(call.TypeArgs) > 0 {
-		return state.instantiateStructWithExplicitArgs(call, structType, info)
+func (state *analyzer) hasInaccessibleFields(info *StructInfo) bool {
+	if info == nil || info.Module == state.currentMod.ID {
+		return false
 	}
 
-	if len(info.TypeParams) > 0 && structType.ContainsTypeParam() {
-		return state.inferStructCtorType(call, structType, info, argTypes)
+	for _, field := range info.Fields {
+		if !state.isVisibleFrom(info.Module, field.Public, field.PackageVisible) {
+			return true
+		}
 	}
 
-	return structType
+	return false
+}
+
+func buildStructFieldParams(info *StructInfo, fallbackSpan source.Span) []*ParamInfo {
+	if info == nil {
+		return nil
+	}
+
+	params := make([]*ParamInfo, len(info.Fields))
+
+	for idx, field := range info.Fields {
+		fieldSpan := fallbackSpan
+		if field.Decl != nil {
+			fieldSpan = field.Decl.Name.Span
+		}
+
+		params[idx] = &ParamInfo{
+			Name:      field.Name,
+			Type:      field.Type,
+			Span:      fieldSpan,
+			OmitLabel: false,
+		}
+	}
+
+	return params
 }
 
 func (state *analyzer) instantiateStructWithExplicitArgs(
@@ -710,24 +1023,36 @@ func (state *analyzer) instantiateStructWithExplicitArgs(
 	structType *Type,
 	info *StructInfo,
 ) *Type {
-	if len(info.TypeParams) != len(call.TypeArgs) {
-		state.reportError(
+	resolved := make([]*Type, len(call.TypeArgs))
+	for idx, arg := range call.TypeArgs {
+		resolved[idx] = state.resolveTypeArgExpr(arg, state.currentScope)
+	}
+
+	filled, ok := state.fillDefaultTypeArgs(info.TypeParams, resolved)
+	if !ok {
+		declSpan := zeroSpan()
+		if info.Origin != nil {
+			declSpan = info.Origin.Span
+		}
+
+		state.reportErrorWithSecondary(
 			diagCodeWrongArgCount,
 			fmt.Sprintf("struct `%s` expects %d type argument(s), got %d", info.Name, len(info.TypeParams), len(call.TypeArgs)),
 			"wrong number of type arguments",
 			"",
 			call.Span(),
+			declSpan,
+			fmt.Sprintf("struct `%s` defined here", info.Name),
 		)
 
-		return structType
+		return state.types.Invalid()
 	}
 
-	typeArgs := make([]*Type, len(call.TypeArgs))
-	for idx, arg := range call.TypeArgs {
-		typeArgs[idx] = state.resolveValueTypeExpr(arg, state.currentScope)
+	if !state.validateGenericTypeArgs(info.TypeParams, filled, call.TypeArgs, call.Span()) {
+		return state.types.Invalid()
 	}
 
-	return state.types.InstantiateStruct(structType, typeArgs)
+	return state.types.InstantiateStruct(structType, filled)
 }
 
 func (state *analyzer) inferStructCtorType(
@@ -735,6 +1060,7 @@ func (state *analyzer) inferStructCtorType(
 	structType *Type,
 	info *StructInfo,
 	argTypes []*Type,
+	expected *Type,
 ) *Type {
 	bindings := make(map[*Type]*Type, len(info.TypeParams))
 
@@ -743,18 +1069,61 @@ func (state *analyzer) inferStructCtorType(
 		state.unifyTypeParam(info.Fields[idx].Type, argTypes[idx], bindings, call.Args[idx].Value.Span())
 	}
 
+	if expected != nil && !expected.IsInvalid() {
+		_ = state.unifyTypeParam(structType, expected, bindings, call.Span())
+	}
+
+	typeArgs, allBound := state.resolveStructCtorTypeArgs(call, info, bindings)
+	if !allBound {
+		return state.types.Invalid()
+	}
+
+	return state.types.InstantiateStruct(structType, typeArgs)
+}
+
+func (state *analyzer) resolveStructCtorTypeArgs(
+	call *ast.CallExpr,
+	info *StructInfo,
+	bindings map[*Type]*Type,
+) ([]*Type, bool) {
 	typeArgs := make([]*Type, len(info.TypeParams))
+	allBound := true
 
 	for idx, typeParam := range info.TypeParams {
-		bound, ok := bindings[typeParam]
-		if !ok {
-			return structType
+		bound, found := resolveTypeParamBinding(state.types, typeParam, bindings)
+		if !found {
+			state.reportError(
+				diagCodeCannotInferTypeParam,
+				fmt.Sprintf("cannot infer type parameter `%s` in struct constructor `%s`", typeParam.Name, info.Name),
+				fmt.Sprintf("type parameter `%s` could not be inferred", typeParam.Name),
+				fmt.Sprintf("specify type arguments explicitly, e.g. `%s<...>(...)`", info.Name),
+				call.Span(),
+			)
+
+			allBound = false
+
+			continue
 		}
 
 		typeArgs[idx] = bound
 	}
 
-	return state.types.InstantiateStruct(structType, typeArgs)
+	return typeArgs, allBound
+}
+
+func resolveTypeParamBinding(types *TypeTable, typeParam *Type, bindings map[*Type]*Type) (*Type, bool) {
+	if bound, found := bindings[typeParam]; found {
+		return bound, true
+	}
+
+	if typeParam != nil && typeParam.TypeParam != nil && typeParam.TypeParam.Default != nil {
+		bound := types.Substitute(typeParam.TypeParam.Default, bindings)
+		bindings[typeParam] = bound
+
+		return bound, true
+	}
+
+	return nil, false
 }
 
 func (state *analyzer) checkIntCastCall(call *ast.CallExpr, targetType *Type) *Type {
@@ -771,7 +1140,7 @@ func (state *analyzer) checkIntCastCall(call *ast.CallExpr, targetType *Type) *T
 	}
 
 	castParams := []*ParamInfo{
-		{Name: paramNameValue, Type: targetType, Span: zeroSpan()},
+		{Name: paramNameValue, Type: targetType, Span: zeroSpan(), OmitLabel: false},
 	}
 
 	countMatch := state.checkArgCount(call, 1, targetType.String())
@@ -822,4 +1191,73 @@ func (state *analyzer) checkIntCastSource(call *ast.CallExpr, targetType *Type, 
 	}
 
 	return false
+}
+
+func (state *analyzer) checkVoidLitCall(call *ast.CallExpr) *Type {
+	if len(call.TypeArgs) > 0 {
+		state.reportError(
+			diagCodeWrongArgCount,
+			"`Void()` does not accept type arguments",
+			"unexpected type arguments",
+			"",
+			call.Span(),
+		)
+	}
+
+	_ = state.evaluateCallArgs(call)
+	state.checkArgCount(call, 0, "Void")
+
+	callInfo := newBaseCallInfo(CallVoidLit, state.types.Void())
+	callInfo.TargetType = state.types.Void()
+	state.currentMod.Info.Calls[call] = callInfo
+
+	return state.types.Void()
+}
+
+func (state *analyzer) checkFloatCastCall(call *ast.CallExpr, targetType *Type) *Type {
+	argTypes := state.evaluateCallArgs(call)
+
+	if len(call.TypeArgs) > 0 {
+		state.reportError(
+			diagCodeWrongArgCount,
+			fmt.Sprintf("floating-point conversion `%s` does not accept type arguments", targetType.String()),
+			"unexpected type arguments",
+			"",
+			call.Span(),
+		)
+	}
+
+	castParams := []*ParamInfo{
+		{Name: paramNameValue, Type: targetType, Span: zeroSpan(), OmitLabel: false},
+	}
+
+	countMatch := state.checkArgCount(call, 1, targetType.String())
+	state.checkNamedArgLabels(call, castParams, targetType.String())
+
+	if countMatch && !argTypes[0].IsInvalid() {
+		srcType := argTypes[0]
+		if srcType.IsDistinct() && srcType.Distinct != nil && state.types.Identical(srcType.Distinct.Underlying, targetType) {
+			callInfo := newBaseCallInfo(CallDistinctCast, targetType)
+			callInfo.TargetType = targetType
+			state.currentMod.Info.Calls[call] = callInfo
+
+			return targetType
+		}
+
+		if !srcType.IsInt() && !srcType.IsFloat() {
+			state.reportError(
+				diagCodeTypeMismatch,
+				fmt.Sprintf("cannot convert `%s` to `%s`", srcType.String(), targetType.String()),
+				"expected a numeric operand",
+				"",
+				call.Args[0].Value.Span(),
+			)
+		}
+	}
+
+	callInfo := newBaseCallInfo(CallFloatCast, targetType)
+	callInfo.TargetType = targetType
+	state.currentMod.Info.Calls[call] = callInfo
+
+	return targetType
 }

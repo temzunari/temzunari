@@ -17,6 +17,7 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 func readHelloSource(t *testing.T) (string, string) {
@@ -67,6 +68,9 @@ func buildHelloMIR(t *testing.T, mode mir.BuildMode) *mir.Program {
 		Loader:          sema.NewFSLoader(helloDir),
 		EntryModulePath: "main",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if err != nil {
 		t.Fatalf("analyze failed: %v", err)
@@ -130,6 +134,71 @@ func TestVerifyRejectsUnterminatedBlock(t *testing.T) {
 	}
 }
 
+func testZeroRvalue(kind mir.RvalueKind, resType *sema.Type) mir.Rvalue {
+	return mir.Rvalue{
+		Kind:       kind,
+		Operand:    mir.ZeroOperand(resType),
+		LHS:        mir.ZeroOperand(nil),
+		RHS:        mir.ZeroOperand(nil),
+		Low:        mir.ZeroOperand(nil),
+		High:       mir.ZeroOperand(nil),
+		Place:      mir.LocalPlace(0),
+		BinOp:      0,
+		UnOp:       0,
+		CastKind:   mir.CastIntWiden,
+		VariantTag: 0,
+		FuncID:     0,
+		Checked:    false,
+		Operands:   nil,
+		DynVTable:  "",
+		ResultType: resType,
+	}
+}
+
+func TestVerifyRejectsInvalidGlobalAndAddrTaken(t *testing.T) {
+	t.Parallel()
+
+	t.Run("out_of_range_global", func(t *testing.T) {
+		t.Parallel()
+
+		prog := buildHelloMIR(t, mir.ModeDebug)
+		prog.Funcs[0].Blocks[0].Stmts = append(prog.Funcs[0].Blocks[0].Stmts, mir.Stmt{
+			Kind:  mir.StmtAssign,
+			Dst:   mir.GlobalPlace(999),
+			Value: testZeroRvalue(mir.RvalueUse, prog.Funcs[0].Locals[0].Type),
+			Span:  source.Span{File: 0, Start: 0, End: 0},
+		})
+
+		err := mir.Verify(prog)
+		if !errors.Is(err, mir.ErrVerify) {
+			t.Fatalf("expected ErrVerify for invalid global, got %v", err)
+		}
+	})
+
+	t.Run("addr_of_without_addr_taken", func(t *testing.T) {
+		t.Parallel()
+
+		prog := buildHelloMIR(t, mir.ModeDebug)
+		for _, mirFunc := range prog.Funcs {
+			for idx := range mirFunc.Locals {
+				mirFunc.Locals[idx].AddrTaken = false
+			}
+		}
+
+		prog.Funcs[0].Blocks[0].Stmts = append(prog.Funcs[0].Blocks[0].Stmts, mir.Stmt{
+			Kind:  mir.StmtAssign,
+			Dst:   mir.LocalPlace(0),
+			Value: testZeroRvalue(mir.RvalueAddrOf, prog.Funcs[0].Locals[0].Type),
+			Span:  source.Span{File: 0, Start: 0, End: 0},
+		})
+
+		err := mir.Verify(prog)
+		if !errors.Is(err, mir.ErrVerify) {
+			t.Fatalf("expected ErrVerify when AddrTaken is cleared, got %v", err)
+		}
+	})
+}
+
 func shouldRunE2EMIRTest(src string) bool {
 	if strings.Contains(src, "// CompileError:") {
 		return false
@@ -159,6 +228,9 @@ func buildAndVerifyE2EFile(t *testing.T, path, src string) {
 		Loader:          sema.NewFSLoader(filepath.Dir(path)),
 		EntryModulePath: "main",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if semaErr != nil || bag.HasErrors() {
 		t.Fatalf("sema failed: err=%v diags=%v", semaErr, bag.Diagnostics())
@@ -171,14 +243,16 @@ func buildAndVerifyE2EFile(t *testing.T, path, src string) {
 
 	engine := layout.NewEngine(layout.TargetLinuxAMD64())
 
-	mirProg, mirErr := mir.Build(unit, engine, mir.ModeDebug)
-	if mirErr != nil {
-		t.Fatalf("mir.Build: %v", mirErr)
-	}
+	for _, mode := range []mir.BuildMode{mir.ModeDebug, mir.ModeReleaseSafe, mir.ModeReleaseFast} {
+		mirProg, mirErr := mir.Build(unit, engine, mode)
+		if mirErr != nil {
+			t.Fatalf("mode %s mir.Build: %v", mode.String(), mirErr)
+		}
 
-	verifyErr := mir.Verify(mirProg)
-	if verifyErr != nil {
-		t.Fatalf("mir.Verify: %v\n%s", verifyErr, mir.Format(mirProg))
+		verifyErr := mir.Verify(mirProg)
+		if verifyErr != nil {
+			t.Fatalf("mode %s mir.Verify: %v\n%s", mode.String(), verifyErr, mir.Format(mirProg))
+		}
 	}
 }
 

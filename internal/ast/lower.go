@@ -2,6 +2,7 @@ package ast
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/temzunari/temzunari/internal/cst"
 	"github.com/temzunari/temzunari/internal/diag"
@@ -19,6 +20,9 @@ const (
 	diagCodeForPostBinding      = "E0207"
 	diagCodeLoopControlOutside  = "E0208"
 	diagCodeLocalPublicModifier = "E0209"
+	diagCodeMaxNestingDepth     = "E0210"
+
+	maxLowerDepth = 256
 )
 
 // Lower converts a lossless CST into a typed AST while validating literals
@@ -40,10 +44,12 @@ func Lower(tree *cst.Tree, bag *diag.Bag) (*File, error) {
 	}
 
 	state := &lowerer{
-		file:      srcFile,
-		bag:       bag,
-		loopDepth: 0,
-		err:       nil,
+		file:          srcFile,
+		bag:           bag,
+		loopDepth:     0,
+		depth:         0,
+		depthReported: false,
+		err:           nil,
 	}
 
 	astFile := state.lowerSourceFile(root)
@@ -56,10 +62,36 @@ func Lower(tree *cst.Tree, bag *diag.Bag) (*File, error) {
 }
 
 type lowerer struct {
-	file      *source.File
-	bag       *diag.Bag
-	loopDepth int
-	err       error
+	file          *source.File
+	bag           *diag.Bag
+	loopDepth     int
+	depth         int
+	depthReported bool
+	err           error
+}
+
+func (lower *lowerer) enterDepth(node *cst.Node) bool {
+	lower.depth++
+	if lower.depth <= maxLowerDepth {
+		return true
+	}
+
+	if !lower.depthReported {
+		lower.depthReported = true
+		lower.reportError(
+			diagCodeMaxNestingDepth,
+			"maximum AST nesting depth exceeded",
+			"nesting exceeds limit",
+			"simplify deeply nested expressions, statements, or types",
+			trimmedNodeSpan(node),
+		)
+	}
+
+	return false
+}
+
+func (lower *lowerer) leaveDepth() {
+	lower.depth--
 }
 
 type bindingParts struct {
@@ -208,6 +240,10 @@ func (lower *lowerer) lowerItemTopLevelDecl(node *cst.Node) (Decl, bool) {
 		return lower.lowerStaticSwitchDecl(node), true
 	}
 
+	if kind == cst.NodeStaticForDecl {
+		return lower.lowerStaticForDecl(node), true
+	}
+
 	if kind == cst.NodeMacroDecl {
 		return lower.lowerMacroDecl(node), true
 	}
@@ -224,6 +260,8 @@ func (lower *lowerer) lowerItemTopLevelDecl(node *cst.Node) (Decl, bool) {
 }
 
 func (lower *lowerer) lowerImportDecl(decl cst.ImportDecl) *ImportDecl {
+	_, isPublic := decl.Syntax().FirstToken(lexer.TokenKeywordPublic)
+	_, isPackage := decl.Syntax().FirstToken(lexer.TokenKeywordPackage)
 	pathNode, hasPath := decl.Path()
 
 	var alias *Ident
@@ -233,19 +271,109 @@ func (lower *lowerer) lowerImportDecl(decl cst.ImportDecl) *ImportDecl {
 		alias = &ident
 	}
 
+	var items []*ImportItem
+
+	if listNode, hasList := decl.ImportList(); hasList {
+		items = lower.lowerImportList(listNode)
+	}
+
 	return &ImportDecl{
-		Base:  newBase(trimmedNodeSpan(decl.Syntax()), decl.Syntax()),
-		Path:  lower.lowerPath(pathNode, hasPath),
+		Base:           newBase(trimmedNodeSpan(decl.Syntax()), decl.Syntax()),
+		Public:         isPublic,
+		PackageVisible: isPackage,
+		Path:           lower.lowerPath(pathNode, hasPath),
+		Alias:          alias,
+		Items:          items,
+	}
+}
+
+func (lower *lowerer) lowerImportList(listNode *cst.Node) []*ImportItem {
+	var items []*ImportItem
+
+	for _, child := range listNode.ChildNodes() {
+		if child.Kind() != cst.NodeImportItem {
+			continue
+		}
+
+		items = append(items, lower.lowerImportItem(child))
+	}
+
+	return items
+}
+
+func (lower *lowerer) lowerImportItem(child *cst.Node) *ImportItem {
+	nameTok, aliasTok := extractImportItemTokens(child)
+
+	var alias *Ident
+
+	if aliasTok != nil {
+		ident := lower.lowerIdent(aliasTok, true)
+		alias = &ident
+	}
+
+	return &ImportItem{
+		Base:  newBase(trimmedNodeSpan(child), child),
+		Name:  lower.lowerIdent(nameTok, nameTok != nil),
 		Alias: alias,
 	}
 }
 
+func extractImportItemTokens(child *cst.Node) (*cst.Token, *cst.Token) {
+	var (
+		nameTok  *cst.Token
+		aliasTok *cst.Token
+		seenAs   bool
+	)
+
+	for _, elem := range child.NonTriviaChildren() {
+		tok, ok := elem.AsToken()
+		if !ok {
+			continue
+		}
+
+		if tok.Kind() == lexer.TokenKeywordAs {
+			seenAs = true
+
+			continue
+		}
+
+		if tok.Kind() != lexer.TokenIdent && tok.Kind() != lexer.TokenKeywordMacro {
+			continue
+		}
+
+		if !seenAs && nameTok == nil {
+			nameTok = tok
+		} else if seenAs && aliasTok == nil {
+			aliasTok = tok
+		}
+	}
+
+	return nameTok, aliasTok
+}
+
 func (lower *lowerer) lowerFunctionDecl(decl cst.FunctionDecl) *FunctionDecl {
 	_, isPublic := decl.PublicToken()
+	_, isPackage := decl.Syntax().FirstToken(lexer.TokenKeywordPackage)
 	_, isConst := decl.Syntax().FirstToken(lexer.TokenKeywordConst)
+	_, isExtern := decl.Syntax().FirstToken(lexer.TokenKeywordExtern)
+	externABI := ""
+
+	if isExtern {
+		if abiTok, hasABI := decl.Syntax().FirstToken(lexer.TokenString); hasABI {
+			if lit, ok := lower.lowerStringLit(abiTok, decl.Syntax()).(*StringLit); ok {
+				externABI = string(lit.Value)
+			}
+		}
+	}
+
 	nameTok, hasName := decl.Name()
 	typeParamList, hasTypeParams := decl.TypeParams()
 	paramList, hasParams := decl.Params()
+	isVariadic := false
+
+	if hasParams {
+		_, isVariadic = paramList.Syntax().FirstToken(lexer.TokenDotDotDot)
+	}
 
 	var returnType TypeExpr
 
@@ -267,10 +395,13 @@ func (lower *lowerer) lowerFunctionDecl(decl cst.FunctionDecl) *FunctionDecl {
 	}
 
 	return &FunctionDecl{
-		Base:       newBase(trimmedNodeSpan(decl.Syntax()), decl.Syntax()),
-		Attributes: lower.lowerAttributes(decl.Syntax()),
-		Public:     isPublic,
-		IsConst:    isConst,
+		Base:           newBase(trimmedNodeSpan(decl.Syntax()), decl.Syntax()),
+		Attributes:     lower.lowerAttributes(decl.Syntax()),
+		Public:         isPublic,
+		PackageVisible: isPackage,
+		IsConst:        isConst,
+		ExternABI:  externABI,
+		IsVariadic: isVariadic,
 		Name:       lower.lowerIdent(nameTok, hasName),
 		TypeParams: lower.lowerTypeParamList(typeParamList, hasTypeParams),
 		Params:     lower.lowerParamList(paramList, hasParams),
@@ -293,10 +424,42 @@ func (lower *lowerer) lowerTypeParamList(list cst.TypeParamList, present bool) [
 	params := make([]*TypeParam, 0, len(cstParams))
 
 	for _, cstParam := range cstParams {
+		_, isConst := cstParam.Syntax().FirstToken(lexer.TokenKeywordConst)
 		nameTok, hasName := cstParam.Name()
+
+		var (
+			constType   TypeExpr
+			defaultType TypeExpr
+		)
+
+		if isConst {
+			for _, child := range cstParam.Syntax().ChildNodes() {
+				if child.Kind().IsType() {
+					constType = lower.lowerType(child)
+
+					break
+				}
+			}
+
+			if constType == nil {
+				constType = &BadType{Base: newBase(trimmedNodeSpan(cstParam.Syntax()), cstParam.Syntax())}
+			}
+		} else {
+			for _, child := range cstParam.Syntax().ChildNodes() {
+				if child.Kind().IsType() {
+					defaultType = lower.lowerType(child)
+
+					break
+				}
+			}
+		}
+
 		params = append(params, &TypeParam{
-			Base: newBase(trimmedNodeSpan(cstParam.Syntax()), cstParam.Syntax()),
-			Name: lower.lowerIdent(nameTok, hasName),
+			Base:      newBase(trimmedNodeSpan(cstParam.Syntax()), cstParam.Syntax()),
+			IsConst:   isConst,
+			Name:      lower.lowerIdent(nameTok, hasName),
+			ConstType: constType,
+			Default:   defaultType,
 		})
 	}
 
@@ -316,6 +479,7 @@ func (lower *lowerer) lowerParamList(list cst.ParamList, present bool) []*Param 
 	params := make([]*Param, 0, len(cstParams))
 
 	for _, cstParam := range cstParams {
+		_, omitLabel := cstParam.OmitLabelToken()
 		nameTok, hasName := cstParam.Name()
 
 		var paramType TypeExpr
@@ -327,9 +491,10 @@ func (lower *lowerer) lowerParamList(list cst.ParamList, present bool) []*Param 
 		}
 
 		params = append(params, &Param{
-			Base: newBase(trimmedNodeSpan(cstParam.Syntax()), cstParam.Syntax()),
-			Name: lower.lowerIdent(nameTok, hasName),
-			Type: paramType,
+			Base:      newBase(trimmedNodeSpan(cstParam.Syntax()), cstParam.Syntax()),
+			OmitLabel: omitLabel,
+			Name:      lower.lowerIdent(nameTok, hasName),
+			Type:      paramType,
 		})
 	}
 
@@ -338,6 +503,7 @@ func (lower *lowerer) lowerParamList(list cst.ParamList, present bool) []*Param 
 
 func (lower *lowerer) lowerTypeDecl(decl cst.TypeDecl) *TypeDecl {
 	_, isPublic := decl.PublicToken()
+	_, isPackage := decl.Syntax().FirstToken(lexer.TokenKeywordPackage)
 	nameTok, hasName := decl.Name()
 	typeParamList, hasTypeParams := decl.TypeParams()
 
@@ -350,16 +516,21 @@ func (lower *lowerer) lowerTypeDecl(decl cst.TypeDecl) *TypeDecl {
 	}
 
 	return &TypeDecl{
-		Base:       newBase(trimmedNodeSpan(decl.Syntax()), decl.Syntax()),
-		Attributes: lower.lowerAttributes(decl.Syntax()),
-		Public:     isPublic,
-		Name:       lower.lowerIdent(nameTok, hasName),
-		TypeParams: lower.lowerTypeParamList(typeParamList, hasTypeParams),
-		Body:       body,
+		Base:           newBase(trimmedNodeSpan(decl.Syntax()), decl.Syntax()),
+		Attributes:     lower.lowerAttributes(decl.Syntax()),
+		Public:         isPublic,
+		PackageVisible: isPackage,
+		Name:           lower.lowerIdent(nameTok, hasName),
+		TypeParams:     lower.lowerTypeParamList(typeParamList, hasTypeParams),
+		Body:           body,
 	}
 }
 
 func (lower *lowerer) lowerVarDecl(decl cst.VarDecl, inBlock bool) *VarDecl {
+	return lower.buildVarDecl(decl, inBlock)
+}
+
+func (lower *lowerer) buildVarDecl(decl cst.VarDecl, inBlock bool) *VarDecl {
 	pubTok, isPublic := decl.PublicToken()
 	nameTok, hasName := decl.Name()
 	typeNode, hasType := decl.Type()
@@ -367,30 +538,19 @@ func (lower *lowerer) lowerVarDecl(decl cst.VarDecl, inBlock bool) *VarDecl {
 	_, hasEqual := decl.EqualToken()
 
 	parts := lower.lowerBindingParts(
-		decl.Syntax(),
-		"var",
-		inBlock,
-		pubTok,
-		isPublic,
-		nameTok,
-		hasName,
-		typeNode,
-		hasType,
-		valNode,
-		hasVal,
-		hasEqual,
+		decl.Syntax(), "var", inBlock, pubTok, isPublic, nameTok, hasName, typeNode, hasType, valNode, hasVal, hasEqual,
 	)
 
-	_, metaName := decl.Syntax().FirstToken(lexer.TokenDollar)
-
 	return &VarDecl{
-		Base:       parts.base,
-		Attributes: lower.lowerAttributes(decl.Syntax()),
-		Public:     parts.isPublic,
-		MetaName:   metaName,
-		Name:       parts.name,
-		Type:       parts.declType,
-		Init:       parts.initExpr,
+		Base:           parts.base,
+		Attributes:     lower.lowerAttributes(decl.Syntax()),
+		Public:         parts.isPublic,
+		PackageVisible: hasToken(decl.Syntax(), lexer.TokenKeywordPackage),
+		MetaName:       hasToken(decl.Syntax(), lexer.TokenDollar),
+		Name:           parts.name,
+		BindingPattern: lower.extractBindingPattern(decl.Syntax()),
+		Type:           parts.declType,
+		Init:           parts.initExpr,
 	}
 }
 
@@ -402,31 +562,35 @@ func (lower *lowerer) lowerConstDecl(decl cst.ConstDecl, inBlock bool) *ConstDec
 	_, hasEqual := decl.EqualToken()
 
 	parts := lower.lowerBindingParts(
-		decl.Syntax(),
-		"const",
-		inBlock,
-		pubTok,
-		isPublic,
-		nameTok,
-		hasName,
-		typeNode,
-		hasType,
-		valNode,
-		hasVal,
-		hasEqual,
+		decl.Syntax(), "const", inBlock, pubTok, isPublic, nameTok, hasName, typeNode, hasType, valNode, hasVal, hasEqual,
 	)
 
-	_, metaName := decl.Syntax().FirstToken(lexer.TokenDollar)
-
 	return &ConstDecl{
-		Base:       parts.base,
-		Attributes: lower.lowerAttributes(decl.Syntax()),
-		Public:     parts.isPublic,
-		MetaName:   metaName,
-		Name:       parts.name,
-		Type:       parts.declType,
-		Init:       parts.initExpr,
+		Base:           parts.base,
+		Attributes:     lower.lowerAttributes(decl.Syntax()),
+		Public:         parts.isPublic,
+		PackageVisible: hasToken(decl.Syntax(), lexer.TokenKeywordPackage),
+		MetaName:       hasToken(decl.Syntax(), lexer.TokenDollar),
+		Name:           parts.name,
+		BindingPattern: lower.extractBindingPattern(decl.Syntax()),
+		Type:           parts.declType,
+		Init:           parts.initExpr,
 	}
+}
+
+func hasToken(node *cst.Node, kind lexer.TokenKind) bool {
+	_, found := node.FirstToken(kind)
+
+	return found
+}
+
+func (lower *lowerer) extractBindingPattern(node *cst.Node) *Pattern {
+	patNode, hasPat := node.FirstChildNode(cst.NodeTuplePattern)
+	if !hasPat {
+		return nil
+	}
+
+	return lower.lowerTuplePattern(patNode, patNode, trimmedNodeSpan(patNode))
 }
 
 func (lower *lowerer) lowerBindingParts(
@@ -480,6 +644,22 @@ func (lower *lowerer) lowerType(node *cst.Node) TypeExpr {
 		return &BadType{Base: newBase(zeroSpan(), nil)}
 	}
 
+	if !lower.enterDepth(node) {
+		lower.leaveDepth()
+
+		return &BadType{Base: newBase(trimmedNodeSpan(node), node)}
+	}
+
+	defer lower.leaveDepth()
+
+	if typ := lower.lowerPrimaryType(node); typ != nil {
+		return typ
+	}
+
+	return lower.lowerSecondaryType(node)
+}
+
+func (lower *lowerer) lowerPrimaryType(node *cst.Node) TypeExpr {
 	if named, ok := cst.AsNamedType(node); ok {
 		return lower.lowerNamedType(named)
 	}
@@ -492,22 +672,46 @@ func (lower *lowerer) lowerType(node *cst.Node) TypeExpr {
 		return lower.lowerStructType(structType)
 	}
 
-	kind := node.Kind()
-
-	if kind == cst.NodeEnumType {
+	if node.Kind() == cst.NodeEnumType {
 		return lower.lowerEnumType(node)
 	}
 
-	if kind == cst.NodeArrayType {
+	if node.Kind() == cst.NodeArrayType {
 		return lower.lowerArrayType(node)
 	}
+
+	return nil
+}
+
+func (lower *lowerer) lowerSecondaryType(node *cst.Node) TypeExpr {
+	kind := node.Kind()
 
 	if kind == cst.NodePointerType {
 		return lower.lowerPointerType(node)
 	}
 
+	if kind == cst.NodeMultiPointerType {
+		return lower.lowerMultiPointerType(node)
+	}
+
+	if kind == cst.NodeDynTraitType {
+		return lower.lowerDynTraitType(node)
+	}
+
+	if kind == cst.NodeConstArgType {
+		return lower.lowerConstArgType(node)
+	}
+
 	if kind == cst.NodeFuncType {
 		return lower.lowerFuncType(node)
+	}
+
+	if kind == cst.NodeTupleType {
+		return lower.lowerTupleType(node)
+	}
+
+	if kind == cst.NodeCapturingType {
+		return lower.lowerCapturingType(node)
 	}
 
 	return &BadType{Base: newBase(trimmedNodeSpan(node), node)}
@@ -569,6 +773,7 @@ func (lower *lowerer) lowerStructType(structType cst.StructType) *StructType {
 
 	for _, cstField := range cstFields {
 		_, isPublic := cstField.PublicToken()
+		_, isPackage := cstField.Syntax().FirstToken(lexer.TokenKeywordPackage)
 		nameTok, hasName := cstField.Name()
 
 		var fieldType TypeExpr
@@ -580,10 +785,11 @@ func (lower *lowerer) lowerStructType(structType cst.StructType) *StructType {
 		}
 
 		fields = append(fields, &FieldDecl{
-			Base:   newBase(trimmedNodeSpan(cstField.Syntax()), cstField.Syntax()),
-			Public: isPublic,
-			Name:   lower.lowerIdent(nameTok, hasName),
-			Type:   fieldType,
+			Base:           newBase(trimmedNodeSpan(cstField.Syntax()), cstField.Syntax()),
+			Public:         isPublic,
+			PackageVisible: isPackage,
+			Name:           lower.lowerIdent(nameTok, hasName),
+			Type:           fieldType,
 		})
 	}
 
@@ -611,6 +817,14 @@ func (lower *lowerer) lowerStmt(node *cst.Node) Stmt {
 	if node == nil {
 		return &BadStmt{Base: newBase(zeroSpan(), nil)}
 	}
+
+	if !lower.enterDepth(node) {
+		lower.leaveDepth()
+
+		return &BadStmt{Base: newBase(trimmedNodeSpan(node), node)}
+	}
+
+	defer lower.leaveDepth()
 
 	if stmt, ok := lower.lowerBindingOrBlockStmt(node); ok {
 		return stmt
@@ -670,6 +884,10 @@ func (lower *lowerer) lowerExtendedControlStmt(node *cst.Node) (Stmt, bool) {
 		return lower.lowerForInStmt(node), true
 	}
 
+	if kind == cst.NodeWhileLetStmt {
+		return lower.lowerWhileLetStmt(node), true
+	}
+
 	if kind == cst.NodeDeferStmt {
 		return lower.lowerDeferStmt(node), true
 	}
@@ -680,6 +898,18 @@ func (lower *lowerer) lowerExtendedControlStmt(node *cst.Node) (Stmt, bool) {
 
 	if kind == cst.NodeMetaVarStmt {
 		return lower.lowerMetaVarStmt(node), true
+	}
+
+	if kind == cst.NodeStaticIfStmt {
+		return lower.lowerStaticIfStmt(node), true
+	}
+
+	if kind == cst.NodeStaticForStmt {
+		return lower.lowerStaticForStmt(node), true
+	}
+
+	if kind == cst.NodeStaticSwitchStmt {
+		return lower.lowerStaticSwitchStmt(node), true
 	}
 
 	return nil, false
@@ -715,6 +945,11 @@ func (lower *lowerer) lowerReturnStmt(stmt cst.ReturnStmt) *ReturnStmt {
 }
 
 func (lower *lowerer) lowerIfStmt(stmt cst.IfStmt) *IfStmt {
+	var pat *Pattern
+	if patNode, hasPat := stmt.Syntax().FirstChildNode(cst.NodePattern); hasPat {
+		pat = lower.lowerPattern(patNode)
+	}
+
 	var cond Expr
 
 	if condNode, hasCond := stmt.Condition(); hasCond {
@@ -736,10 +971,11 @@ func (lower *lowerer) lowerIfStmt(stmt cst.IfStmt) *IfStmt {
 	}
 
 	return &IfStmt{
-		Base: newBase(trimmedNodeSpan(stmt.Syntax()), stmt.Syntax()),
-		Cond: cond,
-		Then: thenBlock,
-		Else: elseStmt,
+		Base:    newBase(trimmedNodeSpan(stmt.Syntax()), stmt.Syntax()),
+		Pattern: pat,
+		Cond:    cond,
+		Then:    thenBlock,
+		Else:    elseStmt,
 	}
 }
 
@@ -834,11 +1070,13 @@ func (lower *lowerer) lowerBreakStmt(stmt cst.BreakStmt) *BreakStmt {
 		lower.reportError(
 			diagCodeLoopControlOutside,
 			"`break` statement outside of a loop",
-			"`break` must appear inside a `for` loop",
-			"move `break` inside a `for` loop or remove it",
+			"`break` must appear inside a loop or labeled block",
+			"move `break` inside a loop or labeled block, or remove it",
 			span,
 		)
 	}
+
+	_, explicitLabel := stmt.Syntax().FirstToken(lexer.TokenColon)
 
 	var label *Ident
 
@@ -847,9 +1085,21 @@ func (lower *lowerer) lowerBreakStmt(stmt cst.BreakStmt) *BreakStmt {
 		label = &ident
 	}
 
+	var val Expr
+
+	for _, child := range stmt.Syntax().ChildNodes() {
+		if child.Kind().IsExpr() {
+			val = lower.lowerExpr(child)
+
+			break
+		}
+	}
+
 	return &BreakStmt{
-		Base:  newBase(span, stmt.Syntax()),
-		Label: label,
+		Base:          newBase(span, stmt.Syntax()),
+		Label:         label,
+		ExplicitLabel: explicitLabel,
+		Value:         val,
 	}
 }
 
@@ -988,6 +1238,14 @@ func (lower *lowerer) lowerExpr(node *cst.Node) Expr {
 		return &BadExpr{Base: newBase(zeroSpan(), nil)}
 	}
 
+	if !lower.enterDepth(node) {
+		lower.leaveDepth()
+
+		return &BadExpr{Base: newBase(trimmedNodeSpan(node), node)}
+	}
+
+	defer lower.leaveDepth()
+
 	if expr, ok := lower.lowerCompoundExpr(node); ok {
 		return expr
 	}
@@ -1100,12 +1358,49 @@ func (lower *lowerer) lowerSelectorExpr(expr cst.SelectorExpr) *SelectorExpr {
 		baseExpr = &BadExpr{Base: newBase(trimmedNodeSpan(expr.Syntax()), expr.Syntax())}
 	}
 
-	memberTok, hasMember := expr.Member()
+	if memberTok, hasMember := expr.Member(); hasMember {
+		return &SelectorExpr{
+			Base:     newBase(trimmedNodeSpan(expr.Syntax()), expr.Syntax()),
+			BaseExpr: baseExpr,
+			Member:   lower.lowerIdent(memberTok, true),
+		}
+	}
+
+	return lower.lowerTupleIndexSelector(expr.Syntax(), baseExpr)
+}
+
+func (lower *lowerer) lowerTupleIndexSelector(syntax *cst.Node, baseExpr Expr) *SelectorExpr {
+	span := trimmedNodeSpan(syntax)
+
+	if intTok, hasInt := syntax.FirstToken(lexer.TokenInt); hasInt {
+		return &SelectorExpr{
+			Base:     newBase(span, syntax),
+			BaseExpr: baseExpr,
+			Member:   Ident{Name: lower.tokenText(intTok), Span: intTok.Span()},
+		}
+	}
+
+	if floatTok, hasFloat := syntax.FirstToken(lexer.TokenFloat); hasFloat {
+		raw := lower.tokenText(floatTok)
+		if first, second, ok := strings.Cut(raw, "."); ok && first != "" && second != "" {
+			inner := &SelectorExpr{
+				Base:     newBase(span, syntax),
+				BaseExpr: baseExpr,
+				Member:   Ident{Name: first, Span: floatTok.Span()},
+			}
+
+			return &SelectorExpr{
+				Base:     newBase(span, syntax),
+				BaseExpr: inner,
+				Member:   Ident{Name: second, Span: floatTok.Span()},
+			}
+		}
+	}
 
 	return &SelectorExpr{
-		Base:     newBase(trimmedNodeSpan(expr.Syntax()), expr.Syntax()),
+		Base:     newBase(span, syntax),
 		BaseExpr: baseExpr,
-		Member:   lower.lowerIdent(memberTok, hasMember),
+		Member:   Ident{Name: "", Span: zeroSpan()},
 	}
 }
 

@@ -2,6 +2,7 @@ package cst_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/temzunari/temzunari/internal/cst"
@@ -266,4 +267,62 @@ func TestBuilderCheckpointErrorsAndCrossFileError(t *testing.T) {
 			t.Fatalf("Build() err = %v, want %v", err, source.ErrDifferentFiles)
 		}
 	})
+}
+
+func TestBuilderArenaMultiSlabAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	const stmtRepeats = 400
+
+	src := strings.Repeat("a.b(x)+c;\n", stmtRepeats)
+	fileSet := source.NewFileSet()
+	file := fileSet.Add("arena.tmznr", src)
+	tokens := lexer.Tokenize(file, nil)
+
+	builder := cst.NewBuilder(file)
+	builder.StartNode(cst.NodeSourceFile)
+
+	for _, tok := range tokens {
+		if tok.Kind == lexer.TokenEOF {
+			builder.Token(tok)
+
+			continue
+		}
+
+		cp := builder.Checkpoint()
+		builder.StartNode(cst.NodeIdentExpr)
+		builder.Token(tok)
+		builder.FinishNode()
+		builder.StartNodeAt(cp, cst.NodeExprStmt)
+		builder.FinishNode()
+	}
+
+	builder.FinishNode()
+
+	tree, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build() unexpected error: %v", err)
+	}
+
+	rebuilt, err := tree.Text()
+	if err != nil {
+		t.Fatalf("tree.Text() error: %v", err)
+	}
+
+	if rebuilt != src {
+		t.Fatalf("lossless CST mismatch across multi-slab arena")
+	}
+
+	children := tree.Root().Children()
+	if len(children) != len(tokens) {
+		t.Fatalf("Root ChildCount = %d, want %d", len(children), len(tokens))
+	}
+
+	// Mutating the defensive Children() copy must not affect arena-owned children.
+	children[0] = cst.Element{}
+
+	firstChild, ok := tree.Root().Child(0)
+	if !ok || !firstChild.IsNode() {
+		t.Fatalf("expected arena-owned child 0 to remain intact")
+	}
 }

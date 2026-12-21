@@ -2,6 +2,7 @@ package source_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/temzunari/temzunari/internal/source"
@@ -179,5 +180,60 @@ func TestLineMapOutOfBounds(t *testing.T) {
 		if !errors.Is(err, source.ErrPositionOutOfBounds) {
 			t.Fatalf("LineText(%d) err = %v, want ErrPositionOutOfBounds", badLine, err)
 		}
+	}
+}
+
+func TestLineMapStandaloneCRAndMixedEndings(t *testing.T) {
+	t.Parallel()
+
+	content := "one\rtwo\r\nthree\nfour\r\r\n"
+	lineMap := source.NewLineMap(content)
+	wantLines := []string{"one", "two", "three", "four", "", ""}
+
+	if lineMap.LineCount() != len(wantLines) {
+		t.Fatalf("LineCount() = %d, want %d", lineMap.LineCount(), len(wantLines))
+	}
+
+	for idx, want := range wantLines {
+		lineNum := idx + 1
+
+		got, err := lineMap.LineText(lineNum)
+		if err != nil {
+			t.Fatalf("LineText(%d) error: %v", lineNum, err)
+		}
+
+		if got != want {
+			t.Fatalf("LineText(%d) = %q, want %q", lineNum, got, want)
+		}
+	}
+}
+
+func BenchmarkNewLineMap(b *testing.B) {
+	const repeatLines = 3000
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{name: "LF", content: strings.Repeat("function sum(a: Int32, b: Int32): Int32 { return a + b; }\n", repeatLines)},
+		{name: "CRLF", content: strings.Repeat("function sum(a: Int32, b: Int32): Int32 { return a + b; }\r\n", repeatLines)},
+	}
+
+	for _, benchCase := range cases {
+		b.Run(benchCase.name, func(b *testing.B) {
+			b.SetBytes(int64(len(benchCase.content)))
+			b.ReportAllocs()
+
+			totalLines := 0
+
+			for b.Loop() {
+				lineMap := source.NewLineMap(benchCase.content)
+				totalLines += lineMap.LineCount()
+			}
+
+			if totalLines == 0 {
+				b.Fatalf("expected non-zero line count")
+			}
+		})
 	}
 }

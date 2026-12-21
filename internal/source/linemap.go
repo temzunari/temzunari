@@ -3,13 +3,13 @@ package source
 import (
 	"fmt"
 	"sort"
-	"strings"
 	"unicode/utf8"
 )
 
 const (
-	firstLine   = 1
-	firstColumn = 1
+	firstLine             = 1
+	firstColumn           = 1
+	estimatedBytesPerLine = 32
 )
 
 // LineMap maps between 0-based byte offsets and 1-based line/column Positions.
@@ -20,14 +20,23 @@ type LineMap struct {
 	lineStarts []int
 }
 
-// NewLineMap builds a LineMap by indexing line boundaries in content.
+// NewLineMap builds a LineMap by indexing line boundaries in content in a single pass.
+// Handles LF ('\n'), CRLF ("\r\n"), and standalone CR ('\r') consistently with lexer.
 func NewLineMap(content string) *LineMap {
-	lineCount := strings.Count(content, "\n") + 1
-	lineStarts := make([]int, 0, lineCount)
-	lineStarts = append(lineStarts, 0)
+	contentLen := len(content)
+	initialCap := contentLen/estimatedBytesPerLine + 1
+	lineStarts := make([]int, 1, initialCap)
+	lineStarts[0] = 0
 
-	for idx := range len(content) {
-		if content[idx] == '\n' {
+	for idx := 0; idx < contentLen; idx++ {
+		switch content[idx] {
+		case '\n':
+			lineStarts = append(lineStarts, idx+1)
+		case '\r':
+			if idx+1 < contentLen && content[idx+1] == '\n' {
+				idx++
+			}
+
 			lineStarts = append(lineStarts, idx+1)
 		}
 	}
@@ -125,7 +134,7 @@ func (lineMap *LineMap) LineBounds(line int) (int, int, error) {
 
 	if lineIdx+1 < lineCount {
 		lineEnd = lineMap.lineStarts[lineIdx+1] - 1
-		if lineEnd > lineStart && lineMap.content[lineEnd-1] == '\r' {
+		if lineEnd > lineStart && lineMap.content[lineEnd] == '\n' && lineMap.content[lineEnd-1] == '\r' {
 			lineEnd--
 		}
 	}

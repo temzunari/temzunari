@@ -138,6 +138,8 @@ var (
 	ErrInvariant = errors.New("MIR builder invariant violated")
 	// ErrVerify indicates a MIR program failed structural or type verification.
 	ErrVerify = errors.New("MIR verification failed")
+	// ErrEscape indicates a pointer or slice to a local stack variable escapes its function.
+	ErrEscape = errors.New("local variable address escapes function")
 )
 
 // Local describes a single typed storage location inside a MIR function.
@@ -154,12 +156,13 @@ type Local struct {
 
 // Global describes a single module-level static variable or constant.
 type Global struct {
-	ID           GlobalID
-	LinkName     string
-	Type         *sema.Type
-	Mutable      bool
-	IsExtern     bool
-	ExternSymbol string
+	ID            GlobalID
+	LinkName      string
+	Type          *sema.Type
+	Mutable       bool
+	IsExtern      bool
+	IsThreadLocal bool
+	ExternSymbol  string
 }
 
 // ProjectionKind classifies a single step inside a Place projection chain.
@@ -373,6 +376,8 @@ const (
 	RvalueCast
 	// RvalueClosure constructs a closure value `{fn_ptr, captures...}`.
 	RvalueClosure
+	// RvalueMakeDyn constructs a 16-byte `*dyn Trait` fat pointer `{data_ptr, vtable_ptr}`.
+	RvalueMakeDyn
 )
 
 // Rvalue represents a pure or trap-checked computation assigned to a Place.
@@ -389,6 +394,7 @@ type Rvalue struct {
 	CastKind   CastKind
 	VariantTag uint16
 	FuncID     FuncID
+	DynVTable  string
 	Checked    bool
 	Operands   []Operand
 	ResultType *sema.Type
@@ -426,6 +432,8 @@ const (
 	TermCall
 	// TermCallIndirect invokes a function pointer or closure value and resumes at Next.
 	TermCallIndirect
+	// TermCallDyn invokes a trait object method via vtable slot dispatch and resumes at Next.
+	TermCallDyn
 	// TermCallBuiltin invokes a compiler builtin primitive and resumes at Next.
 	TermCallBuiltin
 	// TermAssert traps with Code/Msg if Cond is false, else resumes at Next.
@@ -446,6 +454,8 @@ type Terminator struct {
 	Callee      FuncID
 	CalleeOp    Operand
 	IsClosure   bool
+	VTableSlot  uint32
+	DynRetType  *sema.Type
 	Builtin     sema.BuiltinID
 	TypeArgs    []*sema.Type
 	Args        []Operand
@@ -472,13 +482,24 @@ type Func struct {
 	LinkName      string
 	DisplayName   string
 	IsExtern      bool
+	IsVariadic    bool
 	ExternSymbol  string
 	HasClosureEnv bool
 	ParamCount    int
+	ParamNames    []string
 	ReturnType    *sema.Type
+	ReturnCapture *sema.CaptureSet
 	Locals        []Local
 	Blocks        []BasicBlock
 	EntryBlock    BlockID
+}
+
+// VTable describes a static vtable blob emitted in `.rodata` for `*dyn Trait` dispatch.
+type VTable struct {
+	Symbol  string
+	Size    uint64
+	Align   uint64
+	Methods []FuncID
 }
 
 // Program is the complete MIR representation of a monomorphized Temzunari program.
@@ -488,6 +509,7 @@ type Program struct {
 	HasInitFunc bool
 	InitFunc    FuncID
 	Funcs       []*Func
+	VTables     []VTable
 	Globals     []Global
 	Types       *sema.TypeTable
 }

@@ -37,8 +37,23 @@ func isNilItemDecl(node Node) bool {
 		return typed == nil
 	case *PointerType:
 		return typed == nil
+	case *DynTraitType:
+		return typed == nil
+	case *ConstArgType:
+		return typed == nil
 	case *FuncType:
 		return typed == nil
+	case *TupleType:
+		return typed == nil
+	case *CapturingType:
+		return typed == nil
+	default:
+		return isNilTraitOrImplDecl(node)
+	}
+}
+
+func isNilTraitOrImplDecl(node Node) bool {
+	switch typed := node.(type) {
 	case *AssocTypeDecl:
 		return typed == nil
 	case *TraitDecl:
@@ -58,6 +73,8 @@ func isNilMacroDecl(node Node) bool {
 		return typed == nil
 	case *StaticSwitchDecl:
 		return typed == nil
+	case *StaticForDecl:
+		return typed == nil
 	case *MacroParam:
 		return typed == nil
 	case *MacroDecl:
@@ -74,20 +91,39 @@ func isNilCompoundStmtOrExpr(node Node) bool {
 }
 
 func isNilControlOrPatternNode(node Node) bool {
+	return isNilControlNode(node) || isNilPatternNode(node)
+}
+
+func isNilControlNode(node Node) bool {
 	switch typed := node.(type) {
 	case *ForInStmt:
 		return typed == nil
+	case *WhileLetStmt:
+		return typed == nil
 	case *DeferStmt:
 		return typed == nil
+	case *SwitchStmt:
+		return typed == nil
+	case *MetaVarStmt:
+		return typed == nil
+	case *StaticIfStmt:
+		return typed == nil
+	case *StaticForStmt:
+		return typed == nil
+	case *StaticSwitchStmt:
+		return typed == nil
+	default:
+		return false
+	}
+}
+
+func isNilPatternNode(node Node) bool {
+	switch typed := node.(type) {
 	case *VariantPatternArg:
 		return typed == nil
 	case *Pattern:
 		return typed == nil
 	case *SwitchCase:
-		return typed == nil
-	case *SwitchStmt:
-		return typed == nil
-	case *MetaVarStmt:
 		return typed == nil
 	default:
 		return false
@@ -99,6 +135,8 @@ func isNilPostfixExpr(node Node) bool {
 	case *FloatLit:
 		return typed == nil
 	case *ByteLit:
+		return typed == nil
+	case *LeadingDotExpr:
 		return typed == nil
 	case *DerefExpr:
 		return typed == nil
@@ -125,11 +163,30 @@ func isNilStructuredExpr(node Node) bool {
 		return typed == nil
 	case *SwitchExpr:
 		return typed == nil
+	case *TupleExpr:
+		return typed == nil
+	case *RangeExpr:
+		return typed == nil
+	default:
+		return isNilMacroExpr(node)
+	}
+}
+
+func isNilMacroExpr(node Node) bool {
+	switch typed := node.(type) {
 	case *MacroCallExpr:
 		return typed == nil
 	case *QuoteExpr:
 		return typed == nil
 	case *MetaVarExpr:
+		return typed == nil
+	case *IfExpr:
+		return typed == nil
+	case *LabeledBlockExpr:
+		return typed == nil
+	case *IsExpr:
+		return typed == nil
+	case *LoopExpr:
 		return typed == nil
 	default:
 		return false
@@ -178,6 +235,10 @@ func walkClauseChildren(node Node, visit func(Node) bool) bool {
 
 		return true
 	case *AssocTypeDecl:
+		for _, attr := range typed.Attributes {
+			Walk(attr, visit)
+		}
+
 		Walk(typed.Type, visit)
 
 		return true
@@ -202,6 +263,10 @@ func walkItemDeclChildren(node Node, visit func(Node) bool) bool {
 		return true
 	case *StaticSwitchDecl:
 		walkStaticSwitchDecl(typed, visit)
+
+		return true
+	case *StaticForDecl:
+		walkStaticForDecl(typed, visit)
 
 		return true
 	case *MacroDecl:
@@ -296,6 +361,14 @@ func walkStaticSwitchDecl(decl *StaticSwitchDecl, visit func(Node) bool) {
 	}
 }
 
+func walkStaticForDecl(decl *StaticForDecl, visit func(Node) bool) {
+	Walk(decl.Iter, visit)
+
+	for _, item := range decl.Body {
+		Walk(item, visit)
+	}
+}
+
 func walkMacroDecl(decl *MacroDecl, visit func(Node) bool) {
 	for _, tp := range decl.TypeParams {
 		Walk(tp, visit)
@@ -320,15 +393,11 @@ func walkCompoundTypeOrStmtChildren(node Node, visit func(Node) bool) bool {
 func walkCompoundTypeChildren(node Node, visit func(Node) bool) bool {
 	switch typed := node.(type) {
 	case *EnumType:
-		for _, variant := range typed.Variants {
-			Walk(variant, visit)
-		}
+		walkEnumType(typed, visit)
 
 		return true
 	case *EnumVariant:
-		for _, field := range typed.Fields {
-			Walk(field, visit)
-		}
+		walkEnumVariant(typed, visit)
 
 		return true
 	case *ArrayType:
@@ -340,12 +409,31 @@ func walkCompoundTypeChildren(node Node, visit func(Node) bool) bool {
 		Walk(typed.Elem, visit)
 
 		return true
-	case *FuncType:
-		for _, param := range typed.Params {
-			Walk(param, visit)
-		}
+	case *DynTraitType:
+		Walk(typed.Trait, visit)
 
-		Walk(typed.ReturnType, visit)
+		return true
+	case *ConstArgType:
+		Walk(typed.Expr, visit)
+
+		return true
+	case *FuncType:
+		walkFuncType(typed, visit)
+
+		return true
+	default:
+		return walkCompoundTypeExtra(node, visit)
+	}
+}
+
+func walkCompoundTypeExtra(node Node, visit func(Node) bool) bool {
+	switch typed := node.(type) {
+	case *TupleType:
+		walkTupleType(typed, visit)
+
+		return true
+	case *CapturingType:
+		Walk(typed.Inner, visit)
 
 		return true
 	default:
@@ -353,10 +441,46 @@ func walkCompoundTypeChildren(node Node, visit func(Node) bool) bool {
 	}
 }
 
+func walkTupleType(tupleType *TupleType, visit func(Node) bool) {
+	for _, elem := range tupleType.Elems {
+		Walk(elem, visit)
+	}
+}
+
+func walkEnumType(enumType *EnumType, visit func(Node) bool) {
+	for _, variant := range enumType.Variants {
+		Walk(variant, visit)
+	}
+}
+
+func walkEnumVariant(variant *EnumVariant, visit func(Node) bool) {
+	for _, field := range variant.Fields {
+		Walk(field, visit)
+	}
+}
+
+func walkFuncType(funcType *FuncType, visit func(Node) bool) {
+	for _, param := range funcType.Params {
+		Walk(param, visit)
+	}
+
+	Walk(funcType.ReturnType, visit)
+}
+
 func walkControlAndPatternChildren(node Node, visit func(Node) bool) bool {
+	if walkStaticControlChildren(node, visit) {
+		return true
+	}
+
 	switch typed := node.(type) {
 	case *ForInStmt:
 		Walk(typed.Iter, visit)
+		Walk(typed.Body, visit)
+
+		return true
+	case *WhileLetStmt:
+		Walk(typed.Pattern, visit)
+		Walk(typed.Target, visit)
 		Walk(typed.Body, visit)
 
 		return true
@@ -365,11 +489,7 @@ func walkControlAndPatternChildren(node Node, visit func(Node) bool) bool {
 
 		return true
 	case *SwitchStmt:
-		Walk(typed.Target, visit)
-
-		for _, arm := range typed.Cases {
-			Walk(arm, visit)
-		}
+		walkSwitchStmt(typed, visit)
 
 		return true
 	case *SwitchCase:
@@ -386,6 +506,41 @@ func walkControlAndPatternChildren(node Node, visit func(Node) bool) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func walkStaticControlChildren(node Node, visit func(Node) bool) bool {
+	switch typed := node.(type) {
+	case *StaticIfStmt:
+		Walk(typed.Cond, visit)
+		Walk(typed.Then, visit)
+		Walk(typed.ElseIf, visit)
+		Walk(typed.Else, visit)
+
+		return true
+	case *StaticForStmt:
+		Walk(typed.Iter, visit)
+		Walk(typed.Body, visit)
+
+		return true
+	case *StaticSwitchStmt:
+		Walk(typed.Target, visit)
+
+		for _, arm := range typed.Cases {
+			Walk(arm, visit)
+		}
+
+		return true
+	default:
+		return false
+	}
+}
+
+func walkSwitchStmt(stmt *SwitchStmt, visit func(Node) bool) {
+	Walk(stmt.Target, visit)
+
+	for _, arm := range stmt.Cases {
+		Walk(arm, visit)
 	}
 }
 
@@ -410,6 +565,18 @@ func walkPattern(pat *Pattern, visit func(Node) bool) {
 	for _, arg := range pat.VariantArgs {
 		Walk(arg, visit)
 	}
+
+	for _, elem := range pat.SlicePrefix {
+		Walk(elem, visit)
+	}
+
+	for _, elem := range pat.SliceSuffix {
+		Walk(elem, visit)
+	}
+
+	for _, elem := range pat.TupleElems {
+		Walk(elem, visit)
+	}
 }
 
 func walkCompoundExprChildren(node Node, visit func(Node) bool) {
@@ -422,6 +589,8 @@ func walkCompoundExprChildren(node Node, visit func(Node) bool) {
 
 func walkPostfixExprChildren(node Node, visit func(Node) bool) bool {
 	switch typed := node.(type) {
+	case *LeadingDotExpr:
+		return true
 	case *DerefExpr:
 		Walk(typed.Target, visit)
 
@@ -455,25 +624,64 @@ func walkPostfixExprChildren(node Node, visit func(Node) bool) bool {
 }
 
 func walkStructuredExprChildren(node Node, visit func(Node) bool) {
+	if walkControlExprChildren(node, visit) {
+		return
+	}
+
 	switch typed := node.(type) {
 	case *ArrayLitExpr:
 		Walk(typed.Type, visit)
-
-		for _, elem := range typed.Elems {
-			Walk(elem, visit)
-		}
+		walkExprSlice(typed.Elems, visit)
 	case *FuncLitExpr:
 		walkFuncLitExpr(typed, visit)
-	case *SwitchExpr:
-		Walk(typed.Target, visit)
-
-		for _, arm := range typed.Cases {
-			Walk(arm, visit)
-		}
 	case *MacroCallExpr:
 		walkMacroCallExpr(typed, visit)
 	case *QuoteExpr:
 		walkQuoteExpr(typed, visit)
+	case *TupleExpr:
+		walkExprSlice(typed.Elems, visit)
+	case *RangeExpr:
+		Walk(typed.Start, visit)
+		Walk(typed.End, visit)
+	}
+}
+
+func walkControlExprChildren(node Node, visit func(Node) bool) bool {
+	switch typed := node.(type) {
+	case *SwitchExpr:
+		walkSwitchExpr(typed, visit)
+	case *IfExpr:
+		Walk(typed.Pattern, visit)
+		Walk(typed.Cond, visit)
+		Walk(typed.Then, visit)
+		Walk(typed.Else, visit)
+	case *LabeledBlockExpr:
+		Walk(typed.Body, visit)
+		Walk(typed.TailExpr, visit)
+	case *IsExpr:
+		Walk(typed.Target, visit)
+		Walk(typed.Pattern, visit)
+		Walk(typed.Guard, visit)
+	case *LoopExpr:
+		Walk(typed.Loop, visit)
+	default:
+		return false
+	}
+
+	return true
+}
+
+func walkExprSlice(exprs []Expr, visit func(Node) bool) {
+	for _, elem := range exprs {
+		Walk(elem, visit)
+	}
+}
+
+func walkSwitchExpr(expr *SwitchExpr, visit func(Node) bool) {
+	Walk(expr.Target, visit)
+
+	for _, arm := range expr.Cases {
+		Walk(arm, visit)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 const testEntryModule = "main"
@@ -62,6 +63,9 @@ func analyzeHelloForIR(t *testing.T) *sema.Program {
 		Loader:          sema.NewFSLoader(helloDir),
 		EntryModulePath: testEntryModule,
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if err != nil {
 		t.Fatalf("analyze failed: %v", err)
@@ -129,13 +133,16 @@ func makeTestInst(op ir.Op, typ ir.Type, res ir.ValueID, args []ir.ValueID) ir.I
 		Result:       res,
 		ExtraResults: nil,
 		Args:         args,
+		CallArgABI:   nil,
 		ImmInt:       0,
 		CmpPred:      ir.CmpEq,
 		Signed:       false,
+		IsTailCall:   false,
 		Target:       ir.NoBlockID,
 		TargetArgs:   nil,
 		ElseTarget:   ir.NoBlockID,
 		ElseArgs:     nil,
+		SwitchCases:  nil,
 		Callee:       0,
 		RuntimeSym:   "",
 		DataID:       ir.NoDataID,
@@ -152,7 +159,9 @@ func TestVerifyRejectsDominanceViolation(t *testing.T) {
 		LinkName:    "bad_dom",
 		DisplayName: "bad_dom",
 		IsExtern:    false,
+		IsVariadic:  false,
 		ParamTypes:  []ir.Type{ir.TypeI8},
+		ParamABI:    nil,
 		ReturnTypes: []ir.Type{ir.TypeI64},
 		EntryBlock:  0,
 		Blocks:      nil,
@@ -185,6 +194,59 @@ func TestVerifyRejectsDominanceViolation(t *testing.T) {
 	if !errors.Is(err, ir.ErrVerify) {
 		t.Fatalf("expected ErrVerify for dominance violation, got %v", err)
 	}
+}
+
+func TestVerifyRejectsBrokenArityDataIDAndDefMetadata(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bad_checked_arith_data_id", func(t *testing.T) {
+		t.Parallel()
+
+		mod := buildHelloSSA(t, mir.ModeDebug)
+		found := false
+
+		for _, fn := range mod.Funcs {
+			for instIdx := range fn.Insts {
+				if fn.Insts[instIdx].Op == ir.OpCheckedAdd || fn.Insts[instIdx].Op == ir.OpCheckedSub {
+					fn.Insts[instIdx].DataID = 9999
+					found = true
+
+					break
+				}
+			}
+
+			if found {
+				break
+			}
+		}
+
+		if !found {
+			t.Fatal("expected at least one checked arith instruction in hello world debug IR")
+		}
+
+		err := ir.Verify(mod)
+		if !errors.Is(err, ir.ErrVerify) {
+			t.Fatalf("expected ErrVerify for bad DataID, got %v", err)
+		}
+	})
+
+	t.Run("corrupted_def_block_metadata", func(t *testing.T) {
+		t.Parallel()
+
+		mod := buildHelloSSA(t, mir.ModeDebug)
+		entryFunc := mod.Funcs[mod.EntryFunc]
+
+		if len(entryFunc.Values) == 0 {
+			t.Fatal("expected values in entry func")
+		}
+
+		entryFunc.Values[0].DefBlock = ir.NoBlockID
+
+		err := ir.Verify(mod)
+		if !errors.Is(err, ir.ErrVerify) {
+			t.Fatalf("expected ErrVerify for corrupted DefBlock, got %v", err)
+		}
+	})
 }
 
 func TestLowerAndVerifyAllE2ESSA(t *testing.T) {
@@ -243,6 +305,18 @@ func isRunnableE2ESource(src string) bool {
 func lowerAndVerifyE2EFile(t *testing.T, path, src string) {
 	t.Helper()
 
+	unit := collectE2EMonoUnit(t, path, src)
+	engine := layout.NewEngine(layout.TargetLinuxAMD64())
+	isTrapSample := strings.Contains(src, "// Trap:")
+
+	for _, mode := range []mir.BuildMode{mir.ModeDebug, mir.ModeReleaseSafe, mir.ModeReleaseFast} {
+		verifyE2EMode(t, unit, engine, mode, isTrapSample)
+	}
+}
+
+func collectE2EMonoUnit(t *testing.T, path, src string) *mono.Unit {
+	t.Helper()
+
 	fileSet := source.NewFileSet()
 	srcFile := fileSet.Add(path, src)
 	bag := diag.NewBag()
@@ -261,6 +335,9 @@ func lowerAndVerifyE2EFile(t *testing.T, path, src string) {
 		Loader:          sema.NewFSLoader(filepath.Dir(path)),
 		EntryModulePath: testEntryModule,
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if semaErr != nil || bag.HasErrors() {
 		t.Fatalf("sema failed: err=%v diags=%v", semaErr, bag.Diagnostics())
@@ -271,20 +348,77 @@ func lowerAndVerifyE2EFile(t *testing.T, path, src string) {
 		t.Fatalf("mono.Collect: %v", monoErr)
 	}
 
-	engine := layout.NewEngine(layout.TargetLinuxAMD64())
+	return unit
+}
 
-	mirProg, mirErr := mir.Build(unit, engine, mir.ModeDebug)
+func verifyE2EMode(
+	t *testing.T,
+	unit *mono.Unit,
+	engine *layout.Engine,
+	mode mir.BuildMode,
+	isTrapSample bool,
+) {
+	t.Helper()
+
+	unoptMod, optMod := lowerAndOptimizeE2E(t, unit, engine, mode)
+
+	if moduleHasExternFuncs(unoptMod) || moduleEntryNeedsArgs(unoptMod) || (isTrapSample && mode == mir.ModeReleaseFast) {
+		return
+	}
+
+	unoptRes, runErr := newIRInterpreter(unoptMod).run()
+	if errors.Is(runErr, errInterpUnsupportedSyscall) {
+		return
+	}
+
+	if runErr != nil {
+		t.Fatalf("mode %s interp unopt: %v", mode.String(), runErr)
+	}
+
+	optRes, runOptErr := newIRInterpreter(optMod).run()
+	if errors.Is(runOptErr, errInterpUnsupportedSyscall) {
+		return
+	}
+
+	if runOptErr != nil {
+		t.Fatalf("mode %s interp opt: %v", mode.String(), runOptErr)
+	}
+
+	compareExecResults(t, mode.String(), unoptRes, optRes)
+}
+
+func lowerAndOptimizeE2E(
+	t *testing.T,
+	unit *mono.Unit,
+	engine *layout.Engine,
+	mode mir.BuildMode,
+) (*ir.Module, *ir.Module) {
+	t.Helper()
+
+	mirProg, mirErr := mir.Build(unit, engine, mode)
 	if mirErr != nil {
-		t.Fatalf("mir.Build: %v", mirErr)
+		t.Fatalf("mode %s mir.Build: %v", mode.String(), mirErr)
 	}
 
-	irMod, irErr := ir.LowerFromMIR(mirProg, engine)
+	unoptMod, irErr := ir.LowerFromMIR(mirProg, engine)
 	if irErr != nil {
-		t.Fatalf("ir.LowerFromMIR: %v", irErr)
+		t.Fatalf("mode %s ir.LowerFromMIR: %v", mode.String(), irErr)
 	}
 
-	verifyErr := ir.Verify(irMod)
+	verifyErr := ir.Verify(unoptMod)
 	if verifyErr != nil {
-		t.Fatalf("ir.Verify: %v\n%s", verifyErr, ir.Format(irMod))
+		t.Fatalf("mode %s unopt ir.Verify: %v\n%s", mode.String(), verifyErr, ir.Format(unoptMod))
 	}
+
+	optMod, optLowerErr := ir.LowerFromMIR(mirProg, engine)
+	if optLowerErr != nil {
+		t.Fatalf("mode %s ir.LowerFromMIR (opt): %v", mode.String(), optLowerErr)
+	}
+
+	optErr := ir.OptimizeAndVerifyPerPass(optMod, ir.OptRelease)
+	if optErr != nil {
+		t.Fatalf("mode %s ir.OptimizeAndVerifyPerPass: %v\n%s", mode.String(), optErr, ir.Format(optMod))
+	}
+
+	return unoptMod, optMod
 }

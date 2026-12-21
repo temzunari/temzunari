@@ -165,7 +165,7 @@ func TestLowerMalformedCSTRecoveryNoPanicAndNoCascade(t *testing.T) {
 		name string
 		src  string
 	}{
-		{name: "positional_arg", src: "function main() { f(to: out, (-x)); }"},
+		{name: "malformed_call_arg", src: "function main() { f(to: out, a: ); }"},
 		{name: "missing_semicolon", src: "function main() { var a = 1i32\n var b = 2i32; return; }"},
 		{name: "invalid_top_level", src: "123i32 + 456i32\npublic import std.io;\nfunction ok() { return; }"},
 		{name: "invalid_bindings", src: "const missing_init: Int32;\nvar missing_both;\ntype Broken struct { ; ok: Int32 }"},
@@ -178,7 +178,7 @@ func TestLowerMalformedCSTRecoveryNoPanicAndNoCascade(t *testing.T) {
 		{name: "lexer_invalid_and_unterminated", src: "function f() { @@@ \"unterminated\n return 1i32; }"},
 		{name: "stray_closing_delimiters", src: "))) }}} ]]] ;;;"},
 		{name: "missing_type_before_equals", src: "function f() { var x: = 1i32; }"},
-		{name: "missing_expr_in_parens", src: "function f() { var x = (); }"},
+		{name: "missing_expr_in_parens", src: "function f() { var x = (1i32 + ); }"},
 	}
 
 	for _, testCase := range cases {

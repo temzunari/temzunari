@@ -1,9 +1,8 @@
 package asm
 
 import (
+	"math"
 	"strconv"
-
-	"github.com/temzunari/temzunari/internal/obj/elf64"
 )
 
 type exprKind uint8
@@ -30,7 +29,7 @@ type exprNode struct {
 }
 
 type symLocation struct {
-	section elf64.SectionKind
+	secIdx  int
 	offset  uint64
 	isConst bool
 	constV  int64
@@ -38,28 +37,28 @@ type symLocation struct {
 }
 
 func emptySymLocation() symLocation {
-	return symLocation{section: elf64.SectionUndef, offset: 0, isConst: false, constV: 0, defined: false}
+	return symLocation{secIdx: secIdxUndef, offset: 0, isConst: false, constV: 0, defined: false}
 }
 
 type evalContext struct {
 	filename       string
-	section        elf64.SectionKind
+	secIdx         int
 	dot            uint64
 	stmtIdx        int
 	lookupSym      func(name string) (symLocation, bool)
-	lookupNumLabel func(num int64, forward bool, sec elf64.SectionKind, stmtIdx int) (symLocation, bool)
+	lookupNumLabel func(num int64, forward bool, secIdx int, stmtIdx int) (symLocation, bool)
 }
 
 type evalResult struct {
 	val        int64
 	sym        string
-	symSec     elf64.SectionKind
+	symSecIdx  int
 	symOffset  uint64
 	symDefined bool
 }
 
 func zeroEvalResult() evalResult {
-	return evalResult{val: 0, sym: "", symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}
+	return evalResult{val: 0, sym: "", symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}
 }
 
 func (res evalResult) isConst() bool {
@@ -67,7 +66,47 @@ func (res evalResult) isConst() bool {
 }
 
 func (p *parser) parseExpr() (*exprNode, error) {
-	return p.parseBitOr()
+	return p.parseLogicalOr()
+}
+
+func (p *parser) parseLogicalOr() (*exprNode, error) {
+	left, err := p.parseLogicalAnd()
+	if err != nil {
+		return nil, err
+	}
+
+	for p.peek().kind == tokOrOr {
+		opTok := p.next()
+
+		right, rErr := p.parseLogicalAnd()
+		if rErr != nil {
+			return nil, rErr
+		}
+
+		left = newBinaryExpr(opTok.kind, left, right, opTok.line)
+	}
+
+	return left, nil
+}
+
+func (p *parser) parseLogicalAnd() (*exprNode, error) {
+	left, err := p.parseBitOr()
+	if err != nil {
+		return nil, err
+	}
+
+	for p.peek().kind == tokAndAnd {
+		opTok := p.next()
+
+		right, rErr := p.parseBitOr()
+		if rErr != nil {
+			return nil, rErr
+		}
+
+		left = newBinaryExpr(opTok.kind, left, right, opTok.line)
+	}
+
+	return left, nil
 }
 
 func (p *parser) parseBitOr() (*exprNode, error) {
@@ -111,12 +150,52 @@ func (p *parser) parseBitXor() (*exprNode, error) {
 }
 
 func (p *parser) parseBitAnd() (*exprNode, error) {
-	left, err := p.parseShift()
+	left, err := p.parseEquality()
 	if err != nil {
 		return nil, err
 	}
 
 	for p.peek().kind == tokAmp {
+		opTok := p.next()
+
+		right, rErr := p.parseEquality()
+		if rErr != nil {
+			return nil, rErr
+		}
+
+		left = newBinaryExpr(opTok.kind, left, right, opTok.line)
+	}
+
+	return left, nil
+}
+
+func (p *parser) parseEquality() (*exprNode, error) {
+	left, err := p.parseRelational()
+	if err != nil {
+		return nil, err
+	}
+
+	for p.peek().kind == tokEqEq || p.peek().kind == tokNotEq {
+		opTok := p.next()
+
+		right, rErr := p.parseRelational()
+		if rErr != nil {
+			return nil, rErr
+		}
+
+		left = newBinaryExpr(opTok.kind, left, right, opTok.line)
+	}
+
+	return left, nil
+}
+
+func (p *parser) parseRelational() (*exprNode, error) {
+	left, err := p.parseShift()
+	if err != nil {
+		return nil, err
+	}
+
+	for isRelationalOp(p.peek().kind) {
 		opTok := p.next()
 
 		right, rErr := p.parseShift()
@@ -128,6 +207,10 @@ func (p *parser) parseBitAnd() (*exprNode, error) {
 	}
 
 	return left, nil
+}
+
+func isRelationalOp(kind tokenKind) bool {
+	return kind == tokLT || kind == tokLE || kind == tokGT || kind == tokGE
 }
 
 func (p *parser) parseShift() (*exprNode, error) {
@@ -192,7 +275,7 @@ func (p *parser) parseMulDiv() (*exprNode, error) {
 
 func (p *parser) parseUnary() (*exprNode, error) {
 	tok := p.peek()
-	if tok.kind == tokPlus || tok.kind == tokMinus || tok.kind == tokTilde {
+	if tok.kind == tokPlus || tok.kind == tokMinus || tok.kind == tokTilde || tok.kind == tokBang {
 		p.next()
 
 		sub, err := p.parseUnary()
@@ -318,14 +401,14 @@ func evalExpr(node *exprNode, ctx evalContext) (evalResult, error) {
 
 	switch node.kind {
 	case exprConst:
-		return evalResult{val: node.val, sym: "", symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}, nil
+		return evalResult{val: node.val, sym: "", symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}, nil
 	case exprDot:
 		return evalResult{
 			val:        0,
 			sym:        ".",
-			symSec:     ctx.section,
+			symSecIdx:  ctx.secIdx,
 			symOffset:  ctx.dot,
-			symDefined: true,
+			symDefined: ctx.secIdx >= 0,
 		}, nil
 	case exprSym:
 		return evalSymExpr(node, ctx), nil
@@ -342,23 +425,23 @@ func evalExpr(node *exprNode, ctx evalContext) (evalResult, error) {
 
 func evalSymExpr(node *exprNode, ctx evalContext) evalResult {
 	if ctx.lookupSym == nil {
-		return evalResult{val: 0, sym: node.sym, symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}
+		return evalResult{val: 0, sym: node.sym, symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}
 	}
 
 	loc, ok := ctx.lookupSym(node.sym)
 	if !ok {
-		return evalResult{val: 0, sym: node.sym, symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}
+		return evalResult{val: 0, sym: node.sym, symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}
 	}
 
 	if loc.isConst {
-		return evalResult{val: loc.constV, sym: "", symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}
+		return evalResult{val: loc.constV, sym: "", symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}
 	}
 
 	if loc.defined {
-		return evalResult{val: 0, sym: node.sym, symSec: loc.section, symOffset: loc.offset, symDefined: true}
+		return evalResult{val: 0, sym: node.sym, symSecIdx: loc.secIdx, symOffset: loc.offset, symDefined: true}
 	}
 
-	return evalResult{val: 0, sym: node.sym, symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}
+	return evalResult{val: 0, sym: node.sym, symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}
 }
 
 func evalNumLabelExpr(node *exprNode, ctx evalContext) (evalResult, error) {
@@ -368,7 +451,7 @@ func evalNumLabelExpr(node *exprNode, ctx evalContext) (evalResult, error) {
 		)
 	}
 
-	loc, ok := ctx.lookupNumLabel(node.numLabel, node.forward, ctx.section, ctx.stmtIdx)
+	loc, ok := ctx.lookupNumLabel(node.numLabel, node.forward, ctx.secIdx, ctx.stmtIdx)
 	if !ok {
 		dir := "b"
 		if node.forward {
@@ -381,7 +464,7 @@ func evalNumLabelExpr(node *exprNode, ctx evalContext) (evalResult, error) {
 	}
 
 	return evalResult{
-		val: 0, sym: numLabelSymName, symSec: loc.section, symOffset: loc.offset, symDefined: true,
+		val: 0, sym: numLabelSymName, symSecIdx: loc.secIdx, symOffset: loc.offset, symDefined: true,
 	}, nil
 }
 
@@ -409,6 +492,12 @@ func evalUnaryExpr(node *exprNode, ctx evalContext) (evalResult, error) {
 
 	if node.op == tokTilde {
 		sub.val = ^sub.val
+
+		return sub, nil
+	}
+
+	if node.op == tokBang {
+		sub.val = boolToInt64(sub.val == 0)
 
 		return sub, nil
 	}
@@ -444,7 +533,7 @@ func evalBinaryExpr(node *exprNode, ctx evalContext) (evalResult, error) {
 		return zeroEvalResult(), err
 	}
 
-	return evalResult{val: val, sym: "", symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}, nil
+	return evalResult{val: val, sym: "", symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}, nil
 }
 
 func evalAdd(lhs, rhs evalResult, ctx evalContext, line int) (evalResult, error) {
@@ -478,10 +567,10 @@ func evalSub(lhs, rhs evalResult, ctx evalContext, line int) (evalResult, error)
 		return lhs, nil
 	}
 
-	if !lhs.isConst() && lhs.symDefined && rhs.symDefined && lhs.symSec == rhs.symSec {
+	if !lhs.isConst() && lhs.symDefined && rhs.symDefined && lhs.symSecIdx == rhs.symSecIdx {
 		diff := uint64ToInt64(lhs.symOffset-rhs.symOffset) + (lhs.val - rhs.val)
 
-		return evalResult{val: diff, sym: "", symSec: elf64.SectionUndef, symOffset: 0, symDefined: false}, nil
+		return evalResult{val: diff, sym: "", symSecIdx: secIdxUndef, symOffset: 0, symDefined: false}, nil
 	}
 
 	return zeroEvalResult(), asmErr(
@@ -494,28 +583,107 @@ func evalConstBinary(opKind tokenKind, lhs, rhs int64, filename string, line int
 		return evalConstDivMod(opKind, lhs, rhs, filename, line)
 	}
 
-	ops := map[tokenKind]func(int64, int64) int64{
-		tokStar:   func(a, b int64) int64 { return a * b },
-		tokLShift: func(a, b int64) int64 { return a << uint(max(b, 0)) },
-		tokRShift: func(a, b int64) int64 { return a >> uint(max(b, 0)) },
-		tokAmp:    func(a, b int64) int64 { return a & b },
-		tokPipe:   func(a, b int64) int64 { return a | b },
-		tokCaret:  func(a, b int64) int64 { return a ^ b },
+	if val, ok := evalConstArithBit(opKind, lhs, rhs); ok {
+		return val, nil
 	}
 
-	if fn, ok := ops[opKind]; ok {
-		return fn(lhs, rhs), nil
+	if val, ok := evalConstCompare(opKind, lhs, rhs); ok {
+		return val, nil
 	}
 
 	return 0, asmErr(ErrSyntax, filename, line, "unsupported binary operator in expression")
 }
 
-func evalConstDivMod(op tokenKind, lhs, rhs int64, filename string, line int) (int64, error) {
+func evalConstArithBit(opKind tokenKind, lhs, rhs int64) (int64, bool) {
+	if opKind == tokStar {
+		return lhs * rhs, true
+	}
+
+	if opKind == tokLShift {
+		return lhs << uint(max(rhs, 0)), true
+	}
+
+	if opKind == tokRShift {
+		return lhs >> uint(max(rhs, 0)), true
+	}
+
+	if opKind == tokAmp {
+		return lhs & rhs, true
+	}
+
+	if opKind == tokPipe {
+		return lhs | rhs, true
+	}
+
+	if opKind == tokCaret {
+		return lhs ^ rhs, true
+	}
+
+	return 0, false
+}
+
+func evalConstCompare(opKind tokenKind, lhs, rhs int64) (int64, bool) {
+	if val, ok := evalConstRel(opKind, lhs, rhs); ok {
+		return val, true
+	}
+
+	if opKind == tokAndAnd {
+		return boolToInt64(lhs != 0 && rhs != 0), true
+	}
+
+	if opKind == tokOrOr {
+		return boolToInt64(lhs != 0 || rhs != 0), true
+	}
+
+	return 0, false
+}
+
+func evalConstRel(opKind tokenKind, lhs, rhs int64) (int64, bool) {
+	if opKind == tokEqEq {
+		return boolToInt64(lhs == rhs), true
+	}
+
+	if opKind == tokNotEq {
+		return boolToInt64(lhs != rhs), true
+	}
+
+	if opKind == tokLT {
+		return boolToInt64(lhs < rhs), true
+	}
+
+	if opKind == tokLE {
+		return boolToInt64(lhs <= rhs), true
+	}
+
+	if opKind == tokGT {
+		return boolToInt64(lhs > rhs), true
+	}
+
+	if opKind == tokGE {
+		return boolToInt64(lhs >= rhs), true
+	}
+
+	return 0, false
+}
+
+func boolToInt64(cond bool) int64 {
+	if cond {
+		return 1
+	}
+
+	return 0
+}
+
+func evalConstDivMod(opKind tokenKind, lhs, rhs int64, filename string, line int) (int64, error) {
 	if rhs == 0 {
 		return 0, asmErr(ErrSyntax, filename, line, "division by zero in constant expression")
 	}
 
-	if op == tokSlash {
+	if lhs == math.MinInt64 && rhs == -1 {
+		return 0, asmErr(ErrSyntax, filename, line, "signed 64-bit integer overflow in constant expression")
+	}
+
+	if opKind == tokSlash {
 		return lhs / rhs, nil
 	}
 

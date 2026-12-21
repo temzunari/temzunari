@@ -10,6 +10,7 @@ import (
 
 	"github.com/temzunari/temzunari/internal/ast"
 	"github.com/temzunari/temzunari/internal/sema"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 const (
@@ -17,16 +18,16 @@ const (
 	sliceFields   = 2
 	maxTagUint8   = math.MaxUint8 + 1
 	maxTagUint16  = math.MaxUint16 + 1
-	tagSizeByte   = 1
-	tagSizeWord   = 2
-	tagSizeDWord  = 4
-	defaultAlign1 = 1
-
-	amd64PointerSize  = 8
-	amd64PointerAlign = 8
-	amd64MaxAlign     = 16
+	tagSizeByte      = 1
+	tagSizeWord      = 2
+	tagSizeDWord     = 4
+	defaultAlign1    = 1
+	maxExplicitAlign = uint64(1) << 29
 
 	layoutAttrName = "layout"
+	reprAttrName   = "repr"
+	packedAttrName = "packed"
+	alignAttrName  = "align"
 	cLayoutArgName = "c"
 )
 
@@ -37,24 +38,37 @@ var (
 	ErrCyclicType = errors.New("cyclic type layout detected")
 	// ErrLayoutOverflow indicates a computed type size or alignment exceeded uint64 bounds.
 	ErrLayoutOverflow = errors.New("type layout size overflow")
+	// ErrInvalidLayoutAttr indicates a type declaration carries an invalid or unsupported layout attribute.
+	ErrInvalidLayoutAttr = errors.New("invalid layout attribute")
 )
 
 // Target describes ABI-level scalar sizing parameters for a compilation target.
 type Target struct {
+	Spec         target.Spec
 	Name         string
 	PointerSize  uint64
 	PointerAlign uint64
 	MaxAlign     uint64
 }
 
+// TargetFromSpec converts a target.Spec into a layout Target.
+func TargetFromSpec(spec target.Spec) Target {
+	if spec.PointerSize == 0 {
+		spec = target.LinuxAMD64()
+	}
+
+	return Target{
+		Spec:         spec,
+		Name:         spec.Name,
+		PointerSize:  spec.PointerSize,
+		PointerAlign: spec.PointerAlign,
+		MaxAlign:     spec.MaxAlign,
+	}
+}
+
 // TargetLinuxAMD64 returns the System V AMD64 Linux target layout parameters.
 func TargetLinuxAMD64() Target {
-	return Target{
-		Name:         "x86_64-linux",
-		PointerSize:  amd64PointerSize,
-		PointerAlign: amd64PointerAlign,
-		MaxAlign:     amd64MaxAlign,
-	}
+	return TargetFromSpec(target.LinuxAMD64())
 }
 
 // FieldLayout describes the physical offset and size of a single struct or variant payload field.
@@ -187,7 +201,7 @@ func (engine *Engine) compute(typ *sema.Type) (*TypeLayout, error) {
 
 func (engine *Engine) computeScalar(typ *sema.Type) (*TypeLayout, bool, error) {
 	switch typ.Kind {
-	case sema.TypeVoid:
+	case sema.TypeVoid, sema.TypeNever:
 		return newScalarLayout(typ, 0, defaultAlign1), true, nil
 	case sema.TypeBool:
 		return newScalarLayout(typ, 1, 1), true, nil
@@ -200,16 +214,29 @@ func (engine *Engine) computeScalar(typ *sema.Type) (*TypeLayout, bool, error) {
 
 		return res, true, err
 	case sema.TypePointer:
-		return newScalarLayout(typ, engine.target.PointerSize, engine.target.PointerAlign), true, nil
+		return engine.computePointer(typ), true, nil
 	case sema.TypeFunc:
-		if typ.Func == nil || !typ.Func.IsClosure {
-			return newScalarLayout(typ, engine.target.PointerSize, engine.target.PointerAlign), true, nil
-		}
-
-		return nil, false, nil
+		return engine.computeFuncPointer(typ)
 	case sema.TypeSlice, sema.TypeArray, sema.TypeDistinct, sema.TypeStruct, sema.TypeEnum,
-		sema.TypeInvalid, sema.TypeTypeParam, sema.TypeTrait, sema.TypeModule, sema.TypeMeta:
+		sema.TypeInvalid, sema.TypeTypeParam, sema.TypeTrait, sema.TypeDynTrait,
+		sema.TypeConstVal, sema.TypeModule, sema.TypeMeta:
 		return nil, false, nil
+	}
+
+	return nil, false, nil
+}
+
+func (engine *Engine) computePointer(typ *sema.Type) *TypeLayout {
+	if typ.IsDynPointer() {
+		return engine.computeDynPointer(typ)
+	}
+
+	return newScalarLayout(typ, engine.target.PointerSize, engine.target.PointerAlign)
+}
+
+func (engine *Engine) computeFuncPointer(typ *sema.Type) (*TypeLayout, bool, error) {
+	if typ.Func == nil || !typ.Func.IsClosure {
+		return newScalarLayout(typ, engine.target.PointerSize, engine.target.PointerAlign), true, nil
 	}
 
 	return nil, false, nil
@@ -229,8 +256,9 @@ func (engine *Engine) computeComposite(typ *sema.Type) (*TypeLayout, error) {
 		return engine.computeEnum(typ)
 	case sema.TypeFunc:
 		return engine.computeClosure(typ)
-	case sema.TypeInvalid, sema.TypeVoid, sema.TypeBool, sema.TypeInt, sema.TypeFloat,
-		sema.TypePointer, sema.TypeTypeParam, sema.TypeTrait, sema.TypeModule, sema.TypeMeta:
+	case sema.TypeInvalid, sema.TypeVoid, sema.TypeNever, sema.TypeBool, sema.TypeInt, sema.TypeFloat,
+		sema.TypePointer, sema.TypeTypeParam, sema.TypeTrait, sema.TypeDynTrait,
+		sema.TypeConstVal, sema.TypeModule, sema.TypeMeta:
 		return nil, fmt.Errorf("%w: %s", ErrInvalidType, typ.String())
 	}
 
@@ -344,19 +372,97 @@ func (engine *Engine) computeDistinct(typ *sema.Type) (*TypeLayout, error) {
 	return &copied, nil
 }
 
+func (engine *Engine) computeDynPointer(typ *sema.Type) *TypeLayout {
+	ptrSize := engine.target.PointerSize
+	ptrAlign := engine.target.PointerAlign
+
+	return &TypeLayout{
+		Type:      typ,
+		Size:      sliceFields * ptrSize,
+		Align:     ptrAlign,
+		IsCLayout: false,
+		Fields: []FieldLayout{
+			{
+				Name:      "data",
+				DeclIndex: 0,
+				Offset:    0,
+				Size:      ptrSize,
+				Align:     ptrAlign,
+				Type:      nil,
+			},
+			{
+				Name:      "vtable",
+				DeclIndex: 1,
+				Offset:    ptrSize,
+				Size:      ptrSize,
+				Align:     ptrAlign,
+				Type:      nil,
+			},
+		},
+		TagSize:       0,
+		PayloadOffset: 0,
+		Variants:      nil,
+	}
+}
+
 func (engine *Engine) computeStruct(typ *sema.Type) (*TypeLayout, error) {
 	if typ.Struct == nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidType, typ.String())
 	}
 
-	isCLayout := hasCLayoutAttribute(typ.Struct.Decl)
+	attrs, err := parseStructLayoutAttrs(typ.Struct.Decl)
+	if err != nil {
+		return nil, err
+	}
 
-	entries := make([]fieldEntry, 0, len(typ.Struct.Fields))
+	entries, err := engine.collectStructFieldEntries(typ.Struct.Fields, attrs.isPacked)
+	if err != nil {
+		return nil, err
+	}
 
-	for idx, field := range typ.Struct.Fields {
+	autoPack := !attrs.isCLayout && !attrs.isPacked
+
+	fields, totalSize, maxAlign, err := packFields(entries, autoPack)
+	if err != nil {
+		return nil, err
+	}
+
+	if attrs.explicitAlign > maxAlign {
+		maxAlign = attrs.explicitAlign
+
+		totalSize, err = alignUp(totalSize, maxAlign)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return &TypeLayout{
+		Type:          typ,
+		Size:          totalSize,
+		Align:         maxAlign,
+		IsCLayout:     attrs.isCLayout || attrs.isPacked,
+		Fields:        fields,
+		TagSize:       0,
+		PayloadOffset: 0,
+		Variants:      nil,
+	}, nil
+}
+
+func (engine *Engine) collectStructFieldEntries(
+	fields []*sema.FieldInfo,
+	isPacked bool,
+) ([]fieldEntry, error) {
+	entries := make([]fieldEntry, 0, len(fields))
+
+	for idx, field := range fields {
 		fieldLayout, err := engine.LayoutOf(field.Type)
 		if err != nil {
 			return nil, err
+		}
+
+		fAlign := fieldLayout.Align
+		if isPacked {
+			fAlign = defaultAlign1
 		}
 
 		entries = append(entries, fieldEntry{
@@ -364,25 +470,11 @@ func (engine *Engine) computeStruct(typ *sema.Type) (*TypeLayout, error) {
 			declIndex: idx,
 			typ:       field.Type,
 			size:      fieldLayout.Size,
-			align:     fieldLayout.Align,
+			align:     fAlign,
 		})
 	}
 
-	fields, totalSize, maxAlign, err := packFields(entries, !isCLayout)
-	if err != nil {
-		return nil, err
-	}
-
-	return &TypeLayout{
-		Type:          typ,
-		Size:          totalSize,
-		Align:         maxAlign,
-		IsCLayout:     isCLayout,
-		Fields:        fields,
-		TagSize:       0,
-		PayloadOffset: 0,
-		Variants:      nil,
-	}, nil
+	return entries, nil
 }
 
 func (engine *Engine) computeClosure(typ *sema.Type) (*TypeLayout, error) {
@@ -438,40 +530,24 @@ func (engine *Engine) computeEnum(typ *sema.Type) (*TypeLayout, error) {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidType, typ.String())
 	}
 
-	tagSize := tagSizeForVariantCount(len(typ.Enum.Variants))
-	variants := make([]VariantLayout, 0, len(typ.Enum.Variants))
-
-	var (
-		maxPayloadSize  uint64
-		maxPayloadAlign uint64 = defaultAlign1
-	)
-
-	for _, variant := range typ.Enum.Variants {
-		variantLayout, err := engine.computeEnumVariant(variant)
-		if err != nil {
-			return nil, err
-		}
-
-		variants = append(variants, variantLayout)
-
-		if variantLayout.Size > maxPayloadSize {
-			maxPayloadSize = variantLayout.Size
-		}
-
-		if variantLayout.Align > maxPayloadAlign {
-			maxPayloadAlign = variantLayout.Align
-		}
-	}
-
-	enumAlign := max(tagSize, maxPayloadAlign)
-
-	payloadOffset, err := alignUp(tagSize, maxPayloadAlign)
+	attrs, err := parseEnumLayoutAttrs(typ.Enum.Decl, len(typ.Enum.Variants))
 	if err != nil {
 		return nil, err
 	}
 
-	if maxPayloadSize == 0 {
-		payloadOffset = tagSize
+	variants, maxPayloadSize, maxPayloadAlign, err := engine.collectEnumVariantLayouts(
+		typ.Enum.Variants,
+		!attrs.isCLayout,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	enumAlign := max(attrs.tagSize, maxPayloadAlign, attrs.explicitAlign)
+
+	payloadOffset, err := alignUp(attrs.tagSize, maxPayloadAlign)
+	if err != nil {
+		return nil, err
 	}
 
 	rawSize, err := checkedAdd(payloadOffset, maxPayloadSize)
@@ -488,15 +564,40 @@ func (engine *Engine) computeEnum(typ *sema.Type) (*TypeLayout, error) {
 		Type:          typ,
 		Size:          totalSize,
 		Align:         enumAlign,
-		IsCLayout:     false,
+		IsCLayout:     attrs.isCLayout,
 		Fields:        nil,
-		TagSize:       tagSize,
+		TagSize:       attrs.tagSize,
 		PayloadOffset: payloadOffset,
 		Variants:      variants,
 	}, nil
 }
 
-func (engine *Engine) computeEnumVariant(variant *sema.VariantInfo) (VariantLayout, error) {
+func (engine *Engine) collectEnumVariantLayouts(
+	variants []*sema.VariantInfo,
+	autoPack bool,
+) ([]VariantLayout, uint64, uint64, error) {
+	layouts := make([]VariantLayout, 0, len(variants))
+
+	var (
+		maxPayloadSize  uint64
+		maxPayloadAlign uint64 = defaultAlign1
+	)
+
+	for _, variant := range variants {
+		variantLayout, err := engine.computeEnumVariant(variant, autoPack)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+
+		layouts = append(layouts, variantLayout)
+		maxPayloadSize = max(maxPayloadSize, variantLayout.Size)
+		maxPayloadAlign = max(maxPayloadAlign, variantLayout.Align)
+	}
+
+	return layouts, maxPayloadSize, maxPayloadAlign, nil
+}
+
+func (engine *Engine) computeEnumVariant(variant *sema.VariantInfo, autoPack bool) (VariantLayout, error) {
 	entries := make([]fieldEntry, 0, len(variant.Fields))
 
 	for idx, field := range variant.Fields {
@@ -514,7 +615,7 @@ func (engine *Engine) computeEnumVariant(variant *sema.VariantInfo) (VariantLayo
 		})
 	}
 
-	fields, size, align, err := packFields(entries, true)
+	fields, size, align, err := packFields(entries, autoPack)
 	if err != nil {
 		return VariantLayout{}, err
 	}
@@ -591,23 +692,232 @@ func packFields(entries []fieldEntry, autoPack bool) ([]FieldLayout, uint64, uin
 	return fields, totalSize, maxAlign, nil
 }
 
-func hasCLayoutAttribute(decl *ast.TypeDecl) bool {
+type structLayoutAttrs struct {
+	isCLayout     bool
+	isPacked      bool
+	explicitAlign uint64
+}
+
+type enumLayoutAttrs struct {
+	isCLayout     bool
+	tagSize       uint64
+	explicitAlign uint64
+}
+
+func parseStructLayoutAttrs(decl *ast.TypeDecl) (structLayoutAttrs, error) {
+	result := structLayoutAttrs{
+		isCLayout:     false,
+		isPacked:      false,
+		explicitAlign: 0,
+	}
 	if decl == nil {
-		return false
+		return result, nil
 	}
 
 	for _, attr := range decl.Attributes {
-		if attr == nil || attr.Name.Name != layoutAttrName {
+		if attr == nil {
 			continue
 		}
 
-		ident, ok := attr.Arg.(*ast.IdentExpr)
-		if ok && ident.Name == cLayoutArgName {
-			return true
+		err := applyStructLayoutAttr(&result, attr)
+		if err != nil {
+			return structLayoutAttrs{}, err
 		}
 	}
 
-	return false
+	return result, nil
+}
+
+func applyStructLayoutAttr(dst *structLayoutAttrs, attr *ast.Attribute) error {
+	switch attr.Name.Name {
+	case layoutAttrName:
+		if !isCLayoutIdentArg(attr.Arg) {
+			return fmt.Errorf("%w: unsupported @layout argument on struct", ErrInvalidLayoutAttr)
+		}
+
+		dst.isCLayout = true
+	case reprAttrName:
+		if !isCLayoutStringArg(attr.Arg) {
+			return fmt.Errorf("%w: unsupported @repr argument on struct (expected \"C\")", ErrInvalidLayoutAttr)
+		}
+
+		dst.isCLayout = true
+	case packedAttrName:
+		if attr.Arg != nil {
+			return fmt.Errorf("%w: @packed does not accept arguments", ErrInvalidLayoutAttr)
+		}
+
+		dst.isPacked = true
+	case alignAttrName:
+		alignVal, err := validateAlignAttrArg(attr.Arg)
+		if err != nil {
+			return err
+		}
+
+		if alignVal > dst.explicitAlign {
+			dst.explicitAlign = alignVal
+		}
+	}
+
+	return nil
+}
+
+func parseEnumLayoutAttrs(decl *ast.TypeDecl, variantCount int) (enumLayoutAttrs, error) {
+	result := enumLayoutAttrs{
+		isCLayout:     false,
+		tagSize:       tagSizeForVariantCount(variantCount),
+		explicitAlign: 0,
+	}
+	if decl == nil {
+		return result, nil
+	}
+
+	var explicitTagSize uint64
+
+	for _, attr := range decl.Attributes {
+		if attr == nil {
+			continue
+		}
+
+		err := applyEnumLayoutAttr(&result, &explicitTagSize, variantCount, attr)
+		if err != nil {
+			return enumLayoutAttrs{}, err
+		}
+	}
+
+	if explicitTagSize > 0 {
+		result.tagSize = explicitTagSize
+	} else if result.isCLayout {
+		result.tagSize = max(result.tagSize, tagSizeDWord)
+	}
+
+	return result, nil
+}
+
+func applyEnumLayoutAttr(
+	dst *enumLayoutAttrs,
+	explicitTagSize *uint64,
+	variantCount int,
+	attr *ast.Attribute,
+) error {
+	switch attr.Name.Name {
+	case packedAttrName:
+		return fmt.Errorf("%w: @packed is not supported on enum declarations", ErrInvalidLayoutAttr)
+	case layoutAttrName:
+		if !isCLayoutIdentArg(attr.Arg) {
+			return fmt.Errorf("%w: unsupported @layout argument on enum", ErrInvalidLayoutAttr)
+		}
+
+		dst.isCLayout = true
+	case reprAttrName:
+		return applyEnumReprAttr(dst, explicitTagSize, variantCount, attr.Arg)
+	case alignAttrName:
+		alignVal, err := validateAlignAttrArg(attr.Arg)
+		if err != nil {
+			return err
+		}
+
+		if alignVal > dst.explicitAlign {
+			dst.explicitAlign = alignVal
+		}
+	}
+
+	return nil
+}
+
+func applyEnumReprAttr(
+	dst *enumLayoutAttrs,
+	explicitTagSize *uint64,
+	variantCount int,
+	arg ast.Expr,
+) error {
+	strLit, ok := arg.(*ast.StringLit)
+	if !ok {
+		return fmt.Errorf("%w: @repr on enum requires a string literal argument", ErrInvalidLayoutAttr)
+	}
+
+	reprName := string(strLit.Value)
+	if reprName == "C" || reprName == "c" {
+		dst.isCLayout = true
+
+		return nil
+	}
+
+	reqTagSize, err := parseEnumReprTagSize(reprName, variantCount)
+	if err != nil {
+		return err
+	}
+
+	if *explicitTagSize > 0 && *explicitTagSize != reqTagSize {
+		return fmt.Errorf("%w: conflicting @repr tag widths on enum", ErrInvalidLayoutAttr)
+	}
+
+	*explicitTagSize = reqTagSize
+
+	return nil
+}
+
+func parseEnumReprTagSize(reprName string, variantCount int) (uint64, error) {
+	switch reprName {
+	case "u8", "i8":
+		if variantCount > maxTagUint8 {
+			return 0, fmt.Errorf(
+				"%w: enum with %d variants does not fit in 1-byte @repr tag",
+				ErrInvalidLayoutAttr,
+				variantCount,
+			)
+		}
+
+		return tagSizeByte, nil
+	case "u16", "i16":
+		if variantCount > maxTagUint16 {
+			return 0, fmt.Errorf(
+				"%w: enum with %d variants does not fit in 2-byte @repr tag",
+				ErrInvalidLayoutAttr,
+				variantCount,
+			)
+		}
+
+		return tagSizeWord, nil
+	case "u32", "i32":
+		return tagSizeDWord, nil
+	default:
+		return 0, fmt.Errorf(
+			"%w: unsupported @repr(%q) on enum (expected \"C\", \"u8\", \"i8\", \"u16\", \"i16\", \"u32\", or \"i32\")",
+			ErrInvalidLayoutAttr,
+			reprName,
+		)
+	}
+}
+
+func isCLayoutIdentArg(arg ast.Expr) bool {
+	ident, ok := arg.(*ast.IdentExpr)
+
+	return ok && ident.Name == cLayoutArgName
+}
+
+func isCLayoutStringArg(arg ast.Expr) bool {
+	strLit, ok := arg.(*ast.StringLit)
+
+	return ok && (string(strLit.Value) == "C" || string(strLit.Value) == "c")
+}
+
+func validateAlignAttrArg(arg ast.Expr) (uint64, error) {
+	intLit, ok := arg.(*ast.IntLit)
+	if !ok {
+		return 0, fmt.Errorf("%w: @align requires a positive power-of-two integer literal", ErrInvalidLayoutAttr)
+	}
+
+	val := intLit.Value
+	if val == 0 || (val&(val-1)) != 0 {
+		return 0, fmt.Errorf("%w: @align(%d) must be a positive power of two", ErrInvalidLayoutAttr, val)
+	}
+
+	if val > maxExplicitAlign {
+		return 0, fmt.Errorf("%w: @align(%d) exceeds maximum alignment %d", ErrInvalidLayoutAttr, val, maxExplicitAlign)
+	}
+
+	return val, nil
 }
 
 func tagSizeForVariantCount(count int) uint64 {

@@ -1,11 +1,23 @@
 package ast
 
-// ImportDecl represents a module import declaration (`import std.fmt;` or `import util.step as s;`).
+// ImportItem represents a single imported item inside a selective import (`Vec` or `Vec as MyVec`).
+type ImportItem struct {
+	Base
+
+	Name  Ident
+	Alias *Ident
+}
+
+// ImportDecl represents a module import declaration (`import std.fmt;`, `import std.collections.{Vec, HashMap};`,
+// or `public import util.step as s;`).
 type ImportDecl struct {
 	Base
 
-	Path  Path
-	Alias *Ident
+	Public         bool
+	PackageVisible bool
+	Path           Path
+	Alias          *Ident
+	Items          []*ImportItem
 }
 
 func (*ImportDecl) declNode() {}
@@ -49,43 +61,51 @@ func (*ImportAsmDecl) declNode() {}
 type FunctionDecl struct {
 	Base
 
-	Attributes []*Attribute
-	Public     bool
-	IsConst    bool
-	Name       Ident
-	TypeParams []*TypeParam
-	Params     []*Param
-	ReturnType TypeExpr
-	Where      []*WherePredicate
-	Body       *BlockStmt
+	Attributes     []*Attribute
+	Public         bool
+	PackageVisible bool
+	IsConst        bool
+	ExternABI      string
+	IsVariadic     bool
+	Name           Ident
+	TypeParams     []*TypeParam
+	Params         []*Param
+	ReturnType     TypeExpr
+	Where          []*WherePredicate
+	Body           *BlockStmt
 }
 
 func (*FunctionDecl) declNode() {}
 
-// TypeParam represents a single generic type parameter (`T`).
+// TypeParam represents a single generic type or const parameter (`T`, `T = Int32`, or `const N: USize`).
 type TypeParam struct {
 	Base
 
-	Name Ident
+	IsConst   bool
+	Name      Ident
+	ConstType TypeExpr
+	Default   TypeExpr
 }
 
-// Param represents a single function parameter (`limit: Int32`).
+// Param represents a single function parameter (`limit: Int32` or `_ item: T`).
 type Param struct {
 	Base
 
-	Name Ident
-	Type TypeExpr
+	OmitLabel bool
+	Name      Ident
+	Type      TypeExpr
 }
 
 // TypeDecl represents a top-level type declaration (`type Writer struct { ... }`).
 type TypeDecl struct {
 	Base
 
-	Attributes []*Attribute
-	Public     bool
-	Name       Ident
-	TypeParams []*TypeParam
-	Body       TypeExpr
+	Attributes     []*Attribute
+	Public         bool
+	PackageVisible bool
+	Name           Ident
+	TypeParams     []*TypeParam
+	Body           TypeExpr
 }
 
 func (*TypeDecl) declNode() {}
@@ -94,9 +114,10 @@ func (*TypeDecl) declNode() {}
 type FieldDecl struct {
 	Base
 
-	Public bool
-	Name   Ident
-	Type   TypeExpr
+	Public         bool
+	PackageVisible bool
+	Name           Ident
+	Type           TypeExpr
 }
 
 // VarDecl represents a mutable variable declaration (`var x: T = expr;`).
@@ -104,12 +125,14 @@ type FieldDecl struct {
 type VarDecl struct {
 	Base
 
-	Attributes []*Attribute
-	Public     bool
-	MetaName   bool
-	Name       Ident
-	Type       TypeExpr
-	Init       Expr
+	Attributes     []*Attribute
+	Public         bool
+	PackageVisible bool
+	MetaName       bool
+	Name           Ident
+	BindingPattern *Pattern
+	Type           TypeExpr
+	Init           Expr
 }
 
 func (*VarDecl) declNode() {}
@@ -120,12 +143,14 @@ func (*VarDecl) stmtNode() {}
 type ConstDecl struct {
 	Base
 
-	Attributes []*Attribute
-	Public     bool
-	MetaName   bool
-	Name       Ident
-	Type       TypeExpr
-	Init       Expr
+	Attributes     []*Attribute
+	Public         bool
+	PackageVisible bool
+	MetaName       bool
+	Name           Ident
+	BindingPattern *Pattern
+	Type           TypeExpr
+	Init           Expr
 }
 
 func (*ConstDecl) declNode() {}

@@ -1,6 +1,7 @@
 package layout_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/temzunari/temzunari/internal/ast"
@@ -9,6 +10,7 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 func analyzeLayoutSource(t *testing.T, src string) *sema.Program {
@@ -32,6 +34,9 @@ func analyzeLayoutSource(t *testing.T, src string) *sema.Program {
 		Loader:          nil,
 		EntryModulePath: "main",
 		RequireMain:     false,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if err != nil {
 		t.Fatalf("analyze failed: %v", err)
@@ -192,5 +197,134 @@ func assertFieldOffset(t *testing.T, typeLayout *layout.TypeLayout, name string,
 
 	if field.Offset != want {
 		t.Fatalf("field %q offset = %d, want %d", name, field.Offset, want)
+	}
+}
+
+const enumReprAlignSource = `
+@repr("C")
+type CUnit enum {
+    Alpha
+    Beta
+}
+
+@repr("C")
+type CPayload enum {
+    Empty
+    Pair(a: UInt8, b: UInt64)
+}
+
+@repr("u16")
+type U16Enum enum {
+    One
+    Two
+}
+
+@align(64usize)
+type AlignedEnum enum {
+    A
+    B
+}
+
+@repr("C")
+@repr("u8")
+@align(16usize)
+type CByteAligned enum {
+    X
+    Y
+}
+`
+
+func TestEnumReprAndAlignLayouts(t *testing.T) {
+	t.Parallel()
+
+	prog := analyzeLayoutSource(t, enumReprAlignSource)
+	entry := prog.EntryModule()
+	engine := layout.NewEngine(layout.TargetLinuxAMD64())
+
+	enumChecks := []struct {
+		name        string
+		wantCLayout bool
+		wantTagSize uint64
+		wantPayload uint64
+		wantAlign   uint64
+		wantSize    uint64
+	}{
+		{name: "CUnit", wantCLayout: true, wantTagSize: 4, wantPayload: 4, wantAlign: 4, wantSize: 4},
+		{name: "CPayload", wantCLayout: true, wantTagSize: 4, wantPayload: 8, wantAlign: 8, wantSize: 24},
+		{name: "U16Enum", wantCLayout: false, wantTagSize: 2, wantPayload: 2, wantAlign: 2, wantSize: 2},
+		{name: "AlignedEnum", wantCLayout: false, wantTagSize: 1, wantPayload: 1, wantAlign: 64, wantSize: 64},
+		{name: "CByteAligned", wantCLayout: true, wantTagSize: 1, wantPayload: 1, wantAlign: 16, wantSize: 16},
+	}
+
+	for _, check := range enumChecks {
+		got := mustLayoutNamed(t, entry, engine, check.name)
+		if got.IsCLayout != check.wantCLayout ||
+			got.TagSize != check.wantTagSize ||
+			got.PayloadOffset != check.wantPayload ||
+			got.Align != check.wantAlign ||
+			got.Size != check.wantSize {
+			t.Fatalf(
+				"%s got (c=%v tag=%d payload=%d align=%d size=%d), want (c=%v tag=%d payload=%d align=%d size=%d)",
+				check.name,
+				got.IsCLayout, got.TagSize, got.PayloadOffset, got.Align, got.Size,
+				check.wantCLayout, check.wantTagSize, check.wantPayload, check.wantAlign, check.wantSize,
+			)
+		}
+	}
+
+	// Declaration order preserved in C-layout enum variant payload: a at 0, b at 8.
+	cPayload := mustLayoutNamed(t, entry, engine, "CPayload")
+	assertCPayloadVariantOrder(t, cPayload)
+}
+
+func assertCPayloadVariantOrder(t *testing.T, cPayload *layout.TypeLayout) {
+	t.Helper()
+
+	pairFields := cPayload.Variants[1].Fields
+	if len(pairFields) != 2 || pairFields[0].Name != "a" || pairFields[0].Offset != 0 ||
+		pairFields[1].Name != "b" || pairFields[1].Offset != 8 {
+		t.Fatalf("CPayload.Pair unexpected C field order/offsets: %+v", pairFields)
+	}
+}
+
+func TestInvalidLayoutAttributesRejected(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		src  string
+		typ  string
+	}{
+		{name: "struct_align_zero", src: "@align(0usize)\ntype S struct { x: UInt8 }\n", typ: "S"},
+		{name: "struct_align_non_pow2", src: "@align(3usize)\ntype S struct { x: UInt8 }\n", typ: "S"},
+		{name: "struct_align_too_large", src: "@align(1073741824usize)\ntype S struct { x: UInt8 }\n", typ: "S"},
+		{name: "struct_align_string_arg", src: "@align(\"16\")\ntype S struct { x: UInt8 }\n", typ: "S"},
+		{name: "struct_align_missing_arg", src: "@align\ntype S struct { x: UInt8 }\n", typ: "S"},
+		{name: "struct_align_negative", src: "@align(-8i32)\ntype S struct { x: UInt8 }\n", typ: "S"},
+		{name: "struct_repr_unsupported", src: "@repr(\"rust\")\ntype S struct { x: UInt8 }\n", typ: "S"},
+		{name: "enum_align_non_pow2", src: "@align(6usize)\ntype E enum { A }\n", typ: "E"},
+		{name: "enum_repr_unsupported", src: "@repr(\"u64\")\ntype E enum { A }\n", typ: "E"},
+		{name: "enum_repr_conflicting", src: "@repr(\"u8\")\n@repr(\"u32\")\ntype E enum { A }\n", typ: "E"},
+		{name: "enum_packed_rejected", src: "@packed\ntype E enum { A }\n", typ: "E"},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			prog := analyzeLayoutSource(t, testCase.src)
+			entry := prog.EntryModule()
+			engine := layout.NewEngine(layout.TargetLinuxAMD64())
+
+			sym, found := entry.Scope.LookupLocal(testCase.typ)
+			if !found {
+				t.Fatalf("missing symbol %s", testCase.typ)
+			}
+
+			_, err := engine.LayoutOf(sym.Type)
+			if !errors.Is(err, layout.ErrInvalidLayoutAttr) {
+				t.Fatalf("LayoutOf(%s) err = %v, want ErrInvalidLayoutAttr", testCase.typ, err)
+			}
+		})
 	}
 }

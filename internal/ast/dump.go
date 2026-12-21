@@ -355,6 +355,23 @@ func writeControlStmtDump(writer io.Writer, node Node, depth int) (bool, error) 
 	case *ContinueStmt:
 		return true, writeDumpLine(writer, depth, "ContinueStmt%s", formatSpan(typed))
 	default:
+		return writeSwitchOrStaticStmtDump(writer, node, depth)
+	}
+}
+
+func writeSwitchOrStaticStmtDump(writer io.Writer, node Node, depth int) (bool, error) {
+	switch typed := node.(type) {
+	case *SwitchStmt:
+		return true, writeSwitchDump(writer, "SwitchStmt", typed, typed.Target, typed.Cases, depth)
+	case *StaticSwitchStmt:
+		return true, writeSwitchDump(writer, "StaticSwitchStmt", typed, typed.Target, typed.Cases, depth)
+	case *StaticIfStmt:
+		return true, writeStaticIfDump(writer, typed, depth)
+	case *StaticForStmt:
+		return true, writeStaticForDump(writer, typed, depth)
+	case *SwitchCase:
+		return true, writeSwitchCaseDump(writer, typed, depth)
+	default:
 		return false, nil
 	}
 }
@@ -448,6 +465,93 @@ func writeForDump(writer io.Writer, stmt *ForStmt, depth int) error {
 	return writeNodeDump(writer, stmt.Body, depth+1)
 }
 
+func writeSwitchDump(
+	writer io.Writer,
+	kindName string,
+	node Node,
+	target Expr,
+	cases []*SwitchCase,
+	depth int,
+) error {
+	err := writeDumpLine(writer, depth, "%s%s", kindName, formatSpan(node))
+	if err != nil {
+		return err
+	}
+
+	err = writeNodeDump(writer, target, depth+1)
+	if err != nil {
+		return err
+	}
+
+	for _, arm := range cases {
+		err = writeNodeDump(writer, arm, depth+1)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func writeSwitchCaseDump(writer io.Writer, arm *SwitchCase, depth int) error {
+	header := "SwitchCase"
+	if arm.IsDefault {
+		header = "SwitchCase default"
+	}
+
+	err := writeDumpLine(writer, depth, "%s%s", header, formatSpan(arm))
+	if err != nil {
+		return err
+	}
+
+	for _, stmt := range arm.Stmts {
+		err = writeNodeDump(writer, stmt, depth+1)
+		if err != nil {
+			return err
+		}
+	}
+
+	return writeNodeDump(writer, arm.Value, depth+1)
+}
+
+func writeStaticIfDump(writer io.Writer, stmt *StaticIfStmt, depth int) error {
+	err := writeDumpLine(writer, depth, "StaticIfStmt%s", formatSpan(stmt))
+	if err != nil {
+		return err
+	}
+
+	err = writeNodeDump(writer, stmt.Cond, depth+1)
+	if err != nil {
+		return err
+	}
+
+	err = writeNodeDump(writer, stmt.Then, depth+1)
+	if err != nil {
+		return err
+	}
+
+	err = writeNodeDump(writer, stmt.ElseIf, depth+1)
+	if err != nil {
+		return err
+	}
+
+	return writeNodeDump(writer, stmt.Else, depth+1)
+}
+
+func writeStaticForDump(writer io.Writer, stmt *StaticForStmt, depth int) error {
+	err := writeDumpLine(writer, depth, "StaticForStmt%s %s", formatSpan(stmt), stmt.Binding.Name)
+	if err != nil {
+		return err
+	}
+
+	err = writeNodeDump(writer, stmt.Iter, depth+1)
+	if err != nil {
+		return err
+	}
+
+	return writeNodeDump(writer, stmt.Body, depth+1)
+}
+
 func writeLabeledChildDump(writer io.Writer, label string, child Node, depth int) error {
 	err := writeDumpLine(writer, depth, "%s", label)
 	if err != nil {
@@ -521,6 +625,8 @@ func writeLeafExprDump(writer io.Writer, node Node, depth int) error {
 	switch typed := node.(type) {
 	case *IdentExpr:
 		return writeDumpLine(writer, depth, "IdentExpr%s %s", formatSpan(typed), typed.Name)
+	case *LeadingDotExpr:
+		return writeDumpLine(writer, depth, "LeadingDotExpr%s .%s", formatSpan(typed), typed.Member.Name)
 	case *IntLit:
 		return writeDumpLine(writer, depth, "IntLit%s %d%s", formatSpan(typed), typed.Value, typed.Suffix)
 	case *StringLit:

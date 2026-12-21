@@ -37,6 +37,16 @@ const (
 	tokTilde
 	tokEqual
 	tokAt
+	tokBackslash
+	tokBang
+	tokEqEq
+	tokNotEq
+	tokLT
+	tokLE
+	tokGT
+	tokGE
+	tokAndAnd
+	tokOrOr
 )
 
 const (
@@ -240,31 +250,81 @@ func (lex *lexer) skipBlockComment(startLine int) error {
 func (lex *lexer) scanPunct(line, col int) (token, bool, error) {
 	cur := lex.advance()
 
-	if cur == '<' && lex.pos < len(lex.src) && lex.src[lex.pos] == '<' {
-		lex.advance()
-
-		return token{kind: tokLShift, text: "<<", val: 0, line: line, col: col}, false, nil
+	if tok, ok := lex.tryScanTwoCharPunct(cur, line, col); ok {
+		return tok, false, nil
 	}
 
-	if cur == '>' && lex.pos < len(lex.src) && lex.src[lex.pos] == '>' {
-		lex.advance()
-
-		return token{kind: tokRShift, text: ">>", val: 0, line: line, col: col}, false, nil
-	}
-
-	single := map[byte]tokenKind{
-		'\n': tokNewline, ';': tokSemi, '$': tokDollar, ',': tokComma,
-		':': tokColon, '(': tokLParen, ')': tokRParen, '[': tokLBracket,
-		']': tokRBracket, '+': tokPlus, '-': tokMinus, '*': tokStar,
-		'/': tokSlash, '%': tokPercent, '&': tokAmp, '|': tokPipe,
-		'^': tokCaret, '~': tokTilde, '=': tokEqual, '@': tokAt,
-	}
-
-	if kind, ok := single[cur]; ok {
+	if kind, ok := lookupSinglePunct(cur); ok {
 		return token{kind: kind, text: string(cur), val: 0, line: line, col: col}, false, nil
 	}
 
 	return zeroToken(), false, asmErr(ErrSyntax, lex.filename, line, "unexpected character %q", cur)
+}
+
+func (lex *lexer) tryScanTwoCharPunct(cur byte, line, col int) (token, bool) {
+	if lex.pos >= len(lex.src) {
+		return zeroToken(), false
+	}
+
+	next := lex.src[lex.pos]
+
+	type pairEntry struct {
+		first  byte
+		second byte
+		kind   tokenKind
+		text   string
+	}
+
+	pairs := [...]pairEntry{
+		{first: '<', second: '<', kind: tokLShift, text: "<<"},
+		{first: '>', second: '>', kind: tokRShift, text: ">>"},
+		{first: '=', second: '=', kind: tokEqEq, text: "=="},
+		{first: '!', second: '=', kind: tokNotEq, text: "!="},
+		{first: '<', second: '=', kind: tokLE, text: "<="},
+		{first: '>', second: '=', kind: tokGE, text: ">="},
+		{first: '&', second: '&', kind: tokAndAnd, text: "&&"},
+		{first: '|', second: '|', kind: tokOrOr, text: "||"},
+	}
+
+	for idx := range pairs {
+		if pairs[idx].first == cur && pairs[idx].second == next {
+			lex.advance()
+
+			return token{kind: pairs[idx].kind, text: pairs[idx].text, val: 0, line: line, col: col}, true
+		}
+	}
+
+	return zeroToken(), false
+}
+
+func lookupSinglePunct(cur byte) (tokenKind, bool) {
+	type punctEntry struct {
+		ch   byte
+		kind tokenKind
+	}
+
+	entries := [...]punctEntry{
+		{ch: '\n', kind: tokNewline}, {ch: ';', kind: tokSemi},
+		{ch: '$', kind: tokDollar}, {ch: ',', kind: tokComma},
+		{ch: ':', kind: tokColon}, {ch: '(', kind: tokLParen},
+		{ch: ')', kind: tokRParen}, {ch: '[', kind: tokLBracket},
+		{ch: ']', kind: tokRBracket}, {ch: '+', kind: tokPlus},
+		{ch: '-', kind: tokMinus}, {ch: '*', kind: tokStar},
+		{ch: '/', kind: tokSlash}, {ch: '%', kind: tokPercent},
+		{ch: '&', kind: tokAmp}, {ch: '|', kind: tokPipe},
+		{ch: '^', kind: tokCaret}, {ch: '~', kind: tokTilde},
+		{ch: '=', kind: tokEqual}, {ch: '@', kind: tokAt},
+		{ch: '\\', kind: tokBackslash}, {ch: '!', kind: tokBang},
+		{ch: '<', kind: tokLT}, {ch: '>', kind: tokGT},
+	}
+
+	for idx := range entries {
+		if entries[idx].ch == cur {
+			return entries[idx].kind, true
+		}
+	}
+
+	return tokEOF, false
 }
 
 func (lex *lexer) scanIdentText() string {
@@ -445,12 +505,8 @@ func (lex *lexer) scanEscape(line int) (byte, error) {
 	}
 
 	cur := lex.advance()
-	simple := map[byte]byte{
-		'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f',
-		'a': '\a', 'v': '\v', '\\': '\\', '"': '"', '\'': '\'',
-	}
 
-	if mapped, ok := simple[cur]; ok {
+	if mapped, ok := lookupSimpleEscape(cur); ok {
 		return mapped, nil
 	}
 
@@ -463,6 +519,28 @@ func (lex *lexer) scanEscape(line int) (byte, error) {
 	}
 
 	return cur, nil
+}
+
+func lookupSimpleEscape(cur byte) (byte, bool) {
+	type escEntry struct {
+		in  byte
+		out byte
+	}
+
+	entries := [...]escEntry{
+		{in: 'n', out: '\n'}, {in: 'r', out: '\r'}, {in: 't', out: '\t'},
+		{in: 'b', out: '\b'}, {in: 'f', out: '\f'}, {in: 'a', out: '\a'},
+		{in: 'v', out: '\v'}, {in: '\\', out: '\\'}, {in: '"', out: '"'},
+		{in: '\'', out: '\''},
+	}
+
+	for idx := range entries {
+		if entries[idx].in == cur {
+			return entries[idx].out, true
+		}
+	}
+
+	return 0, false
 }
 
 func (lex *lexer) scanHexEscape(line int) (byte, error) {

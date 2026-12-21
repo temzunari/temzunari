@@ -115,6 +115,10 @@ func (builder *funcBuilder) lowerDerefPlace(deref *ast.DerefExpr) (Place, *sema.
 }
 
 func (builder *funcBuilder) lowerIndexPlace(idxExpr *ast.IndexExpr) (Place, *sema.Type, error) {
+	if place, typ, handled, err := builder.tryLowerSpecialIndexPlace(idxExpr); handled {
+		return place, typ, err
+	}
+
 	basePlace, baseType, err := builder.lowerPlace(idxExpr.Target)
 	if err != nil {
 		return LocalPlace(0), nil, err
@@ -152,12 +156,74 @@ func (builder *funcBuilder) lowerIndexPlace(idxExpr *ast.IndexExpr) (Place, *sem
 	return appendPlaceProj(basePlace, indexProj(idxLocal, elemType)), elemType, nil
 }
 
-func (builder *funcBuilder) lowerExpr(expr ast.Expr) (Operand, error) {
-	if op, handled, err := builder.lowerPrimaryExpr(expr); handled {
-		return op, err
+func (builder *funcBuilder) tryLowerSpecialIndexPlace(idxExpr *ast.IndexExpr) (Place, *sema.Type, bool, error) {
+	if resolved, ok := builder.inst.IndexMutCalls[idxExpr]; ok {
+		place, typ, err := builder.lowerTraitIndexPlace(idxExpr, resolved)
+
+		return place, typ, true, err
 	}
 
-	return builder.lowerCompoundExpr(expr)
+	if resolved, ok := builder.inst.IndexCalls[idxExpr]; ok {
+		place, typ, err := builder.lowerTraitIndexPlace(idxExpr, resolved)
+
+		return place, typ, true, err
+	}
+
+	targetType := builder.exprType(idxExpr.Target)
+	if targetType != nil && targetType.IsMultiPointer() {
+		place, typ, err := builder.lowerMultiPtrIndexPlace(idxExpr)
+
+		return place, typ, true, err
+	}
+
+	return LocalPlace(0), nil, false, nil
+}
+
+func (builder *funcBuilder) lowerExpr(expr ast.Expr) (Operand, error) {
+	var (
+		result Operand
+		err    error
+	)
+
+	if primaryOp, handled, primaryErr := builder.lowerPrimaryExpr(expr); handled {
+		result, err = primaryOp, primaryErr
+	} else {
+		result, err = builder.lowerCompoundExpr(expr)
+	}
+
+	if err != nil {
+		return result, err
+	}
+
+	return builder.maybeApplyDynCoercion(expr, result), nil
+}
+
+func (builder *funcBuilder) maybeApplyDynCoercion(expr ast.Expr, result Operand) Operand {
+	rawDst, hasRawDyn := builder.inst.Module.Info.DynCoercions[expr]
+	if !hasRawDyn || rawDst == nil {
+		return result
+	}
+
+	dstType := builder.resolveType(rawDst)
+	if dstType == nil || !dstType.IsDynPointer() {
+		return result
+	}
+
+	if vtableSym, hasDyn := builder.inst.DynCoercions[expr]; hasDyn && vtableSym != "" {
+		dst := builder.newTemp(dstType, expr.Span())
+		builder.emitAssign(LocalPlace(dst), makeDynRvalue(result, vtableSym, dstType), expr.Span())
+
+		return PlaceOperand(LocalPlace(dst), dstType)
+	}
+
+	if result.Type != nil && result.Type.IsDynPointer() {
+		dst := builder.newTemp(dstType, expr.Span())
+		builder.emitAssign(LocalPlace(dst), useRvalue(result, dstType), expr.Span())
+
+		return PlaceOperand(LocalPlace(dst), dstType)
+	}
+
+	return result
 }
 
 func (builder *funcBuilder) lowerPrimaryExpr(expr ast.Expr) (Operand, bool, error) {
@@ -184,9 +250,22 @@ func (builder *funcBuilder) lowerPrimaryExpr(expr ast.Expr) (Operand, bool, erro
 		res, err := builder.lowerIdentExpr(typed)
 
 		return res, true, err
+	case *ast.LeadingDotExpr:
+		res, err := builder.lowerLeadingDotExpr(typed)
+
+		return res, true, err
 	default:
 		return emptyOperand(), false, nil
 	}
+}
+
+func (builder *funcBuilder) lowerLeadingDotExpr(expr *ast.LeadingDotExpr) (Operand, error) {
+	variant, isEnum := builder.inst.Module.Info.EnumValues[expr]
+	if !isEnum || variant == nil {
+		return emptyOperand(), fmt.Errorf("%w: unresolved leading-dot `.%s`", ErrInvariant, expr.Member.Name)
+	}
+
+	return builder.emitUnitEnumValue(variant, builder.exprType(expr), expr.Span()), nil
 }
 
 func (builder *funcBuilder) lowerIdentExpr(ident *ast.IdentExpr) (Operand, error) {
@@ -200,6 +279,11 @@ func (builder *funcBuilder) lowerIdentExpr(ident *ast.IdentExpr) (Operand, error
 		return builder.emitUnitEnumValue(variant, builder.exprType(ident), ident.Span()), nil
 	}
 
+	if sym, ok := builder.inst.Module.Info.Uses[ident]; ok && sym != nil &&
+		sym.Kind == sema.SymTypeParam && sym.Type != nil && sym.Type.IsConstParam() {
+		return builder.lowerConstGenericParam(sym.Type)
+	}
+
 	place, typ, err := builder.lowerIdentPlace(ident)
 	if err != nil {
 		return emptyOperand(), err
@@ -208,7 +292,44 @@ func (builder *funcBuilder) lowerIdentExpr(ident *ast.IdentExpr) (Operand, error
 	return PlaceOperand(place, typ), nil
 }
 
+func int64ToRawBits(val int64) uint64 {
+	if val >= 0 {
+		return uint64(val)
+	}
+
+	neg := -(val + 1)
+	if neg < 0 {
+		return 0
+	}
+
+	return ^uint64(neg)
+}
+
+func (builder *funcBuilder) lowerConstGenericParam(typeParam *sema.Type) (Operand, error) {
+	bound := builder.resolveType(typeParam)
+	if bound == nil || bound.Kind != sema.TypeConstVal || bound.ConstVal == nil {
+		return emptyOperand(), fmt.Errorf("%w: unresolved const generic parameter %s", ErrInvariant, typeParam.Name)
+	}
+
+	constVal := bound.ConstVal
+	targetType := builder.resolveType(typeParam.TypeParam.ConstType)
+
+	if targetType != nil && targetType.IsBool() {
+		return BoolOperand(constVal.BoolVal, targetType), nil
+	}
+
+	if constVal.IsSigned {
+		return IntOperand(int64ToRawBits(constVal.IntVal), targetType), nil
+	}
+
+	return IntOperand(constVal.UintVal, targetType), nil
+}
+
 func (builder *funcBuilder) lowerCompoundExpr(expr ast.Expr) (Operand, error) {
+	if op, handled, err := builder.lowerControlFlowExpr(expr); handled {
+		return op, err
+	}
+
 	switch typed := expr.(type) {
 	case *ast.SelectorExpr:
 		return builder.lowerSelectorExpr(typed)
@@ -224,6 +345,37 @@ func (builder *funcBuilder) lowerCompoundExpr(expr ast.Expr) (Operand, error) {
 		return builder.lowerIndexExpr(typed)
 	default:
 		return builder.lowerExtendedCompoundExpr(expr)
+	}
+}
+
+func (builder *funcBuilder) lowerControlFlowExpr(expr ast.Expr) (Operand, bool, error) {
+	switch typed := expr.(type) {
+	case *ast.TupleExpr:
+		op, err := builder.lowerTupleExpr(typed)
+
+		return op, true, err
+	case *ast.RangeExpr:
+		op, err := builder.lowerRangeExpr(typed)
+
+		return op, true, err
+	case *ast.IfExpr:
+		op, err := builder.lowerIfExpr(typed)
+
+		return op, true, err
+	case *ast.LabeledBlockExpr:
+		op, err := builder.lowerLabeledBlockExpr(typed)
+
+		return op, true, err
+	case *ast.IsExpr:
+		op, err := builder.lowerIsExpr(typed)
+
+		return op, true, err
+	case *ast.LoopExpr:
+		op, err := builder.lowerLoopExpr(typed)
+
+		return op, true, err
+	default:
+		return emptyOperand(), false, nil
 	}
 }
 
@@ -335,11 +487,46 @@ func (builder *funcBuilder) lowerSelectorExpr(sel *ast.SelectorExpr) (Operand, e
 }
 
 func (builder *funcBuilder) emitBuiltinTarget(targetType *sema.Type, span source.Span) Operand {
+	spec := builder.layouts.Target().Spec
+	archIdx := int(spec.Arch)
+	osIdx := int(spec.OS)
+
 	archField := targetType.Struct.Fields[0]
-	archOp := builder.emitUnitEnumValue(archField.Type.Enum.Variants[0], archField.Type, span)
+	if archIdx < 0 || archIdx >= len(archField.Type.Enum.Variants) {
+		archIdx = 0
+	}
+
+	archOp := builder.emitUnitEnumValue(archField.Type.Enum.Variants[archIdx], archField.Type, span)
+	fields := []Operand{archOp}
+
+	if len(targetType.Struct.Fields) > 1 {
+		osField := targetType.Struct.Fields[1]
+		if osIdx < 0 || osIdx >= len(osField.Type.Enum.Variants) {
+			osIdx = 0
+		}
+
+		osOp := builder.emitUnitEnumValue(osField.Type.Enum.Variants[osIdx], osField.Type, span)
+		fields = append(fields, osOp)
+	}
+
+	const (
+		ptrWidthFieldIdx   = 2
+		defaultPointerBits = 64
+	)
+
+	if len(targetType.Struct.Fields) > ptrWidthFieldIdx {
+		pwField := targetType.Struct.Fields[ptrWidthFieldIdx]
+
+		pwBits := spec.PointerBits()
+		if pwBits == 0 {
+			pwBits = defaultPointerBits
+		}
+
+		fields = append(fields, IntOperand(pwBits, pwField.Type))
+	}
 
 	dst := builder.newTemp(targetType, span)
-	builder.emitAssign(LocalPlace(dst), structRvalue([]Operand{archOp}, targetType), span)
+	builder.emitAssign(LocalPlace(dst), structRvalue(fields, targetType), span)
 
 	return PlaceOperand(LocalPlace(dst), targetType)
 }
@@ -377,7 +564,306 @@ func (builder *funcBuilder) lowerBinaryExpr(expr *ast.BinaryExpr) (Operand, erro
 
 	resType := builder.exprType(expr)
 
-	return builder.emitCheckedBinaryOp(expr.Op, lhs, rhs, resType, expr.Span())
+	return builder.dispatchBinaryOp(expr.Op, lhs, rhs, resType, expr.Span())
+}
+
+func (builder *funcBuilder) dispatchBinaryOp(
+	binOp ast.BinaryOp,
+	lhs, rhs Operand,
+	resType *sema.Type,
+	span source.Span,
+) (Operand, error) {
+	if lhs.Type != nil && (binOp == ast.BinaryEq || binOp == ast.BinaryNe) {
+		if lhs.Type.IsSlice() {
+			return builder.emitByteSliceEqOp(binOp, lhs, rhs, resType, span), nil
+		}
+
+		if lhs.Type.IsTuple() {
+			return builder.emitTupleEqOp(binOp, lhs, rhs, resType, span)
+		}
+	}
+
+	if lhs.Type != nil && lhs.Type.IsMultiPointer() && (binOp == ast.BinaryAdd || binOp == ast.BinarySub) {
+		return builder.lowerMultiPtrBinaryOp(binOp, lhs, rhs, resType, span)
+	}
+
+	return builder.emitCheckedBinaryOp(binOp, lhs, rhs, resType, span)
+}
+
+func (builder *funcBuilder) lowerTupleExpr(expr *ast.TupleExpr) (Operand, error) {
+	tupleType := builder.exprType(expr)
+	if len(expr.Elems) == 0 || tupleType.IsVoid() {
+		return ZeroOperand(builder.unit.Program.Types.Void()), nil
+	}
+
+	ops := make([]Operand, len(expr.Elems))
+
+	for idx, elemExpr := range expr.Elems {
+		elemOp, err := builder.lowerExpr(elemExpr)
+		if err != nil {
+			return emptyOperand(), err
+		}
+
+		ops[idx] = elemOp
+	}
+
+	dst := builder.newTemp(tupleType, expr.Span())
+	builder.emitAssign(LocalPlace(dst), structRvalue(ops, tupleType), expr.Span())
+
+	return PlaceOperand(LocalPlace(dst), tupleType), nil
+}
+
+func (builder *funcBuilder) lowerRangeExpr(expr *ast.RangeExpr) (Operand, error) {
+	startOp, err := builder.lowerExpr(expr.Start)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	endOp, err := builder.lowerExpr(expr.End)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	rangeType := builder.exprType(expr)
+	fields := []Operand{startOp, endOp}
+
+	if expr.Inclusive {
+		fields = append(fields, BoolOperand(false, builder.unit.Program.Types.Bool()))
+	}
+
+	dst := builder.newTemp(rangeType, expr.Span())
+	builder.emitAssign(LocalPlace(dst), structRvalue(fields, rangeType), expr.Span())
+
+	return PlaceOperand(LocalPlace(dst), rangeType), nil
+}
+
+func (builder *funcBuilder) emitTupleEqOp(
+	binOp ast.BinaryOp,
+	lhs, rhs Operand,
+	resType *sema.Type,
+	span source.Span,
+) (Operand, error) {
+	lhsTmp := builder.newTemp(lhs.Type, span)
+	builder.emitAssign(LocalPlace(lhsTmp), useRvalue(lhs, lhs.Type), span)
+
+	rhsTmp := builder.newTemp(rhs.Type, span)
+	builder.emitAssign(LocalPlace(rhsTmp), useRvalue(rhs, rhs.Type), span)
+
+	eqResult := binOp == ast.BinaryEq
+	resLocal := builder.newTemp(resType, span)
+	eqBB := builder.newBlock()
+	neBB := builder.newBlock()
+	joinBB := builder.newBlock()
+
+	for idx, field := range lhs.Type.Struct.Fields {
+		elemType := builder.resolveType(field.Type)
+		lhsElem := PlaceOperand(localPlaceWithProjs(lhsTmp, fieldProj(idx, elemType)), elemType)
+		rhsElem := PlaceOperand(localPlaceWithProjs(rhsTmp, fieldProj(idx, elemType)), elemType)
+
+		cmpOp, err := builder.dispatchBinaryOp(ast.BinaryEq, lhsElem, rhsElem, resType, span)
+		if err != nil {
+			return emptyOperand(), err
+		}
+
+		nextBB := eqBB
+		if idx+1 < len(lhs.Type.Struct.Fields) {
+			nextBB = builder.newBlock()
+		}
+
+		builder.emitBranch(cmpOp, nextBB, neBB, span)
+
+		if idx+1 < len(lhs.Type.Struct.Fields) {
+			builder.curBlock = nextBB
+		}
+	}
+
+	builder.curBlock = eqBB
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(eqResult, resType), resType), span)
+	builder.emitGoto(joinBB, span)
+
+	builder.curBlock = neBB
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(!eqResult, resType), resType), span)
+	builder.emitGoto(joinBB, span)
+
+	builder.curBlock = joinBB
+
+	return PlaceOperand(LocalPlace(resLocal), resType), nil
+}
+
+func (builder *funcBuilder) emitByteSliceEqOp(
+	binOp ast.BinaryOp,
+	lhs, rhs Operand,
+	resType *sema.Type,
+	span source.Span,
+) Operand {
+	lhsOp := builder.copyToTempOp(lhs, span)
+	rhsOp := builder.copyToTempOp(rhs, span)
+	lhsLen := builder.emitSliceLenTemp(lhsOp, span)
+	rhsLen := builder.emitSliceLenTemp(rhsOp, span)
+	boolType := builder.unit.Program.Types.Bool()
+	lenEq := builder.emitBinaryTemp(ast.BinaryEq, lhsLen, rhsLen, boolType, span)
+
+	eqResult := binOp == ast.BinaryEq
+	resLocal := builder.newTemp(resType, span)
+	loopInitBB := builder.newBlock()
+	eqBB := builder.newBlock()
+	neBB := builder.newBlock()
+	joinBB := builder.newBlock()
+
+	builder.emitBranch(lenEq, loopInitBB, neBB, span)
+	builder.emitByteSliceEqLoop(loopInitBB, eqBB, neBB, lhsOp, rhsOp, lhsLen, span)
+
+	builder.curBlock = eqBB
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(eqResult, resType), resType), span)
+	builder.emitGoto(joinBB, span)
+
+	builder.curBlock = neBB
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(!eqResult, resType), resType), span)
+	builder.emitGoto(joinBB, span)
+
+	builder.curBlock = joinBB
+
+	return PlaceOperand(LocalPlace(resLocal), resType)
+}
+
+func (builder *funcBuilder) copyToTempOp(op Operand, span source.Span) Operand {
+	tmp := builder.newTemp(op.Type, span)
+	builder.emitAssign(LocalPlace(tmp), useRvalue(op, op.Type), span)
+
+	return PlaceOperand(LocalPlace(tmp), op.Type)
+}
+
+func (builder *funcBuilder) emitByteSliceEqLoop(
+	loopInitBB, eqBB, neBB BlockID,
+	lhsOp, rhsOp, lhsLen Operand,
+	span source.Span,
+) {
+	usizeType := builder.unit.Program.Types.Int(sema.USize)
+	boolType := builder.unit.Program.Types.Bool()
+	byteType := builder.unit.Program.Types.Byte()
+
+	condBB := builder.newBlock()
+	bodyBB := builder.newBlock()
+	stepBB := builder.newBlock()
+
+	builder.curBlock = loopInitBB
+	idxLocal := builder.newTemp(usizeType, span)
+	builder.emitAssign(LocalPlace(idxLocal), useRvalue(IntOperand(0, usizeType), usizeType), span)
+	builder.emitGoto(condBB, span)
+
+	builder.curBlock = condBB
+	idxOp := PlaceOperand(LocalPlace(idxLocal), usizeType)
+	hasMore := builder.emitBinaryTemp(ast.BinaryLt, idxOp, lhsLen, boolType, span)
+	builder.emitBranch(hasMore, bodyBB, eqBB, span)
+
+	builder.curBlock = bodyBB
+	lhsElem := builder.newTemp(byteType, span)
+	rhsElem := builder.newTemp(byteType, span)
+	builder.emitAssign(LocalPlace(lhsElem), sliceIndexRvalue(lhsOp, idxOp, byteType), span)
+	builder.emitAssign(LocalPlace(rhsElem), sliceIndexRvalue(rhsOp, idxOp, byteType), span)
+	elemEq := builder.emitBinaryTemp(
+		ast.BinaryEq,
+		PlaceOperand(LocalPlace(lhsElem), byteType),
+		PlaceOperand(LocalPlace(rhsElem), byteType),
+		boolType,
+		span,
+	)
+	builder.emitBranch(elemEq, stepBB, neBB, span)
+
+	builder.curBlock = stepBB
+	nextIdx := builder.emitBinaryTemp(ast.BinaryAdd, idxOp, IntOperand(1, usizeType), usizeType, span)
+	builder.emitAssign(LocalPlace(idxLocal), useRvalue(nextIdx, usizeType), span)
+	builder.emitGoto(condBB, span)
+}
+
+func (builder *funcBuilder) lowerMultiPtrBinaryOp(
+	binOp ast.BinaryOp,
+	lhs Operand,
+	rhs Operand,
+	resType *sema.Type,
+	span source.Span,
+) (Operand, error) {
+	usizeType := builder.unit.Program.Types.Int(sema.USize)
+	isizeType := builder.unit.Program.Types.Int(sema.ISize)
+
+	elemLayout, err := builder.layouts.LayoutOf(lhs.Type.PtrElem)
+	if err != nil {
+		return emptyOperand(), fmt.Errorf("multi-pointer element layout: %w", err)
+	}
+
+	elemStride := elemLayout.Size
+	if elemStride == 0 {
+		return zstMultiPtrResult(binOp, lhs, rhs, isizeType), nil
+	}
+
+	lhsAddrLocal := builder.newTemp(usizeType, span)
+	builder.emitAssign(LocalPlace(lhsAddrLocal), castRvalue(CastBitCast, lhs, usizeType), span)
+	lhsAddr := PlaceOperand(LocalPlace(lhsAddrLocal), usizeType)
+
+	if binOp == ast.BinarySub && rhs.Type != nil && rhs.Type.IsMultiPointer() {
+		rhsAddrLocal := builder.newTemp(usizeType, span)
+		builder.emitAssign(LocalPlace(rhsAddrLocal), castRvalue(CastBitCast, rhs, usizeType), span)
+		rhsAddr := PlaceOperand(LocalPlace(rhsAddrLocal), usizeType)
+
+		diffU := builder.emitBinaryTemp(ast.BinarySub, lhsAddr, rhsAddr, usizeType, span)
+		diffI := builder.newTemp(isizeType, span)
+		builder.emitAssign(LocalPlace(diffI), castRvalue(CastBitCast, diffU, isizeType), span)
+
+		quot := builder.emitBinaryTemp(
+			ast.BinaryDiv,
+			PlaceOperand(LocalPlace(diffI), isizeType),
+			IntOperand(elemStride, isizeType),
+			isizeType,
+			span,
+		)
+
+		return quot, nil
+	}
+
+	offsetU := rhs
+
+	if rhs.Type != nil && rhs.Type.IsSignedInt() {
+		castLocal := builder.newTemp(usizeType, span)
+		builder.emitAssign(LocalPlace(castLocal), castRvalue(CastBitCast, rhs, usizeType), span)
+		offsetU = PlaceOperand(LocalPlace(castLocal), usizeType)
+	}
+
+	byteOff := builder.emitBinaryTemp(ast.BinaryMul, offsetU, IntOperand(elemStride, usizeType), usizeType, span)
+	newAddr := builder.emitBinaryTemp(binOp, lhsAddr, byteOff, usizeType, span)
+	resLocal := builder.newTemp(resType, span)
+	builder.emitAssign(LocalPlace(resLocal), castRvalue(CastBitCast, newAddr, resType), span)
+
+	return PlaceOperand(LocalPlace(resLocal), resType), nil
+}
+
+func zstMultiPtrResult(binOp ast.BinaryOp, lhs, rhs Operand, isizeType *sema.Type) Operand {
+	if binOp == ast.BinarySub && rhs.Type != nil && rhs.Type.IsMultiPointer() {
+		return IntOperand(0, isizeType)
+	}
+
+	return lhs
+}
+
+func (builder *funcBuilder) lowerMultiPtrIndexPlace(idxExpr *ast.IndexExpr) (Place, *sema.Type, error) {
+	ptrOp, err := builder.lowerExpr(idxExpr.Target)
+	if err != nil {
+		return LocalPlace(0), nil, err
+	}
+
+	idxOp, err := builder.lowerExpr(idxExpr.Index)
+	if err != nil {
+		return LocalPlace(0), nil, err
+	}
+
+	elemPtrOp, err := builder.lowerMultiPtrBinaryOp(ast.BinaryAdd, ptrOp, idxOp, ptrOp.Type, idxExpr.Span())
+	if err != nil {
+		return LocalPlace(0), nil, err
+	}
+
+	basePlace := builder.operandToPlace(elemPtrOp, idxExpr.Span())
+	elemType := builder.resolveType(ptrOp.Type.PtrElem)
+
+	return appendPlaceProj(basePlace, derefProj(elemType)), elemType, nil
 }
 
 const (
@@ -386,6 +872,20 @@ const (
 	int32MinBits = 0x80000000
 	int64SignBit = 63
 )
+
+func enumHasPayload(enumInfo *sema.EnumInfo) bool {
+	if enumInfo == nil {
+		return false
+	}
+
+	for _, variant := range enumInfo.Variants {
+		if len(variant.Fields) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
 
 func (builder *funcBuilder) emitEnumEqOp(
 	binOp ast.BinaryOp,
@@ -402,7 +902,116 @@ func (builder *funcBuilder) emitEnumEqOp(
 	lhsTagOp := PlaceOperand(LocalPlace(lhsTag), u16Type)
 	rhsTagOp := PlaceOperand(LocalPlace(rhsTag), u16Type)
 
-	return builder.emitBinaryTemp(binOp, lhsTagOp, rhsTagOp, resType, span)
+	enumType := unwrapDistinct(lhs.Type)
+	if enumType == nil || !enumHasPayload(enumType.Enum) {
+		return builder.emitBinaryTemp(binOp, lhsTagOp, rhsTagOp, resType, span)
+	}
+
+	return builder.emitPayloadEnumEqOp(binOp, enumType, lhs, rhs, lhsTagOp, rhsTagOp, resType, span)
+}
+
+func (builder *funcBuilder) emitPayloadEnumEqOp(
+	binOp ast.BinaryOp,
+	enumType *sema.Type,
+	lhs, rhs, lhsTagOp, rhsTagOp Operand,
+	resType *sema.Type,
+	span source.Span,
+) Operand {
+	boolType := builder.unit.Program.Types.Bool()
+	resLocal := builder.newTemp(resType, span)
+	lhsPlace := builder.operandToPlace(lhs, span)
+	rhsPlace := builder.operandToPlace(rhs, span)
+
+	eqResult := binOp == ast.BinaryEq
+	sameTagBB := builder.newBlock()
+	diffTagBB := builder.newBlock()
+	joinBB := builder.newBlock()
+
+	tagsEq := builder.emitBinaryTemp(ast.BinaryEq, lhsTagOp, rhsTagOp, boolType, span)
+	builder.emitBranch(tagsEq, sameTagBB, diffTagBB, span)
+
+	builder.curBlock = diffTagBB
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(!eqResult, resType), resType), span)
+	builder.emitGoto(joinBB, span)
+
+	builder.curBlock = sameTagBB
+	builder.emitPayloadVariantsEq(enumType, lhsPlace, rhsPlace, lhsTagOp, resLocal, resType, eqResult, joinBB, span)
+	builder.curBlock = joinBB
+
+	return PlaceOperand(LocalPlace(resLocal), resType)
+}
+
+func (builder *funcBuilder) emitPayloadVariantsEq(
+	enumType *sema.Type,
+	lhsPlace, rhsPlace Place,
+	tagOp Operand,
+	resLocal LocalID,
+	resType *sema.Type,
+	eqResult bool,
+	joinBB BlockID,
+	span source.Span,
+) {
+	u16Type := builder.unit.Program.Types.Int(sema.UInt16)
+	boolType := builder.unit.Program.Types.Bool()
+
+	for _, variant := range enumType.Enum.Variants {
+		if len(variant.Fields) == 0 {
+			continue
+		}
+
+		matchBB := builder.newBlock()
+		nextBB := builder.newBlock()
+		isVar := builder.emitBinaryTemp(ast.BinaryEq, tagOp, IntOperand(uint64(variant.Tag), u16Type), boolType, span)
+		builder.emitBranch(isVar, matchBB, nextBB, span)
+
+		builder.curBlock = matchBB
+		builder.emitVariantFieldsEq(variant, lhsPlace, rhsPlace, resLocal, resType, eqResult, joinBB, span)
+
+		builder.curBlock = nextBB
+	}
+
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(eqResult, resType), resType), span)
+	builder.emitGoto(joinBB, span)
+}
+
+func (builder *funcBuilder) emitVariantFieldsEq(
+	variant *sema.VariantInfo,
+	lhsPlace, rhsPlace Place,
+	resLocal LocalID,
+	resType *sema.Type,
+	eqResult bool,
+	joinBB BlockID,
+	span source.Span,
+) {
+	boolType := builder.unit.Program.Types.Bool()
+
+	for fieldIdx, field := range variant.Fields {
+		fieldType := builder.resolveType(field.Type)
+		lhsField := PlaceOperand(appendPlaceProj(lhsPlace, enumFieldProj(variant.Tag, fieldIdx, fieldType)), fieldType)
+		rhsField := PlaceOperand(appendPlaceProj(rhsPlace, enumFieldProj(variant.Tag, fieldIdx, fieldType)), fieldType)
+		fieldEq := builder.emitScalarOrEnumEq(lhsField, rhsField, boolType, span)
+
+		nextFieldBB := builder.newBlock()
+		mismatchBB := builder.newBlock()
+		builder.emitBranch(fieldEq, nextFieldBB, mismatchBB, span)
+
+		builder.curBlock = mismatchBB
+		builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(!eqResult, resType), resType), span)
+		builder.emitGoto(joinBB, span)
+
+		builder.curBlock = nextFieldBB
+	}
+
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(eqResult, resType), resType), span)
+	builder.emitGoto(joinBB, span)
+}
+
+func (builder *funcBuilder) emitScalarOrEnumEq(lhs, rhs Operand, boolType *sema.Type, span source.Span) Operand {
+	if isEnumEqualityOp(ast.BinaryEq, lhs.Type) {
+		return builder.emitEnumEqOp(ast.BinaryEq, lhs, rhs, boolType, span)
+	}
+
+	return builder.emitBinaryTemp(ast.BinaryEq, lhs, rhs, boolType, span)
 }
 
 func isEnumEqualityOp(binOp ast.BinaryOp, lhsType *sema.Type) bool {
@@ -413,13 +1022,17 @@ func isIntDivRemOp(binOp ast.BinaryOp, lhsType *sema.Type) bool {
 	return (binOp == ast.BinaryDiv || binOp == ast.BinaryRem) && lhsType != nil && lhsType.IsInt()
 }
 
+func isIntShiftOp(binOp ast.BinaryOp, lhsType *sema.Type) bool {
+	return (binOp == ast.BinaryShl || binOp == ast.BinaryShr) && lhsType != nil && lhsType.IsInt()
+}
+
 func (builder *funcBuilder) emitCheckedBinaryOp(
 	binOp ast.BinaryOp,
 	lhs, rhs Operand,
 	resType *sema.Type,
 	span source.Span,
 ) (Operand, error) {
-	// For enum equality (e.g. `Ordering.Equal == Ordering.Equal` where all variants are unit).
+	// For enum equality (e.g. `Ordering.Equal == Ordering.Equal` or payload enums).
 	if isEnumEqualityOp(binOp, lhs.Type) {
 		return builder.emitEnumEqOp(binOp, lhs, rhs, resType, span), nil
 	}
@@ -428,11 +1041,30 @@ func (builder *funcBuilder) emitCheckedBinaryOp(
 		builder.emitDivSafetyChecks(lhs, rhs, span)
 	}
 
+	if builder.mode.ChecksEnabled() && isIntShiftOp(binOp, lhs.Type) {
+		builder.emitShiftSafetyChecks(lhs, rhs, span)
+	}
+
 	dst := builder.newTemp(resType, span)
 	checked := builder.mode.ChecksEnabled() && isCheckedArithOp(binOp) && resType != nil && resType.IsInt()
 	builder.emitAssign(LocalPlace(dst), binaryRvalue(binOp, lhs, rhs, resType, checked), span)
 
 	return PlaceOperand(LocalPlace(dst), resType), nil
+}
+
+func (builder *funcBuilder) emitShiftSafetyChecks(lhs, rhs Operand, span source.Span) {
+	boolType := builder.unit.Program.Types.Bool()
+	rhsType := rhs.Type
+	lhsBase := unwrapDistinct(lhs.Type)
+
+	if rhsType.IsSignedInt() {
+		nonNegOp := builder.emitBinaryTemp(ast.BinaryGe, rhs, IntOperand(0, rhsType), boolType, span)
+		builder.emitAssert(nonNegOp, TrapIntOverflow, "negative shift count", span)
+	}
+
+	bitWidth := uint64(clampUint32(lhsBase.IntKind.BitWidth()))
+	inRangeOp := builder.emitBinaryTemp(ast.BinaryLt, rhs, IntOperand(bitWidth, rhsType), boolType, span)
+	builder.emitAssert(inRangeOp, TrapIntOverflow, "shift count overflow", span)
 }
 
 func (builder *funcBuilder) emitDivSafetyChecks(lhs, rhs Operand, span source.Span) {
@@ -537,6 +1169,10 @@ func (builder *funcBuilder) lowerOrderingTraitResult(
 	retOp Operand,
 	span source.Span,
 ) (Operand, error) {
+	if isStdOptionType(retOp.Type) {
+		return builder.lowerPartialOrderingResult(binOp, retOp, span)
+	}
+
 	// Ordering trait (`compare`): Ordering.Less=0, Ordering.Equal=1, Ordering.Greater=2.
 	boolType := builder.unit.Program.Types.Bool()
 	u16Type := builder.unit.Program.Types.Int(sema.UInt16)
@@ -563,6 +1199,57 @@ func (builder *funcBuilder) lowerOrderingTraitResult(
 	}
 
 	return emptyOperand(), fmt.Errorf("%w: unexpected trait op %v", ErrInvariant, binOp)
+}
+
+func (builder *funcBuilder) lowerPartialOrderingResult(
+	binOp ast.BinaryOp,
+	optOp Operand,
+	span source.Span,
+) (Operand, error) {
+	someVar, ok := enumVariantByName(optOp.Type, "Some")
+	if !ok || len(someVar.Fields) != 1 {
+		return emptyOperand(), fmt.Errorf("%w: malformed Option<Ordering> return", ErrInvariant)
+	}
+
+	boolType := builder.unit.Program.Types.Bool()
+	u16Type := builder.unit.Program.Types.Int(sema.UInt16)
+	optPlace := builder.operandToPlace(optOp, span)
+
+	optTag := builder.newTemp(u16Type, span)
+	builder.emitAssign(LocalPlace(optTag), enumTagRvalue(PlaceOperand(optPlace, optOp.Type), u16Type), span)
+	isSome := builder.emitBinaryTemp(
+		ast.BinaryEq,
+		PlaceOperand(LocalPlace(optTag), u16Type),
+		IntOperand(uint64(someVar.Tag), u16Type),
+		boolType,
+		span,
+	)
+
+	resLocal := builder.newTemp(boolType, span)
+	someBB := builder.newBlock()
+	noneBB := builder.newBlock()
+	joinBB := builder.newBlock()
+	builder.emitBranch(isSome, someBB, noneBB, span)
+
+	builder.curBlock = noneBB
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(BoolOperand(false, boolType), boolType), span)
+	builder.emitGoto(joinBB, span)
+
+	builder.curBlock = someBB
+	ordType := builder.resolveType(someVar.Fields[0].Type)
+	ordPlace := appendPlaceProj(optPlace, enumFieldProj(someVar.Tag, 0, ordType))
+
+	cmpRes, err := builder.lowerOrderingTraitResult(binOp, PlaceOperand(ordPlace, ordType), span)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	builder.emitAssign(LocalPlace(resLocal), useRvalue(cmpRes, boolType), span)
+	builder.emitGoto(joinBB, span)
+
+	builder.curBlock = joinBB
+
+	return PlaceOperand(LocalPlace(resLocal), boolType), nil
 }
 
 func (builder *funcBuilder) lowerTraitBinaryExpr(expr *ast.BinaryExpr, resolved mono.ResolvedCall) (Operand, error) {
@@ -700,12 +1387,77 @@ func (builder *funcBuilder) lowerUnaryExpr(expr *ast.UnaryExpr) (Operand, error)
 }
 
 func (builder *funcBuilder) lowerIndexExpr(expr *ast.IndexExpr) (Operand, error) {
+	if resolved, ok := builder.inst.IndexCalls[expr]; ok {
+		place, elemType, err := builder.lowerTraitIndexPlace(expr, resolved)
+		if err != nil {
+			return emptyOperand(), err
+		}
+
+		dst := builder.newTemp(elemType, expr.Span())
+		builder.emitAssign(LocalPlace(dst), useRvalue(PlaceOperand(place, elemType), elemType), expr.Span())
+
+		return PlaceOperand(LocalPlace(dst), elemType), nil
+	}
+
 	baseType := builder.exprType(expr.Target)
 	if baseType != nil && baseType.IsArray() {
 		return builder.lowerArrayIndexExpr(expr, baseType)
 	}
 
+	if baseType != nil && baseType.IsMultiPointer() {
+		place, elemType, err := builder.lowerMultiPtrIndexPlace(expr)
+		if err != nil {
+			return emptyOperand(), err
+		}
+
+		dst := builder.newTemp(elemType, expr.Span())
+		builder.emitAssign(LocalPlace(dst), useRvalue(PlaceOperand(place, elemType), elemType), expr.Span())
+
+		return PlaceOperand(LocalPlace(dst), elemType), nil
+	}
+
 	return builder.lowerSliceIndexExpr(expr)
+}
+
+func (builder *funcBuilder) lowerTraitIndexPlace(
+	idxExpr *ast.IndexExpr,
+	resolved mono.ResolvedCall,
+) (Place, *sema.Type, error) {
+	calleeID, ok := builder.instToFuncID[resolved.Callee]
+	if !ok {
+		return LocalPlace(0), nil, fmt.Errorf("%w: missing index trait callee", ErrInvariant)
+	}
+
+	recvOp, err := builder.lowerReceiverOperand(resolved, idxExpr.Target.Span())
+	if err != nil {
+		return LocalPlace(0), nil, err
+	}
+
+	idxOp, err := builder.lowerExpr(idxExpr.Index)
+	if err != nil {
+		return LocalPlace(0), nil, err
+	}
+
+	ptrType := resolved.ReturnType
+	ptrLocal := builder.newTemp(ptrType, idxExpr.Span())
+	nextBB := builder.newBlock()
+
+	term := newBaseTerm(TermCall, idxExpr.Span())
+	term.Target = nextBB
+	term.Callee = calleeID
+	term.Args = []Operand{recvOp, idxOp}
+	term.HasDst = true
+	term.Dst = LocalPlace(ptrLocal)
+	builder.setTerm(term)
+
+	builder.curBlock = nextBB
+
+	elemType := builder.exprType(idxExpr)
+	if ptrType != nil && ptrType.IsPointer() && ptrType.PtrElem != nil {
+		elemType = ptrType.PtrElem
+	}
+
+	return localPlaceWithProjs(ptrLocal, derefProj(elemType)), elemType, nil
 }
 
 func (builder *funcBuilder) lowerArrayIndexExpr(expr *ast.IndexExpr, baseType *sema.Type) (Operand, error) {
@@ -797,6 +1549,11 @@ func (builder *funcBuilder) lowerSliceTarget(expr *ast.SliceExpr) (Operand, Oper
 }
 
 func (builder *funcBuilder) lowerSliceExpr(expr *ast.SliceExpr) (Operand, error) {
+	targetType := builder.exprType(expr.Target)
+	if targetType != nil && targetType.IsMultiPointer() {
+		return builder.lowerMultiPtrSliceExpr(expr)
+	}
+
 	baseOp, lenOp, err := builder.lowerSliceTarget(expr)
 	if err != nil {
 		return emptyOperand(), err
@@ -814,6 +1571,55 @@ func (builder *funcBuilder) lowerSliceExpr(expr *ast.SliceExpr) (Operand, error)
 	resType := builder.exprType(expr)
 	dst := builder.newTemp(resType, expr.Span())
 	builder.emitAssign(LocalPlace(dst), subsliceRvalue(baseOp, lowOp, highOp, resType), expr.Span())
+
+	return PlaceOperand(LocalPlace(dst), resType), nil
+}
+
+func (builder *funcBuilder) lowerMultiPtrSliceExpr(expr *ast.SliceExpr) (Operand, error) {
+	ptrOp, err := builder.lowerExpr(expr.Target)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	lowOp, err := builder.lowerExpr(expr.Low)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	highOp, err := builder.lowerExpr(expr.High)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	usizeType := builder.unit.Program.Types.Int(sema.USize)
+
+	if builder.mode.ChecksEnabled() {
+		boolType := builder.unit.Program.Types.Bool()
+		orderOK := builder.emitBinaryTemp(ast.BinaryLe, lowOp, highOp, boolType, expr.Span())
+		builder.emitAssert(orderOK, TrapIndexOutOfBounds, "slice bounds out of order", expr.Span())
+	}
+
+	startPtr, err := builder.lowerMultiPtrBinaryOp(ast.BinaryAdd, ptrOp, lowOp, ptrOp.Type, expr.Span())
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	startAddrLocal := builder.newTemp(usizeType, expr.Span())
+	builder.emitAssign(LocalPlace(startAddrLocal), castRvalue(CastBitCast, startPtr, usizeType), expr.Span())
+	sliceLen := builder.emitBinaryTemp(ast.BinarySub, highOp, lowOp, usizeType, expr.Span())
+
+	resType := builder.exprType(expr)
+	dst := builder.newTemp(resType, expr.Span())
+	nextBB := builder.newBlock()
+	term := newBaseTerm(TermCallBuiltin, expr.Span())
+	term.Target = nextBB
+	term.Builtin = sema.BuiltinSliceFromRaw
+	term.TypeArgs = []*sema.Type{resType.SliceElem}
+	term.Args = []Operand{PlaceOperand(LocalPlace(startAddrLocal), usizeType), sliceLen}
+	term.HasDst = true
+	term.Dst = LocalPlace(dst)
+	builder.setTerm(term)
+	builder.curBlock = nextBB
 
 	return PlaceOperand(LocalPlace(dst), resType), nil
 }
@@ -920,21 +1726,15 @@ func (builder *funcBuilder) lowerCall(call *ast.CallExpr, wantValue bool) (Opera
 	}
 
 	switch resolved.Kind {
-	case sema.CallStructCtor:
-		return builder.lowerStructCtor(call, resolved)
-	case sema.CallEnumCtor:
-		return builder.lowerEnumCtor(call, resolved)
-	case sema.CallIntCast, sema.CallDistinctCast:
-		kind := CastIntWiden
-		if resolved.Kind == sema.CallDistinctCast {
-			kind = CastDistinct
-		}
-
-		return builder.lowerCastCall(call, resolved, kind)
+	case sema.CallStructCtor, sema.CallEnumCtor, sema.CallIntCast,
+		sema.CallFloatCast, sema.CallDistinctCast, sema.CallVoidLit:
+		return builder.lowerCtorOrCastCall(call, resolved)
 	case sema.CallFunc:
 		return builder.lowerFuncCall(call, resolved, wantValue)
 	case sema.CallIndirect:
 		return builder.lowerIndirectCall(call, resolved, wantValue)
+	case sema.CallDynMethod:
+		return builder.lowerDynMethodCall(call, resolved, wantValue)
 	case sema.CallBuiltin:
 		return builder.lowerBuiltinCall(call, resolved, wantValue)
 	case sema.CallTraitMethod, sema.CallInvalid:
@@ -942,6 +1742,24 @@ func (builder *funcBuilder) lowerCall(call *ast.CallExpr, wantValue bool) (Opera
 	}
 
 	return emptyOperand(), fmt.Errorf("%w: unknown call kind %d", ErrInvariant, resolved.Kind)
+}
+
+func (builder *funcBuilder) lowerCtorOrCastCall(call *ast.CallExpr, resolved mono.ResolvedCall) (Operand, error) {
+	switch resolved.Kind {
+	case sema.CallStructCtor:
+		return builder.lowerStructCtor(call, resolved)
+	case sema.CallEnumCtor:
+		return builder.lowerEnumCtor(call, resolved)
+	case sema.CallIntCast, sema.CallFloatCast, sema.CallDistinctCast:
+		return builder.lowerCastCall(call, resolved)
+	case sema.CallVoidLit:
+		return ZeroOperand(builder.unit.Program.Types.Void()), nil
+	case sema.CallInvalid, sema.CallFunc, sema.CallBuiltin,
+		sema.CallIndirect, sema.CallTraitMethod, sema.CallDynMethod:
+		return emptyOperand(), fmt.Errorf("%w: unexpected call kind %d", ErrInvariant, resolved.Kind)
+	}
+
+	return emptyOperand(), fmt.Errorf("%w: unexpected call kind %d", ErrInvariant, resolved.Kind)
 }
 
 func (builder *funcBuilder) lowerStructCtor(call *ast.CallExpr, resolved mono.ResolvedCall) (Operand, error) {
@@ -975,6 +1793,10 @@ func (builder *funcBuilder) lowerEnumCtor(call *ast.CallExpr, resolved mono.Reso
 	var tag uint16
 	if resolved.EnumVariant != nil {
 		tag = resolved.EnumVariant.Tag
+
+		if len(args) == 0 && len(resolved.EnumVariant.Fields) == 1 && resolved.EnumVariant.Fields[0].Type.IsVoid() {
+			args = []Operand{ZeroOperand(builder.unit.Program.Types.Void())}
+		}
 	}
 
 	dst := builder.newTemp(enumType, call.Span())
@@ -986,10 +1808,14 @@ func (builder *funcBuilder) lowerEnumCtor(call *ast.CallExpr, resolved mono.Reso
 func (builder *funcBuilder) lowerCastCall(
 	call *ast.CallExpr,
 	resolved mono.ResolvedCall,
-	kind CastKind,
 ) (Operand, error) {
 	if len(call.Args) != 1 {
 		return emptyOperand(), fmt.Errorf("%w: cast expects 1 argument", ErrInvariant)
+	}
+
+	kind := CastIntWiden
+	if resolved.Kind == sema.CallDistinctCast {
+		kind = CastDistinct
 	}
 
 	srcOp, err := builder.lowerExpr(call.Args[0].Value)
@@ -1070,14 +1896,7 @@ func (builder *funcBuilder) lowerFuncCall(
 
 	args = append(args, callArgs...)
 
-	retType := resolved.ReturnType
-	hasDst := wantValue && retType != nil && !retType.IsVoid()
-
-	var dstPlace Place
-	if hasDst {
-		dstPlace = LocalPlace(builder.newTemp(retType, call.Span()))
-	}
-
+	retType, hasDst, dstPlace := builder.allocCallResult(call, resolved.ReturnType, wantValue)
 	nextBB := builder.newBlock()
 	term := newBaseTerm(TermCall, call.Span())
 	term.Target = nextBB
@@ -1087,13 +1906,29 @@ func (builder *funcBuilder) lowerFuncCall(
 	term.Dst = dstPlace
 	builder.setTerm(term)
 
+	return builder.finishCallResult(nextBB, retType, hasDst, dstPlace, call.Span()), nil
+}
+
+func (builder *funcBuilder) finishCallResult(
+	nextBB BlockID,
+	retType *sema.Type,
+	hasDst bool,
+	dstPlace Place,
+	span source.Span,
+) Operand {
 	builder.curBlock = nextBB
 
-	if !hasDst {
-		return emptyOperand(), nil
+	if retType != nil && retType.IsNever() {
+		builder.setTerm(newBaseTerm(TermUnreachable, span))
+
+		return emptyOperand()
 	}
 
-	return PlaceOperand(dstPlace, retType), nil
+	if !hasDst {
+		return emptyOperand()
+	}
+
+	return PlaceOperand(dstPlace, retType)
 }
 
 func isClosureType(typ *sema.Type) bool {
@@ -1132,23 +1967,75 @@ func (builder *funcBuilder) lowerIndirectCall(
 		return emptyOperand(), err
 	}
 
-	retType := resolved.ReturnType
+	retType, hasDst, dstPlace := builder.allocCallResult(call, resolved.ReturnType, wantValue)
+	nextBB := builder.newBlock()
+	term := newBaseTerm(TermCallIndirect, call.Span())
+	term.Target = nextBB
+	term.CalleeOp = calleeOp
+	term.IsClosure = isClosure
+	term.Args = args
+	term.HasDst = hasDst
+	term.Dst = dstPlace
+	builder.setTerm(term)
+
+	return builder.finishCallResult(nextBB, retType, hasDst, dstPlace, call.Span()), nil
+}
+
+func (builder *funcBuilder) allocCallResult(
+	call *ast.CallExpr,
+	resolvedRet *sema.Type,
+	wantValue bool,
+) (*sema.Type, bool, Place) {
+	retType := resolvedRet
 	if retType == nil {
 		retType = builder.exprType(call)
 	}
 
-	hasDst := wantValue && retType != nil && !retType.IsVoid()
+	hasDst := wantValue && retType != nil && !retType.IsVoid() && !retType.IsNever()
 
 	var dstPlace Place
 	if hasDst {
 		dstPlace = LocalPlace(builder.newTemp(retType, call.Span()))
 	}
 
+	return retType, hasDst, dstPlace
+}
+
+func (builder *funcBuilder) lowerDynMethodCall(
+	call *ast.CallExpr,
+	resolved mono.ResolvedCall,
+	wantValue bool,
+) (Operand, error) {
+	if resolved.Receiver == nil || resolved.Trait == nil {
+		return emptyOperand(), fmt.Errorf("%w: dyn call missing receiver or trait", ErrInvariant)
+	}
+
+	entry, ok := sema.LookupDynMethodSlot(resolved.Trait, resolved.TraitMethod)
+	if !ok {
+		return emptyOperand(), fmt.Errorf(
+			"%w: unknown dyn method `%s.%s`",
+			ErrInvariant, resolved.Trait.Name, resolved.TraitMethod,
+		)
+	}
+
+	recvOp, err := builder.lowerExpr(resolved.Receiver)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	args, err := builder.lowerCallArgs(call.Args)
+	if err != nil {
+		return emptyOperand(), err
+	}
+
+	retType, hasDst, dstPlace := builder.allocCallResult(call, resolved.ReturnType, wantValue)
+
 	nextBB := builder.newBlock()
-	term := newBaseTerm(TermCallIndirect, call.Span())
+	term := newBaseTerm(TermCallDyn, call.Span())
 	term.Target = nextBB
-	term.CalleeOp = calleeOp
-	term.IsClosure = isClosure
+	term.CalleeOp = recvOp
+	term.VTableSlot = entry.Slot
+	term.DynRetType = retType
 	term.Args = args
 	term.HasDst = hasDst
 	term.Dst = dstPlace

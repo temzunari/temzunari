@@ -1,6 +1,11 @@
 package ir
 
-import "fmt"
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
 
 // OptLevel controls which SSA LIR optimization passes are executed.
 type OptLevel uint8
@@ -12,7 +17,7 @@ const (
 	OptRelease
 )
 
-const maxOptFixpointIters = 4
+const maxOptFixpointIters = 16
 
 // Optimize runs the configured SSA LIR optimization pipeline over every non-extern function in mod.
 func Optimize(mod *Module, level OptLevel) error {
@@ -24,55 +29,189 @@ func Optimize(mod *Module, level OptLevel) error {
 		return nil
 	}
 
-	// Module-level pass: function inlining of small non-recursive helpers.
+	// Module-level passes: devirtualize direct/vtable calls, then inline small helpers.
+	passDevirtualize(mod)
 	passInlining(mod)
 
-	for _, fn := range mod.Funcs {
-		if fn == nil || fn.IsExtern || len(fn.Blocks) == 0 {
-			continue
-		}
+	optimizeFuncsParallel(mod, mod.Funcs)
 
-		optimizeFunc(fn)
-	}
+	// Re-run devirtualization after SROA/inlining exposed concrete vtable pointers, then prune dead functions.
+	passDevirtualize(mod)
+	passModuleDCE(mod)
 
 	return nil
 }
 
-func optimizeFunc(irFunc *Func) {
+func optimizeFuncsParallel(mod *Module, funcs []*Func) {
+	work := make([]*Func, 0, len(funcs))
+
+	for _, fn := range funcs {
+		if fn != nil && !fn.IsExtern && len(fn.Blocks) > 0 {
+			work = append(work, fn)
+		}
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), len(work))
+	if workers <= 1 {
+		for _, fn := range work {
+			optimizeFunc(mod, fn)
+		}
+
+		return
+	}
+
+	var (
+		nextIdx atomic.Int64
+		waitGrp sync.WaitGroup
+	)
+
+	waitGrp.Add(workers)
+
+	for range workers {
+		go func() {
+			defer waitGrp.Done()
+
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(work) {
+					return
+				}
+
+				optimizeFunc(mod, work[idx])
+			}
+		}()
+	}
+
+	waitGrp.Wait()
+}
+
+type funcAnalysisCache struct {
+	rpo      []BlockID
+	dom      domTree
+	rpoValid bool
+	domValid bool
+}
+
+func (cache *funcAnalysisCache) invalidate() {
+	cache.rpoValid = false
+	cache.domValid = false
+}
+
+func (cache *funcAnalysisCache) getRPO(irFunc *Func) []BlockID {
+	if !cache.rpoValid {
+		cache.rpo = computeRPO(irFunc)
+		cache.rpoValid = true
+	}
+
+	return cache.rpo
+}
+
+func (cache *funcAnalysisCache) getDom(irFunc *Func) *domTree {
+	if !cache.domValid {
+		cache.dom = computeDomTree(irFunc)
+		cache.domValid = true
+	}
+
+	return &cache.dom
+}
+
+func optimizeFunc(mod *Module, irFunc *Func) {
 	passSROA(irFunc)
 
+	var cache funcAnalysisCache
+
 	for range maxOptFixpointIters {
-		changed := false
-		if passSCCP(irFunc) {
-			changed = true
-		}
-
-		if passSimplifyCFG(irFunc) {
-			changed = true
-		}
-
-		if passGVN(irFunc) {
-			changed = true
-		}
-
-		if passLICM(irFunc) {
-			changed = true
-		}
-
-		if passDSE(irFunc) {
-			changed = true
-		}
-
-		if passDCE(irFunc) {
-			changed = true
-		}
-
+		changed := runFuncOptIteration(mod, irFunc, &cache)
 		if !changed {
 			break
 		}
 	}
 
+	runPostFixpointOptPasses(mod, irFunc)
 	compactReachableBlocks(irFunc)
+}
+
+func runPostFixpointOptPasses(mod *Module, irFunc *Func) {
+	var cache funcAnalysisCache
+
+	loopChanged := passLoopRotate(irFunc)
+	if loopChanged {
+		if passSCCP(irFunc) {
+			passSimplifyCFG(irFunc)
+		}
+	}
+
+	if passLoopUnroll(irFunc) {
+		loopChanged = true
+	}
+
+	if passLoopVectorize(irFunc) {
+		loopChanged = true
+	}
+
+	if loopChanged {
+		cache.invalidate()
+
+		for range maxOptFixpointIters {
+			if !runFuncOptIteration(mod, irFunc, &cache) {
+				break
+			}
+		}
+	}
+
+	if passTailCallOpt(mod, irFunc) {
+		passSimplifyCFG(irFunc)
+	}
+
+	if passFormSwitches(irFunc) {
+		passDCE(irFunc)
+	}
+}
+
+func runFuncOptIteration(mod *Module, irFunc *Func, cache *funcAnalysisCache) bool {
+	changed := false
+
+	if passSCCP(irFunc) {
+		cache.invalidate()
+
+		changed = true
+	}
+
+	if passInstCombineCached(irFunc, cache) {
+		changed = true
+	}
+
+	if passBCECached(irFunc, cache) {
+		changed = true
+	}
+
+	if passSimplifyCFG(irFunc) {
+		cache.invalidate()
+
+		changed = true
+	}
+
+	if passGVNCached(irFunc, cache) {
+		changed = true
+	}
+
+	if passLICMCached(irFunc, cache) {
+		changed = true
+	}
+
+	if passMemOptCached(mod, irFunc, cache) {
+		changed = true
+	}
+
+	if passDSECached(irFunc, cache) {
+		changed = true
+	}
+
+	if passDCECached(irFunc, cache) {
+		changed = true
+	}
+
+	return changed
 }
 
 func compactReachableBlocks(irFunc *Func) {
@@ -98,6 +237,7 @@ func compactReachableBlocks(irFunc *Func) {
 
 	irFunc.Blocks = newBlocks
 	irFunc.EntryBlock = remap[irFunc.EntryBlock]
+	irFunc.InvalidateUseLists()
 
 	remapBlockRefs(irFunc, remap)
 }
@@ -105,26 +245,34 @@ func compactReachableBlocks(irFunc *Func) {
 func remapBlockRefs(irFunc *Func, remap []BlockID) {
 	for vIdx := range irFunc.Values {
 		oldDef := irFunc.Values[vIdx].DefBlock
-		if int(oldDef) < len(remap) && remap[oldDef] != NoBlockID {
+		if oldDef != NoBlockID && int(oldDef) < len(remap) && remap[oldDef] != NoBlockID {
 			irFunc.Values[vIdx].DefBlock = remap[oldDef]
 		} else {
-			irFunc.Values[vIdx].DefBlock = irFunc.EntryBlock
+			irFunc.Values[vIdx].DefBlock = NoBlockID
 		}
 	}
 
 	for blockIdx := range irFunc.Blocks {
 		blk := &irFunc.Blocks[blockIdx]
-		if blk.Term == NoInstID {
-			continue
+		if blk.Term != NoInstID {
+			remapTermTargets(&irFunc.Insts[blk.Term], remap)
 		}
+	}
+}
 
-		term := &irFunc.Insts[blk.Term]
-		if term.Target != NoBlockID && int(term.Target) < len(remap) {
-			term.Target = remap[term.Target]
-		}
+func remapTermTargets(term *Inst, remap []BlockID) {
+	if term.Target != NoBlockID && int(term.Target) < len(remap) {
+		term.Target = remap[term.Target]
+	}
 
-		if term.ElseTarget != NoBlockID && int(term.ElseTarget) < len(remap) {
-			term.ElseTarget = remap[term.ElseTarget]
+	if term.ElseTarget != NoBlockID && int(term.ElseTarget) < len(remap) {
+		term.ElseTarget = remap[term.ElseTarget]
+	}
+
+	for idx := range term.SwitchCases {
+		target := term.SwitchCases[idx].Target
+		if target != NoBlockID && int(target) < len(remap) {
+			term.SwitchCases[idx].Target = remap[target]
 		}
 	}
 }
@@ -160,34 +308,267 @@ func isPureNoTrap(irOp Op) bool {
 		OpZExt:       true,
 		OpSExt:       true,
 		OpTrunc:      true,
+		OpBitCast:    true,
+		OpSIToFP:     true,
+		OpUIToFP:     true,
+		OpFPToSI:     true,
+		OpFPToUI:     true,
+		OpFPExt:        true,
+		OpFPTrunc:      true,
+		OpVAddI32:      true,
+		OpVSubI32:      true,
+		OpVAddF64:      true,
+		OpVMulF64:      true,
+		OpVSplatI32:    true,
+		OpVSplatF64:    true,
+		OpVExtractLane: true,
 	}
 
 	return int(irOp) < len(pureOps) && pureOps[irOp]
 }
 
 func isRemovableIfUnused(op Op) bool {
-	return isPureNoTrap(op) || op == OpLoad
+	return isPureNoTrap(op) || op == OpLoad || op == OpVLoad128
 }
 
 func isCommutativeOp(op Op) bool {
-	return op == OpAdd || op == OpMul || op == OpAnd || op == OpOr || op == OpXor || op == OpFAdd || op == OpFMul
+	return op == OpAdd || op == OpMul || op == OpAnd || op == OpOr || op == OpXor ||
+		op == OpFAdd || op == OpFMul || op == OpVAddI32 || op == OpVAddF64 || op == OpVMulF64
 }
 
-func replaceAllUses(irFunc *Func, oldVal, newVal ValueID) {
-	if oldVal == newVal || oldVal == NoValueID || newVal == NoValueID {
+func newValueRemap(numValues int) []ValueID {
+	remap := make([]ValueID, numValues)
+	for idx := range remap {
+		remap[idx] = ValueID(clampUint32(idx))
+	}
+
+	return remap
+}
+
+func resolveValueRemap(remap []ValueID, val ValueID) ValueID {
+	if val == NoValueID || int(val) >= len(remap) {
+		return val
+	}
+
+	curr := val
+	for int(curr) < len(remap) && remap[curr] != curr {
+		curr = remap[curr]
+	}
+
+	// Path compression for O(alpha(N)) amortized lookup.
+	walk := val
+	for walk != curr {
+		next := remap[walk]
+		remap[walk] = curr
+		walk = next
+	}
+
+	return curr
+}
+
+func recordValueRemap(remap []ValueID, oldVal, newVal ValueID) {
+	if oldVal == NoValueID || newVal == NoValueID || int(oldVal) >= len(remap) {
 		return
 	}
 
+	target := resolveValueRemap(remap, newVal)
+	if target != oldVal {
+		remap[oldVal] = target
+	}
+}
+
+func applyValueRemap(irFunc *Func, remap []ValueID) {
 	for blockIdx := range irFunc.Blocks {
 		block := &irFunc.Blocks[blockIdx]
 		for _, instID := range block.Insts {
-			replaceInstOperands(&irFunc.Insts[instID], oldVal, newVal)
+			remapInstOperands(&irFunc.Insts[instID], remap)
 		}
 
 		if block.Term != NoInstID {
-			replaceInstOperands(&irFunc.Insts[block.Term], oldVal, newVal)
+			remapInstOperands(&irFunc.Insts[block.Term], remap)
 		}
 	}
+}
+
+func remapInstOperands(inst *Inst, remap []ValueID) {
+	for idx, arg := range inst.Args {
+		inst.Args[idx] = resolveValueRemap(remap, arg)
+	}
+
+	for idx, arg := range inst.TargetArgs {
+		inst.TargetArgs[idx] = resolveValueRemap(remap, arg)
+	}
+
+	for idx, arg := range inst.ElseArgs {
+		inst.ElseArgs[idx] = resolveValueRemap(remap, arg)
+	}
+}
+
+func replaceAllUses(irFunc *Func, oldVal, newVal ValueID) {
+	irFunc.ReplaceAllUses(oldVal, newVal)
+}
+
+// passModuleDCE removes unreachable non-extern internal functions after inlining and devirtualization,
+// compacting mod.Funcs and remapping all FuncID references across the module.
+func passModuleDCE(mod *Module) {
+	if len(mod.Funcs) == 0 {
+		return
+	}
+
+	live := collectLiveModuleFuncs(mod)
+	liveCount := countLiveFuncs(mod.Funcs, live)
+
+	if liveCount == len(mod.Funcs) {
+		return
+	}
+
+	remap := compactModuleFuncs(mod, live, liveCount)
+	remapModuleFuncRefs(mod, remap)
+}
+
+func countLiveFuncs(funcs []*Func, live []bool) int {
+	count := 0
+
+	for idx, irFunc := range funcs {
+		if irFunc != nil && live[idx] {
+			count++
+		}
+	}
+
+	return count
+}
+
+func compactModuleFuncs(mod *Module, live []bool, liveCount int) []FuncID {
+	remap := make([]FuncID, len(mod.Funcs))
+	compacted := make([]*Func, 0, liveCount)
+
+	for oldIdx, irFunc := range mod.Funcs {
+		if irFunc == nil || !live[oldIdx] {
+			continue
+		}
+
+		newID := FuncID(clampUint32(len(compacted)))
+		remap[oldIdx] = newID
+		irFunc.ID = newID
+		compacted = append(compacted, irFunc)
+	}
+
+	mod.Funcs = compacted
+	mod.EntryFunc = remap[mod.EntryFunc]
+
+	if mod.HasInitFunc {
+		mod.InitFunc = remap[mod.InitFunc]
+	}
+
+	return remap
+}
+
+func remapModuleFuncRefs(mod *Module, remap []FuncID) {
+	for _, irFunc := range mod.Funcs {
+		if irFunc == nil || irFunc.IsExtern {
+			continue
+		}
+
+		for instIdx := range irFunc.Insts {
+			inst := &irFunc.Insts[instIdx]
+			if (inst.Op == OpCall || inst.Op == OpFuncAddr) && int(inst.Callee) < len(remap) {
+				inst.Callee = remap[inst.Callee]
+			}
+		}
+	}
+}
+
+type moduleReachState struct {
+	mod       *Module
+	live      []bool
+	liveData  []bool
+	funcBySym map[string]FuncID
+	queue     []FuncID
+}
+
+func (st *moduleReachState) markFunc(funcID FuncID) {
+	if int(funcID) >= len(st.mod.Funcs) || st.mod.Funcs[funcID] == nil || st.live[funcID] {
+		return
+	}
+
+	st.live[funcID] = true
+
+	st.queue = append(st.queue, funcID)
+}
+
+func (st *moduleReachState) markDataRelocs(dataID DataID) {
+	if int(dataID) >= len(st.mod.ReadOnlyData) || st.liveData[dataID] {
+		return
+	}
+
+	st.liveData[dataID] = true
+
+	for _, reloc := range st.mod.ReadOnlyData[dataID].Relocs {
+		if targetID, ok := st.funcBySym[reloc.Symbol]; ok {
+			st.markFunc(targetID)
+		}
+	}
+}
+
+func (st *moduleReachState) scanFunc(irFunc *Func) {
+	if irFunc == nil || irFunc.IsExtern {
+		return
+	}
+
+	for _, blockID := range computeRPO(irFunc) {
+		for _, instID := range irFunc.Blocks[blockID].Insts {
+			inst := &irFunc.Insts[instID]
+			if inst.Op == OpCall || inst.Op == OpFuncAddr {
+				st.markFunc(inst.Callee)
+			}
+
+			if inst.Op == OpDataAddr {
+				st.markDataRelocs(inst.DataID)
+			}
+		}
+	}
+}
+
+func collectLiveModuleFuncs(mod *Module) []bool {
+	state := &moduleReachState{
+		mod:       mod,
+		live:      make([]bool, len(mod.Funcs)),
+		liveData:  make([]bool, len(mod.ReadOnlyData)),
+		funcBySym: make(map[string]FuncID, len(mod.Funcs)),
+		queue:     make([]FuncID, 0, len(mod.Funcs)),
+	}
+
+	state.markFunc(mod.EntryFunc)
+
+	if mod.HasInitFunc {
+		state.markFunc(mod.InitFunc)
+	}
+
+	// Keep extern declarations and any non-mangled exported C/ABI functions (e.g. `extern "C"` exports).
+	for idx, irFunc := range mod.Funcs {
+		if irFunc == nil {
+			continue
+		}
+
+		funcID := FuncID(clampUint32(idx))
+		state.funcBySym[irFunc.LinkName] = funcID
+
+		if irFunc.IsExtern || !isInternalMangledName(irFunc.LinkName) {
+			state.markFunc(funcID)
+		}
+	}
+
+	for len(state.queue) > 0 {
+		currID := state.queue[len(state.queue)-1]
+		state.queue = state.queue[:len(state.queue)-1]
+		state.scanFunc(mod.Funcs[currID])
+	}
+
+	return state.live
+}
+
+func isInternalMangledName(linkName string) bool {
+	return len(linkName) > 7 && linkName[:7] == "tmznr__"
 }
 
 func replaceInstOperands(inst *Inst, oldVal, newVal ValueID) {
@@ -208,24 +589,6 @@ func replaceInstOperands(inst *Inst, oldVal, newVal ValueID) {
 			inst.ElseArgs[idx] = newVal
 		}
 	}
-}
-
-func computeUseCounts(irFunc *Func) []int {
-	counts := make([]int, len(irFunc.Values))
-	rpo := computeRPO(irFunc)
-
-	for _, blockID := range rpo {
-		block := &irFunc.Blocks[blockID]
-		for _, instID := range block.Insts {
-			addInstUseCounts(&irFunc.Insts[instID], counts)
-		}
-
-		if block.Term != NoInstID {
-			addInstUseCounts(&irFunc.Insts[block.Term], counts)
-		}
-	}
-
-	return counts
 }
 
 type incomingEdgeRef struct {
@@ -319,6 +682,151 @@ func OptimizeAndVerify(mod *Module, level OptLevel) error {
 	err = Verify(mod)
 	if err != nil {
 		return fmt.Errorf("post-optimization verification failed: %w", err)
+	}
+
+	return nil
+}
+
+// OptimizeAndVerifyPerPass optimizes mod while running Verify after every single pass
+// to pinpoint any pass that violates SSA, typing, metadata, or dominance invariants.
+func OptimizeAndVerifyPerPass(mod *Module, level OptLevel) error {
+	if mod == nil {
+		return ErrNilMIR
+	}
+
+	if level == OptNone {
+		return Verify(mod)
+	}
+
+	passDevirtualize(mod)
+
+	err := Verify(mod)
+	if err != nil {
+		return fmt.Errorf("post-devirtualize verification failed: %w", err)
+	}
+
+	passInlining(mod)
+
+	err = Verify(mod)
+	if err != nil {
+		return fmt.Errorf("post-inlining verification failed: %w", err)
+	}
+
+	err = verifyAllFuncsPerPass(mod)
+	if err != nil {
+		return err
+	}
+
+	passDevirtualize(mod)
+	passModuleDCE(mod)
+
+	err = Verify(mod)
+	if err != nil {
+		return fmt.Errorf("post-optimize module verification failed: %w", err)
+	}
+
+	return nil
+}
+
+func verifyAllFuncsPerPass(mod *Module) error {
+	for _, fn := range mod.Funcs {
+		if fn == nil || fn.IsExtern || len(fn.Blocks) == 0 {
+			continue
+		}
+
+		err := optimizeFuncVerifyPerPass(mod, fn)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func optimizeFuncVerifyPerPass(mod *Module, irFunc *Func) error {
+	passSROA(irFunc)
+
+	err := verifyFunc(mod, irFunc)
+	if err != nil {
+		return fmt.Errorf("post-sroa verification failed on `%s`: %w", irFunc.LinkName, err)
+	}
+
+	type namedPass struct {
+		name string
+		run  func(*Func) bool
+	}
+
+	passes := []namedPass{
+		{name: "sccp", run: passSCCP},
+		{name: "instcombine", run: passInstCombine},
+		{name: "bce", run: passBCE},
+		{name: "simplifycfg", run: passSimplifyCFG},
+		{name: "gvn", run: passGVN},
+		{name: "licm", run: passLICM},
+		{name: "memopt", run: func(fn *Func) bool { return passMemOptMod(mod, fn) }},
+		{name: "dse", run: passDSE},
+		{name: "dce", run: passDCE},
+	}
+
+	for range maxOptFixpointIters {
+		changed := false
+
+		for _, pass := range passes {
+			if pass.run(irFunc) {
+				changed = true
+			}
+
+			err = verifyFunc(mod, irFunc)
+			if err != nil {
+				return fmt.Errorf("post-%s verification failed on `%s`: %w", pass.name, irFunc.LinkName, err)
+			}
+		}
+
+		if !changed {
+			break
+		}
+	}
+
+	err = verifyPostFixpointPasses(mod, irFunc)
+	if err != nil {
+		return err
+	}
+
+	compactReachableBlocks(irFunc)
+
+	err = verifyFunc(mod, irFunc)
+	if err != nil {
+		return fmt.Errorf("post-compact verification failed on `%s`: %w", irFunc.LinkName, err)
+	}
+
+	return nil
+}
+
+func verifyPostFixpointPasses(mod *Module, irFunc *Func) error {
+	type namedPass struct {
+		name string
+		run  func(*Func) bool
+	}
+
+	postPasses := []namedPass{
+		{name: "looprotate", run: passLoopRotate},
+		{name: "sccp_post_rotate", run: passSCCP},
+		{name: "simplifycfg_post_rotate", run: passSimplifyCFG},
+		{name: "loopunroll", run: passLoopUnroll},
+		{name: "loopvectorize", run: passLoopVectorize},
+		{name: "simplifycfg_post", run: passSimplifyCFG},
+		{name: "tco", run: func(fn *Func) bool { return passTailCallOpt(mod, fn) }},
+		{name: "formswitches", run: passFormSwitches},
+		{name: "dce_post", run: passDCE},
+	}
+
+	for _, pass := range postPasses {
+		pass.run(irFunc)
+
+		err := verifyFunc(mod, irFunc)
+		if err != nil {
+			return fmt.Errorf("post-%s verification failed on `%s`: %w", pass.name, irFunc.LinkName, err)
+		}
 	}
 
 	return nil

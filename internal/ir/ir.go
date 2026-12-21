@@ -25,15 +25,18 @@ const (
 	TypeF64
 	// TypePtr represents a pointer-sized memory address (64-bit on x86-64).
 	TypePtr
+	// TypeV128 represents a 128-bit SIMD vector value (SSE2 XMM: v4i32 or v2f64).
+	TypeV128
 )
 
 // ByteSize returns the storage byte width of typ on a 64-bit target.
 func (typ Type) ByteSize() uint64 {
 	const (
-		size1 = 1
-		size2 = 2
-		size4 = 4
-		size8 = 8
+		size1  = 1
+		size2  = 2
+		size4  = 4
+		size8  = 8
+		size16 = 16
 	)
 
 	switch typ {
@@ -47,6 +50,8 @@ func (typ Type) ByteSize() uint64 {
 		return size4
 	case TypeI64, TypeF64, TypePtr:
 		return size8
+	case TypeV128:
+		return size16
 	default:
 		return 0
 	}
@@ -54,26 +59,23 @@ func (typ Type) ByteSize() uint64 {
 
 // String renders typ as a concise IR type mnemonic.
 func (typ Type) String() string {
-	switch typ {
-	case TypeVoid:
-		return "void"
-	case TypeI8:
-		return "i8"
-	case TypeI16:
-		return "i16"
-	case TypeI32:
-		return "i32"
-	case TypeI64:
-		return "i64"
-	case TypeF32:
-		return "f32"
-	case TypeF64:
-		return "f64"
-	case TypePtr:
-		return "ptr"
-	default:
-		return "<invalid>"
+	names := [...]string{
+		TypeVoid: "void",
+		TypeI8:   "i8",
+		TypeI16:  "i16",
+		TypeI32:  "i32",
+		TypeI64:  "i64",
+		TypeF32:  "f32",
+		TypeF64:  "f64",
+		TypePtr:  "ptr",
+		TypeV128: "v128",
 	}
+
+	if int(typ) < len(names) && names[typ] != "" {
+		return names[typ]
+	}
+
+	return "<invalid>"
 }
 
 // BlockID densely indexes a Block inside a Func.
@@ -188,6 +190,30 @@ const (
 	OpLoad
 	// OpStore stores Args[1] into Args[0] + ImmInt.
 	OpStore
+	// OpVolatileLoad performs a non-elidable volatile load of Inst.Type from Args[0].
+	OpVolatileLoad
+	// OpVolatileStore performs a non-elidable volatile store of Args[1] into Args[0].
+	OpVolatileStore
+	// OpAtomicLoad performs an atomic load of Inst.Type from Args[0] with ordering AtomicOrder(ImmInt).
+	OpAtomicLoad
+	// OpAtomicStore performs an atomic store of Args[1] into Args[0] with ordering AtomicOrder(ImmInt).
+	OpAtomicStore
+	// OpAtomicRmwAdd atomically adds Args[1] to *Args[0] and returns the previous value.
+	OpAtomicRmwAdd
+	// OpAtomicRmwSub atomically subtracts Args[1] from *Args[0] and returns the previous value.
+	OpAtomicRmwSub
+	// OpAtomicRmwAnd atomically ANDs Args[1] into *Args[0] and returns the previous value.
+	OpAtomicRmwAnd
+	// OpAtomicRmwOr atomically ORs Args[1] into *Args[0] and returns the previous value.
+	OpAtomicRmwOr
+	// OpAtomicRmwXor atomically XORs Args[1] into *Args[0] and returns the previous value.
+	OpAtomicRmwXor
+	// OpAtomicXchg atomically swaps Args[1] into *Args[0] and returns the previous value.
+	OpAtomicXchg
+	// OpAtomicCmpXchg atomically compares *Args[0] with Args[1] and if equal stores Args[2], returning previous value.
+	OpAtomicCmpXchg
+	// OpAtomicFence emits a memory ordering fence with ordering AtomicOrder(ImmInt).
+	OpAtomicFence
 	// OpMemCopy copies ImmInt bytes from Args[1] to Args[0].
 	OpMemCopy
 	// OpMemZero zeroes ImmInt bytes starting at Args[0].
@@ -198,6 +224,38 @@ const (
 	OpSExt
 	// OpTrunc truncates Args[0] to Inst.Type.
 	OpTrunc
+	// OpBitCast reinterprets the bit pattern of Args[0] as Inst.Type (same byte width).
+	OpBitCast
+	// OpSIToFP converts a signed integer Args[0] to floating-point Inst.Type.
+	OpSIToFP
+	// OpUIToFP converts an unsigned integer Args[0] to floating-point Inst.Type.
+	OpUIToFP
+	// OpFPToSI converts a floating-point Args[0] to signed integer Inst.Type (truncating toward zero).
+	OpFPToSI
+	// OpFPToUI converts a floating-point Args[0] to unsigned integer Inst.Type (truncating toward zero).
+	OpFPToUI
+	// OpFPExt widens an f32 Args[0] to f64.
+	OpFPExt
+	// OpFPTrunc narrows an f64 Args[0] to f32.
+	OpFPTrunc
+	// OpVLoad128 loads an unaligned 128-bit vector from Args[0] + ImmInt.
+	OpVLoad128
+	// OpVStore128 stores 128-bit vector Args[1] into Args[0] + ImmInt.
+	OpVStore128
+	// OpVAddI32 computes 4-lane packed i32 addition (SSE2 paddd).
+	OpVAddI32
+	// OpVSubI32 computes 4-lane packed i32 subtraction (SSE2 psubd).
+	OpVSubI32
+	// OpVAddF64 computes 2-lane packed f64 addition (SSE2 addpd).
+	OpVAddF64
+	// OpVMulF64 computes 2-lane packed f64 multiplication (SSE2 mulpd).
+	OpVMulF64
+	// OpVSplatI32 broadcasts scalar i32 Args[0] across all 4 lanes of a v128.
+	OpVSplatI32
+	// OpVSplatF64 broadcasts scalar f64 Args[0] across both lanes of a v128.
+	OpVSplatF64
+	// OpVExtractLane extracts lane ImmInt from v128 Args[0] as scalar Inst.Type (i32 or f64).
+	OpVExtractLane
 	// OpCall invokes FuncID Callee with Args and defines Result / ExtraResults.
 	OpCall
 	// OpCallIndirect invokes function pointer Args[0] with Args[1:] and defines Result / ExtraResults.
@@ -212,6 +270,8 @@ const (
 	OpJump
 	// OpBranch branches to Target (TargetArgs) if Args[0] != 0, else ElseTarget (ElseArgs).
 	OpBranch
+	// OpSwitch performs a multi-way integer branch on Args[0] using SwitchCases, falling back to Target.
+	OpSwitch
 	// OpReturn returns zero or more scalar values (Args) from the current function.
 	OpReturn
 	// OpUnreachable marks an unreachable control-flow end.
@@ -220,60 +280,58 @@ const (
 
 // IsTerminator reports whether op terminates a BasicBlock.
 func (op Op) IsTerminator() bool {
-	return op == OpJump || op == OpBranch || op == OpReturn || op == OpUnreachable || op == OpTrap
+	return op == OpJump || op == OpBranch || op == OpSwitch || op == OpReturn || op == OpUnreachable || op == OpTrap
 }
+
+// IsAtomicOrVolatile reports whether op is a volatile or atomic memory/fence operation
+// that must act as an optimization barrier (never elided, hoisted, reordered, or forwarded across).
+func (op Op) IsAtomicOrVolatile() bool {
+	return op >= OpVolatileLoad && op <= OpAtomicFence
+}
+
+// AtomicOrder identifies one of the 5 RC11 memory orderings.
+type AtomicOrder uint8
+
+const (
+	// OrderMonotonic provides atomicity without inter-thread happens-before synchronization.
+	OrderMonotonic AtomicOrder = 0
+	// OrderAcquire prevents subsequent memory operations from being reordered before this load/fence.
+	OrderAcquire AtomicOrder = 1
+	// OrderRelease prevents prior memory operations from being reordered after this store/fence.
+	OrderRelease AtomicOrder = 2
+	// OrderAcqRel combines Acquire and Release semantics on read-modify-write ops and fences.
+	OrderAcqRel AtomicOrder = 3
+	// OrderSeqCst provides full sequential consistency across all threads.
+	OrderSeqCst AtomicOrder = 4
+)
 
 // String renders op as a lowercase IR mnemonic.
 func (op Op) String() string {
 	names := [...]string{
-		OpInvalid:      "invalid",
-		OpConstInt:     "const",
-		OpConstFloat:   "const_float",
-		OpDataAddr:     "data_addr",
-		OpGlobalAddr:   "global_addr",
-		OpFuncAddr:     "func_addr",
-		OpStackAddr:    "stack_addr",
-		OpCopy:         "copy",
-		OpAdd:          "add",
-		OpSub:          "sub",
-		OpMul:          "mul",
-		OpSDiv:         "sdiv",
-		OpUDiv:         "udiv",
-		OpSRem:         "srem",
-		OpURem:         "urem",
-		OpAnd:          "and",
-		OpOr:           "or",
-		OpXor:          "xor",
-		OpShl:          "shl",
-		OpLShr:         "lshr",
-		OpAShr:         "ashr",
-		OpBitNot:       "bitnot",
-		OpCheckedAdd:   "checked_add",
-		OpCheckedSub:   "checked_sub",
-		OpCheckedMul:   "checked_mul",
-		OpFAdd:         "fadd",
-		OpFSub:         "fsub",
-		OpFMul:         "fmul",
-		OpFDiv:         "fdiv",
-		OpFNeg:         "fneg",
-		OpICmp:         "icmp",
-		OpFCmp:         "fcmp",
-		OpLoad:         "load",
-		OpStore:        "store",
-		OpMemCopy:      "memcopy",
-		OpMemZero:      "memzero",
-		OpZExt:         "zext",
-		OpSExt:         "sext",
-		OpTrunc:        "trunc",
-		OpCall:         "call",
-		OpCallIndirect: "call_indirect",
-		OpCallRuntime:  "call_runtime",
-		OpSyscall:      "syscall",
-		OpTrap:         "trap",
-		OpJump:         "jump",
-		OpBranch:       "branch",
-		OpReturn:       "return",
-		OpUnreachable:  "unreachable",
+		OpInvalid: "invalid", OpConstInt: "const", OpConstFloat: "const_float",
+		OpDataAddr: "data_addr", OpGlobalAddr: "global_addr", OpFuncAddr: "func_addr",
+		OpStackAddr: "stack_addr", OpCopy: "copy", OpAdd: "add", OpSub: "sub",
+		OpMul: "mul", OpSDiv: "sdiv", OpUDiv: "udiv", OpSRem: "srem", OpURem: "urem",
+		OpAnd: "and", OpOr: "or", OpXor: "xor", OpShl: "shl", OpLShr: "lshr",
+		OpAShr: "ashr", OpBitNot: "bitnot", OpCheckedAdd: "checked_add",
+		OpCheckedSub: "checked_sub", OpCheckedMul: "checked_mul",
+		OpFAdd: "fadd", OpFSub: "fsub", OpFMul: "fmul", OpFDiv: "fdiv", OpFNeg: "fneg",
+		OpICmp: "icmp", OpFCmp: "fcmp", OpLoad: "load", OpStore: "store",
+		OpVolatileLoad: "volatile_load", OpVolatileStore: "volatile_store",
+		OpAtomicLoad: "atomic_load", OpAtomicStore: "atomic_store",
+		OpAtomicRmwAdd: "atomic_rmw_add", OpAtomicRmwSub: "atomic_rmw_sub",
+		OpAtomicRmwAnd: "atomic_rmw_and", OpAtomicRmwOr: "atomic_rmw_or",
+		OpAtomicRmwXor: "atomic_rmw_xor", OpAtomicXchg: "atomic_xchg",
+		OpAtomicCmpXchg: "atomic_cmpxchg", OpAtomicFence: "atomic_fence",
+		OpMemCopy: "memcopy", OpMemZero: "memzero", OpZExt: "zext", OpSExt: "sext",
+		OpTrunc: "trunc", OpBitCast: "bitcast", OpSIToFP: "sitofp", OpUIToFP: "uitofp",
+		OpFPToSI: "fptosi", OpFPToUI: "fptoui", OpFPExt: "fpext", OpFPTrunc: "fptrunc",
+		OpVLoad128: "vload128", OpVStore128: "vstore128", OpVAddI32: "vadd_i32",
+		OpVSubI32: "vsub_i32", OpVAddF64: "vadd_f64", OpVMulF64: "vmul_f64",
+		OpVSplatI32: "vsplat_i32", OpVSplatF64: "vsplat_f64", OpVExtractLane: "vextract_lane",
+		OpCall: "call", OpCallIndirect: "call_indirect", OpCallRuntime: "call_runtime",
+		OpSyscall: "syscall", OpTrap: "trap", OpJump: "jump", OpBranch: "branch",
+		OpSwitch: "switch", OpReturn: "return", OpUnreachable: "unreachable",
 	}
 
 	if int(op) >= len(names) {
@@ -352,6 +410,30 @@ type StackSlot struct {
 	Align uint64
 }
 
+// ParamABIKind describes SysV AMD64 ABI grouping or by-value stack passing for a parameter/argument.
+type ParamABIKind uint8
+
+const (
+	// ParamABIScalar is a normal standalone scalar register/stack argument.
+	ParamABIScalar ParamABIKind = iota
+	// ParamABIGroup2 marks the first scalar of an indivisible 2-register aggregate/slice pair.
+	ParamABIGroup2
+	// ParamABIByVal marks a pointer argument whose pointee (ByValSize bytes) is copied onto the caller stack.
+	ParamABIByVal
+)
+
+// ParamABIInfo carries SysV AMD64 ABI metadata for a single lowered parameter or call argument.
+type ParamABIInfo struct {
+	Kind      ParamABIKind
+	ByValSize uint64
+}
+
+// SwitchCase pairs a constant scrutinee value with its target BasicBlock in OpSwitch.
+type SwitchCase struct {
+	Value  uint64
+	Target BlockID
+}
+
 // Inst is a single flat-array SSA instruction or terminator.
 type Inst struct {
 	ID           InstID
@@ -360,13 +442,16 @@ type Inst struct {
 	Result       ValueID
 	ExtraResults []ValueID
 	Args         []ValueID
+	CallArgABI   []ParamABIInfo
 	ImmInt       uint64
 	CmpPred      CmpPred
 	Signed       bool
+	IsTailCall   bool
 	Target       BlockID
 	TargetArgs   []ValueID
 	ElseTarget   BlockID
 	ElseArgs     []ValueID
+	SwitchCases  []SwitchCase
 	Callee       FuncID
 	RuntimeSym   string
 	DataID       DataID
@@ -387,13 +472,94 @@ type Func struct {
 	LinkName    string
 	DisplayName string
 	IsExtern    bool
+	IsVariadic  bool
 	ParamTypes  []Type
+	ParamABI    []ParamABIInfo
 	ReturnTypes []Type
 	EntryBlock  BlockID
 	Blocks      []Block
 	Insts       []Inst
 	Values      []Value
 	StackSlots  []StackSlot
+	useLists    [][]InstID
+	useValid    bool
+}
+
+// InvalidateUseLists marks fn's cached SSA def-use lists as stale.
+func (fn *Func) InvalidateUseLists() {
+	fn.useValid = false
+}
+
+// EnsureUseLists builds persistent ValueID -> []InstID use-lists on demand if not already valid.
+func (fn *Func) EnsureUseLists() [][]InstID {
+	if fn.useValid && len(fn.useLists) >= len(fn.Values) {
+		return fn.useLists
+	}
+
+	lists := make([][]InstID, len(fn.Values))
+	addUse := func(instID InstID, vals []ValueID) {
+		for _, val := range vals {
+			if val != NoValueID && int(val) < len(lists) {
+				lists[val] = append(lists[val], instID)
+			}
+		}
+	}
+
+	for blockIdx := range fn.Blocks {
+		blk := &fn.Blocks[blockIdx]
+		for _, instID := range blk.Insts {
+			addUse(instID, fn.Insts[instID].Args)
+		}
+
+		if blk.Term != NoInstID {
+			term := &fn.Insts[blk.Term]
+			addUse(blk.Term, term.Args)
+			addUse(blk.Term, term.TargetArgs)
+			addUse(blk.Term, term.ElseArgs)
+		}
+	}
+
+	fn.useLists = lists
+	fn.useValid = true
+
+	return fn.useLists
+}
+
+// ReplaceAllUses replaces every operand occurrence of oldVal with newVal in O(uses) time
+// using persistent use-lists and keeps the use-lists synchronized.
+func (fn *Func) ReplaceAllUses(oldVal, newVal ValueID) {
+	if oldVal == newVal || oldVal == NoValueID || newVal == NoValueID {
+		return
+	}
+
+	lists := fn.EnsureUseLists()
+	if int(oldVal) >= len(lists) || len(lists[oldVal]) == 0 {
+		return
+	}
+
+	if int(newVal) >= len(lists) {
+		grown := make([][]InstID, len(fn.Values))
+		copy(grown, lists)
+		lists = grown
+		fn.useLists = lists
+	}
+
+	users := lists[oldVal]
+	lists[oldVal] = nil
+
+	for _, instID := range users {
+		if int(instID) < len(fn.Insts) {
+			replaceInstOperands(&fn.Insts[instID], oldVal, newVal)
+			lists[newVal] = append(lists[newVal], instID)
+		}
+	}
+}
+
+// DataReloc represents a symbol address relocation inside a read-only DataObject (e.g. vtable slot).
+type DataReloc struct {
+	Offset uint64
+	Symbol string
+	Addend int64
 }
 
 // DataObject represents an immutable byte blob placed in `.rodata`.
@@ -402,37 +568,53 @@ type DataObject struct {
 	Symbol string
 	Bytes  []byte
 	Align  uint64
+	Relocs []DataReloc
 }
 
-// GlobalObject represents a static global variable placed in `.bss` (or declared extern).
+// GlobalObject represents a static global variable placed in `.bss`/`.tbss` (or declared extern).
 type GlobalObject struct {
-	Symbol   string
-	Size     uint64
-	Align    uint64
-	IsExtern bool
+	Symbol        string
+	Size          uint64
+	Align         uint64
+	IsExtern      bool
+	IsThreadLocal bool
 }
+
+// EntryReturnKind describes how `_start` should extract the Linux process exit code from `main`.
+type EntryReturnKind uint8
+
+const (
+	// EntryRetVoid indicates `main` returns Void (exit status 0).
+	EntryRetVoid EntryReturnKind = iota
+	// EntryRetInt indicates `main` returns UInt8/Int32 directly in RAX.
+	EntryRetInt
+	// EntryRetResult indicates `main` returns Result<T, E> (exit 0 on Ok, 1 on Err).
+	EntryRetResult
+)
 
 // Module is the complete SSA LIR compilation unit ready for optimization or target codegen.
 type Module struct {
-	EntryFunc    FuncID
-	HasInitFunc  bool
-	InitFunc     FuncID
-	Funcs        []*Func
-	Globals      []GlobalObject
-	ReadOnlyData []DataObject
-	rodataDedup  map[string]DataID
+	EntryFunc       FuncID
+	EntryReturnKind EntryReturnKind
+	HasInitFunc     bool
+	InitFunc        FuncID
+	Funcs           []*Func
+	Globals         []GlobalObject
+	ReadOnlyData    []DataObject
+	rodataDedup     map[string]DataID
 }
 
 // NewModule allocates an empty SSA Module.
 func NewModule() *Module {
 	return &Module{
-		EntryFunc:    0,
-		HasInitFunc:  false,
-		InitFunc:     0,
-		Funcs:        nil,
-		Globals:      nil,
-		ReadOnlyData: nil,
-		rodataDedup:  make(map[string]DataID),
+		EntryFunc:       0,
+		EntryReturnKind: EntryRetVoid,
+		HasInitFunc:     false,
+		InitFunc:        0,
+		Funcs:           nil,
+		Globals:         nil,
+		ReadOnlyData:    nil,
+		rodataDedup:     make(map[string]DataID),
 	}
 }
 
@@ -444,13 +626,16 @@ func newInst(op Op, typ Type, res ValueID, args []ValueID) Inst {
 		Result:       res,
 		ExtraResults: nil,
 		Args:         args,
+		CallArgABI:   nil,
 		ImmInt:       0,
 		CmpPred:      CmpEq,
 		Signed:       false,
+		IsTailCall:   false,
 		Target:       NoBlockID,
 		TargetArgs:   nil,
 		ElseTarget:   NoBlockID,
 		ElseArgs:     nil,
+		SwitchCases:  nil,
 		Callee:       0,
 		RuntimeSym:   "",
 		DataID:       NoDataID,
@@ -484,10 +669,40 @@ func (mod *Module) InternReadOnlyData(data []byte) DataID {
 		Symbol: formatRodataSymbol(dataID),
 		Bytes:  append([]byte(nil), data...),
 		Align:  1,
+		Relocs: nil,
 	})
 	mod.rodataDedup[key] = dataID
 
 	return dataID
+}
+
+// AddRelocData registers a named read-only data blob with optional symbol relocations (such as vtables).
+func (mod *Module) AddRelocData(symbol string, data []byte, align uint64, relocs []DataReloc) DataID {
+	if align == 0 {
+		align = 1
+	}
+
+	dataID := DataID(clampUint32(len(mod.ReadOnlyData)))
+	mod.ReadOnlyData = append(mod.ReadOnlyData, DataObject{
+		ID:     dataID,
+		Symbol: symbol,
+		Bytes:  append([]byte(nil), data...),
+		Align:  align,
+		Relocs: append([]DataReloc(nil), relocs...),
+	})
+
+	return dataID
+}
+
+// LookupDataBySymbol finds a DataObject in ReadOnlyData by its exact symbol name.
+func (mod *Module) LookupDataBySymbol(symbol string) (DataID, bool) {
+	for _, obj := range mod.ReadOnlyData {
+		if obj.Symbol == symbol {
+			return obj.ID, true
+		}
+	}
+
+	return NoDataID, false
 }
 
 // NewBlock appends a new empty Block to fn and returns its BlockID.
@@ -571,6 +786,8 @@ func (fn *Func) AppendInst(blockID BlockID, inst Inst) InstID {
 		fn.Blocks[blockID].Insts = append(fn.Blocks[blockID].Insts, instID)
 	}
 
+	fn.useValid = false
+
 	return instID
 }
 
@@ -588,6 +805,17 @@ func (fn *Func) Successors(blockID BlockID) []BlockID {
 
 	if term.Op == OpBranch {
 		return []BlockID{term.Target, term.ElseTarget}
+	}
+
+	if term.Op == OpSwitch {
+		succs := make([]BlockID, 0, 1+len(term.SwitchCases))
+		succs = append(succs, term.Target)
+
+		for _, sc := range term.SwitchCases {
+			succs = append(succs, sc.Target)
+		}
+
+		return succs
 	}
 
 	return nil

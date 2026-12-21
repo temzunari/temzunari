@@ -10,8 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/temzunari/temzunari/internal/codegen/aarch64"
+	"github.com/temzunari/temzunari/internal/codegen/wasm"
 	"github.com/temzunari/temzunari/internal/driver"
 	"github.com/temzunari/temzunari/internal/mir"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 const (
@@ -81,14 +84,13 @@ func verifyEmitToFile(t *testing.T, name string, emit driver.EmitKind, want stri
 
 	var stderr bytes.Buffer
 
-	err := driver.CompileSource("sample.tmznr", driverSampleSrc, nil, driver.CompileOptions{
-		OutputPath: outPath,
-		Mode:       mir.ModeReleaseFast,
-		Emit:       emit,
-		Stdout:     nil,
-		Stderr:     &stderr,
-		Color:      false,
-	})
+	opts := driver.DefaultCompileOptions(nil, &stderr)
+	opts.OutputPath = outPath
+	opts.Mode = mir.ModeReleaseFast
+	opts.Emit = emit
+	opts.Target = target.LinuxAMD64()
+
+	err := driver.CompileSource("sample.tmznr", driverSampleSrc, nil, opts)
 	if err != nil {
 		t.Fatalf("CompileSource(%s to file) failed: %v", name, err)
 	}
@@ -134,14 +136,12 @@ func TestCompileSourceEmitFormats(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			err := driver.CompileSource("sample.tmznr", driverSampleSrc, nil, driver.CompileOptions{
-				OutputPath: "",
-				Mode:       mir.ModeDebug,
-				Emit:       testCase.emit,
-				Stdout:     &stdout,
-				Stderr:     &stderr,
-				Color:      false,
-			})
+			opts := driver.DefaultCompileOptions(&stdout, &stderr)
+			opts.Mode = mir.ModeDebug
+			opts.Emit = testCase.emit
+			opts.Target = target.LinuxAMD64()
+
+			err := driver.CompileSource("sample.tmznr", driverSampleSrc, nil, opts)
 			if err != nil {
 				t.Fatalf("CompileSource(%s) failed: %v\nstderr:\n%s", testCase.name, err, stderr.String())
 			}
@@ -188,14 +188,12 @@ func TestCompileSourceDiagnostics(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			err := driver.CompileSource(testCase.name+".tmznr", testCase.src, nil, driver.CompileOptions{
-				OutputPath: filepath.Join(t.TempDir(), testCase.name),
-				Mode:       mir.ModeDebug,
-				Emit:       driver.EmitNone,
-				Stdout:     &stdout,
-				Stderr:     &stderr,
-				Color:      false,
-			})
+			opts := driver.DefaultCompileOptions(&stdout, &stderr)
+			opts.OutputPath = filepath.Join(t.TempDir(), testCase.name)
+			opts.Mode = mir.ModeDebug
+			opts.Target = target.LinuxAMD64()
+
+			err := driver.CompileSource(testCase.name+".tmznr", testCase.src, nil, opts)
 			if !errors.Is(err, driver.ErrDiagnostics) {
 				t.Fatalf("CompileSource err = %v, want ErrDiagnostics", err)
 			}
@@ -224,14 +222,12 @@ func TestCompileSourceAllModesAndRun(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			err := driver.CompileSource("sum_odd.tmznr", driverSampleSrc, nil, driver.CompileOptions{
-				OutputPath: binPath,
-				Mode:       mode,
-				Emit:       driver.EmitNone,
-				Stdout:     &stdout,
-				Stderr:     &stderr,
-				Color:      false,
-			})
+			opts := driver.DefaultCompileOptions(&stdout, &stderr)
+			opts.OutputPath = binPath
+			opts.Mode = mode
+			opts.Target = target.LinuxAMD64()
+
+			err := driver.CompileSource("sum_odd.tmznr", driverSampleSrc, nil, opts)
 			if err != nil {
 				t.Fatalf("CompileSource(%s) failed: %v\nstderr:\n%s", mode.String(), err, stderr.String())
 			}
@@ -254,14 +250,12 @@ func TestCompileFileMissingReturnsError(t *testing.T) {
 
 	missingPath := filepath.Join(t.TempDir(), "missing.tmznr")
 
-	err := driver.CompileFile(missingPath, driver.CompileOptions{
-		OutputPath: filepath.Join(t.TempDir(), "out"),
-		Mode:       mir.ModeDebug,
-		Emit:       driver.EmitNone,
-		Stdout:     nil,
-		Stderr:     nil,
-		Color:      false,
-	})
+	opts := driver.DefaultCompileOptions(nil, nil)
+	opts.OutputPath = filepath.Join(t.TempDir(), "out")
+	opts.Mode = mir.ModeDebug
+	opts.Target = target.LinuxAMD64()
+
+	err := driver.CompileFile(missingPath, opts)
 	if err == nil {
 		t.Fatal("expected error for missing entry file, got nil")
 	}
@@ -322,14 +316,12 @@ func TestCompileImportAsmWithoutExternalToolchain(t *testing.T) {
 
 	var stderr bytes.Buffer
 
-	compErr := driver.CompileFile(srcPath, driver.CompileOptions{
-		OutputPath: binPath,
-		Mode:       mir.ModeReleaseFast,
-		Emit:       driver.EmitNone,
-		Stdout:     nil,
-		Stderr:     &stderr,
-		Color:      false,
-	})
+	opts := driver.DefaultCompileOptions(nil, &stderr)
+	opts.OutputPath = binPath
+	opts.Mode = mir.ModeReleaseFast
+	opts.Target = target.LinuxAMD64()
+
+	compErr := driver.CompileFile(srcPath, opts)
 	if compErr != nil {
 		t.Fatalf("CompileFile with empty PATH failed: %v\nstderr:\n%s", compErr, stderr.String())
 	}
@@ -342,6 +334,90 @@ func TestCompileImportAsmWithoutExternalToolchain(t *testing.T) {
 
 	if string(out) != "42\n" {
 		t.Fatalf("output = %q, want %q", string(out), "42\n")
+	}
+}
+
+func TestCheckOnlyCatchesMIREscapeError(t *testing.T) {
+	t.Parallel()
+
+	src := `function leak(): *Int64 {
+    var x = 42i64;
+    return &x;
+}
+
+function main() {
+    const p = leak();
+    _ = p;
+}
+`
+
+	var stdout, stderr bytes.Buffer
+
+	opts := driver.DefaultCompileOptions(&stdout, &stderr)
+	opts.CheckOnly = true
+	opts.Mode = mir.ModeDebug
+	opts.Target = target.LinuxAMD64()
+
+	err := driver.CompileSource("escape_check.tmznr", src, nil, opts)
+	if !errors.Is(err, driver.ErrDiagnostics) {
+		t.Fatalf("CheckOnly CompileSource err = %v, want ErrDiagnostics", err)
+	}
+
+	if !strings.Contains(stderr.String(), "E0325") {
+		t.Fatalf("expected E0325 escape diagnostic in stderr, got:\n%s", stderr.String())
+	}
+}
+
+func TestCrossCompileRejectsUnsupportedConstructs(t *testing.T) {
+	t.Parallel()
+
+	branchSrc := `function choose(n: Int32): Int32 {
+    if (n > 0i32) {
+        return n * 2i32;
+    }
+    return 0i32;
+}
+
+function main(): Int32 {
+    return choose(n: 3i32);
+}
+`
+	bssSrc := `var global_counter: Int64 = 0i64;
+
+function main(): Int32 {
+    global_counter = global_counter + 1i64;
+    return 0i32;
+}
+`
+
+	targets := []struct {
+		name    string
+		spec    target.Spec
+		src     string
+		wantErr error
+	}{
+		{name: "aarch64_branch", spec: target.LinuxARM64(), src: branchSrc, wantErr: aarch64.ErrUnsupportedIR},
+		{name: "wasm32_branch", spec: target.Wasm32Freestanding(), src: branchSrc, wantErr: wasm.ErrUnsupportedIR},
+		{name: "pe_bss", spec: target.WindowsAMD64(), src: bssSrc, wantErr: driver.ErrUnsupportedTarget},
+	}
+
+	for _, testCase := range targets {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+
+			opts := driver.DefaultCompileOptions(&stdout, &stderr)
+			opts.OutputPath = filepath.Join(t.TempDir(), testCase.name+".out")
+			opts.Mode = mir.ModeDebug
+			opts.Target = testCase.spec
+
+			err := driver.CompileSource(testCase.name+".tmznr", testCase.src, nil, opts)
+			if !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("CompileSource(%s) err = %v, want %v\nstderr:\n%s",
+					testCase.name, err, testCase.wantErr, stderr.String())
+			}
+		})
 	}
 }
 
@@ -399,14 +475,12 @@ func BenchmarkCompilePipeline(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				err := driver.CompileSource("bench.tmznr", src, nil, driver.CompileOptions{
-					OutputPath: outPath,
-					Mode:       mode,
-					Emit:       driver.EmitNone,
-					Stdout:     nil,
-					Stderr:     nil,
-					Color:      false,
-				})
+				opts := driver.DefaultCompileOptions(nil, nil)
+				opts.OutputPath = outPath
+				opts.Mode = mode
+				opts.Target = target.LinuxAMD64()
+
+				err := driver.CompileSource("bench.tmznr", src, nil, opts)
 				if err != nil {
 					b.Fatalf("CompileSource(%s) failed: %v", mode.String(), err)
 				}

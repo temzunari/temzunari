@@ -6,7 +6,10 @@ package ir
 //   - DSE (Dead Store Elimination)
 //   - DCE (Dead Code Elimination + Unused Block Parameter Elimination)
 
-import "slices"
+import (
+	"cmp"
+	"slices"
+)
 
 const (
 	gvnInitialScopeCap = 16
@@ -28,33 +31,36 @@ type gvnKey struct {
 
 // passGVN eliminates redundant pure computations dominated by an identical computation.
 func passGVN(irFunc *Func) bool {
+	var cache funcAnalysisCache
+
+	return passGVNCached(irFunc, &cache)
+}
+
+type gvnUndoEntry struct {
+	key     gvnKey
+	prev    ValueID
+	hadPrev bool
+}
+
+func passGVNCached(irFunc *Func, cache *funcAnalysisCache) bool {
 	if len(irFunc.Blocks) == 0 {
 		return false
 	}
 
-	idoms, rpoIdx := computeDominators(irFunc)
-	domChildren := buildDomTreeChildren(irFunc, idoms, rpoIdx)
+	dom := cache.getDom(irFunc)
+	domChildren := buildDomTreeChildren(irFunc, dom.idoms, dom.rpoIdx)
+	remap := newValueRemap(len(irFunc.Values))
 
 	changed := false
-	scopes := make([]map[gvnKey]ValueID, 0, gvnInitialScopeCap)
-
-	lookup := func(key gvnKey) (ValueID, bool) {
-		for _, scope := range slices.Backward(scopes) {
-			if val, ok := scope[key]; ok {
-				return val, true
-			}
-		}
-
-		return NoValueID, false
-	}
+	table := make(map[gvnKey]ValueID, len(irFunc.Insts)/gvnMaxArity+gvnInitialScopeCap)
+	undoLog := make([]gvnUndoEntry, 0, gvnInitialScopeCap)
 
 	var visit func(blockID BlockID)
 
 	visit = func(blockID BlockID) {
-		curScope := make(map[gvnKey]ValueID)
-		scopes = append(scopes, curScope)
+		undoMark := len(undoLog)
 
-		if gvnProcessBlock(irFunc, blockID, curScope, lookup) {
+		if gvnProcessBlock(irFunc, blockID, table, &undoLog, remap) {
 			changed = true
 		}
 
@@ -62,10 +68,23 @@ func passGVN(irFunc *Func) bool {
 			visit(child)
 		}
 
-		scopes = scopes[:len(scopes)-1]
+		for idx := len(undoLog) - 1; idx >= undoMark; idx-- {
+			entry := undoLog[idx]
+			if entry.hadPrev {
+				table[entry.key] = entry.prev
+			} else {
+				delete(table, entry.key)
+			}
+		}
+
+		undoLog = undoLog[:undoMark]
 	}
 
 	visit(irFunc.EntryBlock)
+
+	if changed {
+		applyValueRemap(irFunc, remap)
+	}
 
 	return changed
 }
@@ -73,8 +92,9 @@ func passGVN(irFunc *Func) bool {
 func gvnProcessBlock(
 	irFunc *Func,
 	blockID BlockID,
-	curScope map[gvnKey]ValueID,
-	lookup func(gvnKey) (ValueID, bool),
+	table map[gvnKey]ValueID,
+	undoLog *[]gvnUndoEntry,
+	remap []ValueID,
 ) bool {
 	changed := false
 	blk := &irFunc.Blocks[blockID]
@@ -82,8 +102,12 @@ func gvnProcessBlock(
 
 	for _, instID := range blk.Insts {
 		inst := &irFunc.Insts[instID]
+		for argIdx, arg := range inst.Args {
+			inst.Args[argIdx] = resolveValueRemap(remap, arg)
+		}
+
 		if isIdentityCopy(irFunc, inst) {
-			replaceAllUses(irFunc, inst.Result, inst.Args[0])
+			recordValueRemap(remap, inst.Result, inst.Args[0])
 
 			changed = true
 
@@ -92,15 +116,16 @@ func gvnProcessBlock(
 
 		key, ok := buildGVNKey(inst)
 		if ok {
-			if existing, found := lookup(key); found {
-				replaceAllUses(irFunc, inst.Result, existing)
+			if existing, found := table[key]; found {
+				recordValueRemap(remap, inst.Result, existing)
 
 				changed = true
 
 				continue
 			}
 
-			curScope[key] = inst.Result
+			*undoLog = append(*undoLog, gvnUndoEntry{key: key, prev: NoValueID, hadPrev: false})
+			table[key] = inst.Result
 		}
 
 		kept = append(kept, instID)
@@ -152,24 +177,34 @@ func buildGVNKey(inst *Inst) (gvnKey, bool) {
 
 // passLICM hoists pure loop-invariant instructions out of natural loops into a dominating preheader.
 func passLICM(irFunc *Func) bool {
+	var cache funcAnalysisCache
+
+	return passLICMCached(irFunc, &cache)
+}
+
+func passLICMCached(irFunc *Func, cache *funcAnalysisCache) bool {
 	if len(irFunc.Blocks) == 0 {
 		return false
 	}
 
-	idoms, rpoIdx := computeDominators(irFunc)
-	rpo := computeRPO(irFunc)
-	preds := buildReachablePreds(irFunc, rpo, rpoIdx)
-	loopsByHeader := findNaturalLoops(irFunc, rpo, preds, idoms, rpoIdx)
+	dom := cache.getDom(irFunc)
+	rpo := cache.getRPO(irFunc)
+	preds := buildReachablePreds(irFunc, rpo, dom.rpoIdx)
+	loopsByHeader := findNaturalLoops(irFunc, rpo, preds, dom)
 
+	// Process inner loops before outer loops in deterministic order.
+	headers := sortedLoopHeaders(loopsByHeader, dom.rpoIdx)
 	changed := false
 
-	for header, loopBlocks := range loopsByHeader {
-		preheader, ok := findLoopPreheader(irFunc, header, loopBlocks, preds, idoms)
+	for _, header := range headers {
+		loopBlocks := loopsByHeader[header]
+
+		preheader, ok := findLoopPreheader(irFunc, header, loopBlocks, preds, dom)
 		if !ok {
 			continue
 		}
 
-		if hoistLoopInvariants(irFunc, rpo, loopBlocks, preheader, idoms) {
+		if hoistLoopInvariants(irFunc, rpo, header, loopBlocks, preheader, dom) {
 			changed = true
 		}
 	}
@@ -177,17 +212,38 @@ func passLICM(irFunc *Func) bool {
 	return changed
 }
 
+func sortedLoopHeaders(loopsByHeader map[BlockID]map[BlockID]bool, rpoIdx []int) []BlockID {
+	headers := make([]BlockID, 0, len(loopsByHeader))
+	for header := range loopsByHeader {
+		headers = append(headers, header)
+	}
+
+	slices.SortFunc(headers, func(left, right BlockID) int {
+		if len(loopsByHeader[left]) != len(loopsByHeader[right]) {
+			return cmp.Compare(len(loopsByHeader[left]), len(loopsByHeader[right]))
+		}
+
+		if rpoIdx[left] != rpoIdx[right] {
+			return cmp.Compare(rpoIdx[right], rpoIdx[left])
+		}
+
+		return cmp.Compare(left, right)
+	})
+
+	return headers
+}
+
 func findNaturalLoops(
 	irFunc *Func,
 	rpo []BlockID,
 	preds [][]BlockID,
-	idoms, rpoIdx []int,
+	dom *domTree,
 ) map[BlockID]map[BlockID]bool {
 	loopsByHeader := make(map[BlockID]map[BlockID]bool)
 
 	for _, tail := range rpo {
 		for _, header := range irFunc.Successors(tail) {
-			if rpoIdx[header] < 0 || !dominates(header, tail, idoms) {
+			if dom.rpoIdx[header] < 0 || !dom.dominates(header, tail) {
 				continue
 			}
 
@@ -209,7 +265,7 @@ func findLoopPreheader(
 	header BlockID,
 	loopBlocks map[BlockID]bool,
 	preds [][]BlockID,
-	idoms []int,
+	dom *domTree,
 ) (BlockID, bool) {
 	preheader := NoBlockID
 	outsideCount := 0
@@ -221,7 +277,7 @@ func findLoopPreheader(
 		}
 	}
 
-	if outsideCount != 1 || preheader == NoBlockID || !dominates(preheader, header, idoms) {
+	if outsideCount != 1 || preheader == NoBlockID || !dom.dominates(preheader, header) {
 		return NoBlockID, false
 	}
 
@@ -234,13 +290,50 @@ func findLoopPreheader(
 	return preheader, true
 }
 
+func collectLoopLatches(
+	irFunc *Func,
+	rpo []BlockID,
+	header BlockID,
+	loopBlocks map[BlockID]bool,
+) []BlockID {
+	latches := make([]BlockID, 0)
+
+	for _, blockID := range rpo {
+		if !loopBlocks[blockID] {
+			continue
+		}
+
+		if slices.Contains(irFunc.Successors(blockID), header) {
+			latches = append(latches, blockID)
+		}
+	}
+
+	return latches
+}
+
+func blockDominatesAll(blockID BlockID, targets []BlockID, dom *domTree) bool {
+	if len(targets) == 0 {
+		return false
+	}
+
+	for _, target := range targets {
+		if !dom.dominates(blockID, target) {
+			return false
+		}
+	}
+
+	return true
+}
+
 func hoistLoopInvariants(
 	irFunc *Func,
 	rpo []BlockID,
+	header BlockID,
 	loopBlocks map[BlockID]bool,
 	preheader BlockID,
-	idoms []int,
+	dom *domTree,
 ) bool {
+	latches := collectLoopLatches(irFunc, rpo, header, loopBlocks)
 	changed := false
 	hoistedInLoop := true
 
@@ -248,11 +341,11 @@ func hoistLoopInvariants(
 		hoistedInLoop = false
 
 		for _, blockID := range rpo {
-			if !loopBlocks[blockID] {
+			if !loopBlocks[blockID] || !blockDominatesAll(blockID, latches, dom) {
 				continue
 			}
 
-			if hoistBlockInvariants(irFunc, blockID, loopBlocks, preheader, idoms) {
+			if hoistBlockInvariants(irFunc, blockID, loopBlocks, preheader, dom) {
 				hoistedInLoop = true
 				changed = true
 			}
@@ -267,7 +360,7 @@ func hoistBlockInvariants(
 	blockID BlockID,
 	loopBlocks map[BlockID]bool,
 	preheader BlockID,
-	idoms []int,
+	dom *domTree,
 ) bool {
 	changed := false
 	blk := &irFunc.Blocks[blockID]
@@ -275,7 +368,7 @@ func hoistBlockInvariants(
 
 	for _, instID := range blk.Insts {
 		inst := &irFunc.Insts[instID]
-		if canHoistInst(irFunc, inst, loopBlocks, preheader, idoms) {
+		if canHoistInst(irFunc, inst, loopBlocks, preheader, dom) {
 			irFunc.Blocks[preheader].Insts = append(irFunc.Blocks[preheader].Insts, instID)
 			if inst.Result != NoValueID {
 				irFunc.Values[inst.Result].DefBlock = preheader
@@ -317,7 +410,7 @@ func collectNaturalLoop(header, tail BlockID, preds [][]BlockID, loopSet map[Blo
 	}
 }
 
-func canHoistInst(irFunc *Func, inst *Inst, loopBlocks map[BlockID]bool, preheader BlockID, idoms []int) bool {
+func canHoistInst(irFunc *Func, inst *Inst, loopBlocks map[BlockID]bool, preheader BlockID, dom *domTree) bool {
 	if inst.Result == NoValueID || !isPureNoTrap(inst.Op) {
 		return false
 	}
@@ -328,7 +421,7 @@ func canHoistInst(irFunc *Func, inst *Inst, loopBlocks map[BlockID]bool, prehead
 			return false
 		}
 
-		if !dominates(defBlk, preheader, idoms) {
+		if !dom.dominates(defBlk, preheader) {
 			return false
 		}
 	}
@@ -344,12 +437,19 @@ type dseStoreKey struct {
 
 // passDSE removes intra-block overwritten stores and stores to write-only non-escaping StackSlots.
 func passDSE(irFunc *Func) bool {
+	var cache funcAnalysisCache
+
+	return passDSECached(irFunc, &cache)
+}
+
+func passDSECached(irFunc *Func, cache *funcAnalysisCache) bool {
 	if len(irFunc.Blocks) == 0 {
 		return false
 	}
 
-	rpo := computeRPO(irFunc)
-	changed := eliminateOverwrittenStores(irFunc, rpo)
+	rpo := cache.getRPO(irFunc)
+	aliasInfo := newBasicAA(nil, irFunc, rpo)
+	changed := eliminateOverwrittenStores(irFunc, rpo, aliasInfo)
 
 	if eliminateWriteOnlyStackStores(irFunc, rpo) {
 		changed = true
@@ -358,17 +458,12 @@ func passDSE(irFunc *Func) bool {
 	return changed
 }
 
-func isStoreBarrierOp(op Op) bool {
-	return op == OpLoad || op == OpMemCopy || op == OpMemZero ||
-		op == OpCall || op == OpCallIndirect || op == OpCallRuntime
-}
-
-func eliminateOverwrittenStores(irFunc *Func, rpo []BlockID) bool {
+func eliminateOverwrittenStores(irFunc *Func, rpo []BlockID, aliasInfo *basicAA) bool {
 	changed := false
 
 	for _, blockID := range rpo {
 		blk := &irFunc.Blocks[blockID]
-		deadPos := findOverwrittenStoresInBlock(irFunc, blk)
+		deadPos := findOverwrittenStoresInBlock(irFunc, blk, aliasInfo)
 
 		if len(deadPos) == 0 {
 			continue
@@ -389,7 +484,7 @@ func eliminateOverwrittenStores(irFunc *Func, rpo []BlockID) bool {
 	return changed
 }
 
-func findOverwrittenStoresInBlock(irFunc *Func, blk *Block) map[int]bool {
+func findOverwrittenStoresInBlock(irFunc *Func, blk *Block, aliasInfo *basicAA) map[int]bool {
 	lastStorePos := make(map[dseStoreKey]int)
 	deadPos := make(map[int]bool)
 
@@ -410,8 +505,11 @@ func findOverwrittenStoresInBlock(irFunc *Func, blk *Block) map[int]bool {
 			continue
 		}
 
-		if isStoreBarrierOp(inst.Op) {
-			clear(lastStorePos)
+		for key := range lastStorePos {
+			loc := memLoc(key)
+			if aliasInfo.instMayRead(inst, loc) || aliasInfo.instMayModify(inst, loc) {
+				delete(lastStorePos, key)
+			}
 		}
 	}
 
@@ -522,55 +620,152 @@ func pruneWriteOnlySlotInsts(
 	return changed
 }
 
-// passDCE eliminates unused pure/load instructions and unused non-entry block parameters.
+// passDCE eliminates unused pure/load instructions and unused non-entry block parameters in O(N) time.
 func passDCE(irFunc *Func) bool {
-	changed := false
+	var cache funcAnalysisCache
+
+	return passDCECached(irFunc, &cache)
+}
+
+func passDCECached(irFunc *Func, cache *funcAnalysisCache) bool {
+	if len(irFunc.Blocks) == 0 {
+		return false
+	}
+
+	rpo := cache.getRPO(irFunc)
+	useCounts, defInstOf := buildDCEState(irFunc, rpo)
+	deadInst := make([]bool, len(irFunc.Insts))
+	worklist := collectInitialDeadInsts(irFunc, rpo, useCounts, deadInst)
+	changed := drainDCEWorklist(irFunc, useCounts, defInstOf, deadInst, worklist)
+
+	incoming := collectIncomingEdges(irFunc, rpo)
 
 	for {
-		useCounts := computeUseCounts(irFunc)
-		rpo := computeRPO(irFunc)
-		iterChanged := eliminateUnusedInsts(irFunc, useCounts, rpo)
-
-		if removeUnusedBlockParams(irFunc, useCounts, rpo) {
-			iterChanged = true
-		}
-
-		if !iterChanged {
+		paramWork, paramChanged := removeUnusedBlockParamsWorklist(
+			irFunc, rpo, incoming, useCounts, defInstOf, deadInst,
+		)
+		if !paramChanged {
 			break
 		}
 
 		changed = true
+
+		drainDCEWorklist(irFunc, useCounts, defInstOf, deadInst, paramWork)
+	}
+
+	if changed {
+		compactDeadInsts(irFunc, rpo, deadInst)
 	}
 
 	return changed
 }
 
-func eliminateUnusedInsts(irFunc *Func, useCounts []int, rpo []BlockID) bool {
-	changed := false
+func buildDCEState(irFunc *Func, rpo []BlockID) ([]int, []InstID) {
+	useCounts := make([]int, len(irFunc.Values))
+	defInstOf := make([]InstID, len(irFunc.Values))
+
+	for idx := range defInstOf {
+		defInstOf[idx] = NoInstID
+	}
 
 	for _, blockID := range rpo {
 		blk := &irFunc.Blocks[blockID]
-		kept := make([]InstID, 0, len(blk.Insts))
-
 		for _, instID := range blk.Insts {
 			inst := &irFunc.Insts[instID]
-			if isRemovableIfUnused(inst.Op) && inst.Result != NoValueID && useCounts[inst.Result] == 0 {
-				changed = true
-
-				continue
+			if inst.Result != NoValueID {
+				defInstOf[inst.Result] = instID
 			}
 
-			kept = append(kept, instID)
+			addInstUseCounts(inst, useCounts)
 		}
 
-		blk.Insts = kept
+		if blk.Term != NoInstID {
+			addInstUseCounts(&irFunc.Insts[blk.Term], useCounts)
+		}
+	}
+
+	return useCounts, defInstOf
+}
+
+func collectInitialDeadInsts(irFunc *Func, rpo []BlockID, useCounts []int, deadInst []bool) []InstID {
+	var worklist []InstID
+
+	for _, blockID := range rpo {
+		for _, instID := range irFunc.Blocks[blockID].Insts {
+			inst := &irFunc.Insts[instID]
+			if isRemovableIfUnused(inst.Op) && inst.Result != NoValueID && useCounts[inst.Result] == 0 {
+				deadInst[instID] = true
+
+				worklist = append(worklist, instID)
+			}
+		}
+	}
+
+	return worklist
+}
+
+func drainDCEWorklist(
+	irFunc *Func,
+	useCounts []int,
+	defInstOf []InstID,
+	deadInst []bool,
+	worklist []InstID,
+) bool {
+	changed := len(worklist) > 0
+
+	for len(worklist) > 0 {
+		instID := worklist[len(worklist)-1]
+		worklist = worklist[:len(worklist)-1]
+
+		for _, arg := range irFunc.Insts[instID].Args {
+			worklist = decrementUseAndEnqueue(irFunc, arg, useCounts, defInstOf, deadInst, worklist)
+		}
 	}
 
 	return changed
 }
 
-func removeUnusedBlockParams(irFunc *Func, useCounts []int, rpo []BlockID) bool {
-	incoming := collectIncomingEdges(irFunc, rpo)
+func decrementUseAndEnqueue(
+	irFunc *Func,
+	val ValueID,
+	useCounts []int,
+	defInstOf []InstID,
+	deadInst []bool,
+	worklist []InstID,
+) []InstID {
+	if val == NoValueID || int(val) >= len(useCounts) || useCounts[val] <= 0 {
+		return worklist
+	}
+
+	useCounts[val]--
+	if useCounts[val] != 0 {
+		return worklist
+	}
+
+	defID := defInstOf[val]
+	if defID == NoInstID || deadInst[defID] {
+		return worklist
+	}
+
+	if isRemovableIfUnused(irFunc.Insts[defID].Op) {
+		deadInst[defID] = true
+
+		worklist = append(worklist, defID)
+	}
+
+	return worklist
+}
+
+func removeUnusedBlockParamsWorklist(
+	irFunc *Func,
+	rpo []BlockID,
+	incoming [][]incomingEdgeRef,
+	useCounts []int,
+	defInstOf []InstID,
+	deadInst []bool,
+) ([]InstID, bool) {
+	var worklist []InstID
+
 	changed := false
 
 	for _, blockID := range rpo {
@@ -584,15 +779,29 @@ func removeUnusedBlockParams(irFunc *Func, useCounts []int, rpo []BlockID) bool 
 		}
 
 		keep := make([]int, 0, len(blk.Params))
+		dropped := make([]int, 0)
 
 		for idx, pVal := range blk.Params {
 			if useCounts[pVal] > 0 {
 				keep = append(keep, idx)
+			} else {
+				dropped = append(dropped, idx)
 			}
 		}
 
-		if len(keep) == len(blk.Params) {
+		if len(dropped) == 0 {
 			continue
+		}
+
+		for _, ref := range incoming[blockID] {
+			edgeArgs := ref.term.TargetArgs
+			if ref.isElse {
+				edgeArgs = ref.term.ElseArgs
+			}
+
+			for _, dIdx := range dropped {
+				worklist = decrementUseAndEnqueue(irFunc, edgeArgs[dIdx], useCounts, defInstOf, deadInst, worklist)
+			}
 		}
 
 		filterBlockParams(blk, incoming[blockID], keep)
@@ -600,5 +809,20 @@ func removeUnusedBlockParams(irFunc *Func, useCounts []int, rpo []BlockID) bool 
 		changed = true
 	}
 
-	return changed
+	return worklist, changed
+}
+
+func compactDeadInsts(irFunc *Func, rpo []BlockID, deadInst []bool) {
+	for _, blockID := range rpo {
+		blk := &irFunc.Blocks[blockID]
+		kept := make([]InstID, 0, len(blk.Insts))
+
+		for _, instID := range blk.Insts {
+			if !deadInst[instID] {
+				kept = append(kept, instID)
+			}
+		}
+
+		blk.Insts = kept
+	}
 }

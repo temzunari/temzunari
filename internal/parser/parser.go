@@ -15,6 +15,8 @@ import (
 // ErrNilFile indicates Parse or ParseTokens received a nil source.File.
 var ErrNilFile = errors.New("parser requires a non-nil source file")
 
+const maxParseDepth = 256
+
 // Parse tokenizes file and parses it into a lossless CST, collecting lexical
 // and syntax diagnostics into bag. A nil bag is permitted when diagnostics are not needed.
 func Parse(file *source.File, bag *diag.Bag) (*cst.Tree, error) {
@@ -35,14 +37,30 @@ func ParseTokens(file *source.File, tokens []lexer.Token, bag *diag.Bag) (*cst.T
 		return nil, ErrNilFile
 	}
 
+	sigIndices := make([]int, 0, len(tokens)/2+1)
+
+	for idx, tok := range tokens {
+		if !tok.IsTrivia() {
+			sigIndices = append(sigIndices, idx)
+
+			if tok.Kind == lexer.TokenEOF {
+				break
+			}
+		}
+	}
+
 	state := &parser{
 		file:                   file,
 		tokens:                 tokens,
+		sigIndices:             sigIndices,
 		pos:                    0,
+		sigPos:                 0,
 		pending:                nil,
 		builder:                cst.NewBuilder(file),
 		bag:                    bag,
 		lastExprEndedWithBlock: false,
+		depth:                  0,
+		depthReported:          false,
 	}
 
 	state.parseSourceFile()
@@ -56,18 +74,57 @@ func ParseTokens(file *source.File, tokens []lexer.Token, bag *diag.Bag) (*cst.T
 }
 
 type cursorMark struct {
-	pos        int
-	hasPending bool
+	pos          int
+	pendingKind  lexer.TokenKind
+	pendingStart int
 }
 
 type parser struct {
 	file                   *source.File
 	tokens                 []lexer.Token
+	sigIndices             []int
 	pos                    int
+	sigPos                 int
 	pending                *lexer.Token
 	builder                *cst.Builder
 	bag                    *diag.Bag
 	lastExprEndedWithBlock bool
+	depth                  int
+	depthReported          bool
+}
+
+func (parser *parser) enterNesting() bool {
+	parser.depth++
+	if parser.depth <= maxParseDepth {
+		return true
+	}
+
+	if !parser.depthReported {
+		parser.depthReported = true
+		parser.reportErrorAt(
+			diagCodeExpectedExpr,
+			"maximum syntax nesting depth exceeded",
+			"nesting exceeds limit",
+			"simplify deeply nested expressions, types, or blocks",
+			parser.peekToken(),
+		)
+	}
+
+	return false
+}
+
+func (parser *parser) leaveNesting() {
+	parser.depth--
+}
+
+func (parser *parser) bumpErrorToken() {
+	if parser.atEOF() {
+		return
+	}
+
+	parser.startNode(cst.NodeError)
+	parser.bump()
+	parser.builder.FinishNode()
 }
 
 func (parser *parser) parseSourceFile() {
@@ -101,9 +158,18 @@ func (parser *parser) emitTrailingAndEOF() {
 }
 
 func (parser *parser) mark() cursorMark {
+	if parser.pending != nil {
+		return cursorMark{
+			pos:          parser.pos,
+			pendingKind:  parser.pending.Kind,
+			pendingStart: parser.pending.Span.Start,
+		}
+	}
+
 	return cursorMark{
-		pos:        parser.pos,
-		hasPending: parser.pending != nil,
+		pos:          parser.pos,
+		pendingKind:  lexer.TokenInvalid,
+		pendingStart: -1,
 	}
 }
 
@@ -153,24 +219,12 @@ func (parser *parser) peekNthToken(offset int) lexer.Token {
 		remaining--
 	}
 
-	for idx := parser.pos; idx < len(parser.tokens); idx++ {
-		tok := parser.tokens[idx]
-		if tok.IsTrivia() {
-			continue
-		}
-
-		if tok.Kind == lexer.TokenEOF {
-			return tok
-		}
-
-		if remaining == 0 {
-			return tok
-		}
-
-		remaining--
+	targetSig := parser.sigPos + remaining
+	if targetSig >= len(parser.sigIndices) {
+		return parser.eofToken()
 	}
 
-	return parser.eofToken()
+	return parser.tokens[parser.sigIndices[targetSig]]
 }
 
 func (parser *parser) at(kind lexer.TokenKind) bool {
@@ -214,6 +268,7 @@ func (parser *parser) bump() lexer.Token {
 	}
 
 	parser.pos++
+	parser.sigPos++
 	parser.builder.Token(tok)
 
 	return tok
@@ -239,22 +294,20 @@ func (parser *parser) expect(kind lexer.TokenKind, help string) bool {
 	return false
 }
 
-// consumeRightAngle consumes a closing `>` for generic type lists, splitting a
-// `>>` token into two lossless `>` spans when nested generic lists close together.
+// consumeRightAngle consumes a closing `>` for generic type lists, splitting
+// `>>`, `>=`, or `>>=` tokens into lossless spans when generic lists close next to
+// another `>` or `=` without intervening whitespace.
 func (parser *parser) consumeRightAngle() bool {
 	if parser.eat(lexer.TokenGreater) {
 		return true
 	}
 
-	if !parser.at(lexer.TokenGreaterGreater) {
+	restKind, splittable := splitRightAngleRestKind(parser.peekKind())
+	if !splittable {
 		return false
 	}
 
-	parser.skipTrivia()
-
-	raw := parser.tokens[parser.pos]
-	parser.pos++
-
+	raw := parser.takeRawTokenForSplit()
 	splitPoint := raw.Span.Start + 1
 	first := lexer.Token{
 		Kind: lexer.TokenGreater,
@@ -265,7 +318,7 @@ func (parser *parser) consumeRightAngle() bool {
 		},
 	}
 	second := lexer.Token{
-		Kind: lexer.TokenGreater,
+		Kind: restKind,
 		Span: source.Span{
 			File:  raw.Span.File,
 			Start: splitPoint,
@@ -277,6 +330,39 @@ func (parser *parser) consumeRightAngle() bool {
 	parser.pending = &second
 
 	return true
+}
+
+func (parser *parser) takeRawTokenForSplit() lexer.Token {
+	if parser.pending != nil {
+		raw := *parser.pending
+		parser.pending = nil
+
+		return raw
+	}
+
+	parser.skipTrivia()
+
+	raw := parser.tokens[parser.pos]
+	parser.pos++
+	parser.sigPos++
+
+	return raw
+}
+
+func splitRightAngleRestKind(kind lexer.TokenKind) (lexer.TokenKind, bool) {
+	if kind == lexer.TokenGreaterGreater {
+		return lexer.TokenGreater, true
+	}
+
+	if kind == lexer.TokenGreaterEqual {
+		return lexer.TokenEqual, true
+	}
+
+	if kind == lexer.TokenGreaterGreaterEqual {
+		return lexer.TokenGreaterEqual, true
+	}
+
+	return lexer.TokenInvalid, false
 }
 
 func (parser *parser) expectRightAngle(help string) {

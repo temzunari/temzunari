@@ -540,3 +540,47 @@ func TestLexerAllE2ECorpus(t *testing.T) {
 		t.Fatalf("tokenized %d .tmznr files, expected at least %d", fileCount, minExpectedFiles)
 	}
 }
+
+func TestTokenizeExponentFloatsWithoutDecimalPoint(t *testing.T) {
+	t.Parallel()
+
+	src := "1e5f64 1E-3f32 2e10 0e0f64 1e+5f64 1_0e2_0f64 1e_5f64 1e-_3f64 1e 1e-x 0x1e5u32"
+	file, tokens, bag := tokenizeSource(t, "exp_floats.tmznr", src)
+
+	if bag.HasErrors() {
+		t.Fatalf("unexpected lexer diagnostics: %+v", bag.Diagnostics())
+	}
+
+	wantKinds := []lexer.TokenKind{
+		lexer.TokenFloat,
+		lexer.TokenFloat,
+		lexer.TokenFloat,
+		lexer.TokenFloat,
+		lexer.TokenFloat,
+		lexer.TokenFloat,
+		lexer.TokenFloat,
+		lexer.TokenFloat,
+		lexer.TokenInt,
+		lexer.TokenInt,
+		lexer.TokenMinus,
+		lexer.TokenIdent,
+		lexer.TokenInt,
+	}
+	wantTexts := []string{
+		"1e5f64",
+		"1E-3f32",
+		"2e10",
+		"0e0f64",
+		"1e+5f64",
+		"1_0e2_0f64",
+		"1e_5f64",
+		"1e-_3f64",
+		"1e",
+		"1e",
+		"-",
+		"x",
+		"0x1e5u32",
+	}
+
+	assertNonTriviaSequence(t, file, tokens, wantKinds, wantTexts)
+}

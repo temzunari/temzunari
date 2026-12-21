@@ -1,18 +1,12 @@
 package sema
 
 import (
-	"bytes"
 	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/temzunari/temzunari/internal/ast"
 	"github.com/temzunari/temzunari/internal/source"
-)
-
-const (
-	fmtWriteMacroMinArgs = 3
-	bracePairLen         = 2
 )
 
 type macroValKind uint8
@@ -28,6 +22,9 @@ const (
 	mvArgList
 	mvNamedArg
 	mvString
+	mvInt
+	mvBool
+	mvByte
 )
 
 type macroNamedArg struct {
@@ -46,6 +43,9 @@ type macroVal struct {
 	argList   []macroNamedArg
 	namedArg  macroNamedArg
 	strVal    string
+	intVal    int64
+	boolVal   bool
+	byteVal   byte
 	isUserArg bool
 }
 
@@ -64,6 +64,9 @@ func mvInvalidVal() macroVal {
 		argList:   nil,
 		namedArg:  macroNamedArg{label: "", expr: nil, span: zeroSpan()},
 		strVal:    "",
+		intVal:    0,
+		boolVal:   false,
+		byteVal:   0,
 		isUserArg: false,
 	}
 }
@@ -196,10 +199,22 @@ func (state *analyzer) expandMacrosInDecl(mod *Module, decl ast.Decl) {
 		typed.Init = state.expandMacrosInExpr(mod, typed.Init)
 	case *ast.ConstDecl:
 		typed.Init = state.expandMacrosInExpr(mod, typed.Init)
+	default:
+		state.expandMacrosInStaticDecl(mod, decl)
+	}
+}
+
+func (state *analyzer) expandMacrosInStaticDecl(mod *Module, decl ast.Decl) {
+	switch typed := decl.(type) {
 	case *ast.StaticIfDecl:
 		state.expandMacrosInStaticIf(mod, typed)
 	case *ast.StaticSwitchDecl:
 		state.expandMacrosInStaticSwitch(mod, typed)
+	case *ast.StaticForDecl:
+		typed.Iter = state.expandMacrosInExpr(mod, typed.Iter)
+		for _, inner := range typed.Body {
+			state.expandMacrosInDecl(mod, inner)
+		}
 	}
 }
 
@@ -297,9 +312,42 @@ func (state *analyzer) expandMacrosInControlStmt(mod *Module, stmt ast.Stmt) {
 	case *ast.ForInStmt:
 		typed.Iter = state.expandMacrosInExpr(mod, typed.Iter)
 		state.expandMacrosInBlock(mod, typed.Body)
+	case *ast.WhileLetStmt:
+		typed.Target = state.expandMacrosInExpr(mod, typed.Target)
+		state.expandMacrosInBlock(mod, typed.Body)
 	case *ast.DeferStmt:
 		state.expandMacrosInStmt(mod, typed.Body)
+	case *ast.BreakStmt:
+		typed.Value = state.expandMacrosInExpr(mod, typed.Value)
 	case *ast.SwitchStmt:
+		typed.Target = state.expandMacrosInExpr(mod, typed.Target)
+
+		for _, arm := range typed.Cases {
+			arm.Guard = state.expandMacrosInExpr(mod, arm.Guard)
+			block := &ast.BlockStmt{Base: arm.Base, Stmts: arm.Stmts}
+			state.expandMacrosInBlock(mod, block)
+			arm.Stmts = block.Stmts
+		}
+	default:
+		state.expandMacrosInStaticStmt(mod, stmt)
+	}
+}
+
+func (state *analyzer) expandMacrosInStaticStmt(mod *Module, stmt ast.Stmt) {
+	switch typed := stmt.(type) {
+	case *ast.StaticIfStmt:
+		typed.Cond = state.expandMacrosInExpr(mod, typed.Cond)
+		state.expandMacrosInBlock(mod, typed.Then)
+
+		if typed.ElseIf != nil {
+			state.expandMacrosInStaticStmt(mod, typed.ElseIf)
+		}
+
+		state.expandMacrosInBlock(mod, typed.Else)
+	case *ast.StaticForStmt:
+		typed.Iter = state.expandMacrosInExpr(mod, typed.Iter)
+		state.expandMacrosInBlock(mod, typed.Body)
+	case *ast.StaticSwitchStmt:
 		typed.Target = state.expandMacrosInExpr(mod, typed.Target)
 
 		for _, arm := range typed.Cases {
@@ -359,12 +407,49 @@ func (state *analyzer) expandMacrosInCompoundExpr(mod *Module, expr ast.Expr) {
 		}
 	case *ast.FuncLitExpr:
 		state.expandMacrosInBlock(mod, typed.Body)
+	default:
+		state.expandMacrosInControlExpr(mod, expr)
+	}
+}
+
+func (state *analyzer) expandMacrosInControlExpr(mod *Module, expr ast.Expr) {
+	switch typed := expr.(type) {
 	case *ast.SwitchExpr:
 		typed.Target = state.expandMacrosInExpr(mod, typed.Target)
 		for _, arm := range typed.Cases {
 			arm.Guard = state.expandMacrosInExpr(mod, arm.Guard)
 			arm.Value = state.expandMacrosInExpr(mod, arm.Value)
 		}
+	case *ast.IfExpr:
+		typed.Cond = state.expandMacrosInExpr(mod, typed.Cond)
+		typed.Then = state.expandMacrosInExpr(mod, typed.Then)
+		typed.Else = state.expandMacrosInExpr(mod, typed.Else)
+	case *ast.LabeledBlockExpr:
+		state.expandMacrosInBlock(mod, typed.Body)
+		typed.TailExpr = state.expandMacrosInExpr(mod, typed.TailExpr)
+	case *ast.IsExpr:
+		typed.Target = state.expandMacrosInExpr(mod, typed.Target)
+		typed.Guard = state.expandMacrosInExpr(mod, typed.Guard)
+	case *ast.LoopExpr:
+		if typed.Loop != nil {
+			state.expandMacrosInControlStmt(mod, typed.Loop)
+		}
+	default:
+		state.expandMacrosInValueExpr(mod, expr)
+	}
+}
+
+func (state *analyzer) expandMacrosInValueExpr(mod *Module, expr ast.Expr) {
+	switch typed := expr.(type) {
+	case *ast.TupleExpr:
+		for idx, elem := range typed.Elems {
+			typed.Elems[idx] = state.expandMacrosInExpr(mod, elem)
+		}
+	case *ast.RangeExpr:
+		typed.Start = state.expandMacrosInExpr(mod, typed.Start)
+		typed.End = state.expandMacrosInExpr(mod, typed.End)
+	case *ast.TypeInstExpr:
+		typed.Target = state.expandMacrosInExpr(mod, typed.Target)
 	}
 }
 
@@ -404,6 +489,10 @@ func (state *analyzer) resolveQualifiedMacroDecl(
 	targetMod := state.findImportedModuleByAlias(mod, baseIdent.Name)
 	if targetMod == nil {
 		return nil, nil, false, false
+	}
+
+	if mod.UsedImportAliases != nil {
+		mod.UsedImportAliases[baseIdent.Name] = true
 	}
 
 	mDecl, exists := state.macros[targetMod.ID][callee.Member.Name]
@@ -455,24 +544,29 @@ type macroCallBindState struct {
 	argIdx      int
 }
 
+const maxMacroExpandDepth = 64
+
 func (state *analyzer) runMacroInvocation(
 	callerMod *Module,
 	call *ast.MacroCallExpr,
 	asDecl bool,
 	asExpr bool,
 ) (macroExpansionResult, bool) {
+	if !state.checkMacroDepth(call) {
+		return emptyMacroExpansionResult(), false
+	}
+
 	mDecl, defMod, resolved := state.resolveMacroDecl(callerMod, call)
 	if !resolved {
 		return emptyMacroExpansionResult(), false
 	}
 
-	for _, arg := range call.Args {
-		arg.Value = state.expandMacrosInExpr(callerMod, arg.Value)
-	}
+	state.macroDepth++
+	defer func() {
+		state.macroDepth--
+	}()
 
-	if call.Body != nil {
-		state.expandMacrosInBlock(callerMod, call.Body)
-	}
+	state.expandMacroCallInputs(callerMod, call)
 
 	bindState := &macroCallBindState{
 		asDecl:      asDecl,
@@ -502,11 +596,73 @@ func (state *analyzer) runMacroInvocation(
 		return emptyMacroExpansionResult(), false
 	}
 
+	state.expandMacroResultRecursively(callerMod, &res)
+
 	return macroExpansionResult{
 		val:         res,
 		prelude:     bindState.prelude,
 		exprBinders: bindState.exprBinders,
 	}, true
+}
+
+func (state *analyzer) checkMacroDepth(call *ast.MacroCallExpr) bool {
+	if state.macroDepth < maxMacroExpandDepth {
+		return true
+	}
+
+	state.reportError(
+		diagCodeMacroError,
+		fmt.Sprintf("macro expansion depth limit (%d) exceeded", maxMacroExpandDepth),
+		"recursive macro expansion limit reached",
+		"",
+		call.Span(),
+	)
+
+	return false
+}
+
+func (state *analyzer) expandMacroCallInputs(callerMod *Module, call *ast.MacroCallExpr) {
+	for _, arg := range call.Args {
+		arg.Value = state.expandMacrosInExpr(callerMod, arg.Value)
+	}
+
+	if call.Body != nil {
+		state.expandMacrosInBlock(callerMod, call.Body)
+	}
+}
+
+func (state *analyzer) expandMacroResultRecursively(callerMod *Module, res *macroVal) {
+	if res == nil {
+		return
+	}
+
+	switch res.kind {
+	case mvExpr:
+		if res.expr != nil {
+			res.expr = state.expandMacrosInExpr(callerMod, res.expr)
+		}
+	case mvStmt, mvStmtList:
+		state.expandMacroStmtList(callerMod, res)
+	case mvBlock:
+		if res.block != nil {
+			state.expandMacrosInBlock(callerMod, res.block)
+		}
+	case mvDecl:
+		if res.decl != nil {
+			state.expandMacrosInDecl(callerMod, res.decl)
+		}
+	case mvInvalid, mvIdent, mvArgList, mvNamedArg, mvString, mvInt, mvBool, mvByte:
+	}
+}
+
+func (state *analyzer) expandMacroStmtList(callerMod *Module, res *macroVal) {
+	if len(res.stmts) == 0 {
+		return
+	}
+
+	tmpBlock := &ast.BlockStmt{Base: astBase(zeroSpan()), Stmts: res.stmts}
+	state.expandMacrosInBlock(callerMod, tmpBlock)
+	res.stmts = tmpBlock.Stmts
 }
 
 func bindMacroBindersAndBlock(
@@ -658,13 +814,15 @@ func (state *analyzer) wrapMacroValueArg(
 
 func makeMacroValueBinding(name string, initExpr ast.Expr, span source.Span) *ast.ConstDecl {
 	return &ast.ConstDecl{
-		Base:       astBase(span),
-		Attributes: nil,
-		Public:     false,
-		MetaName:   false,
-		Name:       ast.Ident{Name: name, Span: span},
-		Type:       nil,
-		Init:       initExpr,
+		Base:           astBase(span),
+		Attributes:     nil,
+		Public:         false,
+		PackageVisible: false,
+		MetaName:       false,
+		Name:           ast.Ident{Name: name, Span: span},
+		BindingPattern: nil,
+		Type:           nil,
+		Init:           initExpr,
 	}
 }
 
@@ -673,6 +831,8 @@ func (state *analyzer) expandMacroAsDecls(mod *Module, call *ast.MacroCallExpr) 
 	if !ok {
 		return nil
 	}
+
+	state.macroExpandCount++
 
 	if res.val.kind == mvDecl && res.val.decl != nil {
 		return []ast.Decl{res.val.decl}
@@ -687,6 +847,8 @@ func (state *analyzer) expandMacroAsStmts(mod *Module, call *ast.MacroCallExpr) 
 		return nil
 	}
 
+	state.macroExpandCount++
+
 	var bodyStmts []ast.Stmt
 
 	switch res.val.kind {
@@ -700,7 +862,7 @@ func (state *analyzer) expandMacroAsStmts(mod *Module, call *ast.MacroCallExpr) 
 		if res.val.expr != nil {
 			bodyStmts = []ast.Stmt{&ast.ExprStmt{Base: astBase(call.Span()), Expr: res.val.expr}}
 		}
-	case mvInvalid, mvDecl, mvIdent, mvArgList, mvNamedArg, mvString:
+	case mvInvalid, mvDecl, mvIdent, mvArgList, mvNamedArg, mvString, mvInt, mvBool, mvByte:
 		bodyStmts = nil
 	}
 
@@ -719,6 +881,8 @@ func (state *analyzer) expandMacroAsExpr(mod *Module, call *ast.MacroCallExpr) a
 	if !ok {
 		return &ast.BadExpr{Base: astBase(call.Span())}
 	}
+
+	state.macroExpandCount++
 
 	if res.val.kind != mvExpr || res.val.expr == nil {
 		state.reportError(
@@ -743,13 +907,19 @@ func (state *analyzer) expandMacroAsExpr(mod *Module, call *ast.MacroCallExpr) a
 					IsDefault: false,
 					Patterns: []*ast.Pattern{
 						{
-							Base:        astBase(binder.span),
-							Kind:        ast.PatternIdent,
-							Name:        ast.Ident{Name: binder.name, Span: binder.span},
-							Path:        ast.Path{Segments: nil, Span: zeroSpan()},
-							Literal:     nil,
-							RangeEnd:    nil,
-							VariantArgs: nil,
+							Base:           astBase(binder.span),
+							Kind:           ast.PatternIdent,
+							Name:           ast.Ident{Name: binder.name, Span: binder.span},
+							Path:           ast.Path{Segments: nil, Span: zeroSpan()},
+							IsLeadingDot:   false,
+							Literal:        nil,
+							RangeEnd:       nil,
+							RangeExclusive: false,
+							VariantArgs:    nil,
+							HasRest:        false,
+							SlicePrefix:    nil,
+							SliceSuffix:    nil,
+							TupleElems:     nil,
 						},
 					},
 					Guard: nil,
@@ -769,53 +939,10 @@ func (state *analyzer) evalMacroBlock(
 	env map[string]macroVal,
 	callSpan source.Span,
 ) (macroVal, bool, bool) {
-	if block == nil {
-		return mvInvalidVal(), false, true
-	}
+	state.macroSteps = 0
+	val, flow, ok := state.evalMacroBlockFlow(defMod, block, env, callSpan)
 
-	for _, stmt := range block.Stmts {
-		val, returned, ok := state.evalMacroStmt(defMod, stmt, env, callSpan)
-		if !ok {
-			return mvInvalidVal(), false, false
-		}
-
-		if returned {
-			return val, true, true
-		}
-	}
-
-	return mvInvalidVal(), false, true
-}
-
-func (state *analyzer) evalMacroStmt(
-	defMod *Module,
-	stmt ast.Stmt,
-	env map[string]macroVal,
-	callSpan source.Span,
-) (macroVal, bool, bool) {
-	switch typed := stmt.(type) {
-	case *ast.VarDecl:
-		return state.evalMacroBinding(defMod, typed.Name.Name, typed.Init, env, callSpan)
-	case *ast.ConstDecl:
-		return state.evalMacroBinding(defMod, typed.Name.Name, typed.Init, env, callSpan)
-	case *ast.ReturnStmt:
-		val, ok := state.evalMacroExpr(defMod, typed.Value, env, callSpan)
-		if !ok {
-			return mvInvalidVal(), false, false
-		}
-
-		return val, true, true
-	case *ast.ForInStmt:
-		return state.evalMacroForInStmt(defMod, typed, env, callSpan)
-	case *ast.ExprStmt:
-		_, ok := state.evalMacroExpr(defMod, typed.Expr, env, callSpan)
-
-		return mvInvalidVal(), false, ok
-	case *ast.BlockStmt:
-		return state.evalMacroBlock(defMod, typed, env, callSpan)
-	default:
-		return mvInvalidVal(), false, false
-	}
+	return val, flow == mfReturn, ok
 }
 
 func (state *analyzer) evalMacroBinding(
@@ -824,42 +951,15 @@ func (state *analyzer) evalMacroBinding(
 	initExpr ast.Expr,
 	env map[string]macroVal,
 	callSpan source.Span,
-) (macroVal, bool, bool) {
+) bool {
 	val, ok := state.evalMacroExpr(defMod, initExpr, env, callSpan)
 	if !ok {
-		return mvInvalidVal(), false, false
+		return false
 	}
 
 	env[name] = val
 
-	return mvInvalidVal(), false, true
-}
-
-func (state *analyzer) evalMacroForInStmt(
-	defMod *Module,
-	stmt *ast.ForInStmt,
-	env map[string]macroVal,
-	callSpan source.Span,
-) (macroVal, bool, bool) {
-	iterVal, ok := state.evalMacroExpr(defMod, stmt.Iter, env, callSpan)
-	if !ok || iterVal.kind != mvArgList {
-		return mvInvalidVal(), false, false
-	}
-
-	for _, item := range iterVal.argList {
-		env[stmt.Binding.Name] = mvNamedArgVal(item)
-
-		retVal, returned, bodyOK := state.evalMacroBlock(defMod, stmt.Body, env, callSpan)
-		if !bodyOK {
-			return mvInvalidVal(), false, false
-		}
-
-		if returned {
-			return retVal, true, true
-		}
-	}
-
-	return mvInvalidVal(), false, true
+	return true
 }
 
 func (state *analyzer) evalMacroExpr(
@@ -882,9 +982,9 @@ func (state *analyzer) evalMacroExpr(
 	case *ast.CallExpr:
 		return state.evalMacroCall(defMod, typed, env, callSpan)
 	case *ast.QuoteExpr:
-		return state.evalQuoteExpr(typed, env, callSpan)
+		return state.evalQuoteExpr(defMod, typed, env, callSpan)
 	default:
-		return mvInvalidVal(), false
+		return state.evalMacroExtendedExpr(defMod, expr, env, callSpan)
 	}
 }
 
@@ -902,12 +1002,12 @@ func (state *analyzer) evalMacroSelector(
 	if baseVal.kind == mvNamedArg {
 		switch sel.Member.Name {
 		case "label":
-			val := mvExprVal(&ast.StringLit{
+			val := mvStringVal(baseVal.namedArg.label)
+			val.expr = &ast.StringLit{
 				Base:  astBase(baseVal.namedArg.span),
 				Raw:   fmt.Sprintf("%q", baseVal.namedArg.label),
 				Value: []byte(baseVal.namedArg.label),
-			}, false)
-			val.strVal = baseVal.namedArg.label
+			}
 
 			return val, true
 		case "expr":
@@ -924,6 +1024,10 @@ func (state *analyzer) evalMacroCall(
 	env map[string]macroVal,
 	callSpan source.Span,
 ) (macroVal, bool) {
+	if val, handled, ok := state.evalMacroGenericCall(defMod, call, env, callSpan); handled {
+		return val, ok
+	}
+
 	sel, ok := call.Callee.(*ast.SelectorExpr)
 	if !ok {
 		return mvInvalidVal(), false
@@ -931,10 +1035,6 @@ func (state *analyzer) evalMacroCall(
 
 	if isMacroStmtListEmptyCall(sel) {
 		return mvStmtListVal(nil), true
-	}
-
-	if isMacroExpandFmtWriteCall(sel) {
-		return state.evalMacroFormatExpand(defMod, call, env, callSpan)
 	}
 
 	return state.evalMacroStmtListMethod(defMod, sel, call, env, callSpan)
@@ -949,12 +1049,6 @@ func isMacroStmtListEmptyCall(sel *ast.SelectorExpr) bool {
 	root, okRoot := inner.BaseExpr.(*ast.IdentExpr)
 
 	return okRoot && root.Name == "macro" && inner.Member.Name == "StmtList" && sel.Member.Name == "empty"
-}
-
-func isMacroExpandFmtWriteCall(sel *ast.SelectorExpr) bool {
-	root, okRoot := sel.BaseExpr.(*ast.IdentExpr)
-
-	return okRoot && root.Name == "macro" && sel.Member.Name == "expand_fmt_write"
 }
 
 func (state *analyzer) evalMacroStmtListMethod(
@@ -1011,284 +1105,24 @@ func (state *analyzer) evalMacroStmtListPush(
 	return mvInvalidVal(), true
 }
 
-// evalMacroFormatExpand compiles `fmt.write!(to: out, format: "...", key: val, ...)`
-// into direct `io.write_all` and `fmt.Display.format` statements with compile-time format validation.
-func (state *analyzer) evalMacroFormatExpand(
-	defMod *Module,
-	call *ast.CallExpr,
-	env map[string]macroVal,
-	callSpan source.Span,
-) (macroVal, bool) {
-	toExpr, fmtLit, argList, argsOK := state.evalFormatExpandArgs(defMod, call, env, callSpan)
-	if !argsOK {
-		return mvInvalidVal(), false
-	}
-
-	namedMap := make(map[string]ast.Expr, len(argList))
-	usedMap := make(map[string]bool, len(argList))
-
-	for _, named := range argList {
-		namedMap[named.label] = named.expr
-	}
-
-	stmts, ok := state.compileNamedFormatStmts(toExpr, fmtLit.Value, namedMap, usedMap, callSpan)
-	if !ok || !state.verifyFormatArgsUsed(argList, usedMap) {
-		return mvInvalidVal(), false
-	}
-
-	return mvStmtVal(stmts), true
-}
-
-func (state *analyzer) evalFormatExpandArgs(
-	defMod *Module,
-	call *ast.CallExpr,
-	env map[string]macroVal,
-	callSpan source.Span,
-) (ast.Expr, *ast.StringLit, []macroNamedArg, bool) {
-	if len(call.Args) < fmtWriteMacroMinArgs {
-		return nil, nil, nil, false
-	}
-
-	toVal, okTo := state.evalMacroExpr(defMod, call.Args[0].Value, env, callSpan)
-	fmtVal, okFmt := state.evalMacroExpr(defMod, call.Args[1].Value, env, callSpan)
-	argsVal, okArgs := state.evalMacroExpr(defMod, call.Args[2].Value, env, callSpan)
-
-	if !okTo || !okFmt || !okArgs || toVal.kind != mvExpr || argsVal.kind != mvArgList {
-		return nil, nil, nil, false
-	}
-
-	fmtLit, isStr := fmtVal.expr.(*ast.StringLit)
-	if !isStr {
-		state.reportError(
-			diagCodeMacroError,
-			"`fmt.write!` format argument must be a string literal",
-			"expected string literal",
-			"",
-			callSpan,
-		)
-
-		return nil, nil, nil, false
-	}
-
-	return toVal.expr, fmtLit, argsVal.argList, true
-}
-
-func (state *analyzer) verifyFormatArgsUsed(args []macroNamedArg, usedMap map[string]bool) bool {
-	for _, named := range args {
-		if !usedMap[named.label] {
-			state.reportError(
-				diagCodeMacroError,
-				fmt.Sprintf("unused format argument `%s` in `fmt.write!`", named.label),
-				"argument is not referenced in format string",
-				"",
-				named.span,
-			)
-
-			return false
-		}
-	}
-
-	return true
-}
-
-func (state *analyzer) compileNamedFormatStmts(
-	toExpr ast.Expr,
-	format []byte,
-	namedMap map[string]ast.Expr,
-	usedMap map[string]bool,
-	span source.Span,
-) ([]ast.Stmt, bool) {
-	var (
-		stmts []ast.Stmt
-		lit   []byte
-	)
-
-	flushLit := func() {
-		if len(lit) == 0 {
-			return
-		}
-
-		chunk := append([]byte(nil), lit...)
-		lit = lit[:0]
-
-		stmts = append(stmts, makeWriteLiteralStmt(toExpr, chunk, span))
-	}
-
-	for idx := 0; idx < len(format); {
-		curByte := format[idx]
-		switch curByte {
-		case '{':
-			nextIdx, ok := state.handleFormatOpenBrace(toExpr, format, idx, namedMap, usedMap, &lit, &stmts, flushLit, span)
-			if !ok {
-				return nil, false
-			}
-
-			idx = nextIdx
-		case '}':
-			if idx+1 < len(format) && format[idx+1] == '}' {
-				lit = append(lit, '}')
-				idx += bracePairLen
-
-				continue
-			}
-
-			state.reportError(
-				diagCodeMacroError,
-				"unmatched `}` in `fmt.write!` format string",
-				"escape literal brace as `}}`",
-				"",
-				span,
-			)
-
-			return nil, false
-		default:
-			lit = append(lit, curByte)
-			idx++
-		}
-	}
-
-	flushLit()
-
-	return stmts, true
-}
-
-func (state *analyzer) handleFormatOpenBrace(
-	toExpr ast.Expr,
-	format []byte,
-	idx int,
-	namedMap map[string]ast.Expr,
-	usedMap map[string]bool,
-	lit *[]byte,
-	stmts *[]ast.Stmt,
-	flushLit func(),
-	span source.Span,
-) (int, bool) {
-	if idx+1 < len(format) && format[idx+1] == '{' {
-		*lit = append(*lit, '{')
-
-		return idx + bracePairLen, true
-	}
-
-	argExpr, name, advance, ok := state.parseFormatPlaceholder(format, idx, namedMap, span)
-	if !ok {
-		return 0, false
-	}
-
-	usedMap[name] = true
-
-	flushLit()
-
-	fmtStmt := makeFormatValueStmt(toExpr, argExpr, span)
-	*stmts = append(*stmts, fmtStmt)
-
-	return idx + advance, true
-}
-
-func (state *analyzer) parseFormatPlaceholder(
-	format []byte,
-	idx int,
-	namedMap map[string]ast.Expr,
-	span source.Span,
-) (ast.Expr, string, int, bool) {
-	closeRel := bytes.IndexByte(format[idx+1:], '}')
-	if closeRel < 0 {
-		state.reportError(diagCodeMacroError, "unclosed `{` in `fmt.write!` format string", "missing `}`", "", span)
-
-		return nil, "", 0, false
-	}
-
-	name := string(format[idx+1 : idx+1+closeRel])
-
-	argExpr, exists := namedMap[name]
-	if !exists {
-		state.reportError(
-			diagCodeMacroError,
-			fmt.Sprintf("unknown format placeholder `{%s}` in `fmt.write!`", name),
-			fmt.Sprintf("no named argument `%s` supplied", name),
-			"",
-			span,
-		)
-
-		return nil, "", 0, false
-	}
-
-	return argExpr, name, closeRel + bracePairLen, true
-}
-
-func makeWriteLiteralStmt(toExpr ast.Expr, data []byte, span source.Span) ast.Stmt {
-	return &ast.ExprStmt{
-		Base: astBase(span),
-		Expr: &ast.CallExpr{
-			Base: astBase(span),
-			Callee: &ast.SelectorExpr{
-				Base:     astBase(span),
-				BaseExpr: &ast.IdentExpr{Base: astBase(span), Name: "fmt"},
-				Member:   ast.Ident{Name: "write", Span: span},
-			},
-			TypeArgs: nil,
-			Args: []*ast.CallArg{
-				{
-					Base:  astBase(span),
-					Label: &ast.Ident{Name: "to", Span: span},
-					Value: cloneExpr(toExpr, nil, nil),
-				},
-				{
-					Base:  astBase(span),
-					Label: &ast.Ident{Name: paramNameFormat, Span: span},
-					Value: &ast.StringLit{Base: astBase(span), Raw: `"{}"`, Value: []byte("{}")},
-				},
-				{
-					Base:  astBase(span),
-					Label: &ast.Ident{Name: paramNameValue, Span: span},
-					Value: &ast.StringLit{Base: astBase(span), Raw: fmt.Sprintf("%q", string(data)), Value: data},
-				},
-			},
-		},
-	}
-}
-
-func makeFormatValueStmt(toExpr, valExpr ast.Expr, span source.Span) ast.Stmt {
-	return &ast.ExprStmt{
-		Base: astBase(span),
-		Expr: &ast.CallExpr{
-			Base: astBase(span),
-			Callee: &ast.SelectorExpr{
-				Base:     astBase(span),
-				BaseExpr: &ast.IdentExpr{Base: astBase(span), Name: "fmt"},
-				Member:   ast.Ident{Name: "write", Span: span},
-			},
-			TypeArgs: nil,
-			Args: []*ast.CallArg{
-				{
-					Base:  astBase(span),
-					Label: &ast.Ident{Name: "to", Span: span},
-					Value: cloneExpr(toExpr, nil, nil),
-				},
-				{
-					Base:  astBase(span),
-					Label: &ast.Ident{Name: paramNameFormat, Span: span},
-					Value: &ast.StringLit{Base: astBase(span), Raw: `"{}"`, Value: []byte("{}")},
-				},
-				{
-					Base:  astBase(span),
-					Label: &ast.Ident{Name: paramNameValue, Span: span},
-					Value: cloneExpr(valExpr, nil, nil),
-				},
-			},
-		},
-	}
-}
-
 func (state *analyzer) evalQuoteExpr(
+	defMod *Module,
 	quote *ast.QuoteExpr,
 	env map[string]macroVal,
 	callSpan source.Span,
 ) (macroVal, bool) {
 	hygRenames := make(map[string]string)
+	skipOrigins := collectQuoteSkipOrigins(env)
+
+	defModID := NoModuleID
+	if defMod != nil {
+		defModID = defMod.ID
+	}
 
 	switch quote.Kind {
 	case ast.QuoteKindExpr:
 		cloned := state.expandQuoteExprNode(quote.Expr, env, hygRenames)
+		state.stampMacroOrigins(cloned, defModID, skipOrigins)
 
 		return mvExprVal(cloned, false), true
 	case ast.QuoteKindDecl:
@@ -1297,10 +1131,14 @@ func (state *analyzer) evalQuoteExpr(
 		}
 
 		cloned := state.expandQuoteDeclNode(quote.Decls[0], env, hygRenames)
+		state.stampMacroOrigins(cloned, defModID, skipOrigins)
 
 		return mvDeclVal(cloned), true
 	case ast.QuoteKindStmt:
 		stmts := state.expandQuoteStmts(quote.Stmts, env, hygRenames)
+		for _, stmt := range stmts {
+			state.stampMacroOrigins(stmt, defModID, skipOrigins)
+		}
 
 		return mvStmtVal(stmts), true
 	default:
@@ -1310,30 +1148,61 @@ func (state *analyzer) evalQuoteExpr(
 	}
 }
 
+func collectQuoteSkipOrigins(env map[string]macroVal) map[ast.Node]bool {
+	skipOrigins := make(map[ast.Node]bool)
+
+	for _, val := range env {
+		if !val.isUserArg {
+			continue
+		}
+
+		if val.expr != nil {
+			skipOrigins[val.expr] = true
+		}
+
+		if val.block != nil {
+			skipOrigins[val.block] = true
+		}
+	}
+
+	return skipOrigins
+}
+
 func (state *analyzer) expandQuoteDeclNode(decl ast.Decl, env map[string]macroVal, renames map[string]string) ast.Decl {
 	switch typed := decl.(type) {
 	case *ast.ConstDecl:
 		return &ast.ConstDecl{
-			Base:       typed.Base,
-			Attributes: typed.Attributes,
-			Public:     typed.Public,
-			MetaName:   false,
-			Name:       resolveQuoteDeclName(typed.Name, typed.MetaName, env),
-			Type:       typed.Type,
-			Init:       state.expandQuoteExprNode(typed.Init, env, renames),
+			Base:           typed.Base,
+			Attributes:     typed.Attributes,
+			Public:         typed.Public,
+			PackageVisible: typed.PackageVisible,
+			MetaName:       false,
+			Name:           resolveQuoteDeclName(typed.Name, typed.MetaName, env),
+			BindingPattern: nil,
+			Type:           typed.Type,
+			Init:           state.expandQuoteExprNode(typed.Init, env, renames),
 		}
 	case *ast.VarDecl:
 		return &ast.VarDecl{
-			Base:       typed.Base,
-			Attributes: typed.Attributes,
-			Public:     typed.Public,
-			MetaName:   false,
-			Name:       resolveQuoteDeclName(typed.Name, typed.MetaName, env),
-			Type:       typed.Type,
-			Init:       state.expandQuoteExprNode(typed.Init, env, renames),
+			Base:           typed.Base,
+			Attributes:     typed.Attributes,
+			Public:         typed.Public,
+			PackageVisible: typed.PackageVisible,
+			MetaName:       false,
+			Name:           resolveQuoteDeclName(typed.Name, typed.MetaName, env),
+			BindingPattern: nil,
+			Type:           typed.Type,
+			Init:           state.expandQuoteExprNode(typed.Init, env, renames),
 		}
+	case *ast.FunctionDecl:
+		cloned := cloneFunctionDecl(typed)
+		if cloned.Body != nil {
+			cloned.Body = state.expandQuoteBlockStmt(cloned.Body, env, renames)
+		}
+
+		return cloned
 	default:
-		return decl
+		return cloneDeclNode(decl)
 	}
 }
 
@@ -1357,10 +1226,8 @@ func (state *analyzer) expandQuoteStmts(
 	result := make([]ast.Stmt, 0, len(stmts))
 
 	for _, stmt := range stmts {
-		if mvStmt, ok := stmt.(*ast.MetaVarStmt); ok {
-			if val, exists := env[mvStmt.Name.Name]; exists && val.kind == mvBlock && val.block != nil {
-				result = append(result, val.block)
-			}
+		if spliced, ok := spliceQuoteMetaStmt(stmt, env); ok {
+			result = append(result, spliced...)
 
 			continue
 		}
@@ -1369,6 +1236,46 @@ func (state *analyzer) expandQuoteStmts(
 	}
 
 	return result
+}
+
+func spliceQuoteMetaStmt(stmt ast.Stmt, env map[string]macroVal) ([]ast.Stmt, bool) {
+	name, ok := extractQuoteMetaStmtName(stmt)
+	if !ok {
+		return nil, false
+	}
+
+	val, exists := env[name]
+	if !exists {
+		return nil, false
+	}
+
+	return macroValToSplicedStmts(val)
+}
+
+func extractQuoteMetaStmtName(stmt ast.Stmt) (string, bool) {
+	if metaStmt, ok := stmt.(*ast.MetaVarStmt); ok {
+		return metaStmt.Name.Name, true
+	}
+
+	if exprStmt, ok := stmt.(*ast.ExprStmt); ok {
+		if mvExpr, isMV := exprStmt.Expr.(*ast.MetaVarExpr); isMV {
+			return mvExpr.Name.Name, true
+		}
+	}
+
+	return "", false
+}
+
+func macroValToSplicedStmts(val macroVal) ([]ast.Stmt, bool) {
+	if val.kind == mvBlock && val.block != nil {
+		return []ast.Stmt{val.block}, true
+	}
+
+	if val.kind == mvStmt || val.kind == mvStmtList {
+		return val.stmts, true
+	}
+
+	return nil, false
 }
 
 func (state *analyzer) expandQuoteStmtNode(stmt ast.Stmt, env map[string]macroVal, renames map[string]string) ast.Stmt {
@@ -1381,32 +1288,37 @@ func (state *analyzer) expandQuoteStmtNode(stmt ast.Stmt, env map[string]macroVa
 		return state.expandQuoteBlockStmt(typed, env, renames)
 	case *ast.VarDecl:
 		return &ast.VarDecl{
-			Base:       typed.Base,
-			Attributes: typed.Attributes,
-			Public:     typed.Public,
-			MetaName:   false,
-			Name:       state.resolveQuoteLocalName(typed.Name, typed.MetaName, env, renames),
-			Type:       typed.Type,
-			Init:       state.expandQuoteExprNode(typed.Init, env, renames),
+			Base:           typed.Base,
+			Attributes:     slices.Clone(typed.Attributes),
+			Public:         typed.Public,
+			PackageVisible: typed.PackageVisible,
+			MetaName:       false,
+			Name:           state.resolveQuoteLocalName(typed.Name, typed.MetaName, env, renames),
+			BindingPattern: clonePattern(typed.BindingPattern, env, renames),
+			Type:           cloneTypeExpr(typed.Type),
+			Init:           state.expandQuoteExprNode(typed.Init, env, renames),
 		}
 	case *ast.ConstDecl:
 		return &ast.ConstDecl{
-			Base:       typed.Base,
-			Attributes: typed.Attributes,
-			Public:     typed.Public,
-			MetaName:   false,
-			Name:       state.resolveQuoteLocalName(typed.Name, typed.MetaName, env, renames),
-			Type:       typed.Type,
-			Init:       state.expandQuoteExprNode(typed.Init, env, renames),
+			Base:           typed.Base,
+			Attributes:     slices.Clone(typed.Attributes),
+			Public:         typed.Public,
+			PackageVisible: typed.PackageVisible,
+			MetaName:       false,
+			Name:           state.resolveQuoteLocalName(typed.Name, typed.MetaName, env, renames),
+			BindingPattern: clonePattern(typed.BindingPattern, env, renames),
+			Type:           cloneTypeExpr(typed.Type),
+			Init:           state.expandQuoteExprNode(typed.Init, env, renames),
 		}
 	case *ast.ForStmt:
 		return state.expandQuoteForStmt(typed, env, renames)
 	case *ast.IfStmt:
 		return &ast.IfStmt{
-			Base: typed.Base,
-			Cond: state.expandQuoteExprNode(typed.Cond, env, renames),
-			Then: state.expandQuoteBlockStmt(typed.Then, env, renames),
-			Else: state.expandQuoteStmtNode(typed.Else, env, renames),
+			Base:    typed.Base,
+			Pattern: clonePattern(typed.Pattern, env, renames),
+			Cond:    state.expandQuoteExprNode(typed.Cond, env, renames),
+			Then:    state.expandQuoteBlockStmt(typed.Then, env, renames),
+			Else:    state.expandQuoteStmtNode(typed.Else, env, renames),
 		}
 	default:
 		return state.expandQuoteSimpleStmt(stmt, env, renames)
@@ -1499,11 +1411,28 @@ func (state *analyzer) expandQuoteSimpleStmt(
 			Expr: state.expandQuoteExprNode(typed.Expr, env, renames),
 		}
 	default:
-		return stmt
+		return cloneStmtFull(stmt, env, renames)
 	}
 }
 
 func (state *analyzer) expandQuoteExprNode(expr ast.Expr, env map[string]macroVal, renames map[string]string) ast.Expr {
+	if blockExpr, ok := expr.(*ast.LabeledBlockExpr); ok {
+		var body *ast.BlockStmt
+		if blockExpr.Body != nil {
+			body = &ast.BlockStmt{
+				Base:  blockExpr.Body.Base,
+				Stmts: state.expandQuoteStmts(blockExpr.Body.Stmts, env, renames),
+			}
+		}
+
+		return &ast.LabeledBlockExpr{
+			Base:     blockExpr.Base,
+			Label:    blockExpr.Label,
+			Body:     body,
+			TailExpr: state.expandQuoteExprNode(blockExpr.TailExpr, env, renames),
+		}
+	}
+
 	return cloneExpr(expr, env, renames)
 }
 
@@ -1517,6 +1446,10 @@ func cloneExpr(expr ast.Expr, env map[string]macroVal, renames map[string]string
 	}
 
 	if cloned, ok := cloneOpOrAccessExpr(expr, env, renames); ok {
+		return cloned
+	}
+
+	if cloned, ok := cloneExtendedExpr(expr, env, renames); ok {
 		return cloned
 	}
 
@@ -1534,13 +1467,7 @@ func cloneLeafOrLiteralExpr(expr ast.Expr, env map[string]macroVal, renames map[
 func cloneMetaOrIdentExpr(expr ast.Expr, env map[string]macroVal, renames map[string]string) (ast.Expr, bool) {
 	switch typed := expr.(type) {
 	case *ast.MetaVarExpr:
-		if env != nil {
-			if val, ok := env[typed.Name.Name]; ok && val.kind == mvExpr && val.expr != nil {
-				return cloneExpr(val.expr, nil, nil), true
-			}
-		}
-
-		return typed, true
+		return cloneMetaVarExpr(typed, env), true
 	case *ast.IdentExpr:
 		name := typed.Name
 		if renames != nil {
@@ -1552,6 +1479,39 @@ func cloneMetaOrIdentExpr(expr ast.Expr, env map[string]macroVal, renames map[st
 		return &ast.IdentExpr{Base: typed.Base, Name: name}, true
 	default:
 		return nil, false
+	}
+}
+
+func cloneMetaVarExpr(typed *ast.MetaVarExpr, env map[string]macroVal) ast.Expr {
+	if env == nil {
+		return typed
+	}
+
+	val, ok := env[typed.Name.Name]
+	if !ok {
+		return typed
+	}
+
+	if val.kind == mvExpr && val.expr != nil {
+		return cloneExpr(val.expr, nil, nil)
+	}
+
+	if val.kind == mvIdent && val.ident.IsValid() {
+		return &ast.IdentExpr{Base: typed.Base, Name: val.ident.Name}
+	}
+
+	if val.kind != mvString {
+		return typed
+	}
+
+	if val.expr != nil {
+		return cloneExpr(val.expr, nil, nil)
+	}
+
+	return &ast.StringLit{
+		Base:  typed.Base,
+		Raw:   fmt.Sprintf("%q", val.strVal),
+		Value: []byte(val.strVal),
 	}
 }
 
@@ -1571,6 +1531,7 @@ func cloneLiteralExpr(expr ast.Expr) (ast.Expr, bool) {
 		return &cp, true
 	case *ast.StringLit:
 		cp := *typed
+		cp.Value = slices.Clone(typed.Value)
 
 		return &cp, true
 	case *ast.BoolLit:
@@ -1634,39 +1595,28 @@ func cloneCallOrSwitchExpr(expr ast.Expr, env map[string]macroVal, renames map[s
 	case *ast.CallExpr:
 		args := make([]*ast.CallArg, len(typed.Args))
 		for idx, arg := range typed.Args {
-			args[idx] = &ast.CallArg{
-				Base:  arg.Base,
-				Label: arg.Label,
-				Value: cloneExpr(arg.Value, env, renames),
-			}
+			args[idx] = cloneCallArgNode(arg, env, renames)
+		}
+
+		typeArgs := make([]ast.TypeExpr, len(typed.TypeArgs))
+		for idx, typeArg := range typed.TypeArgs {
+			typeArgs[idx] = cloneTypeExpr(typeArg)
 		}
 
 		return &ast.CallExpr{
 			Base:     typed.Base,
 			Callee:   cloneExpr(typed.Callee, env, renames),
-			TypeArgs: typed.TypeArgs,
+			TypeArgs: typeArgs,
 			Args:     args,
 		}
 	case *ast.SwitchExpr:
-		cases := make([]*ast.SwitchCase, len(typed.Cases))
-		for idx, arm := range typed.Cases {
-			cases[idx] = &ast.SwitchCase{
-				Base:      arm.Base,
-				IsDefault: arm.IsDefault,
-				Patterns:  arm.Patterns,
-				Guard:     cloneExpr(arm.Guard, env, renames),
-				Stmts:     arm.Stmts,
-				Value:     cloneExpr(arm.Value, env, renames),
-			}
-		}
-
 		return &ast.SwitchExpr{
 			Base:   typed.Base,
 			Target: cloneExpr(typed.Target, env, renames),
-			Cases:  cases,
+			Cases:  cloneSwitchCases(typed.Cases, env, renames),
 		}
 	default:
-		return expr
+		return cloneControlOrCompositeExpr(expr, env, renames)
 	}
 }
 

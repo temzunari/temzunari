@@ -1,6 +1,9 @@
 package asm
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 const (
 	opAddRM8  byte = 0x00
@@ -66,6 +69,8 @@ const (
 	op2Cmpxchg    byte = 0xB1
 	op2Xadd8      byte = 0xC0
 	op2Xadd       byte = 0xC1
+	op3Crc32Byte  byte = 0xF0
+	op3Crc32Word  byte = 0xF1
 
 	extAdd     byte = 0
 	extOr      byte = 1
@@ -104,23 +109,36 @@ type aluOpSpec struct {
 }
 
 func lookupALUOp(mnem string) (aluOpSpec, bool) {
-	table := map[string]aluOpSpec{
-		"add": {rmReg8: opAddRM8, rmReg: opAddRM, regRM8: opAddMR8, regRM: opAddMR, immExt: extAdd},
-		"or":  {rmReg8: opOrRM8, rmReg: opOrRM, regRM8: opOrMR8, regRM: opOrMR, immExt: extOr},
-		"adc": {rmReg8: opAdcRM8, rmReg: opAdcRM, regRM8: opAdcMR8, regRM: opAdcMR, immExt: extAdc},
-		"sbb": {rmReg8: opSbbRM8, rmReg: opSbbRM, regRM8: opSbbMR8, regRM: opSbbMR, immExt: extSbb},
-		"and": {rmReg8: opAndRM8, rmReg: opAndRM, regRM8: opAndMR8, regRM: opAndMR, immExt: extAnd},
-		"sub": {rmReg8: opSubRM8, rmReg: opSubRM, regRM8: opSubMR8, regRM: opSubMR, immExt: extSub},
-		"xor": {rmReg8: opXorRM8, rmReg: opXorRM, regRM8: opXorMR8, regRM: opXorMR, immExt: extXor},
-		"cmp": {rmReg8: opCmpRM8, rmReg: opCmpRM, regRM8: opCmpMR8, regRM: opCmpMR, immExt: extCmp},
+	type entry struct {
+		name string
+		spec aluOpSpec
 	}
 
-	spec, ok := table[mnem]
+	table := [...]entry{
+		{name: "add", spec: aluOpSpec{rmReg8: opAddRM8, rmReg: opAddRM, regRM8: opAddMR8, regRM: opAddMR, immExt: extAdd}},
+		{name: "or", spec: aluOpSpec{rmReg8: opOrRM8, rmReg: opOrRM, regRM8: opOrMR8, regRM: opOrMR, immExt: extOr}},
+		{name: "adc", spec: aluOpSpec{rmReg8: opAdcRM8, rmReg: opAdcRM, regRM8: opAdcMR8, regRM: opAdcMR, immExt: extAdc}},
+		{name: "sbb", spec: aluOpSpec{rmReg8: opSbbRM8, rmReg: opSbbRM, regRM8: opSbbMR8, regRM: opSbbMR, immExt: extSbb}},
+		{name: "and", spec: aluOpSpec{rmReg8: opAndRM8, rmReg: opAndRM, regRM8: opAndMR8, regRM: opAndMR, immExt: extAnd}},
+		{name: "sub", spec: aluOpSpec{rmReg8: opSubRM8, rmReg: opSubRM, regRM8: opSubMR8, regRM: opSubMR, immExt: extSub}},
+		{name: "xor", spec: aluOpSpec{rmReg8: opXorRM8, rmReg: opXorRM, regRM8: opXorMR8, regRM: opXorMR, immExt: extXor}},
+		{name: "cmp", spec: aluOpSpec{rmReg8: opCmpRM8, rmReg: opCmpRM, regRM8: opCmpMR8, regRM: opCmpMR, immExt: extCmp}},
+	}
 
-	return spec, ok
+	for idx := range table {
+		if table[idx].name == mnem {
+			return table[idx].spec, true
+		}
+	}
+
+	return aluOpSpec{rmReg8: 0, rmReg: 0, regRM8: 0, regRM: 0, immExt: 0}, false
 }
 
 func (e *encState) encodeALUAndMisc(inst instStmt) error {
+	if hasVectorOperand(inst.operands) {
+		return asmErr(ErrOperand, e.filename, e.line, "%s does not accept vector operands", inst.mnemonic)
+	}
+
 	if spec, ok := lookupALUOp(inst.mnemonic); ok {
 		return e.encodeBinaryALU(inst, spec)
 	}
@@ -145,34 +163,45 @@ func (e *encState) encodeALUAndMisc(inst instStmt) error {
 }
 
 func (e *encState) encodeSpecialALU(inst instStmt) error {
-	handlers := map[string]func(instStmt) error{
-		"test":     e.encodeTest,
-		"imul":     e.encodeIMul,
-		"mul":      func(ins instStmt) error { return e.encodeUnaryF6F7(ins, extMul) },
-		"div":      func(ins instStmt) error { return e.encodeUnaryF6F7(ins, extDiv) },
-		"idiv":     func(ins instStmt) error { return e.encodeUnaryF6F7(ins, extIDiv) },
-		"not":      func(ins instStmt) error { return e.encodeUnaryF6F7(ins, extNot) },
-		"neg":      func(ins instStmt) error { return e.encodeUnaryF6F7(ins, extNeg) },
-		"inc":      func(ins instStmt) error { return e.encodeIncDec(ins, extInc) },
-		"dec":      func(ins instStmt) error { return e.encodeIncDec(ins, extDec) },
-		mnemBt:     e.encodeBitTest,
-		mnemBts:    e.encodeBitTest,
-		mnemBtr:    e.encodeBitTest,
-		mnemBtc:    e.encodeBitTest,
-		mnemBsf:    e.encodeBitScan,
-		mnemBsr:    e.encodeBitScan,
-		mnemLzcnt:  e.encodeBitScan,
-		mnemTzcnt:  e.encodeBitScan,
-		mnemPopcnt: e.encodeBitScan,
-		"xadd":     func(ins instStmt) error { return e.encodeAtomicRMReg(ins, op2Xadd8, op2Xadd) },
-		"cmpxchg":  func(ins instStmt) error { return e.encodeAtomicRMReg(ins, op2Cmpxchg8, op2Cmpxchg) },
+	switch inst.mnemonic {
+	case "test":
+		return e.encodeTest(inst)
+	case "imul":
+		return e.encodeIMul(inst)
+	case "mul":
+		return e.encodeUnaryF6F7(inst, extMul)
+	case "div":
+		return e.encodeUnaryF6F7(inst, extDiv)
+	case "idiv":
+		return e.encodeUnaryF6F7(inst, extIDiv)
+	case "not":
+		return e.encodeUnaryF6F7(inst, extNot)
+	case "neg":
+		return e.encodeUnaryF6F7(inst, extNeg)
+	default:
+		return e.encodeSpecialALUExtra(inst)
 	}
+}
 
-	if handler, ok := handlers[inst.mnemonic]; ok {
-		return handler(inst)
+func (e *encState) encodeSpecialALUExtra(inst instStmt) error {
+	switch inst.mnemonic {
+	case "inc":
+		return e.encodeIncDec(inst, extInc)
+	case "dec":
+		return e.encodeIncDec(inst, extDec)
+	case mnemBt, mnemBts, mnemBtr, mnemBtc:
+		return e.encodeBitTest(inst)
+	case mnemBsf, mnemBsr, mnemLzcnt, mnemTzcnt, mnemPopcnt:
+		return e.encodeBitScan(inst)
+	case mnemCrc32:
+		return e.encodeCrc32(inst)
+	case "xadd":
+		return e.encodeAtomicRMReg(inst, op2Xadd8, op2Xadd)
+	case "cmpxchg":
+		return e.encodeAtomicRMReg(inst, op2Cmpxchg8, op2Cmpxchg)
+	default:
+		return asmErr(ErrEncode, e.filename, e.line, "unsupported instruction %q", inst.mnemonic)
 	}
-
-	return asmErr(ErrEncode, e.filename, e.line, "unsupported instruction %q", inst.mnemonic)
 }
 
 func (e *encState) encodeBinaryALU(inst instStmt, spec aluOpSpec) error {
@@ -243,12 +272,24 @@ func (e *encState) encodeALUImm(dst operand, expr *exprNode, size, ext byte) err
 		return err
 	}
 
-	immSize := size
-	if size == size64 {
-		immSize = size32
+	immSize, err := e.resolveALUImmSize(size, isConst, val)
+	if err != nil {
+		return err
 	}
 
 	return e.emitImmExpr(expr, immSize, fixupImm32S)
+}
+
+func (e *encState) resolveALUImmSize(size uint8, isConst bool, val int64) (uint8, error) {
+	if size != size64 {
+		return size, nil
+	}
+
+	if isConst && (val < math.MinInt32 || val > math.MaxInt32) {
+		return 0, asmErr(ErrOperand, e.filename, e.line, "64-bit ALU immediate %d overflows signed int32", val)
+	}
+
+	return size32, nil
 }
 
 func (e *encState) encodeTest(inst instStmt) error {
@@ -414,15 +455,20 @@ func (e *encState) encodeIncDec(inst instStmt, ext byte) error {
 }
 
 func lookupShiftExt(mnem string) (byte, bool) {
-	table := map[string]byte{
-		"rol": extRol, "ror": extRor,
-		"shl": extShl, "sal": extShl,
-		"shr": extShr, "sar": extSar,
+	switch mnem {
+	case "rol":
+		return extRol, true
+	case "ror":
+		return extRor, true
+	case "shl", "sal":
+		return extShl, true
+	case "shr":
+		return extShr, true
+	case "sar":
+		return extSar, true
+	default:
+		return 0, false
 	}
-
-	ext, ok := table[mnem]
-
-	return ext, ok
 }
 
 func (e *encState) encodeShift(inst instStmt, ext byte) error {
@@ -485,6 +531,10 @@ func (e *encState) encodeShiftByImm(dst operand, expr *exprNode, size, ext byte)
 		return asmErr(ErrOperand, e.filename, e.line, "shift immediate must be a constant")
 	}
 
+	if val < 0 || val > math.MaxUint8 {
+		return asmErr(ErrOperand, e.filename, e.line, "shift immediate %d out of range [0..255]", val)
+	}
+
 	if val == 1 {
 		return e.encodeShiftByOne(dst, size, ext)
 	}
@@ -536,13 +586,48 @@ func (e *encState) encodeCmovcc(inst instStmt, condCode byte) error {
 	return e.emitOpcodeRegObjRM(size, true, op2CmovBase|condCode, dst.reg, src)
 }
 
+func lookupBitTestSpec(mnem string) [2]byte {
+	switch mnem {
+	case mnemBt:
+		return [2]byte{op2BitTest, extBitTest}
+	case mnemBts:
+		return [2]byte{op2BitSet, extBitSet}
+	case mnemBtr:
+		return [2]byte{op2BitReset, extBitRst}
+	default:
+		return [2]byte{op2BitComp, extBitCmp}
+	}
+}
+
 func (e *encState) encodeBitTest(inst instStmt) error {
 	if len(inst.operands) != opCountTwo {
 		return asmErr(ErrOperand, e.filename, e.line, "%s expects 2 operands", inst.mnemonic)
 	}
 
 	dst, bit := inst.operands[0], inst.operands[1]
+	spec := lookupBitTestSpec(inst.mnemonic)
 
+	if bit.kind == opImm {
+		return e.encodeBitTestImm(inst, dst, bit.expr, spec[1])
+	}
+
+	if bit.kind != opReg || bit.reg.class != regGPR {
+		return asmErr(ErrOperand, e.filename, e.line, "invalid %s bit index operand", inst.mnemonic)
+	}
+
+	size, err := e.resolveOpSize(inst.opSize, dst, bit)
+	if err != nil {
+		return err
+	}
+
+	if size == size8 {
+		return asmErr(ErrOperand, e.filename, e.line, "%s does not support 8-bit operands", inst.mnemonic)
+	}
+
+	return e.emitOpcodeRegObjRM(size, true, spec[0], bit.reg, dst)
+}
+
+func (e *encState) encodeBitTestImm(inst instStmt, dst operand, expr *exprNode, ext byte) error {
 	size, err := e.resolveOpSize(inst.opSize, dst)
 	if err != nil {
 		return err
@@ -552,35 +637,23 @@ func (e *encState) encodeBitTest(inst instStmt) error {
 		return asmErr(ErrOperand, e.filename, e.line, "%s does not support 8-bit operands", inst.mnemonic)
 	}
 
-	specs := map[string][2]byte{
-		mnemBt:  {op2BitTest, extBitTest},
-		mnemBts: {op2BitSet, extBitSet},
-		mnemBtr: {op2BitReset, extBitRst},
-		mnemBtc: {op2BitComp, extBitCmp},
-	}
-	spec := specs[inst.mnemonic]
-
-	if bit.kind == opImm {
-		val, isConst := e.tryEvalConst(bit.expr)
-		if !isConst {
-			return asmErr(ErrOperand, e.filename, e.line, "%s immediate must be constant", inst.mnemonic)
-		}
-
-		emitErr := e.emitOpcodeRegRM(size, true, op2BitImm, spec[1], dst)
-		if emitErr != nil {
-			return emitErr
-		}
-
-		e.buf = append(e.buf, int64LowByte(val))
-
-		return nil
+	val, isConst := e.tryEvalConst(expr)
+	if !isConst {
+		return asmErr(ErrOperand, e.filename, e.line, "%s immediate must be constant", inst.mnemonic)
 	}
 
-	if bit.kind == opReg {
-		return e.emitOpcodeRegObjRM(size, true, spec[0], bit.reg, dst)
+	if val < 0 || val > math.MaxUint8 {
+		return asmErr(ErrOperand, e.filename, e.line, "%s immediate %d out of range [0..255]", inst.mnemonic, val)
 	}
 
-	return asmErr(ErrOperand, e.filename, e.line, "invalid %s bit index operand", inst.mnemonic)
+	emitErr := e.emitOpcodeRegRM(size, true, op2BitImm, ext, dst)
+	if emitErr != nil {
+		return emitErr
+	}
+
+	e.buf = append(e.buf, int64LowByte(val))
+
+	return nil
 }
 
 func (e *encState) encodeBitScan(inst instStmt) error {
@@ -611,15 +684,61 @@ func (e *encState) encodeBitScan(inst instStmt) error {
 }
 
 func lookupBitScanSpec(mnem string) sseBinSpec {
-	specs := map[string]sseBinSpec{
-		mnemBsf:    {prefix: 0, opcode: op2BSF},
-		mnemBsr:    {prefix: 0, opcode: op2BSR},
-		mnemTzcnt:  {prefix: pfxRep, opcode: op2BSF},
-		mnemLzcnt:  {prefix: pfxRep, opcode: op2BSR},
-		mnemPopcnt: {prefix: pfxRep, opcode: op2Popcnt},
+	switch mnem {
+	case mnemBsf:
+		return sseBinSpec{prefix: 0, opcode: op2BSF}
+	case mnemBsr:
+		return sseBinSpec{prefix: 0, opcode: op2BSR}
+	case mnemTzcnt:
+		return sseBinSpec{prefix: pfxRep, opcode: op2BSF}
+	case mnemLzcnt:
+		return sseBinSpec{prefix: pfxRep, opcode: op2BSR}
+	default:
+		return sseBinSpec{prefix: pfxRep, opcode: op2Popcnt}
+	}
+}
+
+func (e *encState) encodeCrc32(inst instStmt) error {
+	if len(inst.operands) != opCountTwo || inst.operands[0].kind != opReg {
+		return asmErr(ErrOperand, e.filename, e.line, "crc32 expects reg32|64, r/m")
 	}
 
-	return specs[mnem]
+	dst, src := inst.operands[0].reg, inst.operands[1]
+	if dst.class != regGPR || (dst.size != size32 && dst.size != size64) {
+		return asmErr(ErrOperand, e.filename, e.line, "crc32 destination must be 32-bit or 64-bit GPR")
+	}
+
+	srcSize, err := e.resolveOpSize(inst.opSize, src)
+	if err != nil {
+		return err
+	}
+
+	legacy16, opcode, ok := selectCrc32Form(dst.size, srcSize)
+	if !ok {
+		return asmErr(ErrOperand, e.filename, e.line, "invalid crc32 operand size combination (%d, %d)", dst.size, srcSize)
+	}
+
+	return e.emitThreeByteModRM(legacy16, pfxRepNE, dst.size == size64, esc38, opcode, dst, src)
+}
+
+func selectCrc32Form(dstSize, srcSize uint8) (bool, byte, bool) {
+	if srcSize == size8 {
+		return false, op3Crc32Byte, true
+	}
+
+	if srcSize == size16 && dstSize == size32 {
+		return true, op3Crc32Word, true
+	}
+
+	if srcSize == size32 && dstSize == size32 {
+		return false, op3Crc32Word, true
+	}
+
+	if srcSize == size64 && dstSize == size64 {
+		return false, op3Crc32Word, true
+	}
+
+	return false, 0, false
 }
 
 func (e *encState) encodeAtomicRMReg(inst instStmt, op8, opWord byte) error {

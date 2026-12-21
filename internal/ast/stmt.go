@@ -25,9 +25,10 @@ func (*ReturnStmt) stmtNode() {}
 type IfStmt struct {
 	Base
 
-	Cond Expr
-	Then *BlockStmt
-	Else Stmt
+	Pattern *Pattern
+	Cond    Expr
+	Then    *BlockStmt
+	Else    Stmt
 }
 
 func (*IfStmt) stmtNode() {}
@@ -50,7 +51,9 @@ func (*ForStmt) stmtNode() {}
 type BreakStmt struct {
 	Base
 
-	Label *Ident
+	Label         *Ident
+	ExplicitLabel bool
+	Value         Expr
 }
 
 func (*BreakStmt) stmtNode() {}

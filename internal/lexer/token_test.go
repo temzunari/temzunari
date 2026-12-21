@@ -21,6 +21,7 @@ func TestTokenKindStringBasicAndKeywords(t *testing.T) {
 		{kind: lexer.TokenWhitespace, want: "WHITESPACE"},
 		{kind: lexer.TokenNewline, want: "NEWLINE"},
 		{kind: lexer.TokenLineComment, want: "LINE_COMMENT"},
+		{kind: lexer.TokenBlockComment, want: "BLOCK_COMMENT"},
 		{kind: lexer.TokenIdent, want: "IDENT"},
 		{kind: lexer.TokenInt, want: "INT"},
 		{kind: lexer.TokenFloat, want: "FLOAT"},
@@ -33,9 +34,11 @@ func TestTokenKindStringBasicAndKeywords(t *testing.T) {
 		{kind: lexer.TokenKeywordContinue, want: "continue"},
 		{kind: lexer.TokenKeywordDefault, want: "default"},
 		{kind: lexer.TokenKeywordDefer, want: "defer"},
+		{kind: lexer.TokenKeywordDyn, want: "dyn"},
 		{kind: lexer.TokenKeywordElse, want: "else"},
 		{kind: lexer.TokenKeywordEnum, want: "enum"},
 		{kind: lexer.TokenKeywordErrdefer, want: "errdefer"},
+		{kind: lexer.TokenKeywordExtern, want: "extern"},
 		{kind: lexer.TokenKeywordFalse, want: "false"},
 		{kind: lexer.TokenKeywordFor, want: "for"},
 		{kind: lexer.TokenKeywordFunction, want: "function"},
@@ -144,6 +147,7 @@ func TestTokenKindTriviaPredicates(t *testing.T) {
 		lexer.TokenWhitespace,
 		lexer.TokenNewline,
 		lexer.TokenLineComment,
+		lexer.TokenBlockComment,
 	}
 
 	for _, kind := range triviaKinds {
@@ -200,9 +204,11 @@ func TestLookupKeyword(t *testing.T) {
 		lexer.TokenKeywordContinue,
 		lexer.TokenKeywordDefault,
 		lexer.TokenKeywordDefer,
+		lexer.TokenKeywordDyn,
 		lexer.TokenKeywordElse,
 		lexer.TokenKeywordEnum,
 		lexer.TokenKeywordErrdefer,
+		lexer.TokenKeywordExtern,
 		lexer.TokenKeywordFalse,
 		lexer.TokenKeywordFor,
 		lexer.TokenKeywordFunction,
@@ -230,6 +236,10 @@ func TestLookupKeyword(t *testing.T) {
 			t.Errorf("LookupKeyword(%q) = %s, want %s", kind.String(), got, kind)
 		}
 	}
+}
+
+func TestLookupKeywordNonReserved(t *testing.T) {
+	t.Parallel()
 
 	nonReserved := []string{
 		"",

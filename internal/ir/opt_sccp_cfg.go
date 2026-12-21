@@ -171,6 +171,12 @@ func (solver *sccpSolver) evalTerminator(inst *Inst) {
 		return
 	}
 
+	if inst.Op == OpSwitch {
+		solver.evalSwitchTerminator(blockID, inst)
+
+		return
+	}
+
 	if inst.Op != OpBranch {
 		return
 	}
@@ -188,6 +194,31 @@ func (solver *sccpSolver) evalTerminator(inst *Inst) {
 	case latBottom:
 		solver.markEdge(blockID, inst.Target, false)
 		solver.markEdge(blockID, inst.ElseTarget, true)
+	}
+}
+
+func (solver *sccpSolver) evalSwitchTerminator(blockID BlockID, inst *Inst) {
+	scrut := solver.lattice[inst.Args[0]]
+	switch scrut.kind {
+	case latTop:
+		// Wait until scrutinee is known.
+	case latConst:
+		val := maskToType(scrut.val, solver.irFunc.Values[inst.Args[0]].Type)
+		for _, sc := range inst.SwitchCases {
+			if sc.Value == val {
+				solver.markEdge(blockID, sc.Target, false)
+
+				return
+			}
+		}
+
+		solver.markEdge(blockID, inst.Target, false)
+	case latBottom:
+		solver.markEdge(blockID, inst.Target, false)
+
+		for _, sc := range inst.SwitchCases {
+			solver.markEdge(blockID, sc.Target, false)
+		}
 	}
 }
 
@@ -282,7 +313,7 @@ func (solver *sccpSolver) rewriteConstants() bool {
 }
 
 func (solver *sccpSolver) rewriteBlockConstants(blk *Block) bool {
-	changed := false
+	changed := solver.rewriteBlockParamConstants(blk)
 
 	for _, instID := range blk.Insts {
 		inst := &solver.irFunc.Insts[instID]
@@ -306,13 +337,89 @@ func (solver *sccpSolver) rewriteBlockConstants(blk *Block) bool {
 	return changed
 }
 
+func (solver *sccpSolver) rewriteBlockParamConstants(blk *Block) bool {
+	if blk.ID == solver.irFunc.EntryBlock || len(blk.Params) == 0 {
+		return false
+	}
+
+	var prepended []InstID
+
+	for _, paramVal := range blk.Params {
+		if !solver.canFoldParamToConst(paramVal) {
+			continue
+		}
+
+		if !solver.hasReachableUse(paramVal) {
+			continue
+		}
+
+		typ := solver.irFunc.Values[paramVal].Type
+		lat := solver.lattice[paramVal]
+		constVal := solver.irFunc.NewValue(typ, blk.ID, NoInstID)
+		solver.lattice = append(solver.lattice, lat)
+		instID := InstID(clampUint32(len(solver.irFunc.Insts)))
+		solver.irFunc.Values[constVal].DefInst = instID
+
+		var constInst Inst
+
+		constInst.ID = instID
+		constInst.Op = OpConstInt
+		constInst.Type = typ
+		constInst.Result = constVal
+		constInst.ImmInt = maskToType(lat.val, typ)
+
+		solver.irFunc.Insts = append(solver.irFunc.Insts, constInst)
+		prepended = append(prepended, instID)
+
+		for _, userInstID := range solver.users[paramVal] {
+			replaceInstOperands(&solver.irFunc.Insts[userInstID], paramVal, constVal)
+		}
+	}
+
+	if len(prepended) == 0 {
+		return false
+	}
+
+	blk.Insts = append(prepended, blk.Insts...)
+
+	return true
+}
+
+func (solver *sccpSolver) canFoldParamToConst(paramVal ValueID) bool {
+	if int(paramVal) >= len(solver.lattice) || solver.lattice[paramVal].kind != latConst {
+		return false
+	}
+
+	typ := solver.irFunc.Values[paramVal].Type
+	if typ == TypeF32 || typ == TypeF64 || typ == TypeV128 || typ == TypeVoid {
+		return false
+	}
+
+	return true
+}
+
+func (solver *sccpSolver) hasReachableUse(valID ValueID) bool {
+	if int(valID) >= len(solver.users) {
+		return false
+	}
+
+	for _, userInstID := range solver.users[valID] {
+		userBlk := solver.blockOfInst[userInstID]
+		if int(userBlk) < len(solver.reachableBlk) && solver.reachableBlk[userBlk] {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (solver *sccpSolver) canFoldInstToConst(inst *Inst) bool {
 	if inst.Result == NoValueID || inst.Op == OpConstInt || inst.Op == OpConstFloat || !isPureNoTrap(inst.Op) {
 		return false
 	}
 
 	typ := solver.irFunc.Values[inst.Result].Type
-	if typ == TypeF32 || typ == TypeF64 || typ == TypeVoid {
+	if typ == TypeF32 || typ == TypeF64 || typ == TypeV128 || typ == TypeVoid {
 		return false
 	}
 
@@ -320,6 +427,10 @@ func (solver *sccpSolver) canFoldInstToConst(inst *Inst) bool {
 }
 
 func (solver *sccpSolver) foldConstantBranch(term *Inst) bool {
+	if term.Op == OpSwitch {
+		return solver.foldConstantSwitch(term)
+	}
+
 	if term.Op != OpBranch || solver.lattice[term.Args[0]].kind != latConst {
 		return false
 	}
@@ -333,6 +444,31 @@ func (solver *sccpSolver) foldConstantBranch(term *Inst) bool {
 	term.Args = nil
 	term.ElseTarget = NoBlockID
 	term.ElseArgs = nil
+
+	return true
+}
+
+func (solver *sccpSolver) foldConstantSwitch(term *Inst) bool {
+	if solver.lattice[term.Args[0]].kind != latConst {
+		return false
+	}
+
+	val := maskToType(solver.lattice[term.Args[0]].val, solver.irFunc.Values[term.Args[0]].Type)
+	chosen := term.Target
+
+	for _, sc := range term.SwitchCases {
+		if sc.Value == val {
+			chosen = sc.Target
+
+			break
+		}
+	}
+
+	term.Op = OpJump
+	term.Args = nil
+	term.Target = chosen
+	term.TargetArgs = nil
+	term.SwitchCases = nil
 
 	return true
 }
@@ -375,6 +511,19 @@ func isSCCPNonFoldableOp(irOp Op) bool {
 		OpFDiv:       true,
 		OpFNeg:       true,
 		OpFCmp:       true,
+		OpSIToFP:     true,
+		OpUIToFP:     true,
+		OpFPToSI:     true,
+		OpFPToUI:     true,
+		OpFPExt:        true,
+		OpFPTrunc:      true,
+		OpVAddI32:      true,
+		OpVSubI32:      true,
+		OpVAddF64:      true,
+		OpVMulF64:      true,
+		OpVSplatI32:    true,
+		OpVSplatF64:    true,
+		OpVExtractLane: true,
 	}
 
 	return int(irOp) < len(nonFoldable) && nonFoldable[irOp]
@@ -393,14 +542,20 @@ func evalInstLattice(irFunc *Func, inst *Inst, lattice []latVal) latVal {
 		return latBottomVal()
 	}
 
+	hasTop := false
+
 	for _, arg := range inst.Args {
 		if lattice[arg].kind == latBottom {
 			return latBottomVal()
 		}
 
 		if lattice[arg].kind == latTop {
-			return latTopVal()
+			hasTop = true
 		}
+	}
+
+	if hasTop {
+		return latTopVal()
 	}
 
 	if len(inst.Args) == 1 {
@@ -436,6 +591,10 @@ func evalUnaryConst(irOp Op, operand uint64, srcTyp, dstTyp Type) latVal {
 
 	if irOp == OpBitNot {
 		return latConstVal(maskToType(^operand, dstTyp))
+	}
+
+	if irOp == OpBitCast && !isFloatIRType(srcTyp) && !isFloatIRType(dstTyp) {
+		return latConstVal(maskToType(operand, dstTyp))
 	}
 
 	return latBottomVal()
@@ -490,7 +649,14 @@ func evalArithOrBitConst(irOp Op, dstTyp Type, lhs, rhs uint64) (latVal, bool) {
 }
 
 func evalShiftConst(irOp Op, dstTyp Type, lhs, rhs uint64) (latVal, bool) {
-	shift := rhs & shiftMask64
+	const shiftMask32 = 31
+
+	mask := uint64(shiftMask32)
+	if dstTyp == TypeI64 || dstTyp == TypePtr {
+		mask = shiftMask64
+	}
+
+	shift := rhs & mask
 
 	if irOp == OpShl {
 		return latConstVal(maskToType(lhs<<shift, dstTyp)), true
@@ -627,10 +793,18 @@ func evalUnsignedCmp(pred CmpPred, lhsUnsigned, rhsUnsigned uint64) bool {
 	return false
 }
 
-// passSimplifyCFG simplifies branches with identical targets, removes trivial block parameters,
-// threads empty jump blocks, and merges single-predecessor jump chains.
+// passSimplifyCFG simplifies branches with identical targets, removes unreachable blocks,
+// removes trivial block parameters, threads empty jump blocks, and merges single-predecessor jump chains.
 func passSimplifyCFG(irFunc *Func) bool {
 	changed := false
+
+	// 0. Drop unreachable blocks first so stale dead edges cannot desynchronize block params.
+	prevBlocks := len(irFunc.Blocks)
+	compactReachableBlocks(irFunc)
+
+	if len(irFunc.Blocks) != prevBlocks {
+		changed = true
+	}
 
 	// 1. Fold branches whose true and false targets (and edge args) are identical.
 	rpo := computeRPO(irFunc)
@@ -646,21 +820,125 @@ func passSimplifyCFG(irFunc *Func) bool {
 	}
 
 	// 2. Remove trivial block parameters (single unique incoming value ignoring self).
-	if simplifyTrivialBlockParams(irFunc) {
+	if simplifyTrivialBlockParamsWithRPO(irFunc, rpo) {
 		changed = true
 	}
 
-	// 3. Merge bb -> succ when bb ends in OpJump, succ has single predecessor, and succ != EntryBlock.
-	if mergeSinglePredBlocks(irFunc) {
+	// 3. Thread jumps through empty parameterless jump blocks.
+	if threadEmptyJumpBlocksWithRPO(irFunc, rpo) {
+		changed = true
+		rpo = computeRPO(irFunc)
+	}
+
+	// 4. Merge bb -> succ chains in a single O(B + N) pass.
+	if mergeSinglePredBlocksWithRPO(irFunc, rpo) {
 		changed = true
 	}
 
 	return changed
 }
 
-func simplifyTrivialBlockParams(irFunc *Func) bool {
-	rpo := computeRPO(irFunc)
+func threadEmptyJumpBlocksWithRPO(irFunc *Func, rpo []BlockID) bool {
+	forward := collectEmptyJumpTargets(irFunc, rpo)
+
+	changed := false
+
+	for _, blockID := range rpo {
+		blk := &irFunc.Blocks[blockID]
+		if blk.Term != NoInstID && rewriteTermForwardTargets(&irFunc.Insts[blk.Term], forward) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func collectEmptyJumpTargets(irFunc *Func, rpo []BlockID) []BlockID {
+	forward := make([]BlockID, len(irFunc.Blocks))
+	for idx := range forward {
+		forward[idx] = NoBlockID
+	}
+
+	for _, blockID := range rpo {
+		if blockID == irFunc.EntryBlock {
+			continue
+		}
+
+		blk := &irFunc.Blocks[blockID]
+		if len(blk.Params) != 0 || len(blk.Insts) != 0 || blk.Term == NoInstID {
+			continue
+		}
+
+		term := &irFunc.Insts[blk.Term]
+		if term.Op == OpJump && len(term.TargetArgs) == 0 && term.Target != blockID {
+			forward[blockID] = term.Target
+		}
+	}
+
+	return forward
+}
+
+func resolveForwardTarget(forward []BlockID, target BlockID) BlockID {
+	curr := target
+	steps := 0
+
+	for int(curr) < len(forward) && forward[curr] != NoBlockID && steps < len(forward) {
+		curr = forward[curr]
+		steps++
+	}
+
+	return curr
+}
+
+func rewriteTermForwardTargets(term *Inst, forward []BlockID) bool {
+	if term.Op == OpJump {
+		return rewriteTargetIfEmptyArgs(&term.Target, term.TargetArgs, forward)
+	}
+
+	if term.Op == OpBranch {
+		changedA := rewriteTargetIfEmptyArgs(&term.Target, term.TargetArgs, forward)
+		changedB := rewriteTargetIfEmptyArgs(&term.ElseTarget, term.ElseArgs, forward)
+
+		return changedA || changedB
+	}
+
+	if term.Op == OpSwitch {
+		return rewriteSwitchForwardTargets(term, forward)
+	}
+
+	return false
+}
+
+func rewriteTargetIfEmptyArgs(target *BlockID, edgeArgs []ValueID, forward []BlockID) bool {
+	if len(edgeArgs) != 0 {
+		return false
+	}
+
+	next := resolveForwardTarget(forward, *target)
+	if next == *target {
+		return false
+	}
+
+	*target = next
+
+	return true
+}
+
+func rewriteSwitchForwardTargets(term *Inst, forward []BlockID) bool {
+	changed := rewriteTargetIfEmptyArgs(&term.Target, nil, forward)
+
+	for idx := range term.SwitchCases {
+		if rewriteTargetIfEmptyArgs(&term.SwitchCases[idx].Target, nil, forward) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func simplifyTrivialBlockParamsWithRPO(irFunc *Func, rpo []BlockID) bool {
 	incoming := collectIncomingEdges(irFunc, rpo)
+	remap := newValueRemap(len(irFunc.Values))
 	changed := false
 
 	for _, blockID := range rpo {
@@ -673,21 +951,25 @@ func simplifyTrivialBlockParams(irFunc *Func) bool {
 			continue
 		}
 
-		if simplifyBlockParams(irFunc, blk, incoming[blockID]) {
+		if simplifyBlockParams(blk, incoming[blockID], remap) {
 			changed = true
 		}
+	}
+
+	if changed {
+		applyValueRemap(irFunc, remap)
 	}
 
 	return changed
 }
 
-func simplifyBlockParams(irFunc *Func, blk *Block, incoming []incomingEdgeRef) bool {
+func simplifyBlockParams(blk *Block, incoming []incomingEdgeRef, remap []ValueID) bool {
 	keepIndices := make([]int, 0, len(blk.Params))
 	changed := false
 
 	for pIdx, pVal := range blk.Params {
-		if unique, ok := findTrivialParamValue(pVal, pIdx, incoming); ok {
-			replaceAllUses(irFunc, pVal, unique)
+		if unique, ok := findTrivialParamValue(pVal, pIdx, incoming, remap); ok {
+			recordValueRemap(remap, pVal, unique)
 
 			changed = true
 		} else {
@@ -702,7 +984,7 @@ func simplifyBlockParams(irFunc *Func, blk *Block, incoming []incomingEdgeRef) b
 	return changed
 }
 
-func findTrivialParamValue(pVal ValueID, pIdx int, incoming []incomingEdgeRef) (ValueID, bool) {
+func findTrivialParamValue(pVal ValueID, pIdx int, incoming []incomingEdgeRef, remap []ValueID) (ValueID, bool) {
 	unique := NoValueID
 
 	for _, ref := range incoming {
@@ -711,7 +993,7 @@ func findTrivialParamValue(pVal ValueID, pIdx int, incoming []incomingEdgeRef) (
 			args = ref.term.ElseArgs
 		}
 
-		inVal := args[pIdx]
+		inVal := resolveValueRemap(remap, args[pIdx])
 		if inVal == pVal {
 			continue
 		}
@@ -743,33 +1025,73 @@ func filterValueSlice(src []ValueID, keep []int) []ValueID {
 	return out
 }
 
-func mergeSinglePredBlocks(irFunc *Func) bool {
-	rpo := computeRPO(irFunc)
+func mergeSinglePredBlocksWithRPO(irFunc *Func, rpo []BlockID) bool {
 	predCounts := computeReachablePredCounts(irFunc, rpo)
+	merged := make([]bool, len(irFunc.Blocks))
+	remap := newValueRemap(len(irFunc.Values))
+	changed := false
 
 	for _, blockID := range rpo {
-		blk := &irFunc.Blocks[blockID]
-		if blk.Term == NoInstID {
+		if merged[blockID] {
 			continue
 		}
 
-		term := &irFunc.Insts[blk.Term]
-		if term.Op != OpJump {
-			continue
+		if absorbSinglePredChain(irFunc, blockID, predCounts, merged, remap) {
+			changed = true
 		}
-
-		succ := term.Target
-		if succ == blockID || succ == irFunc.EntryBlock || predCounts[succ] != 1 {
-			continue
-		}
-
-		mergeBlockIntoPred(irFunc, blockID, succ, term.TargetArgs)
-
-		// Restart after a merge to keep RPO & predCounts consistent.
-		return true
 	}
 
-	return false
+	if changed {
+		applyValueRemap(irFunc, remap)
+	}
+
+	return changed
+}
+
+func absorbSinglePredChain(
+	irFunc *Func,
+	blockID BlockID,
+	predCounts []int,
+	merged []bool,
+	remap []ValueID,
+) bool {
+	changed := false
+
+	for {
+		succ, targetArgs, ok := nextMergeableSucc(irFunc, blockID, predCounts, merged)
+		if !ok {
+			return changed
+		}
+
+		mergeBlockIntoPredRemap(irFunc, blockID, succ, targetArgs, remap)
+
+		merged[succ] = true
+		changed = true
+	}
+}
+
+func nextMergeableSucc(
+	irFunc *Func,
+	blockID BlockID,
+	predCounts []int,
+	merged []bool,
+) (BlockID, []ValueID, bool) {
+	blk := &irFunc.Blocks[blockID]
+	if blk.Term == NoInstID {
+		return NoBlockID, nil, false
+	}
+
+	term := &irFunc.Insts[blk.Term]
+	if term.Op != OpJump {
+		return NoBlockID, nil, false
+	}
+
+	succ := term.Target
+	if succ == blockID || succ == irFunc.EntryBlock || merged[succ] || predCounts[succ] != 1 {
+		return NoBlockID, nil, false
+	}
+
+	return succ, term.TargetArgs, true
 }
 
 func computeReachablePredCounts(irFunc *Func, rpo []BlockID) []int {
@@ -791,13 +1113,13 @@ func computeReachablePredCounts(irFunc *Func, rpo []BlockID) []int {
 	return predCounts
 }
 
-func mergeBlockIntoPred(irFunc *Func, predID, succID BlockID, targetArgs []ValueID) {
+func mergeBlockIntoPredRemap(irFunc *Func, predID, succID BlockID, targetArgs []ValueID, remap []ValueID) {
 	blk := &irFunc.Blocks[predID]
 	succBlk := &irFunc.Blocks[succID]
 
-	// Bind any remaining succ block params directly to the jump's edge args.
+	// Bind any remaining succ block params directly to the jump's edge args via remap.
 	for idx, pVal := range succBlk.Params {
-		replaceAllUses(irFunc, pVal, targetArgs[idx])
+		recordValueRemap(remap, pVal, resolveValueRemap(remap, targetArgs[idx]))
 	}
 
 	succBlk.Params = nil

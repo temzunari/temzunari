@@ -112,7 +112,12 @@ func formatInst(out *strings.Builder, mod *Module, irFunc *Func, inst *Inst) {
 
 func formatCallInst(out *strings.Builder, mod *Module, inst *Inst) bool {
 	if inst.Op == OpCall {
-		fmt.Fprintf(out, "call %s(%s)", mod.Funcs[inst.Callee].LinkName, formatValueList(inst.Args))
+		prefix := "call"
+		if inst.IsTailCall {
+			prefix = "tail_call"
+		}
+
+		fmt.Fprintf(out, "%s %s(%s)", prefix, mod.Funcs[inst.Callee].LinkName, formatValueList(inst.Args))
 
 		return true
 	}
@@ -159,6 +164,22 @@ func formatTermInst(out *strings.Builder, mod *Module, inst *Inst) bool {
 			formatBlockTarget(inst.Target, inst.TargetArgs),
 			formatBlockTarget(inst.ElseTarget, inst.ElseArgs),
 		)
+
+		return true
+	}
+
+	if inst.Op == OpSwitch {
+		fmt.Fprintf(out, "switch %s, default bb%d [", formatValue(inst.Args[0]), inst.Target)
+
+		for idx, sc := range inst.SwitchCases {
+			if idx > 0 {
+				out.WriteString(", ")
+			}
+
+			fmt.Fprintf(out, "%d -> bb%d", sc.Value, sc.Target)
+		}
+
+		out.WriteString("]")
 
 		return true
 	}
@@ -225,6 +246,12 @@ func formatConstOrAddrInst(out *strings.Builder, mod *Module, inst *Inst) bool {
 func formatMemInst(out *strings.Builder, inst *Inst) bool {
 	if inst.Op == OpLoad {
 		fmt.Fprintf(out, "load.%s [%s + %d]", inst.Type.String(), formatValueList(inst.Args), inst.ImmInt)
+
+		return true
+	}
+
+	if inst.Op.IsAtomicOrVolatile() {
+		fmt.Fprintf(out, "%s.%s (%s) order=%d", inst.Op.String(), inst.Type.String(), formatValueList(inst.Args), inst.ImmInt)
 
 		return true
 	}

@@ -2,6 +2,7 @@ package diag
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 
 	"github.com/temzunari/temzunari/internal/source"
@@ -88,6 +89,95 @@ func (bag *Bag) Diagnostics() []Diagnostic {
 // Diagnostics with valid source locations are placed before locationless diagnostics.
 func (bag *Bag) Sort() {
 	slices.SortStableFunc(bag.items, compareDiagnostics)
+}
+
+type diagDedupKey struct {
+	severity Severity
+	code     string
+	message  string
+	file     source.FileID
+	start    int
+	end      int
+}
+
+// Deduplicate removes exact duplicate diagnostics and suppresses cascading error storms
+// emitted at the exact same primary span (keeping at most two distinct errors per span).
+func (bag *Bag) Deduplicate() {
+	if len(bag.items) <= 1 {
+		return
+	}
+
+	const maxErrorsPerSpan = 2
+
+	seen := make(map[diagDedupKey]bool, len(bag.items))
+	spanErrCount := make(map[source.Span]int, len(bag.items))
+	filtered := make([]Diagnostic, 0, len(bag.items))
+
+	for _, item := range bag.items {
+		span, hasSpan := item.PrimarySpan()
+		key := diagDedupKey{
+			severity: item.Severity,
+			code:     item.Code,
+			message:  item.Message,
+			file:     span.File,
+			start:    span.Start,
+			end:      span.End,
+		}
+
+		if seen[key] {
+			continue
+		}
+
+		if hasSpan && item.Severity == SeverityError {
+			if spanErrCount[span] >= maxErrorsPerSpan {
+				continue
+			}
+
+			spanErrCount[span]++
+		}
+
+		seen[key] = true
+
+		filtered = append(filtered, item)
+	}
+
+	bag.items = filtered
+}
+
+// TruncateErrors caps the number of SeverityError diagnostics retained in bag when
+// maxErrors > 0, appending a summary note indicating how many errors were omitted.
+func (bag *Bag) TruncateErrors(maxErrors int) {
+	if maxErrors <= 0 {
+		return
+	}
+
+	kept := make([]Diagnostic, 0, len(bag.items))
+	errorSeen := 0
+	omitted := 0
+
+	for _, item := range bag.items {
+		if item.Severity != SeverityError {
+			kept = append(kept, item)
+
+			continue
+		}
+
+		if errorSeen < maxErrors {
+			kept = append(kept, item)
+			errorSeen++
+		} else {
+			omitted++
+		}
+	}
+
+	if omitted > 0 {
+		kept = append(kept, New(
+			SeverityNote,
+			fmt.Sprintf("omitted %d additional error(s); pass --max-errors=0 to show all", omitted),
+		))
+	}
+
+	bag.items = kept
 }
 
 func (bag *Bag) countSeverity(severity Severity) int {

@@ -8,16 +8,24 @@ import (
 
 func buildHighPressureFunc() *x86_64.MachFunc {
 	machFunc := &x86_64.MachFunc{
-		Name:   "pressure_test",
-		Global: true,
-		Blocks: []x86_64.MachBlock{
+		Name:              "pressure_test",
+		Global:            true,
+		Naked:             false,
+		OmitFramePointer:  false,
+		DisableStackClash: false,
+		Blocks:            []x86_64.MachBlock{
 			{ID: 0, Label: ".Lentry", Params: nil, Insts: nil, Succs: nil},
 		},
-		NextVReg:    0,
-		StackSlots:  nil,
-		SlotOffsets: nil,
-		FrameSize:   0,
-		CalleeSaved: nil,
+		NextVReg:          0,
+		VRegBanks:         nil,
+		StackSlots:        nil,
+		SlotOffsets:       nil,
+		FrameSize:         0,
+		CalleeSaved:       nil,
+		SwitchTables:      nil,
+		UseStackProtector: false,
+		HasCanary:         false,
+		CanaryOffset:      0,
 	}
 
 	const liveCount = 16
@@ -68,6 +76,8 @@ func testMachInst(
 		Size:        size,
 		Dst:         dst,
 		Src:         src,
+		Index:       x86_64.NoReg(),
+		Scale:       0,
 		Imm:         imm,
 		Disp:        disp,
 		CC:          x86_64.CCO,
@@ -84,9 +94,9 @@ func TestLinearScanHandlesHighRegisterPressureAndCallClobbers(t *testing.T) {
 
 	machFunc := buildHighPressureFunc()
 
-	err := x86_64.AllocateRegisters(machFunc)
+	err := x86_64.AllocateRegistersAndVerify(machFunc)
 	if err != nil {
-		t.Fatalf("AllocateRegisters failed: %v", err)
+		t.Fatalf("AllocateRegistersAndVerify failed: %v", err)
 	}
 
 	if len(machFunc.CalleeSaved) == 0 {
@@ -102,6 +112,7 @@ func TestLinearScanHandlesHighRegisterPressureAndCallClobbers(t *testing.T) {
 		Funcs:       []*x86_64.MachFunc{machFunc},
 		Rodata:      nil,
 		Bss:         nil,
+		EmitCET:     false,
 	})
 	if encErr != nil {
 		t.Fatalf("EncodeModule after regalloc failed: %v", encErr)

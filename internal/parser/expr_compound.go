@@ -6,6 +6,19 @@ import (
 )
 
 func (parser *parser) parseCompoundPrefixExpr(kind lexer.TokenKind) (bool, bool) {
+	if parser.parseControlOrBlockPrefixExpr(kind) {
+		return false, true
+	}
+
+	if kind == lexer.TokenDot && parser.peekNthKind(1) == lexer.TokenIdent {
+		parser.startNode(cst.NodeLeadingDotExpr)
+		parser.bump() // Consume `.`.
+		parser.bump() // Consume variant identifier.
+		parser.builder.FinishNode()
+
+		return false, true
+	}
+
 	if kind == lexer.TokenLBracket {
 		parser.parseArrayLitExpr()
 
@@ -14,12 +27,6 @@ func (parser *parser) parseCompoundPrefixExpr(kind lexer.TokenKind) (bool, bool)
 
 	if kind == lexer.TokenKeywordFunction {
 		parser.parseFuncLitExpr()
-
-		return false, true
-	}
-
-	if kind == lexer.TokenKeywordSwitch {
-		parser.parseSwitchExpr()
 
 		return false, true
 	}
@@ -39,6 +46,34 @@ func (parser *parser) parseCompoundPrefixExpr(kind lexer.TokenKind) (bool, bool)
 	parser.reportExpected(diagCodeExpectedExpr, "expression", "")
 
 	return false, false
+}
+
+func (parser *parser) parseControlOrBlockPrefixExpr(kind lexer.TokenKind) bool {
+	if kind == lexer.TokenKeywordSwitch {
+		parser.parseSwitchExpr()
+
+		return true
+	}
+
+	if kind == lexer.TokenKeywordIf {
+		parser.parseIfExpr()
+
+		return true
+	}
+
+	if kind == lexer.TokenLBrace {
+		parser.parseLabeledBlockExpr(false)
+
+		return true
+	}
+
+	if kind == lexer.TokenKeywordFor {
+		parser.parseLoopExpr(false)
+
+		return true
+	}
+
+	return false
 }
 
 func (parser *parser) parseCompoundPostfix(
@@ -228,24 +263,19 @@ func (parser *parser) parsePattern() {
 
 	switch {
 	case parser.at(lexer.TokenMinus):
-		parser.bump()
-		parser.expect(lexer.TokenInt, "expected integer literal after `-` in pattern")
-
-		if parser.eat(lexer.TokenDotDotEqual) {
-			parser.eat(lexer.TokenMinus)
-			parser.expect(lexer.TokenInt, "expected range end literal after `..=`")
-		}
+		parser.parseNegativeIntPattern()
 	case parser.peekKind().IsLiteral():
-		parser.bump()
+		parser.parseLiteralPattern()
+	case parser.at(lexer.TokenLBracket):
+		parser.parseSlicePattern()
+	case parser.at(lexer.TokenLParen):
+		parser.parseTuplePattern()
+	case parser.at(lexer.TokenDot):
+		parser.bump() // Consume `.`.
+		parser.parsePath()
 
-		if parser.eat(lexer.TokenDotDotEqual) {
-			parser.eat(lexer.TokenMinus)
-
-			if parser.peekKind().IsLiteral() {
-				parser.bump()
-			} else {
-				parser.reportExpected(diagCodeExpectedExpr, "range end literal", "")
-			}
+		if parser.at(lexer.TokenLParen) {
+			parser.parseVariantPatternArgs()
 		}
 	case parser.at(lexer.TokenIdent):
 		parser.parsePath()
@@ -260,7 +290,34 @@ func (parser *parser) parsePattern() {
 	parser.builder.FinishNode()
 }
 
-func (parser *parser) parseVariantPatternArgs() {
+func (parser *parser) parseNegativeIntPattern() {
+	parser.bump()
+	parser.expect(lexer.TokenInt, "expected integer literal after `-` in pattern")
+
+	if parser.eat(lexer.TokenDotDotEqual) || parser.eat(lexer.TokenDotDot) {
+		parser.eat(lexer.TokenMinus)
+		parser.expect(lexer.TokenInt, "expected range end literal after range operator")
+	}
+}
+
+func (parser *parser) parseLiteralPattern() {
+	parser.bump()
+
+	if !parser.eat(lexer.TokenDotDotEqual) && !parser.eat(lexer.TokenDotDot) {
+		return
+	}
+
+	parser.eat(lexer.TokenMinus)
+
+	if parser.peekKind().IsLiteral() {
+		parser.bump()
+	} else {
+		parser.reportExpected(diagCodeExpectedExpr, "range end literal", "")
+	}
+}
+
+func (parser *parser) parseTuplePattern() {
+	parser.startNode(cst.NodeTuplePattern)
 	parser.bump() // Consume `(`.
 
 	sync := isDelimitedItemSync(lexer.TokenRParen)
@@ -268,17 +325,60 @@ func (parser *parser) parseVariantPatternArgs() {
 		return parser.at(lexer.TokenRParen) || parser.atEOF() || parser.at(lexer.TokenColon)
 	}
 
-	parser.parseCommaSeparated(atEnd, sync, parser.parseVariantPatternArg, "separate pattern fields with `,`")
+	parser.parseCommaSeparated(atEnd, sync, parser.parsePattern, "separate tuple pattern elements with `,`")
+	parser.expect(lexer.TokenRParen, "close tuple pattern with `)`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseSlicePattern() {
+	parser.startNode(cst.NodeSlicePattern)
+	parser.bump() // Consume `[`.
+
+	sync := isDelimitedItemSync(lexer.TokenRBracket)
+	atEnd := func() bool {
+		return parser.at(lexer.TokenRBracket) || parser.atEOF() || parser.at(lexer.TokenColon)
+	}
+	parseElem := func() {
+		if parser.eat(lexer.TokenDotDot) {
+			return
+		}
+
+		parser.parsePattern()
+	}
+
+	parser.parseCommaSeparated(atEnd, sync, parseElem, "separate slice pattern elements with `,`")
+	parser.expect(lexer.TokenRBracket, "close slice pattern with `]`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseVariantPatternArgs() {
+	parser.bump() // Consume `(`.
+
+	sync := isDelimitedItemSync(lexer.TokenRParen)
+	atEnd := func() bool {
+		return parser.at(lexer.TokenRParen) || parser.atEOF() || parser.at(lexer.TokenColon)
+	}
+	parseArg := func() {
+		if parser.eat(lexer.TokenDotDot) {
+			return
+		}
+
+		parser.parseVariantPatternArg()
+	}
+
+	parser.parseCommaSeparated(atEnd, sync, parseArg, "separate pattern fields with `,`")
 	parser.expect(lexer.TokenRParen, "close variant pattern with `)`")
 }
 
 func (parser *parser) parseVariantPatternArg() {
 	parser.startNode(cst.NodeVariantPatternArg)
 
-	if parser.expect(lexer.TokenIdent, "provide a field label in variant pattern") {
-		if parser.expect(lexer.TokenColon, "separate pattern field label and sub-pattern with `:`") {
-			parser.parsePattern()
-		}
+	if parser.at(lexer.TokenIdent) && parser.peekNthKind(1) == lexer.TokenColon {
+		parser.bump() // Consume field label.
+		parser.bump() // Consume `:`.
+		parser.parsePattern()
+	} else {
+		parser.parsePattern()
 	}
 
 	parser.builder.FinishNode()
@@ -380,5 +480,79 @@ func (parser *parser) parseMetaVarExpr() {
 	parser.startNode(cst.NodeMetaVarExpr)
 	parser.bump() // Consume `$`.
 	parser.expect(lexer.TokenIdent, "provide a meta-variable name after `$`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseIfExpr() {
+	parser.startNode(cst.NodeIfExpr)
+	parser.bump() // Consume `if`.
+
+	if parser.atIfLetHeader() {
+		parser.parseLetPatternCondition()
+	} else {
+		parser.expect(lexer.TokenLParen, "wrap the `if` condition in parentheses `(...)`")
+		parser.parseExpr()
+		parser.expect(lexer.TokenRParen, "close the `if` condition with `)`")
+	}
+
+	if parser.at(lexer.TokenLBrace) {
+		parser.parseLabeledBlockExpr(false)
+	} else {
+		parser.parseExpr()
+	}
+
+	if parser.eat(lexer.TokenKeywordElse) {
+		switch {
+		case parser.at(lexer.TokenKeywordIf):
+			parser.parseIfExpr()
+		case parser.at(lexer.TokenLBrace):
+			parser.parseLabeledBlockExpr(false)
+		default:
+			parser.parseExpr()
+		}
+	}
+
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseLabeledBlockExpr(hasLabel bool) {
+	parser.startNode(cst.NodeLabeledBlockExpr)
+
+	if hasLabel {
+		parser.bump() // Consume label ident.
+		parser.bump() // Consume `:`.
+	}
+
+	parser.parseBlockMode(true)
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseLoopExpr(hasLabel bool) {
+	parser.startNode(cst.NodeLoopExpr)
+	checkpoint := parser.checkpoint()
+
+	if hasLabel {
+		parser.bump() // Consume label ident.
+		parser.bump() // Consume `:`.
+	}
+
+	parser.parseForStmt(checkpoint, hasLabel)
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseMatchesExpr() {
+	parser.startNode(cst.NodeIsExpr)
+	parser.bump() // Consume `matches`.
+	parser.bump() // Consume `!`.
+	parser.bump() // Consume `(`.
+	parser.parseExpr()
+	parser.expect(lexer.TokenComma, "separate expression and pattern with `,` in `matches!`")
+	parser.parsePattern()
+
+	if parser.eat(lexer.TokenKeywordIf) {
+		parser.parseExpr()
+	}
+
+	parser.expect(lexer.TokenRParen, "close `matches!` with `)`")
 	parser.builder.FinishNode()
 }

@@ -132,7 +132,7 @@ func formatRvalue(rval Rvalue) string {
 		return fmt.Sprintf("%s[%s:%s]", formatOperand(rval.Operand), formatOperand(rval.Low), formatOperand(rval.High))
 	case RvalueAddrOf:
 		return "&" + formatPlace(rval.Place)
-	case RvalueStruct, RvalueArray, RvalueEnum, RvalueEnumTag, RvalueCast, RvalueClosure:
+	case RvalueStruct, RvalueArray, RvalueEnum, RvalueEnumTag, RvalueCast, RvalueClosure, RvalueMakeDyn:
 		return formatAggregateRvalue(rval)
 	default:
 		return invalidRvalueText
@@ -162,6 +162,8 @@ func formatAggregateRvalue(rval Rvalue) string {
 		return fmt.Sprintf("cast(%s as %s)", formatOperand(rval.Operand), rval.ResultType.String())
 	case RvalueClosure:
 		return fmt.Sprintf("closure(fn%d, [%s])", rval.FuncID, formatOperands(rval.Operands))
+	case RvalueMakeDyn:
+		return fmt.Sprintf("make_dyn(%s, %s)", formatOperand(rval.Operand), rval.DynVTable)
 	case RvalueUse, RvalueBinary, RvalueUnary, RvalueSliceLen, RvalueSliceIndex, RvalueSubslice, RvalueAddrOf:
 		return invalidRvalueText
 	default:
@@ -186,12 +188,8 @@ func formatTerminator(prog *Program, term Terminator) string {
 		return fmt.Sprintf("goto bb%d", term.Target)
 	case TermBranch:
 		return fmt.Sprintf("if %s -> bb%d else bb%d", formatOperand(term.Cond), term.TrueTarget, term.FalseTarget)
-	case TermCall:
-		return formatCallTerminator(prog, term)
-	case TermCallIndirect:
-		return formatCallIndirectTerminator(term)
-	case TermCallBuiltin:
-		return formatBuiltinTerminator(term)
+	case TermCall, TermCallIndirect, TermCallDyn, TermCallBuiltin:
+		return formatAnyCallTerminator(prog, term)
 	case TermAssert:
 		return fmt.Sprintf(
 			"assert %s, trap %s %q -> bb%d",
@@ -212,6 +210,25 @@ func formatReturnTerminator(term Terminator) string {
 	}
 
 	return "return"
+}
+
+func formatAnyCallTerminator(prog *Program, term Terminator) string {
+	if term.Kind == TermCall {
+		return formatCallTerminator(prog, term)
+	}
+
+	if term.Kind == TermCallIndirect {
+		return formatCallIndirectTerminator(term)
+	}
+
+	if term.Kind == TermCallDyn {
+		return fmt.Sprintf(
+			"call_dyn %s[slot %d](%s) -> bb%d",
+			formatOperand(term.CalleeOp), term.VTableSlot, formatOperands(term.Args), term.Target,
+		)
+	}
+
+	return formatBuiltinTerminator(term)
 }
 
 func formatCallTerminator(prog *Program, term Terminator) string {

@@ -8,6 +8,7 @@ const (
 	regNone regClass = iota
 	regGPR
 	regXMM
+	regYMM
 	regRIP
 )
 
@@ -18,6 +19,7 @@ const (
 	size32   uint8 = 4
 	size64   uint8 = 8
 	size128  uint8 = 16
+	size256  uint8 = 32
 )
 
 const (
@@ -39,6 +41,9 @@ const (
 	regNumR15 uint8 = 15
 
 	extRegThreshold uint8 = 8
+	maxVecRegNum    uint8 = 15
+	dwarfRegRIP     uint8 = 16
+	dwarfRegXMMBase uint8 = 17
 )
 
 type regInfo struct {
@@ -47,6 +52,11 @@ type regInfo struct {
 	size    uint8
 	high8   bool
 	needREX bool
+}
+
+type regEntry struct {
+	name string
+	info regInfo
 }
 
 func noReg() regInfo {
@@ -77,8 +87,16 @@ func xmmReg(num uint8) regInfo {
 	return regInfo{class: regXMM, num: num, size: size128, high8: false, needREX: false}
 }
 
+func ymmReg(num uint8) regInfo {
+	return regInfo{class: regYMM, num: num, size: size256, high8: false, needREX: false}
+}
+
 func lookupReg(raw string) (regInfo, bool) {
 	name := strings.ToLower(raw)
+
+	if reg, ok := lookupNumberedReg(name); ok {
+		return reg, true
+	}
 
 	if reg, ok := lookupGPR64And32(name); ok {
 		return reg, true
@@ -88,82 +106,153 @@ func lookupReg(raw string) (regInfo, bool) {
 		return reg, true
 	}
 
-	if reg, ok := lookupSpecialAndXMM(name); ok {
-		return reg, true
+	if name == "rip" {
+		return regInfo{class: regRIP, num: 0, size: size64, high8: false, needREX: false}, true
 	}
 
 	return noReg(), false
 }
 
-func lookupGPR64And32(name string) (regInfo, bool) {
-	table := map[string]regInfo{
-		"rax": gpr(regNumRAX, size64), "rcx": gpr(regNumRCX, size64),
-		"rdx": gpr(regNumRDX, size64), "rbx": gpr(regNumRBX, size64),
-		"rsp": gpr(regNumRSP, size64), "rbp": gpr(regNumRBP, size64),
-		"rsi": gpr(regNumRSI, size64), "rdi": gpr(regNumRDI, size64),
-		"r8": gpr(regNumR8, size64), "r9": gpr(regNumR9, size64),
-		"r10": gpr(regNumR10, size64), "r11": gpr(regNumR11, size64),
-		"r12": gpr(regNumR12, size64), "r13": gpr(regNumR13, size64),
-		"r14": gpr(regNumR14, size64), "r15": gpr(regNumR15, size64),
-		"eax": gpr(regNumRAX, size32), "ecx": gpr(regNumRCX, size32),
-		"edx": gpr(regNumRDX, size32), "ebx": gpr(regNumRBX, size32),
-		"esp": gpr(regNumRSP, size32), "ebp": gpr(regNumRBP, size32),
-		"esi": gpr(regNumRSI, size32), "edi": gpr(regNumRDI, size32),
-		"r8d": gpr(regNumR8, size32), "r9d": gpr(regNumR9, size32),
-		"r10d": gpr(regNumR10, size32), "r11d": gpr(regNumR11, size32),
-		"r12d": gpr(regNumR12, size32), "r13d": gpr(regNumR13, size32),
-		"r14d": gpr(regNumR14, size32), "r15d": gpr(regNumR15, size32),
+func lookupNumberedReg(name string) (regInfo, bool) {
+	if strings.HasPrefix(name, "xmm") {
+		if num, ok := parseRegNum(name[3:], 0, maxVecRegNum); ok {
+			return xmmReg(num), true
+		}
+
+		return noReg(), false
 	}
 
-	reg, ok := table[name]
+	if strings.HasPrefix(name, "ymm") {
+		if num, ok := parseRegNum(name[3:], 0, maxVecRegNum); ok {
+			return ymmReg(num), true
+		}
 
-	return reg, ok
+		return noReg(), false
+	}
+
+	if len(name) >= opCountTwo && name[0] == 'r' && isDigit(name[1]) {
+		return lookupExtGPR(name[1:])
+	}
+
+	return noReg(), false
+}
+
+func lookupExtGPR(tail string) (regInfo, bool) {
+	last := tail[len(tail)-1]
+
+	size := size64
+	digits := tail
+
+	switch last {
+	case 'd':
+		size = size32
+		digits = tail[:len(tail)-1]
+	case 'w':
+		size = size16
+		digits = tail[:len(tail)-1]
+	case 'b':
+		size = size8
+		digits = tail[:len(tail)-1]
+	}
+
+	num, ok := parseRegNum(digits, extRegThreshold, maxVecRegNum)
+	if !ok {
+		return noReg(), false
+	}
+
+	return gpr(num, size), true
+}
+
+func parseRegNum(digits string, minNum, maxNum uint8) (uint8, bool) {
+	if len(digits) == 0 || len(digits) > opCountTwo {
+		return 0, false
+	}
+
+	if len(digits) == opCountTwo && digits[0] == '0' {
+		return 0, false
+	}
+
+	var acc uint8
+
+	for idx := range len(digits) {
+		ch := digits[idx]
+		if !isDigit(ch) {
+			return 0, false
+		}
+
+		acc = acc*baseDec + (ch - '0')
+	}
+
+	if acc < minNum || acc > maxNum {
+		return 0, false
+	}
+
+	return acc, true
+}
+
+func lookupGPR64And32(name string) (regInfo, bool) {
+	entries := [...]regEntry{
+		{name: "rax", info: gpr(regNumRAX, size64)}, {name: "rcx", info: gpr(regNumRCX, size64)},
+		{name: "rdx", info: gpr(regNumRDX, size64)}, {name: "rbx", info: gpr(regNumRBX, size64)},
+		{name: "rsp", info: gpr(regNumRSP, size64)}, {name: "rbp", info: gpr(regNumRBP, size64)},
+		{name: "rsi", info: gpr(regNumRSI, size64)}, {name: "rdi", info: gpr(regNumRDI, size64)},
+		{name: "eax", info: gpr(regNumRAX, size32)}, {name: "ecx", info: gpr(regNumRCX, size32)},
+		{name: "edx", info: gpr(regNumRDX, size32)}, {name: "ebx", info: gpr(regNumRBX, size32)},
+		{name: "esp", info: gpr(regNumRSP, size32)}, {name: "ebp", info: gpr(regNumRBP, size32)},
+		{name: "esi", info: gpr(regNumRSI, size32)}, {name: "edi", info: gpr(regNumRDI, size32)},
+	}
+
+	for idx := range entries {
+		if entries[idx].name == name {
+			return entries[idx].info, true
+		}
+	}
+
+	return noReg(), false
 }
 
 func lookupGPR16And8(name string) (regInfo, bool) {
-	table := map[string]regInfo{
-		"ax": gpr(regNumRAX, size16), "cx": gpr(regNumRCX, size16),
-		"dx": gpr(regNumRDX, size16), "bx": gpr(regNumRBX, size16),
-		"sp": gpr(regNumRSP, size16), "bp": gpr(regNumRBP, size16),
-		"si": gpr(regNumRSI, size16), "di": gpr(regNumRDI, size16),
-		"r8w": gpr(regNumR8, size16), "r9w": gpr(regNumR9, size16),
-		"r10w": gpr(regNumR10, size16), "r11w": gpr(regNumR11, size16),
-		"r12w": gpr(regNumR12, size16), "r13w": gpr(regNumR13, size16),
-		"r14w": gpr(regNumR14, size16), "r15w": gpr(regNumR15, size16),
-		"al": gpr(regNumRAX, size8), "cl": gpr(regNumRCX, size8),
-		"dl": gpr(regNumRDX, size8), "bl": gpr(regNumRBX, size8),
-		"spl": gprLowREX(regNumRSP), "bpl": gprLowREX(regNumRBP),
-		"sil": gprLowREX(regNumRSI), "dil": gprLowREX(regNumRDI),
-		"r8b": gpr(regNumR8, size8), "r9b": gpr(regNumR9, size8),
-		"r10b": gpr(regNumR10, size8), "r11b": gpr(regNumR11, size8),
-		"r12b": gpr(regNumR12, size8), "r13b": gpr(regNumR13, size8),
-		"r14b": gpr(regNumR14, size8), "r15b": gpr(regNumR15, size8),
-		"ah": gprHigh8(regNumRSP), "ch": gprHigh8(regNumRBP),
-		"dh": gprHigh8(regNumRSI), "bh": gprHigh8(regNumRDI),
+	entries := [...]regEntry{
+		{name: "ax", info: gpr(regNumRAX, size16)}, {name: "cx", info: gpr(regNumRCX, size16)},
+		{name: "dx", info: gpr(regNumRDX, size16)}, {name: "bx", info: gpr(regNumRBX, size16)},
+		{name: "sp", info: gpr(regNumRSP, size16)}, {name: "bp", info: gpr(regNumRBP, size16)},
+		{name: "si", info: gpr(regNumRSI, size16)}, {name: "di", info: gpr(regNumRDI, size16)},
+		{name: "al", info: gpr(regNumRAX, size8)}, {name: "cl", info: gpr(regNumRCX, size8)},
+		{name: "dl", info: gpr(regNumRDX, size8)}, {name: "bl", info: gpr(regNumRBX, size8)},
+		{name: "spl", info: gprLowREX(regNumRSP)}, {name: "bpl", info: gprLowREX(regNumRBP)},
+		{name: "sil", info: gprLowREX(regNumRSI)}, {name: "dil", info: gprLowREX(regNumRDI)},
+		{name: "ah", info: gprHigh8(regNumRSP)}, {name: "ch", info: gprHigh8(regNumRBP)},
+		{name: "dh", info: gprHigh8(regNumRSI)}, {name: "bh", info: gprHigh8(regNumRDI)},
 	}
 
-	reg, ok := table[name]
+	for idx := range entries {
+		if entries[idx].name == name {
+			return entries[idx].info, true
+		}
+	}
 
-	return reg, ok
+	return noReg(), false
 }
 
-func lookupSpecialAndXMM(name string) (regInfo, bool) {
-	if name == "rip" {
-		return regInfo{class: regRIP, num: 0, size: size64, high8: false, needREX: false}, true
+// dwarfRegNum maps an x86-64 register to its System V AMD64 DWARF register number (Fig. 3.36).
+func dwarfRegNum(reg regInfo) (uint8, bool) {
+	if reg.class == regRIP {
+		return dwarfRegRIP, true
 	}
 
-	table := map[string]regInfo{
-		"xmm0": xmmReg(regNumRAX), "xmm1": xmmReg(regNumRCX),
-		"xmm2": xmmReg(regNumRDX), "xmm3": xmmReg(regNumRBX),
-		"xmm4": xmmReg(regNumRSP), "xmm5": xmmReg(regNumRBP),
-		"xmm6": xmmReg(regNumRSI), "xmm7": xmmReg(regNumRDI),
-		"xmm8": xmmReg(regNumR8), "xmm9": xmmReg(regNumR9),
-		"xmm10": xmmReg(regNumR10), "xmm11": xmmReg(regNumR11),
-		"xmm12": xmmReg(regNumR12), "xmm13": xmmReg(regNumR13),
-		"xmm14": xmmReg(regNumR14), "xmm15": xmmReg(regNumR15),
+	if reg.class == regXMM || reg.class == regYMM {
+		return dwarfRegXMMBase + reg.num, true
 	}
 
-	reg, ok := table[name]
+	if reg.class != regGPR {
+		return 0, false
+	}
 
-	return reg, ok
+	// DWARF x86-64 swaps RCX (2) and RDX (1) relative to hardware opcode numbers.
+	dwarfGPR := [16]uint8{
+		0, 2, 1, 3, 7, 6, 4, 5,
+		8, 9, 10, 11, 12, 13, 14, 15,
+	}
+
+	return dwarfGPR[reg.num], true
 }

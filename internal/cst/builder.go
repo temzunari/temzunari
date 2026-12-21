@@ -39,18 +39,37 @@ func (checkpoint Checkpoint) IsValid() bool {
 }
 
 type openFrame struct {
-	id       uint64
-	kind     NodeKind
-	children []Element
+	id         uint64
+	kind       NodeKind
+	childStart int
 }
 
-// Builder incrementally constructs an immutable lossless CST.
+const (
+	minArenaSlabSize    = 64
+	maxArenaSlabSize    = 4096
+	initialFrameCap     = 32
+	initialChildBufCap  = 64
+	finalizeStackBufLen = 32
+	estBytesPerToken    = 2
+	estBytesPerNode     = 6
+	slabGrowthFactor    = 2
+)
+
+// Builder incrementally constructs an immutable lossless CST backed by contiguous
+// token, node, and child-element arena slabs.
 // Structural errors are recorded internally (sticky-error pattern) and reported
 // by Build so parser code remains concise while preserving strict error checking.
 type Builder struct {
 	file        *source.File
 	frames      []openFrame
+	childBuf    []Element
 	roots       []*Node
+	tokSlab     []Token
+	nodeSlab    []Node
+	elemSlab    []Element
+	tokSlabCap  int
+	nodeSlabCap int
+	elemSlabCap int
 	nextFrameID uint64
 	built       bool
 	err         error
@@ -59,14 +78,44 @@ type Builder struct {
 // NewBuilder creates a Builder optionally associated with file.
 // A nil file is permitted when callers only inspect tree structure or supply files later.
 func NewBuilder(file *source.File) *Builder {
+	tokCap := minArenaSlabSize
+	nodeCap := minArenaSlabSize
+	elemCap := minArenaSlabSize
+
+	if file != nil && file.Size() > 0 {
+		size := file.Size()
+		tokCap = clampSlabCap(size/estBytesPerToken + minArenaSlabSize)
+		nodeCap = clampSlabCap(size/estBytesPerNode + minArenaSlabSize)
+		elemCap = clampSlabCap(tokCap + nodeCap)
+	}
+
 	return &Builder{
 		file:        file,
-		frames:      nil,
+		frames:      make([]openFrame, 0, initialFrameCap),
+		childBuf:    make([]Element, 0, initialChildBufCap),
 		roots:       nil,
+		tokSlab:     nil,
+		nodeSlab:    nil,
+		elemSlab:    nil,
+		tokSlabCap:  tokCap,
+		nodeSlabCap: nodeCap,
+		elemSlabCap: elemCap,
 		nextFrameID: 0,
 		built:       false,
 		err:         nil,
 	}
+}
+
+func clampSlabCap(desired int) int {
+	if desired < minArenaSlabSize {
+		return minArenaSlabSize
+	}
+
+	if desired > maxArenaSlabSize {
+		return maxArenaSlabSize
+	}
+
+	return desired
 }
 
 // StartNode opens a new CST node of the given kind as a child of the current open node.
@@ -75,7 +124,7 @@ func (builder *Builder) StartNode(kind NodeKind) {
 		return
 	}
 
-	builder.pushFrame(kind, nil)
+	builder.pushFrame(kind, len(builder.childBuf))
 }
 
 // Checkpoint records the current child insertion position in the innermost open node.
@@ -89,7 +138,7 @@ func (builder *Builder) Checkpoint() Checkpoint {
 
 	return Checkpoint{
 		frameID:    topFrame.id,
-		childIndex: len(topFrame.children),
+		childIndex: len(builder.childBuf) - topFrame.childStart,
 	}
 }
 
@@ -108,22 +157,18 @@ func (builder *Builder) StartNodeAt(checkpoint Checkpoint, kind NodeKind) {
 	}
 
 	topFrame := &builder.frames[len(builder.frames)-1]
+	topChildCount := len(builder.childBuf) - topFrame.childStart
+
 	if !checkpoint.IsValid() ||
 		checkpoint.frameID != topFrame.id ||
-		checkpoint.childIndex > len(topFrame.children) {
+		checkpoint.childIndex > topChildCount {
 		builder.recordError(ErrInvalidCheckpoint)
 
 		return
 	}
 
-	movedCount := len(topFrame.children) - checkpoint.childIndex
-	moved := make([]Element, movedCount)
-	copy(moved, topFrame.children[checkpoint.childIndex:])
-
-	clear(topFrame.children[checkpoint.childIndex:])
-	topFrame.children = topFrame.children[:checkpoint.childIndex]
-
-	builder.pushFrame(kind, moved)
+	absStart := topFrame.childStart + checkpoint.childIndex
+	builder.pushFrame(kind, absStart)
 }
 
 // Token appends a leaf lexical token (including trivia) to the innermost open node.
@@ -138,14 +183,8 @@ func (builder *Builder) Token(raw lexer.Token) {
 		return
 	}
 
-	leaf := &Token{
-		raw:    raw,
-		parent: nil,
-		index:  rootChildIndex,
-	}
-
-	topFrame := &builder.frames[len(builder.frames)-1]
-	topFrame.children = append(topFrame.children, tokenElement(leaf))
+	leaf := builder.allocToken(raw)
+	builder.childBuf = append(builder.childBuf, tokenElement(leaf))
 }
 
 // FinishNode closes the innermost open node and attaches it to its enclosing node.
@@ -162,16 +201,14 @@ func (builder *Builder) FinishNode() {
 
 	lastIndex := len(builder.frames) - 1
 	finishedFrame := builder.frames[lastIndex]
-	builder.frames[lastIndex] = openFrame{id: 0, kind: NodeInvalid, children: nil}
+	builder.frames[lastIndex] = openFrame{id: 0, kind: NodeInvalid, childStart: 0}
 	builder.frames = builder.frames[:lastIndex]
 
-	finishedNode := &Node{
-		kind:     finishedFrame.kind,
-		span:     zeroSpan(),
-		parent:   nil,
-		index:    rootChildIndex,
-		children: finishedFrame.children,
-	}
+	children := builder.allocChildren(builder.childBuf[finishedFrame.childStart:])
+	clear(builder.childBuf[finishedFrame.childStart:])
+	builder.childBuf = builder.childBuf[:finishedFrame.childStart]
+
+	finishedNode := builder.allocNode(finishedFrame.kind, children)
 
 	if len(builder.frames) == 0 {
 		builder.roots = append(builder.roots, finishedNode)
@@ -179,8 +216,7 @@ func (builder *Builder) FinishNode() {
 		return
 	}
 
-	parentFrame := &builder.frames[len(builder.frames)-1]
-	parentFrame.children = append(parentFrame.children, nodeElement(finishedNode))
+	builder.childBuf = append(builder.childBuf, nodeElement(finishedNode))
 }
 
 // Build validates the builder state, wires parent pointers and spans in a single pass,
@@ -221,6 +257,69 @@ func (builder *Builder) Build() (*Tree, error) {
 	}, nil
 }
 
+func (builder *Builder) allocToken(raw lexer.Token) *Token {
+	if len(builder.tokSlab) == 0 {
+		builder.tokSlab = make([]Token, builder.tokSlabCap)
+		builder.tokSlabCap = clampSlabCap(builder.tokSlabCap * slabGrowthFactor)
+	}
+
+	tok := &builder.tokSlab[0]
+	builder.tokSlab = builder.tokSlab[1:]
+	*tok = Token{
+		raw:    raw,
+		parent: nil,
+		index:  rootChildIndex,
+	}
+
+	return tok
+}
+
+func (builder *Builder) allocNode(kind NodeKind, children []Element) *Node {
+	if len(builder.nodeSlab) == 0 {
+		builder.nodeSlab = make([]Node, builder.nodeSlabCap)
+		builder.nodeSlabCap = clampSlabCap(builder.nodeSlabCap * slabGrowthFactor)
+	}
+
+	node := &builder.nodeSlab[0]
+	builder.nodeSlab = builder.nodeSlab[1:]
+	*node = Node{
+		kind:        kind,
+		span:        zeroSpan(),
+		trimmedSpan: zeroSpan(),
+		parent:      nil,
+		index:       rootChildIndex,
+		children:    children,
+	}
+
+	return node
+}
+
+func (builder *Builder) allocChildren(src []Element) []Element {
+	count := len(src)
+	if count == 0 {
+		return nil
+	}
+
+	if count > len(builder.elemSlab) {
+		if count > builder.elemSlabCap {
+			dst := make([]Element, count)
+			copy(dst, src)
+
+			return dst
+		}
+
+		builder.elemSlab = make([]Element, builder.elemSlabCap)
+		builder.elemSlabCap = clampSlabCap(builder.elemSlabCap * slabGrowthFactor)
+	}
+
+	dst := builder.elemSlab[:count:count]
+	builder.elemSlab = builder.elemSlab[count:]
+
+	copy(dst, src)
+
+	return dst
+}
+
 func (builder *Builder) recordIfUnavailable() bool {
 	if builder.built {
 		builder.recordError(ErrAlreadyBuilt)
@@ -237,60 +336,135 @@ func (builder *Builder) recordError(err error) {
 	}
 }
 
-func (builder *Builder) pushFrame(kind NodeKind, children []Element) {
+func (builder *Builder) pushFrame(kind NodeKind, childStart int) {
 	builder.nextFrameID++
 	builder.frames = append(builder.frames, openFrame{
-		id:       builder.nextFrameID,
-		kind:     kind,
-		children: children,
+		id:         builder.nextFrameID,
+		kind:       kind,
+		childStart: childStart,
 	})
 }
 
-func finalizeNode(node *Node, parent *Node, index int) error {
-	node.parent = parent
-	node.index = index
+type finalizeFrame struct {
+	node       *Node
+	parent     *Node
+	index      int
+	childIdx   int
+	merged     source.Span
+	hasValid   bool
+	trimmed    source.Span
+	hasTrimmed bool
+}
 
-	var (
-		merged   = zeroSpan()
-		hasValid = false
-	)
+func newFinalizeFrame(node, parent *Node, index int) finalizeFrame {
+	return finalizeFrame{
+		node:       node,
+		parent:     parent,
+		index:      index,
+		childIdx:   0,
+		merged:     zeroSpan(),
+		hasValid:   false,
+		trimmed:    zeroSpan(),
+		hasTrimmed: false,
+	}
+}
 
-	for childIdx, child := range node.children {
-		var childSpan source.Span
+func finalizeNode(root *Node, rootParent *Node, rootIndex int) error {
+	var stackBuf [finalizeStackBufLen]finalizeFrame
 
-		if child.node != nil {
-			err := finalizeNode(child.node, node, childIdx)
+	stack := append(stackBuf[:0], newFinalizeFrame(root, rootParent, rootIndex))
+
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		if top.childIdx == 0 {
+			top.node.parent = top.parent
+			top.node.index = top.index
+		}
+
+		if top.childIdx < len(top.node.children) {
+			nextFrame, hasChildNode, err := stepFinalizeChild(top)
 			if err != nil {
 				return err
 			}
 
-			childSpan = child.node.span
-		} else if child.token != nil {
-			child.token.parent = node
-			child.token.index = childIdx
-			childSpan = child.token.raw.Span
-		}
-
-		if !childSpan.IsValid() {
-			continue
-		}
-
-		if !hasValid {
-			merged = childSpan
-			hasValid = true
+			if hasChildNode {
+				stack = append(stack, nextFrame)
+			}
 
 			continue
 		}
 
-		nextSpan, err := merged.Merge(childSpan)
-		if err != nil {
-			return fmt.Errorf("merge child span in %s: %w", node.kind, err)
-		}
+		top.node.span = top.merged
+		top.node.trimmedSpan = top.trimmed
+		finishedSpan := top.merged
+		finishedTrimmed := top.trimmed
+		stack = stack[:len(stack)-1]
 
-		merged = nextSpan
+		if len(stack) > 0 {
+			parentTop := &stack[len(stack)-1]
+
+			err := mergeChildSpan(&parentTop.merged, &parentTop.hasValid, finishedSpan, parentTop.node.kind)
+			if err != nil {
+				return err
+			}
+
+			err = mergeChildSpan(&parentTop.trimmed, &parentTop.hasTrimmed, finishedTrimmed, parentTop.node.kind)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
-	node.span = merged
+	return nil
+}
+
+func stepFinalizeChild(top *finalizeFrame) (finalizeFrame, bool, error) {
+	idx := top.childIdx
+	child := top.node.children[idx]
+	top.childIdx++
+
+	if child.node != nil {
+		return newFinalizeFrame(child.node, top.node, idx), true, nil
+	}
+
+	if child.token != nil {
+		child.token.parent = top.node
+		child.token.index = idx
+
+		err := mergeChildSpan(&top.merged, &top.hasValid, child.token.raw.Span, top.node.kind)
+		if err != nil {
+			return finalizeFrame{}, false, err
+		}
+
+		if !child.token.IsTrivia() {
+			err = mergeChildSpan(&top.trimmed, &top.hasTrimmed, child.token.raw.Span, top.node.kind)
+			if err != nil {
+				return finalizeFrame{}, false, err
+			}
+		}
+	}
+
+	return newFinalizeFrame(nil, nil, 0), false, nil
+}
+
+func mergeChildSpan(merged *source.Span, hasValid *bool, childSpan source.Span, kind NodeKind) error {
+	if !childSpan.IsValid() {
+		return nil
+	}
+
+	if !*hasValid {
+		*merged = childSpan
+		*hasValid = true
+
+		return nil
+	}
+
+	nextSpan, err := merged.Merge(childSpan)
+	if err != nil {
+		return fmt.Errorf("merge child span in %s: %w", kind, err)
+	}
+
+	*merged = nextSpan
 
 	return nil
 }

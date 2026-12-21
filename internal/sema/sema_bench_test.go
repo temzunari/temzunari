@@ -9,11 +9,12 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 const semaBenchMediumFunctions = 40
 
-func prepareBenchAST(b *testing.B, name, src string) (*source.FileSet, *ast.File, int) {
+func prepareBenchAST(b *testing.B, name, src string) (*source.File, *ast.File, int) {
 	b.Helper()
 
 	fileSet := source.NewFileSet()
@@ -29,7 +30,7 @@ func prepareBenchAST(b *testing.B, name, src string) (*source.FileSet, *ast.File
 		b.Fatalf("ast.Lower(%s) error: %v", name, lowerErr)
 	}
 
-	return fileSet, astFile, srcFile.Size()
+	return srcFile, astFile, srcFile.Size()
 }
 
 func buildSemaMediumSource(funcCount int) string {
@@ -87,17 +88,24 @@ function main() {
 }
 `
 
-	fileSet, astFile, size := prepareBenchAST(b, "sum_odd.tmznr", src)
+	srcFile, astFile, size := prepareBenchAST(b, "sum_odd.tmznr", src)
+	cache := sema.NewParsedModuleCache()
 
 	b.SetBytes(int64(size))
 	b.ReportAllocs()
 
 	for b.Loop() {
-		program, semaErr := sema.AnalyzeFile(fileSet, astFile, nil, sema.Options{
+		iterFS := source.NewFileSet()
+		iterFS.AttachFile(srcFile)
+
+		program, semaErr := sema.AnalyzeFileWithCache(iterFS, astFile, nil, sema.Options{
 			Loader:          nil,
 			EntryModulePath: "",
 			RequireMain:     true,
-		})
+			Target:          target.LinuxAMD64(),
+			AllowUnused:     false,
+			TestMode:        false,
+		}, cache)
 		if semaErr != nil {
 			b.Fatalf("sema.AnalyzeFile error: %v", semaErr)
 		}
@@ -110,17 +118,24 @@ function main() {
 
 func BenchmarkAnalyzeScaled(b *testing.B) {
 	src := buildSemaMediumSource(semaBenchMediumFunctions)
-	fileSet, astFile, size := prepareBenchAST(b, "scaled_generics.tmznr", src)
+	srcFile, astFile, size := prepareBenchAST(b, "scaled_generics.tmznr", src)
+	cache := sema.NewParsedModuleCache()
 
 	b.SetBytes(int64(size))
 	b.ReportAllocs()
 
 	for b.Loop() {
-		program, semaErr := sema.AnalyzeFile(fileSet, astFile, nil, sema.Options{
+		iterFS := source.NewFileSet()
+		iterFS.AttachFile(srcFile)
+
+		program, semaErr := sema.AnalyzeFileWithCache(iterFS, astFile, nil, sema.Options{
 			Loader:          nil,
 			EntryModulePath: "",
 			RequireMain:     true,
-		})
+			Target:          target.LinuxAMD64(),
+			AllowUnused:     false,
+			TestMode:        false,
+		}, cache)
 		if semaErr != nil {
 			b.Fatalf("sema.AnalyzeFile error: %v", semaErr)
 		}

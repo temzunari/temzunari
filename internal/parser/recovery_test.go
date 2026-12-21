@@ -90,8 +90,8 @@ func TestRecoverPositionalArgument(t *testing.T) {
 `
 	file, tree, bag := parseWithDiagnostics(t, "positional_arg.tmznr", src)
 
-	if !hasDiagnosticCode(bag, "E0106") {
-		t.Fatalf("expected E0106 diagnostic for positional argument, got %+v", bag.Diagnostics())
+	if bag.HasErrors() {
+		t.Fatalf("expected positional argument to parse cleanly (validated in sema), got %+v", bag.Diagnostics())
 	}
 
 	srcFile, _ := tree.SourceFile()
@@ -148,7 +148,7 @@ func TestRecoverInvalidTopLevelAndPublic(t *testing.T) {
 	t.Parallel()
 
 	src := `123 + 456
-public import std.io;
+public return;
 function ok() {
     return;
 }
@@ -166,11 +166,11 @@ function ok() {
 	srcFile, _ := tree.SourceFile()
 	decls := srcFile.Decls()
 
-	if len(decls) != 2 {
-		t.Fatalf("len(Decls()) = %d, want 2 (import + function)", len(decls))
+	if len(decls) != 1 {
+		t.Fatalf("len(Decls()) = %d, want 1 (function)", len(decls))
 	}
 
-	fnDecl, isFn := cst.AsFunctionDecl(decls[1])
+	fnDecl, isFn := cst.AsFunctionDecl(decls[0])
 	if !isFn {
 		t.Fatalf("expected recovered FunctionDecl")
 	}
@@ -228,7 +228,7 @@ func TestRecoverMalformedInputsAlwaysTerminateLosslessly(t *testing.T) {
 		{name: "lexer_invalid_and_unterminated_string", src: "function f() { @@@ \"unterminated\n return 1i32; }"},
 		{name: "stray_closing_delimiters", src: "))) }}} ]]] ;;;"},
 		{name: "missing_type_before_equals", src: "function f() { var x: = 1i32; }"},
-		{name: "missing_expr_in_parens", src: "function f() { var x = (); }"},
+		{name: "missing_expr_in_parens", src: "function f() { var x = (1i32 + ); }"},
 	}
 
 	for _, testCase := range cases {

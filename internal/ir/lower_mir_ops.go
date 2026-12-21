@@ -26,12 +26,7 @@ func (lowerer *funcLowerer) lowerRvalue(rval mir.Rvalue, irBB BlockID) ([]ValueI
 	}
 
 	if rval.Kind == mir.RvalueAddrOf {
-		addr, _, err := lowerer.resolvePlaceAddress(rval.Place, irBB)
-		if err != nil {
-			return nil, err
-		}
-
-		return []ValueID{addr}, nil
+		return lowerer.lowerAddrOfRvalue(rval, irBB)
 	}
 
 	return lowerer.lowerCompositeOrSliceRvalue(rval, irBB)
@@ -56,6 +51,10 @@ func (lowerer *funcLowerer) lowerCompositeOrSliceRvalue(rval mir.Rvalue, irBB Bl
 
 	if rval.Kind == mir.RvalueClosure {
 		return lowerer.lowerClosureRvalue(rval, irBB)
+	}
+
+	if rval.Kind == mir.RvalueMakeDyn {
+		return lowerer.lowerMakeDynRvalue(rval, irBB)
 	}
 
 	if rval.Kind == mir.RvalueSliceLen {
@@ -147,14 +146,7 @@ func (lowerer *funcLowerer) lowerFloatBinary(
 		return nil, fmt.Errorf("%w: float binary result type", ErrInvariant)
 	}
 
-	floatOps := map[ast.BinaryOp]Op{
-		ast.BinaryAdd: OpFAdd,
-		ast.BinarySub: OpFSub,
-		ast.BinaryMul: OpFMul,
-		ast.BinaryDiv: OpFDiv,
-	}
-
-	irOp, ok := floatOps[binOp]
+	irOp, ok := lookupFloatBinaryOp(binOp)
 	if !ok {
 		return nil, fmt.Errorf("%w: float binary operator %s", ErrUnsupportedMIR, binOp.String())
 	}
@@ -179,6 +171,21 @@ func (lowerer *funcLowerer) emitIntBinary(
 	}
 
 	return []ValueID{lowerer.emitBinOp(irBB, irOp, resType, lhs, rhs)}, nil
+}
+
+func lookupFloatBinaryOp(binOp ast.BinaryOp) (Op, bool) {
+	floatBinaryOps := [...]Op{
+		ast.BinaryAdd: OpFAdd,
+		ast.BinarySub: OpFSub,
+		ast.BinaryMul: OpFMul,
+		ast.BinaryDiv: OpFDiv,
+	}
+
+	if int(binOp) < len(floatBinaryOps) && floatBinaryOps[binOp] != OpInvalid {
+		return floatBinaryOps[binOp], true
+	}
+
+	return OpInvalid, false
 }
 
 func (lowerer *funcLowerer) emitCheckedIntBinary(
@@ -213,32 +220,35 @@ func intBinaryOpFor(binOp ast.BinaryOp, signed bool) (Op, bool) {
 	type signOpPair struct {
 		signedOp   Op
 		unsignedOp Op
+		valid      bool
 	}
 
-	signedOps := map[ast.BinaryOp]signOpPair{
-		ast.BinaryDiv: {signedOp: OpSDiv, unsignedOp: OpUDiv},
-		ast.BinaryRem: {signedOp: OpSRem, unsignedOp: OpURem},
-		ast.BinaryShr: {signedOp: OpAShr, unsignedOp: OpLShr},
+	signedBinaryOps := [...]signOpPair{
+		ast.BinaryDiv: {signedOp: OpSDiv, unsignedOp: OpUDiv, valid: true},
+		ast.BinaryRem: {signedOp: OpSRem, unsignedOp: OpURem, valid: true},
+		ast.BinaryShr: {signedOp: OpAShr, unsignedOp: OpLShr, valid: true},
 	}
 
-	if pair, ok := signedOps[binOp]; ok {
+	if int(binOp) < len(signedBinaryOps) && signedBinaryOps[binOp].valid {
 		if signed {
-			return pair.signedOp, true
+			return signedBinaryOps[binOp].signedOp, true
 		}
 
-		return pair.unsignedOp, true
+		return signedBinaryOps[binOp].unsignedOp, true
 	}
 
-	bitOps := map[ast.BinaryOp]Op{
+	bitBinaryOps := [...]Op{
 		ast.BinaryBitAnd: OpAnd,
 		ast.BinaryBitOr:  OpOr,
 		ast.BinaryBitXor: OpXor,
 		ast.BinaryShl:    OpShl,
 	}
 
-	irOp, ok := bitOps[binOp]
+	if int(binOp) < len(bitBinaryOps) && bitBinaryOps[binOp] != OpInvalid {
+		return bitBinaryOps[binOp], true
+	}
 
-	return irOp, ok
+	return OpInvalid, false
 }
 
 func (lowerer *funcLowerer) emitMaybeChecked(
@@ -267,23 +277,24 @@ func cmpPredForBinaryOp(binOp ast.BinaryOp, signed bool) (CmpPred, bool) {
 		return CmpNe, true
 	}
 
-	type predPair struct {
+	type cmpPredPair struct {
 		signedPred   CmpPred
 		unsignedPred CmpPred
+		valid        bool
 	}
 
-	table := map[ast.BinaryOp]predPair{
-		ast.BinaryLt: {signedPred: CmpSLt, unsignedPred: CmpULt},
-		ast.BinaryLe: {signedPred: CmpSLe, unsignedPred: CmpULe},
-		ast.BinaryGt: {signedPred: CmpSGt, unsignedPred: CmpUGt},
-		ast.BinaryGe: {signedPred: CmpSGe, unsignedPred: CmpUGe},
+	cmpBinaryPreds := [...]cmpPredPair{
+		ast.BinaryLt: {signedPred: CmpSLt, unsignedPred: CmpULt, valid: true},
+		ast.BinaryLe: {signedPred: CmpSLe, unsignedPred: CmpULe, valid: true},
+		ast.BinaryGt: {signedPred: CmpSGt, unsignedPred: CmpUGt, valid: true},
+		ast.BinaryGe: {signedPred: CmpSGe, unsignedPred: CmpUGe, valid: true},
 	}
 
-	pair, ok := table[binOp]
-	if !ok {
+	if int(binOp) >= len(cmpBinaryPreds) || !cmpBinaryPreds[binOp].valid {
 		return CmpEq, false
 	}
 
+	pair := cmpBinaryPreds[binOp]
 	if signed {
 		return pair.signedPred, true
 	}
@@ -418,6 +429,33 @@ func (lowerer *funcLowerer) lowerArrayRvalue(rval mir.Rvalue, irBB BlockID) ([]V
 	return []ValueID{baseAddr}, nil
 }
 
+func (lowerer *funcLowerer) lowerAddrOfRvalue(rval mir.Rvalue, irBB BlockID) ([]ValueID, error) {
+	addr, addrType, err := lowerer.resolvePlaceAddress(rval.Place, irBB)
+	if err != nil {
+		return nil, err
+	}
+
+	if addr != NoValueID {
+		return []ValueID{addr}, nil
+	}
+
+	align := uint64(1)
+	pointee := addrType
+
+	if rval.ResultType != nil && rval.ResultType.PtrElem != nil {
+		pointee = rval.ResultType.PtrElem
+	}
+
+	if pointee != nil {
+		tLayout, lErr := layoutOf(lowerer.layouts, pointee)
+		if lErr == nil && tLayout.Align > 0 {
+			align = tLayout.Align
+		}
+	}
+
+	return []ValueID{lowerer.emitConstInt(irBB, TypePtr, align)}, nil
+}
+
 func (lowerer *funcLowerer) lowerEnumRvalue(rval mir.Rvalue, irBB BlockID) ([]ValueID, error) {
 	enumType := unwrapDistinct(rval.ResultType)
 
@@ -426,12 +464,18 @@ func (lowerer *funcLowerer) lowerEnumRvalue(rval mir.Rvalue, irBB BlockID) ([]Va
 		return nil, err
 	}
 
+	if tLayout.Size == 0 {
+		return nil, nil
+	}
+
 	slotID := lowerer.fn.NewStackSlot(tLayout.Size, tLayout.Align)
 	baseAddr := lowerer.emitStackAddr(irBB, slotID)
 
-	tagIRType := tagIRTypeForSize(tLayout.TagSize)
-	tagVal := lowerer.emitConstInt(irBB, tagIRType, uint64(rval.VariantTag))
-	lowerer.emitStore(irBB, baseAddr, tagVal, 0)
+	if tLayout.TagSize > 0 {
+		tagIRType := tagIRTypeForSize(tLayout.TagSize)
+		tagVal := lowerer.emitConstInt(irBB, tagIRType, uint64(rval.VariantTag))
+		lowerer.emitStore(irBB, baseAddr, tagVal, 0)
+	}
 
 	if len(rval.Operands) > 0 {
 		vLayout := tLayout.Variants[rval.VariantTag]
@@ -461,14 +505,22 @@ func (lowerer *funcLowerer) lowerEnumRvalue(rval mir.Rvalue, irBB BlockID) ([]Va
 }
 
 func (lowerer *funcLowerer) lowerEnumTagRvalue(rval mir.Rvalue, irBB BlockID) ([]ValueID, error) {
-	enumVals, err := lowerer.lowerOperand(rval.Operand, irBB)
-	if err != nil || len(enumVals) != 1 {
-		return nil, fmt.Errorf("%w: enum tag operand", ErrInvariant)
-	}
-
 	tLayout, err := layoutOf(lowerer.layouts, unwrapDistinct(rval.Operand.Type))
 	if err != nil {
 		return nil, err
+	}
+
+	enumVals, err := lowerer.lowerOperand(rval.Operand, irBB)
+	if err != nil {
+		return nil, err
+	}
+
+	if tLayout.TagSize == 0 {
+		return []ValueID{lowerer.emitConstInt(irBB, TypeI16, 0)}, nil
+	}
+
+	if len(enumVals) != 1 {
+		return nil, fmt.Errorf("%w: enum tag operand", ErrInvariant)
 	}
 
 	tagIRType := tagIRTypeForSize(tLayout.TagSize)
@@ -491,16 +543,25 @@ func (lowerer *funcLowerer) lowerCastRvalue(rval mir.Rvalue, irBB BlockID) ([]Va
 		return nil, err
 	}
 
-	if rval.CastKind == mir.CastDistinct || rval.CastKind == mir.CastBitCast {
+	if rval.CastKind == mir.CastDistinct {
 		return srcVals, nil
 	}
 
 	if len(srcVals) != 1 {
-		return nil, fmt.Errorf("%w: integer cast expects scalar operand", ErrInvariant)
+		return nil, fmt.Errorf("%w: scalar cast expects 1 operand", ErrInvariant)
 	}
 
 	srcBase := unwrapDistinct(rval.Operand.Type)
 	dstBase := unwrapDistinct(rval.ResultType)
+
+	if rval.CastKind == mir.CastBitCast {
+		return lowerer.lowerBitCast(irBB, srcVals[0], dstBase)
+	}
+
+	if srcBase.IsFloat() || dstBase.IsFloat() {
+		return lowerer.lowerFloatOrIntCast(irBB, srcVals[0], srcBase, dstBase)
+	}
+
 	srcIR := intKindToIRType(srcBase.IntKind)
 	dstIR := intKindToIRType(dstBase.IntKind)
 
@@ -517,6 +578,62 @@ func (lowerer *funcLowerer) lowerCastRvalue(rval mir.Rvalue, irBB BlockID) ([]Va
 	}
 
 	return []ValueID{lowerer.emitZExt(irBB, dstIR, srcVals[0])}, nil
+}
+
+func (lowerer *funcLowerer) lowerBitCast(irBB BlockID, srcVal ValueID, dstType *sema.Type) ([]ValueID, error) {
+	_, dstParts, err := classifyType(dstType, lowerer.layouts)
+	if err != nil || len(dstParts) != 1 {
+		return nil, fmt.Errorf("%w: bitcast destination type", ErrInvariant)
+	}
+
+	if lowerer.fn.Values[srcVal].Type == dstParts[0] {
+		return []ValueID{srcVal}, nil
+	}
+
+	return []ValueID{lowerer.emitUnaryOp(irBB, OpBitCast, dstParts[0], srcVal)}, nil
+}
+
+func (lowerer *funcLowerer) lowerFloatOrIntCast(
+	irBB BlockID,
+	srcVal ValueID,
+	srcBase, dstBase *sema.Type,
+) ([]ValueID, error) {
+	_, dstParts, err := classifyType(dstBase, lowerer.layouts)
+	if err != nil || len(dstParts) != 1 {
+		return nil, fmt.Errorf("%w: float/int cast destination type", ErrInvariant)
+	}
+
+	dstIR := dstParts[0]
+	srcIR := lowerer.fn.Values[srcVal].Type
+
+	if srcIR == dstIR {
+		return []ValueID{srcVal}, nil
+	}
+
+	if srcBase.IsFloat() && dstBase.IsFloat() {
+		irOp := OpFPExt
+		if dstIR == TypeF32 {
+			irOp = OpFPTrunc
+		}
+
+		return []ValueID{lowerer.emitUnaryOp(irBB, irOp, dstIR, srcVal)}, nil
+	}
+
+	if srcBase.IsFloat() {
+		irOp := OpFPToUI
+		if dstBase.IsSignedInt() {
+			irOp = OpFPToSI
+		}
+
+		return []ValueID{lowerer.emitUnaryOp(irBB, irOp, dstIR, srcVal)}, nil
+	}
+
+	irOp := OpUIToFP
+	if srcBase.IsSignedInt() {
+		irOp = OpSIToFP
+	}
+
+	return []ValueID{lowerer.emitUnaryOp(irBB, irOp, dstIR, srcVal)}, nil
 }
 
 func (lowerer *funcLowerer) lowerClosureRvalue(rval mir.Rvalue, irBB BlockID) ([]ValueID, error) {
@@ -606,12 +723,8 @@ func (lowerer *funcLowerer) lowerTerminator(term mir.Terminator, irBB BlockID) e
 		return nil
 	case mir.TermBranch:
 		return lowerer.lowerBranchTerm(term, irBB)
-	case mir.TermCall:
-		return lowerer.lowerCallTerm(term, irBB)
-	case mir.TermCallIndirect:
-		return lowerer.lowerCallIndirectTerm(term, irBB)
-	case mir.TermCallBuiltin:
-		return lowerer.lowerBuiltinCallTerm(term, irBB)
+	case mir.TermCall, mir.TermCallIndirect, mir.TermCallDyn, mir.TermCallBuiltin:
+		return lowerer.lowerAnyCallTerm(term, irBB)
 	case mir.TermAssert:
 		return lowerer.lowerAssertTerm(term, irBB)
 	case mir.TermReturn:
@@ -627,6 +740,22 @@ func (lowerer *funcLowerer) lowerTerminator(term mir.Terminator, irBB BlockID) e
 	return fmt.Errorf("%w: terminator kind %d", ErrUnsupportedMIR, term.Kind)
 }
 
+func (lowerer *funcLowerer) lowerAnyCallTerm(term mir.Terminator, irBB BlockID) error {
+	if term.Kind == mir.TermCall {
+		return lowerer.lowerCallTerm(term, irBB)
+	}
+
+	if term.Kind == mir.TermCallIndirect {
+		return lowerer.lowerCallIndirectTerm(term, irBB)
+	}
+
+	if term.Kind == mir.TermCallDyn {
+		return lowerer.lowerCallDynTerm(term, irBB)
+	}
+
+	return lowerer.lowerBuiltinCallTerm(term, irBB)
+}
+
 func (lowerer *funcLowerer) lowerBranchTerm(term mir.Terminator, irBB BlockID) error {
 	condVals, err := lowerer.lowerOperand(term.Cond, irBB)
 	if err != nil || len(condVals) != 1 {
@@ -638,43 +767,51 @@ func (lowerer *funcLowerer) lowerBranchTerm(term mir.Terminator, irBB BlockID) e
 	return nil
 }
 
-func (lowerer *funcLowerer) prepareCallArgs(args []mir.Operand, irBB BlockID) ([]ValueID, error) {
-	var flatArgs []ValueID
+func (lowerer *funcLowerer) prepareCallArgs(args []mir.Operand, irBB BlockID) ([]ValueID, []ParamABIInfo, error) {
+	var (
+		flatArgs []ValueID
+		argABI   []ParamABIInfo
+	)
 
 	for _, arg := range args {
-		cls, _, err := classifyType(arg.Type, lowerer.layouts)
+		plan, err := planParamABI(arg.Type, lowerer.layouts)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		vals, err := lowerer.lowerOperand(arg, irBB)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
-		if cls == classVoid {
+		if plan.cls == classVoid {
 			continue
 		}
 
-		if cls == classMemory {
-			// Pass aggregate by-value via a fresh temporary copy on the caller's stack.
-			tLayout, layoutErr := layoutOf(lowerer.layouts, arg.Type)
-			if layoutErr != nil {
-				return nil, layoutErr
-			}
+		if plan.regAgg {
+			packed := lowerer.loadEightbytesFromAddr(irBB, vals[0], plan.abiInfo)
+			flatArgs = append(flatArgs, packed...)
+			argABI = append(argABI, plan.abiInfos...)
 
-			slotID := lowerer.fn.NewStackSlot(tLayout.Size, tLayout.Align)
+			continue
+		}
+
+		if plan.byVal {
+			// Pass >16B aggregate by-value via a fresh temporary copy on the caller's stack.
+			slotID := lowerer.fn.NewStackSlot(plan.abiInfo.Size, plan.abiInfo.Align)
 			copyAddr := lowerer.emitStackAddr(irBB, slotID)
-			lowerer.emitMemCopy(irBB, copyAddr, vals[0], tLayout.Size)
+			lowerer.emitMemCopy(irBB, copyAddr, vals[0], plan.abiInfo.Size)
 			flatArgs = append(flatArgs, copyAddr)
+			argABI = append(argABI, plan.abiInfos...)
 
 			continue
 		}
 
 		flatArgs = append(flatArgs, vals...)
+		argABI = append(argABI, plan.abiInfos...)
 	}
 
-	return flatArgs, nil
+	return flatArgs, argABI, nil
 }
 
 func (lowerer *funcLowerer) allocSRetSlot(retType *sema.Type, irBB BlockID) (ValueID, error) {
@@ -690,17 +827,25 @@ func (lowerer *funcLowerer) allocSRetSlot(retType *sema.Type, irBB BlockID) (Val
 
 func (lowerer *funcLowerer) writeCallResult(
 	term mir.Terminator,
-	retClass valueClass,
+	retPlan abiParamPlan,
 	sretAddr ValueID,
 	results []ValueID,
 	irBB BlockID,
 ) error {
-	if !term.HasDst || retClass == classVoid {
+	if !term.HasDst || retPlan.cls == classVoid {
 		return nil
 	}
 
-	if retClass == classMemory {
+	if retPlan.byVal {
 		return lowerer.writePlace(term.Dst, []ValueID{sretAddr}, irBB)
+	}
+
+	if retPlan.regAgg {
+		slotID := lowerer.fn.NewStackSlot(retPlan.abiInfo.Size, retPlan.abiInfo.Align)
+		slotAddr := lowerer.emitStackAddr(irBB, slotID)
+		lowerer.storeEightbytesToAddr(irBB, slotAddr, results, retPlan.abiInfo)
+
+		return lowerer.writePlace(term.Dst, []ValueID{slotAddr}, irBB)
 	}
 
 	return lowerer.writePlace(term.Dst, results, irBB)
@@ -710,35 +855,38 @@ func (lowerer *funcLowerer) lowerCallTerm(term mir.Terminator, irBB BlockID) err
 	mirCallee := lowerer.mirProg.Funcs[term.Callee]
 	irCallee := lowerer.mod.Funcs[term.Callee]
 
-	retClass, _, err := classifyType(mirCallee.ReturnType, lowerer.layouts)
+	retPlan, err := planParamABI(mirCallee.ReturnType, lowerer.layouts)
 	if err != nil {
 		return err
 	}
 
 	var (
 		allArgs  []ValueID
+		allABI   []ParamABIInfo
 		sretAddr = NoValueID
 	)
 
-	if retClass == classMemory {
+	if retPlan.byVal {
 		sretAddr, err = lowerer.allocSRetSlot(mirCallee.ReturnType, irBB)
 		if err != nil {
 			return err
 		}
 
 		allArgs = append(allArgs, sretAddr)
+		allABI = append(allABI, scalarABIInfo())
 	}
 
-	userArgs, err := lowerer.prepareCallArgs(term.Args, irBB)
+	userArgs, userABI, err := lowerer.prepareCallArgs(term.Args, irBB)
 	if err != nil {
 		return err
 	}
 
 	allArgs = append(allArgs, userArgs...)
+	allABI = append(allABI, userABI...)
 
-	results := lowerer.emitCall(irBB, FuncID(term.Callee), irCallee.ReturnTypes, allArgs)
+	results := lowerer.emitCallWithABI(irBB, FuncID(term.Callee), irCallee.ReturnTypes, allArgs, allABI)
 
-	err = lowerer.writeCallResult(term, retClass, sretAddr, results, irBB)
+	err = lowerer.writeCallResult(term, retPlan, sretAddr, results, irBB)
 	if err != nil {
 		return err
 	}
@@ -756,12 +904,12 @@ func (lowerer *funcLowerer) lowerCallIndirectTerm(term mir.Terminator, irBB Bloc
 
 	retType := unwrapDistinct(term.CalleeOp.Type).Func.Return
 
-	retClass, retParts, err := classifyType(retType, lowerer.layouts)
+	retPlan, err := planParamABI(retType, lowerer.layouts)
 	if err != nil {
 		return err
 	}
 
-	sretAddr, retTypes, allArgs, err := lowerer.prepareIndirectReturn(retClass, retType, retParts, irBB)
+	sretAddr, retTypes, allArgs, allABI, err := lowerer.prepareIndirectReturn(retPlan, retType, irBB)
 	if err != nil {
 		return err
 	}
@@ -770,9 +918,10 @@ func (lowerer *funcLowerer) lowerCallIndirectTerm(term mir.Terminator, irBB Bloc
 	if term.IsClosure {
 		fnPtr = lowerer.emitLoad(irBB, TypePtr, calleeVals[0], 0)
 		allArgs = append(allArgs, calleeVals[0])
+		allABI = append(allABI, scalarABIInfo())
 	}
 
-	userArgs, err := lowerer.prepareCallArgs(term.Args, irBB)
+	userArgs, userABI, err := lowerer.prepareCallArgs(term.Args, irBB)
 	if err != nil {
 		return err
 	}
@@ -782,9 +931,90 @@ func (lowerer *funcLowerer) lowerCallIndirectTerm(term mir.Terminator, irBB Bloc
 	callArgs = append(callArgs, allArgs...)
 	callArgs = append(callArgs, userArgs...)
 
-	results := lowerer.emitCallIndirect(irBB, retTypes, callArgs)
+	callABI := make([]ParamABIInfo, 0, len(allABI)+len(userABI))
+	callABI = append(callABI, allABI...)
+	callABI = append(callABI, userABI...)
 
-	err = lowerer.writeCallResult(term, retClass, sretAddr, results, irBB)
+	results := lowerer.emitCallIndirectWithABI(irBB, retTypes, callArgs, callABI)
+
+	err = lowerer.writeCallResult(term, retPlan, sretAddr, results, irBB)
+	if err != nil {
+		return err
+	}
+
+	lowerer.emitJump(irBB, lowerer.blockMap[term.Target])
+
+	return nil
+}
+
+func (lowerer *funcLowerer) lowerMakeDynRvalue(rval mir.Rvalue, irBB BlockID) ([]ValueID, error) {
+	dataVals, err := lowerer.lowerOperand(rval.Operand, irBB)
+	if err != nil || len(dataVals) != 1 {
+		return nil, fmt.Errorf("%w: make_dyn data pointer operand", ErrInvariant)
+	}
+
+	vtableID, ok := lowerer.mod.LookupDataBySymbol(rval.DynVTable)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing vtable data object `%s`", ErrInvariant, rval.DynVTable)
+	}
+
+	vtableAddr := lowerer.emitDataAddr(irBB, vtableID)
+
+	return []ValueID{dataVals[0], vtableAddr}, nil
+}
+
+func (lowerer *funcLowerer) lowerCallDynTerm(term mir.Terminator, irBB BlockID) error {
+	const (
+		vtableHdrBytes = 16
+		vtablePtrBytes = 8
+	)
+
+	recvVals, err := lowerer.lowerOperand(term.CalleeOp, irBB)
+	if err != nil || len(recvVals) != sliceSlotPair {
+		return fmt.Errorf("%w: dyn call receiver fat pointer", ErrInvariant)
+	}
+
+	dataPtr := recvVals[0]
+	vtablePtr := recvVals[1]
+
+	retType := term.DynRetType
+	if retType == nil {
+		retType = lowerer.mirProg.Types.Void()
+	}
+
+	retPlan, err := planParamABI(retType, lowerer.layouts)
+	if err != nil {
+		return err
+	}
+
+	sretAddr, retTypes, allArgs, allABI, err := lowerer.prepareIndirectReturn(retPlan, retType, irBB)
+	if err != nil {
+		return err
+	}
+
+	slotOff := vtableHdrBytes + uint64(term.VTableSlot)*vtablePtrBytes
+	fnPtr := lowerer.emitLoad(irBB, TypePtr, vtablePtr, slotOff)
+
+	allArgs = append(allArgs, dataPtr)
+	allABI = append(allABI, scalarABIInfo())
+
+	userArgs, userABI, err := lowerer.prepareCallArgs(term.Args, irBB)
+	if err != nil {
+		return err
+	}
+
+	callArgs := make([]ValueID, 0, 1+len(allArgs)+len(userArgs))
+	callArgs = append(callArgs, fnPtr)
+	callArgs = append(callArgs, allArgs...)
+	callArgs = append(callArgs, userArgs...)
+
+	callABI := make([]ParamABIInfo, 0, len(allABI)+len(userABI))
+	callABI = append(callABI, allABI...)
+	callABI = append(callABI, userABI...)
+
+	results := lowerer.emitCallIndirectWithABI(irBB, retTypes, callArgs, callABI)
+
+	err = lowerer.writeCallResult(term, retPlan, sretAddr, results, irBB)
 	if err != nil {
 		return err
 	}
@@ -795,21 +1025,20 @@ func (lowerer *funcLowerer) lowerCallIndirectTerm(term mir.Terminator, irBB Bloc
 }
 
 func (lowerer *funcLowerer) prepareIndirectReturn(
-	retClass valueClass,
+	retPlan abiParamPlan,
 	retType *sema.Type,
-	retParts []Type,
 	irBB BlockID,
-) (ValueID, []Type, []ValueID, error) {
-	if retClass != classMemory {
-		return NoValueID, retParts, nil, nil
+) (ValueID, []Type, []ValueID, []ParamABIInfo, error) {
+	if !retPlan.byVal {
+		return NoValueID, retPlan.irTypes, nil, nil, nil
 	}
 
 	sretAddr, err := lowerer.allocSRetSlot(retType, irBB)
 	if err != nil {
-		return NoValueID, nil, nil, err
+		return NoValueID, nil, nil, nil, err
 	}
 
-	return sretAddr, nil, []ValueID{sretAddr}, nil
+	return sretAddr, []Type{TypePtr}, []ValueID{sretAddr}, []ParamABIInfo{scalarABIInfo()}, nil
 }
 
 func isSyscallBuiltin(kind sema.BuiltinID) bool {
@@ -834,6 +1063,8 @@ func (lowerer *funcLowerer) lowerBuiltinCallTerm(term mir.Terminator, irBB Block
 		err = lowerer.lowerBuiltinSliceFromRaw(term, irBB)
 	case term.Builtin == sema.BuiltinTrap:
 		err = lowerer.lowerBuiltinTrap(term, irBB)
+	case isAtomicOrVolatileBuiltin(term.Builtin):
+		err = lowerer.lowerBuiltinAtomicOrVolatile(term, irBB)
 	default:
 		return fmt.Errorf("%w: builtin `%s`", ErrUnsupportedMIR, term.Builtin.String())
 	}
@@ -884,7 +1115,7 @@ func (lowerer *funcLowerer) lowerBuiltinSlicePtr(term mir.Terminator, irBB Block
 	}
 
 	res := lowerer.fn.NewValue(TypeI64, irBB, NoInstID)
-	lowerer.fn.AppendInst(irBB, newInst(OpCopy, TypeI64, res, []ValueID{sliceVals[0]}))
+	lowerer.fn.AppendInst(irBB, newInst(OpBitCast, TypeI64, res, []ValueID{sliceVals[0]}))
 
 	if term.HasDst {
 		return lowerer.writePlace(term.Dst, []ValueID{res}, irBB)
@@ -909,7 +1140,7 @@ func (lowerer *funcLowerer) lowerBuiltinSliceFromRaw(term mir.Terminator, irBB B
 	}
 
 	ptrAsPtr := lowerer.fn.NewValue(TypePtr, irBB, NoInstID)
-	lowerer.fn.AppendInst(irBB, newInst(OpCopy, TypePtr, ptrAsPtr, []ValueID{ptrVals[0]}))
+	lowerer.fn.AppendInst(irBB, newInst(OpBitCast, TypePtr, ptrAsPtr, []ValueID{ptrVals[0]}))
 
 	if term.HasDst {
 		return lowerer.writePlace(term.Dst, []ValueID{ptrAsPtr, lenVals[0]}, irBB)
@@ -971,6 +1202,10 @@ func (lowerer *funcLowerer) lowerReturnValues(term mir.Terminator, irBB BlockID)
 		return nil, err
 	}
 
+	if lowerer.retIsRegAg && len(vals) == 1 {
+		return lowerer.loadEightbytesFromAddr(irBB, vals[0], lowerer.retABI), nil
+	}
+
 	if !lowerer.hasSRet {
 		return vals, nil
 	}
@@ -984,7 +1219,8 @@ func (lowerer *funcLowerer) lowerReturnValues(term mir.Terminator, irBB BlockID)
 		lowerer.emitMemCopy(irBB, lowerer.sretVal, vals[0], retLayout.Size)
 	}
 
-	return nil, nil
+	// Per SysV AMD64 psABI §3.2.3, return the hidden sret pointer in RAX.
+	return []ValueID{lowerer.sretVal}, nil
 }
 
 func (lowerer *funcLowerer) internTrapMessage(code mir.TrapCode, msg string) DataID {
@@ -1152,21 +1388,34 @@ func (lowerer *funcLowerer) emitTrunc(bb BlockID, dstType Type, src ValueID) Val
 	return res
 }
 
-func (lowerer *funcLowerer) emitCall(bb BlockID, callee FuncID, retTypes []Type, args []ValueID) []ValueID {
-	results, primary, extras, primaryType := lowerer.allocCallResults(bb, retTypes)
+func (lowerer *funcLowerer) emitCallWithABI(
+	blockID BlockID,
+	callee FuncID,
+	retTypes []Type,
+	args []ValueID,
+	argABI []ParamABIInfo,
+) []ValueID {
+	results, primary, extras, primaryType := lowerer.allocCallResults(blockID, retTypes)
 	inst := newInst(OpCall, primaryType, primary, args)
+	inst.CallArgABI = argABI
 	inst.ExtraResults = extras
 	inst.Callee = callee
-	lowerer.fn.AppendInst(bb, inst)
+	lowerer.fn.AppendInst(blockID, inst)
 
 	return results
 }
 
-func (lowerer *funcLowerer) emitCallIndirect(bb BlockID, retTypes []Type, args []ValueID) []ValueID {
-	results, primary, extras, primaryType := lowerer.allocCallResults(bb, retTypes)
+func (lowerer *funcLowerer) emitCallIndirectWithABI(
+	blockID BlockID,
+	retTypes []Type,
+	args []ValueID,
+	argABI []ParamABIInfo,
+) []ValueID {
+	results, primary, extras, primaryType := lowerer.allocCallResults(blockID, retTypes)
 	inst := newInst(OpCallIndirect, primaryType, primary, args)
+	inst.CallArgABI = argABI
 	inst.ExtraResults = extras
-	lowerer.fn.AppendInst(bb, inst)
+	lowerer.fn.AppendInst(blockID, inst)
 
 	return results
 }

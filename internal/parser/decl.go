@@ -7,24 +7,11 @@ import (
 
 func (parser *parser) parseTopLevelDecl() {
 	checkpoint := parser.checkpoint()
-	hasAttrs := false
-
-	for parser.at(lexer.TokenAt) {
-		parser.parseAttribute()
-
-		hasAttrs = true
-	}
-
+	hasAttrs := parser.parseLeadingAttributes()
 	kind := parser.peekKind()
 
 	if !hasAttrs && kind == lexer.TokenKeywordImport {
-		if parser.isImportAsmAhead() {
-			parser.parseImportAsmDecl()
-
-			return
-		}
-
-		parser.parseImportDecl()
+		parser.parseTopLevelImportDecl()
 
 		return
 	}
@@ -35,13 +22,19 @@ func (parser *parser) parseTopLevelDecl() {
 		return
 	}
 
-	if kind == lexer.TokenKeywordPublic {
+	if kind == lexer.TokenKeywordPublic || kind == lexer.TokenKeywordPackage {
 		parser.parsePublicTopLevelDecl(checkpoint, hasAttrs)
 
 		return
 	}
 
 	if parser.parseItemDecl(kind, false, checkpoint, hasAttrs) {
+		return
+	}
+
+	if kind == lexer.TokenKeywordExtern {
+		parser.parseExternFunctionDeclAt(false, checkpoint, hasAttrs)
+
 		return
 	}
 
@@ -59,15 +52,52 @@ func (parser *parser) parseTopLevelDecl() {
 	parser.skipIntoErrorNode(isTopLevelSync)
 }
 
+func (parser *parser) parseLeadingAttributes() bool {
+	hasAttrs := false
+
+	for parser.at(lexer.TokenAt) {
+		parser.parseAttribute()
+
+		hasAttrs = true
+	}
+
+	return hasAttrs
+}
+
+func (parser *parser) parseTopLevelImportDecl() {
+	if parser.isImportAsmAhead() {
+		parser.parseImportAsmDecl()
+
+		return
+	}
+
+	parser.parseImportDecl()
+}
+
 func (parser *parser) parsePublicTopLevelDecl(checkpoint cst.Checkpoint, hasAttrs bool) {
-	if parser.parseItemDecl(parser.peekNthKind(1), true, checkpoint, hasAttrs) {
+	nextKind := parser.peekNthKind(1)
+
+	if nextKind == lexer.TokenKeywordImport {
+		parser.parseImportDeclAt(true, checkpoint, hasAttrs)
+
+		return
+	}
+
+	if nextKind == lexer.TokenKeywordExtern {
+		parser.parseExternFunctionDeclAt(true, checkpoint, hasAttrs)
+
+		return
+	}
+
+	if parser.parseItemDecl(nextKind, true, checkpoint, hasAttrs) {
 		return
 	}
 
 	parser.reportExpected(
 		diagCodeUnexpectedTop,
-		"declaration after `public`",
-		"`public` may precede `function`, `const function`, `type`, `trait`, `macro`, `var`, or `const`",
+		"declaration after visibility modifier",
+		"`public`/`package` may precede `import`, `extern`, `function`, `const function`, "+
+			"`type`, `trait`, `macro`, `var`, or `const`",
 	)
 	parser.skipIntoErrorNode(isTopLevelSync)
 }
@@ -258,16 +288,92 @@ func (parser *parser) parseAsmItem() {
 }
 
 func (parser *parser) parseImportDecl() {
-	parser.startNode(cst.NodeImportDecl)
+	parser.parseImportDeclAt(false, parser.checkpoint(), false)
+}
+
+func (parser *parser) parseImportDeclAt(hasPublic bool, checkpoint cst.Checkpoint, hasAttrs bool) {
+	parser.startDeclNode(cst.NodeImportDecl, checkpoint, hasAttrs)
+
+	if hasPublic {
+		parser.bump() // Consume `public`.
+	}
+
 	parser.bump() // Consume `import`.
 
 	parser.parsePath()
 
-	if parser.eat(lexer.TokenKeywordAs) {
+	if parser.at(lexer.TokenDot) && parser.peekNthKind(1) == lexer.TokenLBrace {
+		parser.bump() // Consume `.`.
+		parser.parseImportList()
+	} else if parser.eat(lexer.TokenKeywordAs) {
 		parser.expect(lexer.TokenIdent, "provide an alias identifier after `as`")
 	}
 
 	parser.expectSemicolon()
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseImportList() {
+	parser.startNode(cst.NodeImportList)
+	parser.bump() // Consume `{`.
+
+	sync := isDelimitedItemSync(lexer.TokenRBrace)
+	atEnd := func() bool {
+		return parser.at(lexer.TokenRBrace) || parser.atEOF() || parser.at(lexer.TokenSemicolon)
+	}
+	parseItem := func() {
+		parser.startNode(cst.NodeImportItem)
+
+		if parser.eatIdentOrMacro() {
+			if parser.eat(lexer.TokenKeywordAs) {
+				parser.expect(lexer.TokenIdent, "provide an alias identifier after `as`")
+			}
+		} else {
+			parser.reportExpectedToken(lexer.TokenIdent, "expected an imported item name")
+			parser.skipIntoErrorNode(sync)
+		}
+
+		parser.builder.FinishNode()
+	}
+
+	parser.parseCommaSeparated(atEnd, sync, parseItem, "separate imported items with `,`")
+	parser.expect(lexer.TokenRBrace, "close selective import list with `}`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseExternFunctionDeclAt(hasPublic bool, checkpoint cst.Checkpoint, hasAttrs bool) {
+	parser.startDeclNode(cst.NodeFunctionDecl, checkpoint, hasAttrs)
+
+	if hasPublic {
+		parser.bump() // Consume `public`.
+	}
+
+	parser.bump() // Consume `extern`.
+	parser.expect(lexer.TokenString, "provide an ABI string such as \"C\" after `extern`")
+	parser.expect(lexer.TokenKeywordFunction, "expected `function` after `extern \"...\"`")
+	parser.expect(lexer.TokenIdent, "provide a function name after `function`")
+
+	if parser.at(lexer.TokenLess) {
+		parser.parseTypeParamList()
+	}
+
+	parser.parseParamList()
+
+	if parser.at(lexer.TokenColon) {
+		parser.parseReturnType()
+	}
+
+	if parser.at(lexer.TokenKeywordWhere) {
+		parser.parseWhereClause()
+	}
+
+	if parser.eat(lexer.TokenSemicolon) {
+		parser.builder.FinishNode()
+
+		return
+	}
+
+	parser.parseExpectedBlock("add a function body block `{ ... }` or terminate extern declaration with `;`")
 	parser.builder.FinishNode()
 }
 
@@ -281,7 +387,9 @@ func (parser *parser) parsePath() {
 		return
 	}
 
-	for parser.eat(lexer.TokenDot) {
+	for parser.at(lexer.TokenDot) && parser.peekNthKind(1) != lexer.TokenLBrace {
+		parser.bump() // Consume `.`.
+
 		if !parser.eatIdentOrMacro() {
 			parser.reportExpectedToken(lexer.TokenIdent, "expected an identifier after `.`")
 
@@ -362,13 +470,17 @@ func (parser *parser) parseTypeParamList() {
 		return parser.atRightAngle() || parser.atEOF() || parser.at(lexer.TokenLParen) || parser.at(lexer.TokenLBrace)
 	}
 	parseItem := func() {
-		if parser.at(lexer.TokenIdent) {
+		if parser.at(lexer.TokenIdent) || parser.at(lexer.TokenKeywordConst) {
 			parser.parseTypeParam()
 
 			return
 		}
 
-		parser.reportExpected(diagCodeExpectedType, "type parameter", "type parameters must be identifiers")
+		parser.reportExpected(
+			diagCodeExpectedType,
+			"type parameter",
+			"type parameters must be identifiers or `const NAME: Type`",
+		)
 		parser.skipIntoErrorNode(isTypeArgSync)
 	}
 
@@ -379,7 +491,25 @@ func (parser *parser) parseTypeParamList() {
 
 func (parser *parser) parseTypeParam() {
 	parser.startNode(cst.NodeTypeParam)
+
+	if parser.eat(lexer.TokenKeywordConst) {
+		parser.expect(lexer.TokenIdent, "provide a const generic parameter name after `const`")
+
+		if parser.expect(lexer.TokenColon, "annotate const generic parameter type with `: Type`") {
+			parser.parseType()
+		}
+
+		parser.builder.FinishNode()
+
+		return
+	}
+
 	parser.bump() // Consume identifier.
+
+	if parser.eat(lexer.TokenEqual) {
+		parser.parseType()
+	}
+
 	parser.builder.FinishNode()
 }
 
@@ -397,6 +527,12 @@ func (parser *parser) parseParamList() {
 		return parser.at(lexer.TokenRParen) || parser.atEOF() || parser.at(lexer.TokenLBrace)
 	}
 	parseItem := func() {
+		if parser.at(lexer.TokenDotDotDot) {
+			parser.bump() // Consume variadic `...`.
+
+			return
+		}
+
 		if parser.at(lexer.TokenIdent) {
 			parser.parseParam()
 
@@ -414,6 +550,11 @@ func (parser *parser) parseParamList() {
 
 func (parser *parser) parseParam() {
 	parser.startNode(cst.NodeParam)
+
+	if parser.atContextualIdent("_") && parser.peekNthKind(1) == lexer.TokenIdent {
+		parser.bump() // Consume `_` omitted external label.
+	}
+
 	parser.bump() // Consume parameter name.
 
 	if parser.expect(lexer.TokenColon, "annotate the parameter type with `: Type`") {
@@ -450,35 +591,32 @@ func (parser *parser) parseTypeDeclAt(hasPublic bool, checkpoint cst.Checkpoint,
 }
 
 func (parser *parser) parseType() bool {
+	if !parser.enterNesting() {
+		parser.leaveNesting()
+		parser.bumpErrorToken()
+
+		return false
+	}
+
+	defer parser.leaveNesting()
+
+	checkpoint := parser.checkpoint()
+
+	if !parser.parseBaseType() {
+		return false
+	}
+
+	if parser.at(lexer.TokenCaret) {
+		parser.parseCapturingTypeSuffix(checkpoint)
+	}
+
+	return true
+}
+
+func (parser *parser) parseBaseType() bool {
 	kind := parser.peekKind()
 
-	if kind == lexer.TokenKeywordStruct {
-		parser.parseStructType()
-
-		return true
-	}
-
-	if kind == lexer.TokenKeywordEnum {
-		parser.parseEnumType()
-
-		return true
-	}
-
-	if kind == lexer.TokenKeywordFunction {
-		parser.parseFuncType()
-
-		return true
-	}
-
-	if kind == lexer.TokenStar {
-		parser.parsePointerType()
-
-		return true
-	}
-
-	if kind == lexer.TokenLBracket {
-		parser.parseSliceOrArrayType()
-
+	if parser.parseCompositeType(kind) {
 		return true
 	}
 
@@ -497,6 +635,88 @@ func (parser *parser) parseType() bool {
 	return false
 }
 
+func (parser *parser) parseCapturingTypeSuffix(checkpoint cst.Checkpoint) {
+	parser.builder.StartNodeAt(checkpoint, cst.NodeCapturingType)
+	parser.bump() // Consume `^`.
+
+	if parser.at(lexer.TokenLBrace) {
+		parser.parseCaptureSet()
+	}
+
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseCaptureSet() {
+	parser.startNode(cst.NodeCaptureSet)
+	parser.bump() // Consume `{`.
+
+	sync := isDelimitedItemSync(lexer.TokenRBrace)
+	atEnd := func() bool {
+		return parser.at(lexer.TokenRBrace) || parser.atEOF() || parser.at(lexer.TokenSemicolon)
+	}
+	parseCap := func() {
+		if parser.expect(lexer.TokenIdent, "provide a captured variable name in capture set") {
+			parser.eat(lexer.TokenStar) // Optional reach capability `v*`.
+		} else {
+			parser.skipIntoErrorNode(sync)
+		}
+	}
+
+	parser.parseCommaSeparated(atEnd, sync, parseCap, "separate capture set items with `,`")
+	parser.expect(lexer.TokenRBrace, "close capture set with `}`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseCompositeType(kind lexer.TokenKind) bool {
+	if kind == lexer.TokenKeywordStruct {
+		parser.parseStructType()
+
+		return true
+	}
+
+	if kind == lexer.TokenKeywordEnum {
+		parser.parseEnumType()
+
+		return true
+	}
+
+	if kind == lexer.TokenKeywordFunction {
+		parser.parseFuncType()
+
+		return true
+	}
+
+	return parser.parseRefOrContainerType(kind)
+}
+
+func (parser *parser) parseRefOrContainerType(kind lexer.TokenKind) bool {
+	if kind == lexer.TokenStar {
+		parser.parsePointerType()
+
+		return true
+	}
+
+	if kind == lexer.TokenLBracket {
+		parser.parseSliceOrArrayType()
+
+		return true
+	}
+
+	if kind == lexer.TokenKeywordDyn {
+		parser.parseDynTraitType()
+
+		return true
+	}
+
+	if kind == lexer.TokenLParen {
+		parser.parseTupleType()
+
+		return true
+	}
+
+	return false
+}
+
 func (parser *parser) parseNamedType() {
 	parser.startNode(cst.NodeNamedType)
 	parser.parsePath()
@@ -508,7 +728,45 @@ func (parser *parser) parseNamedType() {
 	parser.builder.FinishNode()
 }
 
+func (parser *parser) parseDynTraitType() {
+	parser.startNode(cst.NodeDynTraitType)
+	parser.bump() // Consume `dyn`.
+	parser.parseNamedType()
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) parseTupleType() {
+	parser.startNode(cst.NodeTupleType)
+	parser.bump() // Consume `(`.
+
+	sync := isDelimitedItemSync(lexer.TokenRParen)
+	atEnd := func() bool {
+		return parser.at(lexer.TokenRParen) ||
+			parser.atEOF() ||
+			parser.at(lexer.TokenLBrace) ||
+			parser.at(lexer.TokenSemicolon)
+	}
+	parseElem := func() {
+		if !parser.parseType() {
+			parser.skipIntoErrorNode(sync)
+		}
+	}
+
+	parser.parseCommaSeparated(atEnd, sync, parseElem, "separate tuple element types with `,`")
+	parser.expect(lexer.TokenRParen, "close tuple type with `)`")
+	parser.builder.FinishNode()
+}
+
 func (parser *parser) parseSliceOrArrayType() {
+	const multiPointerCloseOffset = 2
+
+	if parser.peekNthKind(1) == lexer.TokenStar &&
+		parser.peekNthKind(multiPointerCloseOffset) == lexer.TokenRBracket {
+		parser.parseMultiPointerType()
+
+		return
+	}
+
 	if parser.peekNthKind(1) == lexer.TokenRBracket {
 		parser.parseSliceType()
 
@@ -518,12 +776,22 @@ func (parser *parser) parseSliceOrArrayType() {
 	parser.parseArrayType()
 }
 
+func (parser *parser) parseMultiPointerType() {
+	parser.startNode(cst.NodeMultiPointerType)
+	parser.bump() // Consume `[`.
+	parser.bump() // Consume `*`.
+	parser.bump() // Consume `]`.
+	parser.eat(lexer.TokenKeywordConst)
+	parser.parseBaseType()
+	parser.builder.FinishNode()
+}
+
 func (parser *parser) parseSliceType() {
 	parser.startNode(cst.NodeSliceType)
 	parser.bump() // Consume `[`.
 	parser.expect(lexer.TokenRBracket, "close slice brackets `[]`")
 	parser.eat(lexer.TokenKeywordConst)
-	parser.parseType()
+	parser.parseBaseType()
 	parser.builder.FinishNode()
 }
 
@@ -532,7 +800,7 @@ func (parser *parser) parseArrayType() {
 	parser.bump() // Consume `[`.
 	parser.parseExpr()
 	parser.expect(lexer.TokenRBracket, "close array length brackets `]`")
-	parser.parseType()
+	parser.parseBaseType()
 	parser.builder.FinishNode()
 }
 
@@ -549,10 +817,14 @@ func (parser *parser) parseStructType() {
 	for !parser.at(lexer.TokenRBrace) && !parser.atEOF() {
 		before := parser.mark()
 
-		if parser.at(lexer.TokenKeywordPublic) || parser.at(lexer.TokenIdent) {
+		if parser.at(lexer.TokenKeywordPublic) || parser.at(lexer.TokenKeywordPackage) || parser.at(lexer.TokenIdent) {
 			parser.parseFieldDecl()
 		} else {
-			parser.reportExpected(diagCodeInvalidField, "struct field declaration", "fields have the form `[public] name: Type`")
+			parser.reportExpected(
+				diagCodeInvalidField,
+				"struct field declaration",
+				"fields have the form `[public|package] name: Type`",
+			)
 			parser.skipIntoErrorNode(isFieldSync)
 		}
 
@@ -567,7 +839,10 @@ func (parser *parser) parseStructType() {
 
 func (parser *parser) parseFieldDecl() {
 	parser.startNode(cst.NodeFieldDecl)
-	parser.eat(lexer.TokenKeywordPublic)
+
+	if !parser.eat(lexer.TokenKeywordPublic) {
+		parser.eat(lexer.TokenKeywordPackage)
+	}
 
 	if parser.expect(lexer.TokenIdent, "provide a field name") {
 		if parser.expect(lexer.TokenColon, "annotate the field type with `: Type`") {
@@ -600,6 +875,12 @@ func (parser *parser) parseTypeArgList() {
 			return
 		}
 
+		if parser.isConstGenericArgStart() {
+			parser.parseConstArgType()
+
+			return
+		}
+
 		if !parser.parseType() {
 			parser.skipIntoErrorNode(isTypeArgSync)
 		}
@@ -610,8 +891,27 @@ func (parser *parser) parseTypeArgList() {
 	parser.builder.FinishNode()
 }
 
+func (parser *parser) isConstGenericArgStart() bool {
+	kind := parser.peekKind()
+
+	return kind == lexer.TokenInt ||
+		kind == lexer.TokenByte ||
+		kind == lexer.TokenKeywordTrue ||
+		kind == lexer.TokenKeywordFalse ||
+		kind == lexer.TokenMinus
+}
+
+func (parser *parser) parseConstArgType() {
+	parser.startNode(cst.NodeConstArgType)
+	parser.parseExprBP(bpPrefix)
+	parser.builder.FinishNode()
+}
+
 func (parser *parser) atRightAngle() bool {
 	kind := parser.peekKind()
 
-	return kind == lexer.TokenGreater || kind == lexer.TokenGreaterGreater
+	return kind == lexer.TokenGreater ||
+		kind == lexer.TokenGreaterGreater ||
+		kind == lexer.TokenGreaterEqual ||
+		kind == lexer.TokenGreaterGreaterEqual
 }

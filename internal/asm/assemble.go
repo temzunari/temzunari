@@ -10,42 +10,22 @@ import (
 )
 
 const (
-	maxP2AlignShift = 16
-	alignFillZero   = 0x00
-	alignFillNop    = 0x90
-	numLabelSymName = ".Lnum"
+	maxP2AlignShift    = 16
+	maxSpaceAllocBytes = uint64(64 << 20)
+	maxRelaxPasses     = 64
+	alignFillZero      = 0x00
+	alignFillNop       = 0x90
+	numLabelSymName    = ".Lnum"
+
+	stdSecIdxText   = 0
+	stdSecIdxRodata = 1
+	stdSecIdxData   = 2
+	stdSecIdxBss    = 3
 )
-
-type sectionState uint8
-
-const (
-	secStateText sectionState = iota
-	secStateRodata
-	secStateData
-	secStateBss
-	secStateIgnore
-)
-
-func (sec sectionState) toELF() elf64.SectionKind {
-	switch sec {
-	case secStateText:
-		return elf64.SectionText
-	case secStateRodata:
-		return elf64.SectionRodata
-	case secStateData:
-		return elf64.SectionData
-	case secStateBss:
-		return elf64.SectionBss
-	case secStateIgnore:
-		return elf64.SectionUndef
-	default:
-		return elf64.SectionUndef
-	}
-}
 
 type symEntry struct {
 	name     string
-	section  elf64.SectionKind
+	secIdx   int
 	offset   uint64
 	size     uint64
 	defined  bool
@@ -55,7 +35,7 @@ type symEntry struct {
 	isConst  bool
 	constVal int64
 	sizeExpr *exprNode
-	sizeSec  elf64.SectionKind
+	sizeSec  int
 	sizeDot  uint64
 	sizeStmt int
 	defLine  int
@@ -63,13 +43,13 @@ type symEntry struct {
 
 type numLabelDef struct {
 	num     int64
-	section elf64.SectionKind
+	secIdx  int
 	offset  uint64
 	stmtIdx int
 }
 
 type pendingPatch struct {
-	section   elf64.SectionKind
+	secIdx    int
 	instStart uint64
 	offset    uint64
 	endOffset uint64
@@ -81,66 +61,301 @@ type pendingPatch struct {
 	isData    bool
 }
 
+type pendingEqu struct {
+	name    string
+	dirName string
+	expr    *exprNode
+	secIdx  int
+	dot     uint64
+	stmtIdx int
+	line    int
+}
+
 type assembler struct {
-	filename     string
-	curSec       sectionState
-	text         []byte
-	rodata       []byte
-	data         []byte
-	bssSize      uint64
-	textRelocs   []elf64.Reloc
-	rodataRelocs []elf64.Reloc
-	dataRelocs   []elf64.Reloc
-	symbols      map[string]*symEntry
-	symOrder     []string
-	numLabels    []numLabelDef
-	patches      []pendingPatch
+	filename    string
+	curSecIdx   int
+	sections    []*asmSection
+	secByName   map[string]int
+	symbols     map[string]*symEntry
+	symOrder    []string
+	numLabels   []numLabelDef
+	patches     []pendingPatch
+	pendingEqus []pendingEqu
+	shortBranch []bool
+	preEqus     map[string]int64
+	cfi         cfiDebugState
 }
 
 func assembleStatements(filename string, stmts []statement) (*elf64.Object, error) {
-	asm := &assembler{
-		filename:     filename,
-		curSec:       secStateText,
-		text:         nil,
-		rodata:       nil,
-		data:         nil,
-		bssSize:      0,
-		textRelocs:   nil,
-		rodataRelocs: nil,
-		dataRelocs:   nil,
-		symbols:      make(map[string]*symEntry),
-		symOrder:     nil,
-		numLabels:    nil,
-		patches:      nil,
+	unit, err := assembleUnit(filename, stmts)
+	if err != nil {
+		return nil, err
 	}
 
-	for idx, stmt := range stmts {
-		err := asm.processStatement(idx, stmt)
+	return unitToLegacyObject(unit), nil
+}
+
+func assembleUnit(filename string, stmts []statement) (*assembledUnit, error) {
+	preEqus := preresolveConstantEqus(filename, stmts)
+	shortBranch := initShortBranchFlags(stmts)
+
+	var lastAsm *assembler
+
+	for pass := range maxRelaxPasses {
+		curAsm := newAssembler(filename, shortBranch, preEqus)
+
+		err := curAsm.runLayoutPass(stmts)
 		if err != nil {
 			return nil, err
 		}
+
+		err = curAsm.resolvePendingEqus()
+		if err != nil {
+			return nil, err
+		}
+
+		changed := curAsm.checkBranchRelaxation(shortBranch)
+		if !changed || pass == maxRelaxPasses-1 {
+			lastAsm = curAsm
+
+			break
+		}
 	}
 
-	err := asm.resolveAllPatches()
+	err := lastAsm.resolveAllPatches()
 	if err != nil {
 		return nil, err
 	}
 
-	elfSyms, err := asm.buildELFSymbols()
+	err = lastAsm.finalizeCFIDebugSections()
 	if err != nil {
 		return nil, err
 	}
 
-	return &elf64.Object{
-		Text:         asm.text,
-		Rodata:       asm.rodata,
-		Data:         asm.data,
-		BssSize:      asm.bssSize,
-		Symbols:      elfSyms,
-		Relocs:       asm.textRelocs,
-		RodataRelocs: asm.rodataRelocs,
-		DataRelocs:   asm.dataRelocs,
+	unitSyms, err := lastAsm.buildUnitSymbols()
+	if err != nil {
+		return nil, err
+	}
+
+	return &assembledUnit{
+		sections: lastAsm.sections,
+		symbols:  unitSyms,
 	}, nil
+}
+
+func preresolveConstantEqus(filename string, stmts []statement) map[string]int64 {
+	equs := collectEquStmts(stmts)
+	if len(equs) == 0 {
+		return nil
+	}
+
+	resolved := make(map[string]int64, len(equs))
+	remaining := equs
+
+	for len(remaining) > 0 {
+		next, progressed := resolveEquRound(filename, remaining, resolved)
+		if !progressed {
+			break
+		}
+
+		remaining = next
+	}
+
+	return resolved
+}
+
+func collectEquStmts(stmts []statement) []pendingEqu {
+	var equs []pendingEqu
+
+	for idx, stmt := range stmts {
+		if stmt.kind == stmtDirective && (stmt.dir.name == dirEqu || stmt.dir.name == dirSet) {
+			equs = append(equs, pendingEqu{
+				name:    stmt.dir.idents[0],
+				dirName: stmt.dir.name,
+				expr:    stmt.dir.exprs[0],
+				secIdx:  secIdxUndef,
+				dot:     0,
+				stmtIdx: idx,
+				line:    stmt.line,
+			})
+		}
+	}
+
+	return equs
+}
+
+func resolveEquRound(
+	filename string,
+	remaining []pendingEqu,
+	resolved map[string]int64,
+) ([]pendingEqu, bool) {
+	var next []pendingEqu
+
+	progressed := false
+
+	lookup := func(name string) (symLocation, bool) {
+		if val, ok := resolved[name]; ok {
+			return symLocation{secIdx: secIdxUndef, offset: 0, isConst: true, constV: val, defined: false}, true
+		}
+
+		return emptySymLocation(), false
+	}
+
+	for _, item := range remaining {
+		ctx := evalContext{
+			filename:       filename,
+			secIdx:         secIdxUndef,
+			dot:            0,
+			stmtIdx:        item.stmtIdx,
+			lookupSym:      lookup,
+			lookupNumLabel: nil,
+		}
+
+		res, err := evalExpr(item.expr, ctx)
+		if err == nil && res.isConst() {
+			resolved[item.name] = res.val
+			progressed = true
+
+			continue
+		}
+
+		next = append(next, item)
+	}
+
+	return next, progressed
+}
+
+func initShortBranchFlags(stmts []statement) []bool {
+	flags := make([]bool, len(stmts))
+
+	for idx, stmt := range stmts {
+		if stmt.kind != stmtInst || len(stmt.inst.operands) != opCountOne {
+			continue
+		}
+
+		if stmt.inst.operands[0].kind != opSym {
+			continue
+		}
+
+		mnem := stmt.inst.mnemonic
+		if mnem == mnemJmp || (len(mnem) > 1 && mnem[0] == 'j' && isBranchMnemonic(mnem)) {
+			flags[idx] = true
+		}
+	}
+
+	return flags
+}
+
+func newAssembler(filename string, shortBranch []bool, preEqus map[string]int64) *assembler {
+	secs := []*asmSection{
+		{
+			name: dirText, shType: shtProgbits, flags: shfAlloc | shfExecInstr,
+			align: 0, entsize: 0, data: nil, size: 0, relocs: nil,
+		},
+		{
+			name: dirRodata, shType: shtProgbits, flags: shfAlloc,
+			align: 0, entsize: 0, data: nil, size: 0, relocs: nil,
+		},
+		{
+			name: dirData, shType: shtProgbits, flags: shfAlloc | shfWrite,
+			align: 0, entsize: 0, data: nil, size: 0, relocs: nil,
+		},
+		{
+			name: dirBss, shType: shtNobits, flags: shfAlloc | shfWrite,
+			align: 0, entsize: 0, data: nil, size: 0, relocs: nil,
+		},
+	}
+
+	secByName := map[string]int{
+		dirText:   stdSecIdxText,
+		dirRodata: stdSecIdxRodata,
+		dirData:   stdSecIdxData,
+		dirBss:    stdSecIdxBss,
+	}
+
+	asm := &assembler{
+		filename:    filename,
+		curSecIdx:   stdSecIdxText,
+		sections:    secs,
+		secByName:   secByName,
+		symbols:     make(map[string]*symEntry),
+		symOrder:    nil,
+		numLabels:   nil,
+		patches:     nil,
+		pendingEqus: nil,
+		shortBranch: shortBranch,
+		preEqus:     preEqus,
+		cfi:         newCFIDebugState(),
+	}
+
+	for name, val := range preEqus {
+		sym := asm.getOrCreateSym(name)
+		sym.isConst = true
+		sym.constVal = val
+	}
+
+	return asm
+}
+
+func (a *assembler) runLayoutPass(stmts []statement) error {
+	for idx, stmt := range stmts {
+		err := a.processStatement(idx, stmt)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (a *assembler) checkBranchRelaxation(shortBranch []bool) bool {
+	changed := false
+
+	for _, patch := range a.patches {
+		if patch.isData || patch.kind != fixupBranchRel8 {
+			continue
+		}
+
+		if a.patchFitsRel8(patch) {
+			continue
+		}
+
+		if shortBranch[patch.stmtIdx] {
+			shortBranch[patch.stmtIdx] = false
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func (a *assembler) patchFitsRel8(patch pendingPatch) bool {
+	ctx := a.evalCtxFor(patch.secIdx, patch.instStart, patch.stmtIdx)
+
+	res, err := evalExpr(patch.expr, ctx)
+	if err != nil || res.isConst() {
+		return true
+	}
+
+	if !res.symDefined || res.symSecIdx != patch.secIdx || a.isWeakSymbol(res.sym) {
+		return false
+	}
+
+	disp := uint64ToInt64(res.symOffset-patch.endOffset) + res.val
+
+	return disp >= math.MinInt8 && disp <= math.MaxInt8
+}
+
+func (a *assembler) curSection() *asmSection {
+	return a.sections[a.curSecIdx]
+}
+
+func (a *assembler) findSectionIndex(name string) int {
+	if idx, ok := a.secByName[name]; ok {
+		return idx
+	}
+
+	return secIdxUndef
 }
 
 func (a *assembler) getOrCreateSym(name string) *symEntry {
@@ -150,7 +365,7 @@ func (a *assembler) getOrCreateSym(name string) *symEntry {
 
 	sym := &symEntry{
 		name:     name,
-		section:  elf64.SectionUndef,
+		secIdx:   secIdxUndef,
 		offset:   0,
 		size:     0,
 		defined:  false,
@@ -160,7 +375,7 @@ func (a *assembler) getOrCreateSym(name string) *symEntry {
 		isConst:  false,
 		constVal: 0,
 		sizeExpr: nil,
-		sizeSec:  elf64.SectionUndef,
+		sizeSec:  secIdxUndef,
 		sizeDot:  0,
 		sizeStmt: 0,
 		defLine:  0,
@@ -172,26 +387,18 @@ func (a *assembler) getOrCreateSym(name string) *symEntry {
 }
 
 func (a *assembler) curOffset() uint64 {
-	switch a.curSec {
-	case secStateText:
-		return uint64(len(a.text))
-	case secStateRodata:
-		return uint64(len(a.rodata))
-	case secStateData:
-		return uint64(len(a.data))
-	case secStateBss:
-		return a.bssSize
-	case secStateIgnore:
-		return 0
-	default:
-		return 0
+	sec := a.curSection()
+	if sec.shType == shtNobits {
+		return sec.size
 	}
+
+	return lenToUint64(len(sec.data))
 }
 
-func (a *assembler) evalCtxFor(sec elf64.SectionKind, dot uint64, stmtIdx int) evalContext {
+func (a *assembler) evalCtxFor(secIdx int, dot uint64, stmtIdx int) evalContext {
 	return evalContext{
 		filename:       a.filename,
-		section:        sec,
+		secIdx:         secIdx,
 		dot:            dot,
 		stmtIdx:        stmtIdx,
 		lookupSym:      a.lookupSymLoc,
@@ -206,7 +413,7 @@ func (a *assembler) lookupSymLoc(name string) (symLocation, bool) {
 	}
 
 	return symLocation{
-		section: sym.section,
+		secIdx:  sym.secIdx,
 		offset:  sym.offset,
 		isConst: sym.isConst,
 		constV:  sym.constVal,
@@ -217,14 +424,14 @@ func (a *assembler) lookupSymLoc(name string) (symLocation, bool) {
 func (a *assembler) lookupNumLabelLoc(
 	num int64,
 	forward bool,
-	sec elf64.SectionKind,
+	secIdx int,
 	stmtIdx int,
 ) (symLocation, bool) {
 	if forward {
 		for _, lbl := range a.numLabels {
-			if lbl.num == num && lbl.section == sec && lbl.stmtIdx > stmtIdx {
+			if lbl.num == num && lbl.secIdx == secIdx && lbl.stmtIdx > stmtIdx {
 				return symLocation{
-					section: lbl.section, offset: lbl.offset, isConst: false, constV: 0, defined: true,
+					secIdx: lbl.secIdx, offset: lbl.offset, isConst: false, constV: 0, defined: true,
 				}, true
 			}
 		}
@@ -233,9 +440,9 @@ func (a *assembler) lookupNumLabelLoc(
 	}
 
 	for _, lbl := range slices.Backward(a.numLabels) {
-		if lbl.num == num && lbl.section == sec && lbl.stmtIdx < stmtIdx {
+		if lbl.num == num && lbl.secIdx == secIdx && lbl.stmtIdx < stmtIdx {
 			return symLocation{
-				section: lbl.section, offset: lbl.offset, isConst: false, constV: 0, defined: true,
+				secIdx: lbl.secIdx, offset: lbl.offset, isConst: false, constV: 0, defined: true,
 			}, true
 		}
 	}
@@ -248,13 +455,9 @@ func (a *assembler) processStatement(stmtIdx int, stmt statement) error {
 	case stmtLabel:
 		return a.defineLabel(stmt.labelName, stmt.line)
 	case stmtNumLabel:
-		if a.curSec == secStateIgnore {
-			return nil
-		}
-
 		a.numLabels = append(a.numLabels, numLabelDef{
 			num:     stmt.numLabel,
-			section: a.curSec.toELF(),
+			secIdx:  a.curSecIdx,
 			offset:  a.curOffset(),
 			stmtIdx: stmtIdx,
 		})
@@ -270,16 +473,12 @@ func (a *assembler) processStatement(stmtIdx int, stmt statement) error {
 }
 
 func (a *assembler) defineLabel(name string, line int) error {
-	if a.curSec == secStateIgnore {
-		return asmErr(ErrDirective, a.filename, line, "cannot define label %q in ignored section", name)
-	}
-
 	sym := a.getOrCreateSym(name)
 	if sym.defined {
 		return asmErr(ErrDuplicateSymbol, a.filename, line, "duplicate label %q", name)
 	}
 
-	sym.section = a.curSec.toELF()
+	sym.secIdx = a.curSecIdx
 	sym.offset = a.curOffset()
 	sym.defined = true
 	sym.defLine = line
@@ -288,42 +487,61 @@ func (a *assembler) defineLabel(name string, line int) error {
 }
 
 func (a *assembler) processDirective(stmtIdx int, dir directiveStmt, line int) error {
-	if sec, ok := lookupSimpleSectionDir(dir.name); ok {
-		a.curSec = sec
+	if secIdx, ok := lookupSimpleSectionDir(dir.name); ok {
+		a.curSecIdx = secIdx
 
 		return nil
 	}
 
-	handlers := map[string]func(int, directiveStmt, int) error{
-		dirSection: func(_ int, d directiveStmt, ln int) error { return a.selectNamedSection(d, ln) },
-		".globl":   func(_ int, d directiveStmt, _ int) error { return a.markBinding(d.idents, true, false) },
-		".global":  func(_ int, d directiveStmt, _ int) error { return a.markBinding(d.idents, true, false) },
-		".local":   func(_ int, d directiveStmt, _ int) error { return a.markBinding(d.idents, false, false) },
-		".weak":    func(_ int, d directiveStmt, _ int) error { return a.markBinding(d.idents, false, true) },
-		dirType:    func(_ int, d directiveStmt, ln int) error { return a.processTypeDirective(d, ln) },
-		".size":    func(idx int, d directiveStmt, _ int) error { return a.processSizeDirective(idx, d) },
-		dirEqu:     a.processEquDirective,
-		dirSet:     a.processEquDirective,
+	if strings.HasPrefix(dir.name, ".cfi_") {
+		return a.processCFIDirective(stmtIdx, dir, line)
 	}
 
-	if handler, ok := handlers[dir.name]; ok {
-		return handler(stmtIdx, dir, line)
+	if dir.name == dirFile {
+		return a.processFileDirective(stmtIdx, dir, line)
 	}
 
-	return a.processDataOrAlignDirective(stmtIdx, dir, line)
+	if dir.name == dirLoc {
+		return a.processLocDirective(stmtIdx, dir, line)
+	}
+
+	return a.processCoreDirective(stmtIdx, dir, line)
 }
 
-func lookupSimpleSectionDir(name string) (sectionState, bool) {
-	sections := map[string]sectionState{
-		dirText:   secStateText,
-		dirRodata: secStateRodata,
-		dirData:   secStateData,
-		dirBss:    secStateBss,
+func (a *assembler) processCoreDirective(stmtIdx int, dir directiveStmt, line int) error {
+	switch dir.name {
+	case dirSection:
+		return a.selectNamedSection(stmtIdx, dir, line)
+	case ".globl", ".global":
+		return a.markBinding(dir.idents, true, false)
+	case ".local":
+		return a.markBinding(dir.idents, false, false)
+	case ".weak":
+		return a.markBinding(dir.idents, false, true)
+	case dirType:
+		return a.processTypeDirective(dir, line)
+	case ".size":
+		return a.processSizeDirective(stmtIdx, dir)
+	case dirEqu, dirSet:
+		return a.processEquDirective(stmtIdx, dir, line)
+	default:
+		return a.processDataOrAlignDirective(stmtIdx, dir, line)
 	}
+}
 
-	sec, ok := sections[name]
-
-	return sec, ok
+func lookupSimpleSectionDir(name string) (int, bool) {
+	switch name {
+	case dirText:
+		return stdSecIdxText, true
+	case dirRodata:
+		return stdSecIdxRodata, true
+	case dirData:
+		return stdSecIdxData, true
+	case dirBss:
+		return stdSecIdxBss, true
+	default:
+		return secIdxUndef, false
+	}
 }
 
 func (a *assembler) markBinding(idents []string, global, weak bool) error {
@@ -340,54 +558,142 @@ func (a *assembler) markBinding(idents []string, global, weak bool) error {
 	return nil
 }
 
-func (a *assembler) selectNamedSection(dir directiveStmt, line int) error {
+func (a *assembler) selectNamedSection(stmtIdx int, dir directiveStmt, line int) error {
 	if len(dir.idents) == 0 {
 		return asmErr(ErrDirective, a.filename, line, "missing section name")
 	}
 
 	secName := dir.idents[0]
-	flags := ""
+	if existingIdx, ok := a.secByName[secName]; ok {
+		a.curSecIdx = existingIdx
+
+		return nil
+	}
+
+	flags, shType := defaultSectionAttrs(secName)
 
 	if len(dir.strs) > 0 {
-		flags = dir.strs[0]
+		parsedFlags, err := parseSectionFlags(dir.strs[0], a.filename, line)
+		if err != nil {
+			return err
+		}
+
+		flags = parsedFlags
 	}
 
-	sec, ok := classifyNamedSection(secName, flags)
-	if !ok {
-		return asmErr(ErrDirective, a.filename, line, "unsupported section %q", secName)
+	if len(dir.idents) > 1 {
+		parsedType, err := parseSectionType(dir.idents[1], a.filename, line)
+		if err != nil {
+			return err
+		}
+
+		shType = parsedType
 	}
 
-	a.curSec = sec
+	var entsize uint64
+
+	if len(dir.exprs) > 0 {
+		val, err := a.evalCFIConst(stmtIdx, dir.exprs[0], dirSection, line)
+		if err != nil || val < 0 {
+			return asmErr(ErrDirective, a.filename, line, "section entsize must be a non-negative constant")
+		}
+
+		entsize = uint64(val)
+	}
+
+	idx := len(a.sections)
+	a.sections = append(a.sections, &asmSection{
+		name:    secName,
+		shType:  shType,
+		flags:   flags,
+		align:   0,
+		entsize: entsize,
+		data:    nil,
+		size:    0,
+		relocs:  nil,
+	})
+	a.secByName[secName] = idx
+	a.curSecIdx = idx
 
 	return nil
 }
 
-func classifyNamedSection(secName, flags string) (sectionState, bool) {
-	if isIgnoredSectionName(secName) {
-		return secStateIgnore, true
+func defaultSectionAttrs(secName string) (uint64, uint32) {
+	switch {
+	case hasSectionPrefix(secName, dirText):
+		return shfAlloc | shfExecInstr, shtProgbits
+	case hasSectionPrefix(secName, dirBss):
+		return shfAlloc | shfWrite, shtNobits
+	case hasSectionPrefix(secName, dirData):
+		return shfAlloc | shfWrite, shtProgbits
+	case hasSectionPrefix(secName, dirRodata), secName == ".eh_frame":
+		return shfAlloc, shtProgbits
+	default:
+		return defaultSpecialSectionAttrs(secName)
 	}
-
-	if hasSectionPrefix(secName, dirText) || strings.Contains(flags, "x") {
-		return secStateText, true
-	}
-
-	if hasSectionPrefix(secName, dirBss) {
-		return secStateBss, true
-	}
-
-	if hasSectionPrefix(secName, dirData) || strings.Contains(flags, "w") {
-		return secStateData, true
-	}
-
-	if hasSectionPrefix(secName, dirRodata) {
-		return secStateRodata, true
-	}
-
-	return secStateIgnore, false
 }
 
-func isIgnoredSectionName(secName string) bool {
-	return secName == ".note.GNU-stack" || strings.HasPrefix(secName, ".note.") || secName == ".eh_frame"
+func defaultSpecialSectionAttrs(secName string) (uint64, uint32) {
+	switch {
+	case hasSectionPrefix(secName, ".tdata"):
+		return shfAlloc | shfWrite | shfTLS, shtProgbits
+	case hasSectionPrefix(secName, ".tbss"):
+		return shfAlloc | shfWrite | shfTLS, shtNobits
+	case hasSectionPrefix(secName, ".init_array"):
+		return shfAlloc | shfWrite, shtInitArray
+	case hasSectionPrefix(secName, ".fini_array"):
+		return shfAlloc | shfWrite, shtFiniArray
+	case secName == secGNUStack:
+		return 0, shtProgbits
+	case strings.HasPrefix(secName, ".note."):
+		return shfAlloc, shtNote
+	default:
+		return 0, shtProgbits
+	}
+}
+
+func parseSectionFlags(raw, filename string, line int) (uint64, error) {
+	var flags uint64
+
+	for idx := range len(raw) {
+		switch raw[idx] {
+		case 'a':
+			flags |= shfAlloc
+		case 'w':
+			flags |= shfWrite
+		case 'x':
+			flags |= shfExecInstr
+		case 'M':
+			flags |= shfMerge
+		case 'S':
+			flags |= shfStrings
+		case 'T':
+			flags |= shfTLS
+		case 'G', 'o', '?':
+			// Accepted GAS metadata flags without altering base ELF section flags.
+		default:
+			return 0, asmErr(ErrDirective, filename, line, "unsupported section flag %q", raw[idx])
+		}
+	}
+
+	return flags, nil
+}
+
+func parseSectionType(raw, filename string, line int) (uint32, error) {
+	switch raw {
+	case "progbits":
+		return shtProgbits, nil
+	case "nobits":
+		return shtNobits, nil
+	case "note":
+		return shtNote, nil
+	case "init_array":
+		return shtInitArray, nil
+	case "fini_array":
+		return shtFiniArray, nil
+	default:
+		return 0, asmErr(ErrDirective, filename, line, "unsupported section type @%s", raw)
+	}
 }
 
 func hasSectionPrefix(secName, base string) bool {
@@ -404,7 +710,7 @@ func (a *assembler) processTypeDirective(dir directiveStmt, line int) error {
 	switch dir.idents[1] {
 	case "function":
 		sym.isFunc = true
-	case "object", "notype":
+	case "object", "notype", "tls_object":
 		sym.isFunc = false
 	default:
 		return asmErr(ErrDirective, a.filename, line, "unsupported .type attribute %q", dir.idents[1])
@@ -416,7 +722,7 @@ func (a *assembler) processTypeDirective(dir directiveStmt, line int) error {
 func (a *assembler) processSizeDirective(stmtIdx int, dir directiveStmt) error {
 	sym := a.getOrCreateSym(dir.idents[0])
 	sym.sizeExpr = dir.exprs[0]
-	sym.sizeSec = a.curSec.toELF()
+	sym.sizeSec = a.curSecIdx
 	sym.sizeDot = a.curOffset()
 	sym.sizeStmt = stmtIdx
 
@@ -424,20 +730,67 @@ func (a *assembler) processSizeDirective(stmtIdx int, dir directiveStmt) error {
 }
 
 func (a *assembler) processEquDirective(stmtIdx int, dir directiveStmt, line int) error {
-	ctx := a.evalCtxFor(a.curSec.toELF(), a.curOffset(), stmtIdx)
+	secIdx := a.curSecIdx
+	dot := a.curOffset()
+	ctx := a.evalCtxFor(secIdx, dot, stmtIdx)
 
 	res, err := evalExpr(dir.exprs[0], ctx)
-	if err != nil {
-		return err
+	if err == nil && res.isConst() {
+		sym := a.getOrCreateSym(dir.idents[0])
+		sym.isConst = true
+		sym.constVal = res.val
+
+		return nil
 	}
 
-	if !res.isConst() {
-		return asmErr(ErrDirective, a.filename, line, "%s expression must be constant", dir.name)
-	}
+	a.pendingEqus = append(a.pendingEqus, pendingEqu{
+		name:    dir.idents[0],
+		dirName: dir.name,
+		expr:    dir.exprs[0],
+		secIdx:  secIdx,
+		dot:     dot,
+		stmtIdx: stmtIdx,
+		line:    line,
+	})
 
-	sym := a.getOrCreateSym(dir.idents[0])
-	sym.isConst = true
-	sym.constVal = res.val
+	return nil
+}
+
+func (a *assembler) resolvePendingEqus() error {
+	remaining := a.pendingEqus
+
+	for len(remaining) > 0 {
+		next := make([]pendingEqu, 0, len(remaining))
+		progressed := false
+
+		for _, item := range remaining {
+			ctx := a.evalCtxFor(item.secIdx, item.dot, item.stmtIdx)
+
+			res, err := evalExpr(item.expr, ctx)
+			if err == nil && res.isConst() {
+				sym := a.getOrCreateSym(item.name)
+				sym.isConst = true
+				sym.constVal = res.val
+				progressed = true
+
+				continue
+			}
+
+			next = append(next, item)
+		}
+
+		if !progressed {
+			first := next[0]
+
+			return asmErr(
+				ErrDirective, a.filename, first.line,
+				"%s %q expression must evaluate to a constant (unresolved or cyclic)",
+				first.dirName, first.name,
+			)
+		}
+
+		remaining = next
+	}
 
 	return nil
 }
@@ -447,48 +800,54 @@ func (a *assembler) processDataOrAlignDirective(stmtIdx int, dir directiveStmt, 
 		return a.emitIntData(stmtIdx, dir.exprs, width, line)
 	}
 
-	handlers := map[string]func(int, directiveStmt, int) error{
-		".align":   func(idx int, d directiveStmt, ln int) error { return a.processAlign(idx, d, false, ln) },
-		".balign":  func(idx int, d directiveStmt, ln int) error { return a.processAlign(idx, d, false, ln) },
-		".p2align": func(idx int, d directiveStmt, ln int) error { return a.processAlign(idx, d, true, ln) },
-		".zero":    a.processZeroSpace,
-		".space":   a.processZeroSpace,
-		".skip":    a.processZeroSpace,
-		".ascii":   func(_ int, d directiveStmt, ln int) error { return a.emitStrings(d.strs, false, ln) },
-		".asciz":   func(_ int, d directiveStmt, ln int) error { return a.emitStrings(d.strs, true, ln) },
-		".string":  func(_ int, d directiveStmt, ln int) error { return a.emitStrings(d.strs, true, ln) },
+	switch dir.name {
+	case ".align", ".balign":
+		return a.processAlign(stmtIdx, dir, false, line)
+	case ".p2align":
+		return a.processAlign(stmtIdx, dir, true, line)
+	case ".zero", ".space", ".skip":
+		return a.processZeroSpace(stmtIdx, dir, line)
+	case ".ascii":
+		return a.emitStrings(dir.strs, false, line)
+	case ".asciz", ".string":
+		return a.emitStrings(dir.strs, true, line)
+	default:
+		return asmErr(ErrDirective, a.filename, line, "unsupported directive %q", dir.name)
 	}
-
-	if handler, ok := handlers[dir.name]; ok {
-		return handler(stmtIdx, dir, line)
-	}
-
-	return asmErr(ErrDirective, a.filename, line, "unsupported directive %q", dir.name)
 }
 
 func lookupIntDataWidth(name string) (uint8, bool) {
-	widths := map[string]uint8{
-		".byte":  size8,
-		".short": size16, ".word": size16, ".2byte": size16,
-		".long": size32, ".int": size32, ".4byte": size32,
-		".quad": size64, ".8byte": size64,
+	switch name {
+	case ".byte":
+		return size8, true
+	case ".short", ".word", ".2byte":
+		return size16, true
+	case ".long", ".int", ".4byte":
+		return size32, true
+	case ".quad", ".8byte":
+		return size64, true
+	default:
+		return sizeNone, false
 	}
-
-	width, ok := widths[name]
-
-	return width, ok
 }
 
 func (a *assembler) processAlign(stmtIdx int, dir directiveStmt, powerOfTwo bool, line int) error {
-	ctx := a.evalCtxFor(a.curSec.toELF(), a.curOffset(), stmtIdx)
+	ctx := a.evalCtxFor(a.curSecIdx, a.curOffset(), stmtIdx)
 
 	align, err := a.evalAlignValue(dir.exprs[0], ctx, powerOfTwo, line)
 	if err != nil || align <= 1 {
 		return err
 	}
 
+	if (align & (align - 1)) != 0 {
+		return asmErr(ErrDirective, a.filename, line, "alignment %d must be a power of two", align)
+	}
+
+	sec := a.curSection()
+	sec.align = max(sec.align, align)
+
 	fill := byte(alignFillZero)
-	if a.curSec == secStateText {
+	if sec.flags&shfExecInstr != 0 {
 		fill = alignFillNop
 	}
 
@@ -534,7 +893,7 @@ func (a *assembler) evalFillByte(expr *exprNode, ctx evalContext, label string, 
 }
 
 func (a *assembler) processZeroSpace(stmtIdx int, dir directiveStmt, line int) error {
-	ctx := a.evalCtxFor(a.curSec.toELF(), a.curOffset(), stmtIdx)
+	ctx := a.evalCtxFor(a.curSecIdx, a.curOffset(), stmtIdx)
 
 	res, err := evalExpr(dir.exprs[0], ctx)
 	if err != nil || !res.isConst() || res.val < 0 {
@@ -554,15 +913,16 @@ func (a *assembler) processZeroSpace(stmtIdx int, dir directiveStmt, line int) e
 }
 
 func (a *assembler) emitStrings(strs []string, nullTerm bool, line int) error {
-	if a.curSec == secStateBss || a.curSec == secStateIgnore {
-		return asmErr(ErrDirective, a.filename, line, "cannot emit string data in .bss or ignored section")
+	sec := a.curSection()
+	if sec.shType == shtNobits {
+		return asmErr(ErrDirective, a.filename, line, "cannot emit string data in nobits section %q", sec.name)
 	}
 
 	for _, str := range strs {
-		a.appendSectionBytes([]byte(str))
+		sec.data = append(sec.data, str...)
 
 		if nullTerm {
-			a.appendSectionBytes([]byte{0})
+			sec.data = append(sec.data, 0)
 		}
 	}
 
@@ -570,28 +930,26 @@ func (a *assembler) emitStrings(strs []string, nullTerm bool, line int) error {
 }
 
 func (a *assembler) emitIntData(stmtIdx int, exprs []*exprNode, width uint8, line int) error {
-	if a.curSec == secStateIgnore {
-		return asmErr(ErrDirective, a.filename, line, "cannot emit data in ignored section")
-	}
+	sec := a.curSection()
 
 	for _, expr := range exprs {
-		if a.curSec == secStateBss {
-			ctx := a.evalCtxFor(elf64.SectionBss, a.bssSize, stmtIdx)
+		if sec.shType == shtNobits {
+			ctx := a.evalCtxFor(a.curSecIdx, sec.size, stmtIdx)
 
 			res, err := evalExpr(expr, ctx)
 			if err != nil || !res.isConst() || res.val != 0 {
-				return asmErr(ErrDirective, a.filename, line, "non-zero data is not allowed in .bss")
+				return asmErr(ErrDirective, a.filename, line, "non-zero data is not allowed in %s", sec.name)
 			}
 
-			a.bssSize += uint64(width)
+			sec.size += uint64(width)
 
 			continue
 		}
 
-		off := a.curOffset()
-		a.appendSectionBytes(make([]byte, width))
+		off := lenToUint64(len(sec.data))
+		sec.data = append(sec.data, make([]byte, width)...)
 		a.patches = append(a.patches, pendingPatch{
-			section:   a.curSec.toELF(),
+			secIdx:    a.curSecIdx,
 			instStart: off,
 			offset:    off,
 			endOffset: off + uint64(width),
@@ -608,23 +966,27 @@ func (a *assembler) emitIntData(stmtIdx int, exprs []*exprNode, width uint8, lin
 }
 
 func (a *assembler) processInstruction(stmtIdx int, inst instStmt, line int) error {
-	if a.curSec != secStateText {
-		return asmErr(ErrDirective, a.filename, line, "instructions can only be emitted in .text section")
+	sec := a.curSection()
+	if sec.flags&shfExecInstr == 0 {
+		return asmErr(
+			ErrDirective, a.filename, line,
+			"instructions can only be emitted in executable sections (not %q)", sec.name,
+		)
 	}
 
-	instStart := uint64(len(a.text))
-	constCtx := a.evalCtxFor(elf64.SectionText, instStart, stmtIdx)
+	instStart := lenToUint64(len(sec.data))
+	constCtx := a.evalCtxFor(a.curSecIdx, instStart, stmtIdx)
 
-	encoded, err := encodeInstruction(a.filename, line, inst, constCtx)
+	encoded, err := encodeInstruction(a.filename, line, inst, constCtx, a.shortBranch[stmtIdx])
 	if err != nil {
 		return err
 	}
 
-	a.text = append(a.text, encoded.bytes...)
+	sec.data = append(sec.data, encoded.bytes...)
 
 	for _, fix := range encoded.fixups {
 		a.patches = append(a.patches, pendingPatch{
-			section:   elf64.SectionText,
+			secIdx:    a.curSecIdx,
 			instStart: instStart,
 			offset:    instStart + fix.offset,
 			endOffset: instStart + fix.endOffset,
@@ -645,18 +1007,29 @@ func (a *assembler) appendFill(count uint64, fill byte, line int) error {
 		return nil
 	}
 
-	if a.curSec == secStateBss {
+	if count > maxSpaceAllocBytes {
+		return asmErr(
+			ErrDirective, a.filename, line,
+			"allocation size %d exceeds maximum allowed %d bytes", count, maxSpaceAllocBytes,
+		)
+	}
+
+	sec := a.curSection()
+	if sec.shType == shtNobits {
 		if fill != 0 {
-			return asmErr(ErrDirective, a.filename, line, "non-zero fill byte is not allowed in .bss")
+			return asmErr(ErrDirective, a.filename, line, "non-zero fill byte is not allowed in %s", sec.name)
 		}
 
-		a.bssSize += count
+		sec.size += count
 
 		return nil
 	}
 
-	if a.curSec == secStateIgnore {
-		return nil
+	if lenToUint64(len(sec.data))+count > maxSpaceAllocBytes {
+		return asmErr(
+			ErrDirective, a.filename, line,
+			"section %q size exceeds maximum allowed %d bytes", sec.name, maxSpaceAllocBytes,
+		)
 	}
 
 	buf := make([]byte, count)
@@ -666,21 +1039,9 @@ func (a *assembler) appendFill(count uint64, fill byte, line int) error {
 		}
 	}
 
-	a.appendSectionBytes(buf)
+	sec.data = append(sec.data, buf...)
 
 	return nil
-}
-
-func (a *assembler) appendSectionBytes(raw []byte) {
-	switch a.curSec {
-	case secStateText:
-		a.text = append(a.text, raw...)
-	case secStateRodata:
-		a.rodata = append(a.rodata, raw...)
-	case secStateData:
-		a.data = append(a.data, raw...)
-	case secStateBss, secStateIgnore:
-	}
 }
 
 func (a *assembler) resolveAllPatches() error {
@@ -704,16 +1065,16 @@ func (a *assembler) resolveAllPatches() error {
 }
 
 func (a *assembler) resolveDataPatch(patch pendingPatch) error {
-	ctx := a.evalCtxFor(patch.section, patch.offset, patch.stmtIdx)
+	ctx := a.evalCtxFor(patch.secIdx, patch.offset, patch.stmtIdx)
 
 	res, err := evalExpr(patch.expr, ctx)
 	if err != nil {
 		return err
 	}
 
-	buf := a.sectionBuffer(patch.section)
+	sec := a.sections[patch.secIdx]
 	if res.isConst() {
-		return writeIntLE(buf, patch.offset, patch.dataWidth, res.val, a.filename, patch.line)
+		return writeIntLE(sec.data, patch.offset, patch.dataWidth, res.val, a.filename, patch.line)
 	}
 
 	if res.sym == numLabelSymName || res.sym == "." {
@@ -722,8 +1083,9 @@ func (a *assembler) resolveDataPatch(patch pendingPatch) error {
 
 	switch patch.dataWidth {
 	case size64:
-		a.addReloc(patch.section, elf64.Reloc{
-			Offset: patch.offset, Symbol: res.sym, Type: elf64.RelocType64, Addend: res.val,
+		sec.relocs = append(sec.relocs, asmReloc{
+			offset: patch.offset, symbol: res.sym, targetSecIdx: secIdxUndef,
+			relType: elf64.RelocType64, addend: res.val,
 		})
 	case size32:
 		relType := elf64.RelocType32
@@ -731,8 +1093,9 @@ func (a *assembler) resolveDataPatch(patch pendingPatch) error {
 			relType = elf64.RelocType32S
 		}
 
-		a.addReloc(patch.section, elf64.Reloc{
-			Offset: patch.offset, Symbol: res.sym, Type: relType, Addend: res.val,
+		sec.relocs = append(sec.relocs, asmReloc{
+			offset: patch.offset, symbol: res.sym, targetSecIdx: secIdxUndef,
+			relType: relType, addend: res.val,
 		})
 	default:
 		return asmErr(
@@ -744,7 +1107,7 @@ func (a *assembler) resolveDataPatch(patch pendingPatch) error {
 }
 
 func (a *assembler) resolveInstPatch(patch pendingPatch) error {
-	ctx := a.evalCtxFor(patch.section, patch.instStart, patch.stmtIdx)
+	ctx := a.evalCtxFor(patch.secIdx, patch.instStart, patch.stmtIdx)
 
 	res, err := evalExpr(patch.expr, ctx)
 	if err != nil {
@@ -752,7 +1115,7 @@ func (a *assembler) resolveInstPatch(patch pendingPatch) error {
 	}
 
 	switch patch.kind {
-	case fixupBranchRel32, fixupCallPLT32:
+	case fixupBranchRel8, fixupBranchRel32, fixupCallPLT32:
 		return a.resolveBranchOrCall(patch, res)
 	case fixupRIPRel32:
 		return a.resolveRIPRel(patch, res)
@@ -769,14 +1132,21 @@ func (a *assembler) resolveInstPatch(patch pendingPatch) error {
 
 func (a *assembler) resolveBranchOrCall(patch pendingPatch, res evalResult) error {
 	if res.isConst() {
-		return writeSigned32Patch(a.text, patch.offset, res.val, a.filename, patch.line)
+		return asmErr(
+			ErrOperand, a.filename, patch.line,
+			"direct branch/call target cannot be a constant expression (%d)", res.val,
+		)
 	}
 
-	canDirectPatch := res.symDefined && res.symSec == patch.section && !a.isWeakSymbol(res.sym)
-	if canDirectPatch {
-		disp := uint64ToInt64(res.symOffset-patch.endOffset) + res.val
+	sec := a.sections[patch.secIdx]
 
-		return writeSigned32Patch(a.text, patch.offset, disp, a.filename, patch.line)
+	canDirectPatch := res.symDefined && res.symSecIdx == patch.secIdx && !a.isWeakSymbol(res.sym)
+	if canDirectPatch {
+		return a.patchDirectBranch(sec, patch, res)
+	}
+
+	if patch.kind == fixupBranchRel8 {
+		return asmErr(ErrRelocation, a.filename, patch.line, "external or cross-section branch cannot use rel8")
 	}
 
 	if res.sym == numLabelSymName || res.sym == "." {
@@ -784,25 +1154,43 @@ func (a *assembler) resolveBranchOrCall(patch pendingPatch, res evalResult) erro
 	}
 
 	pcAdjust := uint64ToInt64(patch.endOffset - patch.offset)
-	a.addReloc(patch.section, elf64.Reloc{
-		Offset: patch.offset,
-		Symbol: res.sym,
-		Type:   elf64.RelocTypePLT32,
-		Addend: res.val - pcAdjust,
+	sec.relocs = append(sec.relocs, asmReloc{
+		offset:       patch.offset,
+		symbol:       res.sym,
+		targetSecIdx: secIdxUndef,
+		relType:      elf64.RelocTypePLT32,
+		addend:       res.val - pcAdjust,
 	})
 
 	return nil
 }
 
-func (a *assembler) resolveRIPRel(patch pendingPatch, res evalResult) error {
-	if res.isConst() {
-		return writeSigned32Patch(a.text, patch.offset, res.val, a.filename, patch.line)
+func (a *assembler) patchDirectBranch(sec *asmSection, patch pendingPatch, res evalResult) error {
+	disp := uint64ToInt64(res.symOffset-patch.endOffset) + res.val
+	if patch.kind == fixupBranchRel8 {
+		if disp < math.MinInt8 || disp > math.MaxInt8 {
+			return asmErr(ErrRelocation, a.filename, patch.line, "short branch displacement %d out of range", disp)
+		}
+
+		sec.data[patch.offset] = int64LowByte(disp)
+
+		return nil
 	}
 
-	if res.symDefined && res.symSec == patch.section && !a.isWeakSymbol(res.sym) {
+	return writeSigned32Patch(sec.data, patch.offset, disp, a.filename, patch.line)
+}
+
+func (a *assembler) resolveRIPRel(patch pendingPatch, res evalResult) error {
+	sec := a.sections[patch.secIdx]
+
+	if res.isConst() {
+		return writeSigned32Patch(sec.data, patch.offset, res.val, a.filename, patch.line)
+	}
+
+	if res.symDefined && res.symSecIdx == patch.secIdx && !a.isWeakSymbol(res.sym) {
 		disp := uint64ToInt64(res.symOffset-patch.endOffset) + res.val
 
-		return writeSigned32Patch(a.text, patch.offset, disp, a.filename, patch.line)
+		return writeSigned32Patch(sec.data, patch.offset, disp, a.filename, patch.line)
 	}
 
 	if res.sym == numLabelSymName || res.sym == "." {
@@ -810,30 +1198,34 @@ func (a *assembler) resolveRIPRel(patch pendingPatch, res evalResult) error {
 	}
 
 	pcAdjust := uint64ToInt64(patch.endOffset - patch.offset)
-	a.addReloc(patch.section, elf64.Reloc{
-		Offset: patch.offset,
-		Symbol: res.sym,
-		Type:   elf64.RelocTypePC32,
-		Addend: res.val - pcAdjust,
+	sec.relocs = append(sec.relocs, asmReloc{
+		offset:       patch.offset,
+		symbol:       res.sym,
+		targetSecIdx: secIdxUndef,
+		relType:      elf64.RelocTypePC32,
+		addend:       res.val - pcAdjust,
 	})
 
 	return nil
 }
 
 func (a *assembler) resolveImmPatch(patch pendingPatch, res evalResult, width uint8, relType uint32) error {
+	sec := a.sections[patch.secIdx]
+
 	if res.isConst() {
-		return writeIntLE(a.text, patch.offset, width, res.val, a.filename, patch.line)
+		return writeIntLE(sec.data, patch.offset, width, res.val, a.filename, patch.line)
 	}
 
 	if res.sym == numLabelSymName || res.sym == "." {
 		return asmErr(ErrRelocation, a.filename, patch.line, "cannot relocate anonymous label in immediate operand")
 	}
 
-	a.addReloc(patch.section, elf64.Reloc{
-		Offset: patch.offset,
-		Symbol: res.sym,
-		Type:   relType,
-		Addend: res.val,
+	sec.relocs = append(sec.relocs, asmReloc{
+		offset:       patch.offset,
+		symbol:       res.sym,
+		targetSecIdx: secIdxUndef,
+		relType:      relType,
+		addend:       res.val,
 	})
 
 	return nil
@@ -845,74 +1237,154 @@ func (a *assembler) isWeakSymbol(name string) bool {
 	return ok && sym.weak
 }
 
-func (a *assembler) sectionBuffer(sec elf64.SectionKind) []byte {
-	switch sec {
-	case elf64.SectionText:
-		return a.text
-	case elf64.SectionRodata:
-		return a.rodata
-	case elf64.SectionData:
-		return a.data
-	case elf64.SectionBss, elf64.SectionUndef:
-		return nil
-	default:
-		return nil
-	}
-}
-
-func (a *assembler) addReloc(sec elf64.SectionKind, rel elf64.Reloc) {
-	switch sec {
-	case elf64.SectionText:
-		a.textRelocs = append(a.textRelocs, rel)
-	case elf64.SectionRodata:
-		a.rodataRelocs = append(a.rodataRelocs, rel)
-	case elf64.SectionData:
-		a.dataRelocs = append(a.dataRelocs, rel)
-	case elf64.SectionBss, elf64.SectionUndef:
-	}
-}
-
-func (a *assembler) buildELFSymbols() ([]elf64.Symbol, error) {
-	result := make([]elf64.Symbol, 0, len(a.symOrder))
+func (a *assembler) buildUnitSymbols() ([]asmUnitSymbol, error) {
+	result := make([]asmUnitSymbol, 0, len(a.symOrder))
 
 	for _, name := range a.symOrder {
 		sym := a.symbols[name]
-		if sym.isConst || !sym.defined {
+		if sym.isConst {
 			continue
 		}
 
-		size := sym.size
-
-		if sym.sizeExpr != nil {
-			ctx := a.evalCtxFor(sym.sizeSec, sym.sizeDot, sym.sizeStmt)
-
-			res, err := evalExpr(sym.sizeExpr, ctx)
-			if err != nil {
-				return nil, err
+		if !sym.defined {
+			if sym.weak {
+				result = append(result, asmUnitSymbol{
+					name:   sym.name,
+					secIdx: secIdxUndef,
+					offset: 0,
+					size:   0,
+					global: false,
+					weak:   true,
+					isFunc: sym.isFunc,
+					isTLS:  false,
+				})
 			}
 
-			if !res.isConst() || res.val < 0 {
-				return nil, asmErr(
-					ErrDirective, a.filename, sym.sizeExpr.line,
-					".size for %q must evaluate to non-negative constant", name,
-				)
-			}
-
-			size = uint64(res.val)
+			continue
 		}
 
-		result = append(result, elf64.Symbol{
+		size, err := a.resolveSymSize(sym)
+		if err != nil {
+			return nil, err
+		}
+
+		isTLS := sym.secIdx >= 0 && sym.secIdx < len(a.sections) && (a.sections[sym.secIdx].flags&shfTLS != 0)
+		result = append(result, asmUnitSymbol{
+			name:   sym.name,
+			secIdx: sym.secIdx,
+			offset: sym.offset,
+			size:   size,
+			global: sym.global,
+			weak:   sym.weak,
+			isFunc: sym.isFunc,
+			isTLS:  isTLS,
+		})
+	}
+
+	return result, nil
+}
+
+func (a *assembler) resolveSymSize(sym *symEntry) (uint64, error) {
+	if sym.sizeExpr == nil {
+		return sym.size, nil
+	}
+
+	ctx := a.evalCtxFor(sym.sizeSec, sym.sizeDot, sym.sizeStmt)
+
+	res, err := evalExpr(sym.sizeExpr, ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	if !res.isConst() || res.val < 0 {
+		return 0, asmErr(
+			ErrDirective, a.filename, sym.sizeExpr.line,
+			".size for %q must evaluate to non-negative constant", sym.name,
+		)
+	}
+
+	return uint64(res.val), nil
+}
+
+func unitToLegacyObject(unit *assembledUnit) *elf64.Object {
+	textSec := unit.sections[stdSecIdxText]
+	rodataSec := unit.sections[stdSecIdxRodata]
+	dataSec := unit.sections[stdSecIdxData]
+	bssSec := unit.sections[stdSecIdxBss]
+
+	elfSyms := make([]elf64.Symbol, 0, len(unit.symbols))
+
+	for _, sym := range unit.symbols {
+		kind, ok := legacySectionKind(sym.secIdx)
+		if !ok {
+			continue
+		}
+
+		elfSyms = append(elfSyms, elf64.Symbol{
 			Name:    sym.name,
-			Section: sym.section,
+			Section: kind,
 			Offset:  sym.offset,
-			Size:    size,
+			Size:    sym.size,
 			Global:  sym.global,
 			Weak:    sym.weak,
 			IsFunc:  sym.isFunc,
 		})
 	}
 
-	return result, nil
+	return &elf64.Object{
+		Text:         textSec.data,
+		Rodata:       rodataSec.data,
+		Data:         dataSec.data,
+		BssSize:      bssSec.size,
+		TextAlign:    textSec.align,
+		RodataAlign:  rodataSec.align,
+		DataAlign:    dataSec.align,
+		BssAlign:     bssSec.align,
+		Symbols:      elfSyms,
+		Relocs:       convertLegacyRelocs(textSec.relocs),
+		RodataRelocs: convertLegacyRelocs(rodataSec.relocs),
+		DataRelocs:   convertLegacyRelocs(dataSec.relocs),
+	}
+}
+
+func legacySectionKind(secIdx int) (elf64.SectionKind, bool) {
+	switch secIdx {
+	case secIdxUndef:
+		return elf64.SectionUndef, true
+	case stdSecIdxText:
+		return elf64.SectionText, true
+	case stdSecIdxRodata:
+		return elf64.SectionRodata, true
+	case stdSecIdxData:
+		return elf64.SectionData, true
+	case stdSecIdxBss:
+		return elf64.SectionBss, true
+	default:
+		return elf64.SectionUndef, false
+	}
+}
+
+func convertLegacyRelocs(relocs []asmReloc) []elf64.Reloc {
+	if len(relocs) == 0 {
+		return nil
+	}
+
+	out := make([]elf64.Reloc, 0, len(relocs))
+
+	for _, rel := range relocs {
+		if rel.symbol == "" {
+			continue
+		}
+
+		out = append(out, elf64.Reloc{
+			Offset: rel.offset,
+			Symbol: rel.symbol,
+			Type:   rel.relType,
+			Addend: rel.addend,
+		})
+	}
+
+	return out
 }
 
 func writeSigned32Patch(buf []byte, off uint64, val int64, filename string, line int) error {
@@ -925,7 +1397,38 @@ func writeSigned32Patch(buf []byte, off uint64, val int64, filename string, line
 	return nil
 }
 
+func validateIntWidthRange(val int64, width uint8, filename string, line int) error {
+	var (
+		minVal int64
+		maxVal int64
+	)
+
+	switch width {
+	case size8:
+		minVal, maxVal = math.MinInt8, math.MaxUint8
+	case size16:
+		minVal, maxVal = math.MinInt16, math.MaxUint16
+	case size32:
+		minVal, maxVal = math.MinInt32, math.MaxUint32
+	case size64:
+		return nil
+	default:
+		return asmErr(ErrEncode, filename, line, "invalid integer data width %d", width)
+	}
+
+	if val < minVal || val > maxVal {
+		return asmErr(ErrOperand, filename, line, "%d-byte integer value %d out of range", width, val)
+	}
+
+	return nil
+}
+
 func writeIntLE(buf []byte, off uint64, width uint8, val int64, filename string, line int) error {
+	err := validateIntWidthRange(val, width, filename, line)
+	if err != nil {
+		return err
+	}
+
 	raw := int64ToU64(val)
 
 	switch width {
@@ -937,8 +1440,6 @@ func writeIntLE(buf []byte, off uint64, width uint8, val int64, filename string,
 		binary.LittleEndian.PutUint32(buf[off:off+uint64(size32)], uint32(raw&math.MaxUint32))
 	case size64:
 		binary.LittleEndian.PutUint64(buf[off:off+uint64(size64)], raw)
-	default:
-		return asmErr(ErrEncode, filename, line, "invalid integer data width %d", width)
 	}
 
 	return nil

@@ -3,6 +3,7 @@ package linker_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 const (
 	testObjFilePerm = 0o600
 	testEntrySymbol = "_start"
+	testMainObjName = "main.o"
 )
 
 func TestLinkAndRunMinimalStaticExecutable(t *testing.T) {
@@ -30,10 +32,8 @@ func TestLinkAndRunMinimalStaticExecutable(t *testing.T) {
 	}
 
 	rawObj, err := elf64.WriteObject(&elf64.Object{
-		Text:    code,
-		Rodata:  nil,
-		Data:    nil,
-		BssSize: 0,
+		Text: code, Rodata: nil, Data: nil, BssSize: 0,
+		TextAlign: 0, RodataAlign: 0, DataAlign: 0, BssAlign: 0,
 		Symbols: []elf64.Symbol{
 			{
 				Name:    testEntrySymbol,
@@ -62,18 +62,12 @@ func TestLinkAndRunMinimalStaticExecutable(t *testing.T) {
 		t.Fatalf("write obj: %v", writeErr)
 	}
 
-	linkErr := linker.LinkContext(t.Context(), linker.Options{
-		InMemoryObjects: nil,
-		ObjectPaths:     []string{objPath},
-		OutputPath:      binPath,
-		EntrySymbol:     testEntrySymbol,
-	})
+	linkErr := linker.LinkContext(t.Context(), minimalTestLinkOptions([]string{objPath}, binPath))
 	if linkErr != nil {
 		t.Fatalf("linker.Link failed: %v", linkErr)
 	}
 
-	// #nosec G204 -- binPath is the freshly linked executable inside t.TempDir().
-	runErr := exec.CommandContext(t.Context(), binPath).Run()
+	runErr := runLinkedTestBinary(t, binPath)
 
 	var exitErr *exec.ExitError
 	if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 42 {
@@ -81,6 +75,35 @@ func TestLinkAndRunMinimalStaticExecutable(t *testing.T) {
 	}
 
 	verifyStaticELFWithReadelf(t, binPath)
+}
+
+func minimalTestLinkOptions(objPaths []string, binPath string) linker.Options {
+	return linker.Options{
+		InMemoryObjects: nil,
+		ObjectPaths:     objPaths,
+		OutputPath:      binPath,
+		EntrySymbol:     testEntrySymbol,
+		GCSections:      false,
+		PIE:             false,
+		NoRELRO:         false,
+		Strip:           linker.StripNone,
+		SplitDebugPath:  "",
+		ExtraSections:   nil,
+		DWARFBuilder:    nil,
+		Report:          nil,
+	}
+}
+
+func runLinkedTestBinary(t *testing.T, binPath string) error {
+	t.Helper()
+
+	// #nosec G204 -- binPath is the freshly linked executable inside t.TempDir().
+	err := exec.CommandContext(t.Context(), binPath).Run()
+	if err != nil {
+		return fmt.Errorf("run %s: %w", binPath, err)
+	}
+
+	return nil
 }
 
 func verifyStaticELFWithReadelf(t *testing.T, binPath string) {
@@ -116,12 +139,20 @@ func TestLinkMultiObjectCrossCallRodataAndBss(t *testing.T) {
 
 	linkErr := linker.LinkContext(t.Context(), linker.Options{
 		InMemoryObjects: []linker.NamedObject{
-			{Name: "main.o", Bytes: raw1},
+			{Name: testMainObjName, Bytes: raw1},
 			{Name: "helper.o", Bytes: raw2},
 		},
-		ObjectPaths: nil,
-		OutputPath:  binPath,
-		EntrySymbol: testEntrySymbol,
+		ObjectPaths:    nil,
+		OutputPath:     binPath,
+		EntrySymbol:    testEntrySymbol,
+		GCSections:     false,
+		PIE:            false,
+		NoRELRO:        false,
+		Strip:          linker.StripNone,
+		SplitDebugPath: "",
+		ExtraSections:  nil,
+		DWARFBuilder:   nil,
+		Report:         nil,
 	})
 	if linkErr != nil {
 		t.Fatalf("multi-object Link failed: %v", linkErr)
@@ -178,8 +209,12 @@ func buildMultiObjectMain(t *testing.T) []byte {
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text:    obj1Code,
 		Rodata:  []byte("ok!\n"),
-		Data:    nil,
-		BssSize: 0,
+		Data:        nil,
+		BssSize:     0,
+		TextAlign:   0,
+		RodataAlign: 0,
+		DataAlign:   0,
+		BssAlign:    0,
 		Symbols: []elf64.Symbol{
 			{
 				Name:    testEntrySymbol,
@@ -224,8 +259,12 @@ func buildMultiObjectHelper(t *testing.T) []byte {
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text:    obj2Code,
 		Rodata:  nil,
-		Data:    nil,
-		BssSize: 8,
+		Data:        nil,
+		BssSize:     8,
+		TextAlign:   0,
+		RodataAlign: 0,
+		DataAlign:   0,
+		BssAlign:    0,
 		Symbols: []elf64.Symbol{
 			{
 				Name: "helper", Section: elf64.SectionText, Offset: 0,
@@ -258,6 +297,7 @@ func testLinkUndefinedSymbol(t *testing.T) {
 
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text: []byte{0xe8, 0, 0, 0, 0, 0xc3}, Rodata: nil, Data: nil, BssSize: 0,
+		TextAlign: 0, RodataAlign: 0, DataAlign: 0, BssAlign: 0,
 		Symbols: []elf64.Symbol{
 			{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 6, Global: true, Weak: false, IsFunc: true},
 		},
@@ -275,6 +315,14 @@ func testLinkUndefinedSymbol(t *testing.T) {
 		ObjectPaths:     nil,
 		OutputPath:      filepath.Join(t.TempDir(), "out"),
 		EntrySymbol:     testEntrySymbol,
+		GCSections:      false,
+		PIE:             false,
+		NoRELRO:         false,
+		Strip:           linker.StripNone,
+		SplitDebugPath:  "",
+		ExtraSections:   nil,
+		DWARFBuilder:    nil,
+		Report:          nil,
 	})
 	if !errors.Is(err, linker.ErrUndefinedSymbol) {
 		t.Fatalf("err = %v, want ErrUndefinedSymbol", err)
@@ -286,6 +334,7 @@ func testLinkDuplicateStrongSymbol(t *testing.T) {
 
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text: []byte{0xc3}, Rodata: nil, Data: nil, BssSize: 0,
+		TextAlign: 0, RodataAlign: 0, DataAlign: 0, BssAlign: 0,
 		Symbols: []elf64.Symbol{
 			{Name: testEntrySymbol, Section: elf64.SectionText, Offset: 0, Size: 1, Global: true, Weak: false, IsFunc: true},
 		},
@@ -300,9 +349,17 @@ func testLinkDuplicateStrongSymbol(t *testing.T) {
 			{Name: "a.o", Bytes: raw},
 			{Name: "b.o", Bytes: raw},
 		},
-		ObjectPaths: nil,
-		OutputPath:  filepath.Join(t.TempDir(), "out"),
-		EntrySymbol: testEntrySymbol,
+		ObjectPaths:    nil,
+		OutputPath:     filepath.Join(t.TempDir(), "out"),
+		EntrySymbol:    testEntrySymbol,
+		GCSections:     false,
+		PIE:            false,
+		NoRELRO:        false,
+		Strip:          linker.StripNone,
+		SplitDebugPath: "",
+		ExtraSections:  nil,
+		DWARFBuilder:   nil,
+		Report:         nil,
 	})
 	if !errors.Is(err, linker.ErrDuplicateSymbol) {
 		t.Fatalf("err = %v, want ErrDuplicateSymbol", err)

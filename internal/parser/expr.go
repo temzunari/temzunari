@@ -9,6 +9,7 @@ import (
 
 const (
 	bpLowest    = 0
+	bpRange     = 5
 	bpLogicalOr = 10
 	bpLogicalAn = 20
 	bpCompare   = 30
@@ -26,6 +27,15 @@ func (parser *parser) parseExpr() bool {
 }
 
 func (parser *parser) parseExprBP(minBP int) bool {
+	if !parser.enterNesting() {
+		parser.leaveNesting()
+		parser.bumpErrorToken()
+
+		return false
+	}
+
+	defer parser.leaveNesting()
+
 	parser.lastExprEndedWithBlock = false
 	checkpoint := parser.checkpoint()
 
@@ -37,13 +47,31 @@ func (parser *parser) parseExprBP(minBP int) bool {
 	parser.parsePostfixLoop(checkpoint, allowTypeArgs)
 
 	for {
-		leftBP, rightBP, isInfix := infixBindingPower(parser.peekKind())
+		if parser.atContextualIdent("is") && bpCompare >= minBP {
+			parser.lastExprEndedWithBlock = false
+			parser.builder.StartNodeAt(checkpoint, cst.NodeIsExpr)
+			parser.bump() // Consume `is`.
+			parser.parsePattern()
+			parser.builder.FinishNode()
+
+			continue
+		}
+
+		opKind := parser.peekKind()
+		leftBP, rightBP, isInfix := infixBindingPower(opKind)
+
 		if !isInfix || leftBP < minBP {
 			break
 		}
 
 		parser.lastExprEndedWithBlock = false
-		parser.builder.StartNodeAt(checkpoint, cst.NodeBinaryExpr)
+
+		nodeKind := cst.NodeBinaryExpr
+		if opKind == lexer.TokenDotDot || opKind == lexer.TokenDotDotEqual {
+			nodeKind = cst.NodeRangeExpr
+		}
+
+		parser.builder.StartNodeAt(checkpoint, nodeKind)
 		parser.bump() // Consume infix operator.
 		parser.parseExprBP(rightBP)
 		parser.builder.FinishNode()
@@ -54,6 +82,10 @@ func (parser *parser) parseExprBP(minBP int) bool {
 
 func (parser *parser) parsePrefixExpr() (bool, bool) {
 	kind := parser.peekKind()
+
+	if parser.parseSpecialIdentPrefix(kind) {
+		return false, true
+	}
 
 	if kind == lexer.TokenIdent || kind == lexer.TokenKeywordMacro {
 		parser.startNode(cst.NodeIdentExpr)
@@ -86,6 +118,40 @@ func (parser *parser) parsePrefixExpr() (bool, bool) {
 	return parser.parseCompoundPrefixExpr(kind)
 }
 
+func (parser *parser) parseSpecialIdentPrefix(kind lexer.TokenKind) bool {
+	if kind != lexer.TokenIdent {
+		return false
+	}
+
+	const secondLookahead = 2
+
+	if parser.peekNthKind(1) == lexer.TokenColon {
+		bodyKind := parser.peekNthKind(secondLookahead)
+
+		if bodyKind == lexer.TokenLBrace {
+			parser.parseLabeledBlockExpr(true)
+
+			return true
+		}
+
+		if bodyKind == lexer.TokenKeywordFor {
+			parser.parseLoopExpr(true)
+
+			return true
+		}
+	}
+
+	if parser.atContextualIdent("matches") &&
+		parser.peekNthKind(1) == lexer.TokenBang &&
+		parser.peekNthKind(secondLookahead) == lexer.TokenLParen {
+		parser.parseMatchesExpr()
+
+		return true
+	}
+
+	return false
+}
+
 func isUnaryPrefixOp(kind lexer.TokenKind) bool {
 	unaryOps := [...]lexer.TokenKind{
 		lexer.TokenPlus,
@@ -99,16 +165,78 @@ func isUnaryPrefixOp(kind lexer.TokenKind) bool {
 }
 
 func (parser *parser) parseParenExpr() {
-	parser.startNode(cst.NodeParenExpr)
-	parser.bump() // Consume `(`.
+	if parser.looksLikeTupleExpr() {
+		parser.parseTupleExpr()
 
-	if !parser.at(lexer.TokenRParen) {
-		parser.parseExpr()
-	} else {
-		parser.reportExpected(diagCodeExpectedExpr, "expression inside `()`", "")
+		return
 	}
 
+	parser.startNode(cst.NodeParenExpr)
+	parser.bump() // Consume `(`.
+	parser.parseExpr()
 	parser.expect(lexer.TokenRParen, "close the parenthesized expression with `)`")
+	parser.builder.FinishNode()
+}
+
+func (parser *parser) looksLikeTupleExpr() bool {
+	if parser.peekNthKind(1) == lexer.TokenRParen {
+		return true
+	}
+
+	depth := 0
+
+	for offset := 1; ; offset++ {
+		kind := parser.peekNthKind(offset)
+		if kind == lexer.TokenEOF {
+			return false
+		}
+
+		if isOpenDelim(kind) {
+			depth++
+
+			continue
+		}
+
+		if isCloseDelim(kind) {
+			if depth == 0 {
+				return false
+			}
+
+			depth--
+
+			continue
+		}
+
+		if kind == lexer.TokenComma && depth == 0 {
+			return true
+		}
+	}
+}
+
+func isOpenDelim(kind lexer.TokenKind) bool {
+	return kind == lexer.TokenLParen || kind == lexer.TokenLBracket || kind == lexer.TokenLBrace
+}
+
+func isCloseDelim(kind lexer.TokenKind) bool {
+	return kind == lexer.TokenRParen || kind == lexer.TokenRBracket || kind == lexer.TokenRBrace
+}
+
+func (parser *parser) parseTupleExpr() {
+	parser.startNode(cst.NodeTupleExpr)
+	parser.bump() // Consume `(`.
+
+	sync := isDelimitedItemSync(lexer.TokenRParen)
+	atEnd := func() bool {
+		return parser.at(lexer.TokenRParen) || parser.atEOF() || parser.at(lexer.TokenSemicolon)
+	}
+	parseElem := func() {
+		if !parser.parseExpr() {
+			parser.skipIntoErrorNode(sync)
+		}
+	}
+
+	parser.parseCommaSeparated(atEnd, sync, parseElem, "separate tuple elements with `,`")
+	parser.expect(lexer.TokenRParen, "close tuple expression with `)`")
 	parser.builder.FinishNode()
 }
 
@@ -158,7 +286,13 @@ func (parser *parser) parsePrimaryPostfix(
 
 		parser.builder.StartNodeAt(checkpoint, cst.NodeSelectorExpr)
 		parser.bump() // Consume `.`.
-		parser.expect(lexer.TokenIdent, "provide a member name after `.`")
+
+		if parser.at(lexer.TokenInt) || parser.at(lexer.TokenFloat) {
+			parser.bump()
+		} else {
+			parser.expect(lexer.TokenIdent, "provide a member name after `.`")
+		}
+
 		parser.builder.FinishNode()
 
 		return true, true
@@ -239,15 +373,6 @@ func (parser *parser) parseArg() {
 		return
 	}
 
-	firstTok := parser.peekToken()
-	parser.reportErrorAt(
-		diagCodeMissingArgLabel,
-		"call arguments must be named (`label: expr`)",
-		"missing argument label before expression",
-		"prefix the argument with `<param_name>:`",
-		firstTok,
-	)
-
 	if !parser.parseExpr() && !isExprTerminator(parser.peekKind()) {
 		parser.skipIntoErrorNode(isDelimitedItemSync(lexer.TokenRParen))
 	}
@@ -256,6 +381,10 @@ func (parser *parser) parseArg() {
 }
 
 func infixBindingPower(kind lexer.TokenKind) (int, int, bool) {
+	if kind == lexer.TokenDotDot || kind == lexer.TokenDotDotEqual {
+		return bpRange, bpRange + 1, true
+	}
+
 	if leftBP, ok := logicalOrCompareBP(kind); ok {
 		return leftBP, leftBP + 1, true
 	}
@@ -335,6 +464,7 @@ type typeLookahead struct {
 	source        *parser
 	offset        int
 	pendingAngles int
+	depth         int
 }
 
 func (parser *parser) looksLikeTypeArgsFollow() (lexer.TokenKind, bool) {
@@ -346,6 +476,7 @@ func (parser *parser) looksLikeTypeArgsFollow() (lexer.TokenKind, bool) {
 		source:        parser,
 		offset:        0,
 		pendingAngles: 0,
+		depth:         0,
 	}
 
 	if !scanner.scanTypeArgList() {
@@ -366,6 +497,18 @@ func (scanner *typeLookahead) peekKind() lexer.TokenKind {
 	}
 
 	return scanner.source.peekNthKind(scanner.offset)
+}
+
+func (scanner *typeLookahead) peekNextKind() lexer.TokenKind {
+	if scanner.pendingAngles > 1 {
+		return lexer.TokenGreater
+	}
+
+	if scanner.pendingAngles == 1 {
+		return scanner.source.peekNthKind(scanner.offset)
+	}
+
+	return scanner.source.peekNthKind(scanner.offset + 1)
 }
 
 func (scanner *typeLookahead) consume() {
@@ -417,7 +560,7 @@ func (scanner *typeLookahead) scanTypeArgList() bool {
 	}
 
 	for {
-		if !scanner.scanType() {
+		if !scanner.scanTypeArg() {
 			return false
 		}
 
@@ -435,17 +578,85 @@ func (scanner *typeLookahead) scanTypeArgList() bool {
 	}
 }
 
+func (scanner *typeLookahead) scanTypeArg() bool {
+	kind := scanner.peekKind()
+	if kind == lexer.TokenIdent && scanner.peekNextKind() == lexer.TokenEqual {
+		scanner.consume() // Consume associated type name.
+		scanner.consume() // Consume `=`.
+
+		return scanner.scanType()
+	}
+
+	if kind == lexer.TokenInt || kind == lexer.TokenByte ||
+		kind == lexer.TokenKeywordTrue || kind == lexer.TokenKeywordFalse {
+		scanner.consume()
+
+		return true
+	}
+
+	if kind == lexer.TokenMinus {
+		scanner.consume()
+
+		if scanner.peekKind() == lexer.TokenInt {
+			scanner.consume()
+
+			return true
+		}
+
+		return false
+	}
+
+	return scanner.scanType()
+}
+
 func (scanner *typeLookahead) scanType() bool {
+	scanner.depth++
+	if scanner.depth > maxParseDepth {
+		scanner.depth--
+
+		return false
+	}
+
+	defer func() {
+		scanner.depth--
+	}()
+
+	if !scanner.scanBaseType() {
+		return false
+	}
+
+	if scanner.peekKind() == lexer.TokenCaret {
+		scanner.consume()
+
+		if scanner.peekKind() == lexer.TokenLBrace {
+			scanner.consume()
+
+			for scanner.peekKind() != lexer.TokenRBrace && scanner.peekKind() != lexer.TokenEOF {
+				scanner.consume()
+			}
+
+			if scanner.peekKind() != lexer.TokenRBrace {
+				return false
+			}
+
+			scanner.consume()
+		}
+	}
+
+	return true
+}
+
+func (scanner *typeLookahead) scanBaseType() bool {
 	kind := scanner.peekKind()
 
 	if kind == lexer.TokenStar {
+		return scanner.scanPointerType()
+	}
+
+	if kind == lexer.TokenKeywordDyn {
 		scanner.consume()
 
-		if scanner.peekKind() == lexer.TokenKeywordConst {
-			scanner.consume()
-		}
-
-		return scanner.scanType()
+		return scanner.scanNamedType()
 	}
 
 	if kind == lexer.TokenLBracket {
@@ -456,6 +667,10 @@ func (scanner *typeLookahead) scanType() bool {
 		return scanner.scanFuncType()
 	}
 
+	if kind == lexer.TokenLParen {
+		return scanner.scanTupleType()
+	}
+
 	if kind == lexer.TokenIdent || kind == lexer.TokenKeywordMacro {
 		return scanner.scanNamedType()
 	}
@@ -463,8 +678,74 @@ func (scanner *typeLookahead) scanType() bool {
 	return false
 }
 
+func (scanner *typeLookahead) scanPointerType() bool {
+	scanner.consume()
+
+	if scanner.peekKind() == lexer.TokenKeywordConst {
+		scanner.consume()
+	}
+
+	if scanner.peekKind() == lexer.TokenKeywordDyn {
+		scanner.consume()
+	}
+
+	return scanner.scanType()
+}
+
+func (scanner *typeLookahead) scanTupleType() bool {
+	scanner.consume() // `(`
+
+	if scanner.peekKind() == lexer.TokenRParen {
+		scanner.consume()
+
+		return true
+	}
+
+	for {
+		if !scanner.scanType() {
+			return false
+		}
+
+		if scanner.peekKind() == lexer.TokenComma {
+			scanner.consume()
+
+			if scanner.peekKind() == lexer.TokenRParen {
+				scanner.consume()
+
+				return true
+			}
+
+			continue
+		}
+
+		if scanner.peekKind() == lexer.TokenRParen {
+			scanner.consume()
+
+			return true
+		}
+
+		return false
+	}
+}
+
 func (scanner *typeLookahead) scanSliceOrArrayType() bool {
 	scanner.consume() // `[`
+
+	if scanner.peekKind() == lexer.TokenStar {
+		scanner.consume() // `*`
+
+		if scanner.peekKind() != lexer.TokenRBracket {
+			return false
+		}
+
+		scanner.consume() // `]`
+
+		if scanner.peekKind() == lexer.TokenKeywordConst {
+			scanner.consume()
+		}
+
+		return scanner.scanType()
+	}
 
 	if scanner.peekKind() == lexer.TokenRBracket {
 		scanner.consume() // `]`

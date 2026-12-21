@@ -343,3 +343,143 @@ func TestLowerUnterminatedStringDoesNotDuplicateDiagnostic(t *testing.T) {
 		t.Fatalf("expected *ast.BadExpr for unterminated string, got %T", varDecl.Init)
 	}
 }
+
+func TestLowerValidFloatLiterals(t *testing.T) {
+	t.Parallel()
+
+	validCases := []struct {
+		name       string
+		lit        string
+		wantVal    float64
+		wantSuffix ast.FloatSuffix
+	}{
+		{name: "exp_no_dot_f64", lit: "1e5f64", wantVal: 1e5, wantSuffix: ast.FloatSuffixF64},
+		{name: "exp_neg_no_dot_f32", lit: "1E-3f32", wantVal: float64(float32(1e-3)), wantSuffix: ast.FloatSuffixF32},
+		{name: "exp_plus_underscores", lit: "1_000.5_0e+1_0f64", wantVal: 1000.5e10, wantSuffix: ast.FloatSuffixF64},
+		{name: "exp_no_dot_underscore", lit: "2_0e3f64", wantVal: 20e3, wantSuffix: ast.FloatSuffixF64},
+	}
+
+	for _, testCase := range validCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			src := "function f() { var v = " + testCase.lit + "; }\n"
+			_, astFile := lowerClean(t, testCase.name+".tmznr", src)
+			expr := extractSingleExpr(t, astFile)
+
+			floatLit, ok := expr.(*ast.FloatLit)
+			if !ok {
+				t.Fatalf("expected *ast.FloatLit, got %T", expr)
+			}
+
+			if floatLit.Suffix != testCase.wantSuffix || floatLit.Value != testCase.wantVal {
+				t.Fatalf("got (val=%v, suffix=%v), want (val=%v, suffix=%v)",
+					floatLit.Value, floatLit.Suffix, testCase.wantVal, testCase.wantSuffix)
+			}
+		})
+	}
+}
+
+func TestLowerMalformedFloatLiterals(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []struct {
+		name         string
+		lit          string
+		wantBadSlice string
+	}{
+		{name: "consecutive_underscores", lit: "1__2.3f64", wantBadSlice: "__"},
+		{name: "underscore_before_dot", lit: "1_.2f64", wantBadSlice: "_"},
+		{name: "underscore_after_dot", lit: "1._2f64", wantBadSlice: "_"},
+		{name: "underscore_before_exp", lit: "1.2_e3f64", wantBadSlice: "_"},
+		{name: "underscore_after_exp", lit: "1.2e_3f64", wantBadSlice: "_"},
+		{name: "underscore_after_exp_plus", lit: "1.2e+_3f64", wantBadSlice: "_"},
+		{name: "underscore_after_exp_minus", lit: "1.2e-_3f64", wantBadSlice: "_"},
+		{name: "underscore_no_dot_before_exp", lit: "1_e5f64", wantBadSlice: "_"},
+		{name: "underscore_no_dot_after_exp", lit: "1e_5f64", wantBadSlice: "_"},
+		{name: "trailing_underscore_dot", lit: "1.2_f64", wantBadSlice: "_"},
+		{name: "trailing_underscore_exp", lit: "1e5_f64", wantBadSlice: "_"},
+		{name: "missing_suffix_exp_no_dot", lit: "2e10", wantBadSlice: "2e10"},
+	}
+
+	for _, testCase := range invalidCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			src := "function f() { var v = " + testCase.lit + "; }\n"
+			_, file, astFile, bag := lowerWithDiagnostics(t, testCase.name+".tmznr", src)
+
+			if !hasDiagCode(bag, "E0210") {
+				t.Fatalf("expected E0210 diagnostic for %q, got %+v", testCase.lit, bag.Diagnostics())
+			}
+
+			expr := extractSingleExpr(t, astFile)
+			if _, isBad := expr.(*ast.BadExpr); !isBad {
+				t.Fatalf("expected *ast.BadExpr for %q, got %T", testCase.lit, expr)
+			}
+
+			span, hasSpan := bag.Diagnostics()[0].PrimarySpan()
+			if !hasSpan {
+				t.Fatalf("expected primary span on E0210 diagnostic")
+			}
+
+			slice, err := file.Slice(span)
+			if err != nil {
+				t.Fatalf("file.Slice error: %v", err)
+			}
+
+			if slice != testCase.wantBadSlice {
+				t.Fatalf("E0210 span text = %q, want %q", slice, testCase.wantBadSlice)
+			}
+		})
+	}
+}
+
+func TestLowerMultilineStringEscapeDiagnosticSpans(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		lit          string
+		wantBadSlice string
+	}{
+		{name: "no_leading_newline_unknown", lit: "\"\"\"abc\\qdef\"\"\"", wantBadSlice: `\q`},
+		{name: "lf_leading_unknown", lit: "\"\"\"\nabc\\qdef\"\"\"", wantBadSlice: `\q`},
+		{name: "crlf_leading_bad_hex", lit: "\"\"\"\r\nabc\\xZZdef\"\"\"", wantBadSlice: `\xZZ`},
+		{name: "crlf_leading_bad_unicode", lit: "\"\"\"\r\nhello \\u{110000} world\"\"\"", wantBadSlice: `\u{110000}`},
+		{name: "lf_leading_incomplete_hex", lit: "\"\"\"\n\\x1\"\"\"", wantBadSlice: `\x1`},
+		{name: "no_leading_newline_unclosed_unicode", lit: "\"\"\"hi \\u{1234\"\"\"", wantBadSlice: `\u{1234`},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			src := "function f() { var s = " + testCase.lit + "; }\n"
+			_, file, astFile, bag := lowerWithDiagnostics(t, testCase.name+".tmznr", src)
+
+			if countDiagCode(bag, diagCodeInvalidEscape) != 1 {
+				t.Fatalf("expected 1 E0205 diagnostic, got %+v", bag.Diagnostics())
+			}
+
+			expr := extractSingleExpr(t, astFile)
+			if _, isBad := expr.(*ast.BadExpr); !isBad {
+				t.Fatalf("expected *ast.BadExpr, got %T", expr)
+			}
+
+			span, hasSpan := bag.Diagnostics()[0].PrimarySpan()
+			if !hasSpan {
+				t.Fatalf("expected primary span on E0205 diagnostic")
+			}
+
+			slice, err := file.Slice(span)
+			if err != nil {
+				t.Fatalf("file.Slice error: %v", err)
+			}
+
+			if slice != testCase.wantBadSlice {
+				t.Fatalf("E0205 primary span text = %q, want %q", slice, testCase.wantBadSlice)
+			}
+		})
+	}
+}

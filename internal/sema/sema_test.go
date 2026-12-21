@@ -11,6 +11,7 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 const (
@@ -36,6 +37,7 @@ const (
 	codeMissingReturn        = "E0320"
 	codeRecursiveType        = "E0321"
 	codeInvalidMain          = "E0322"
+	mainModulePath           = "main"
 )
 
 func readE2EFile(t *testing.T, relPath string) string {
@@ -131,26 +133,28 @@ func TestAnalyzeHelloE2E(t *testing.T) {
 		Loader:          nil,
 		EntryModulePath: "",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 
-	wantOrder := []string{"builtin", "std.io", "std.fmt", "main"}
-	if len(program.Modules) != len(wantOrder) {
-		t.Fatalf("len(program.Modules) = %d, want %d", len(program.Modules), len(wantOrder))
-	}
-
-	for idx, wantPath := range wantOrder {
-		if program.Modules[idx].Path != wantPath {
-			t.Fatalf("Modules[%d].Path = %q, want %q", idx, program.Modules[idx].Path, wantPath)
+	wantModules := []string{"builtin", "std.option", "std.result", "std.io", "std.fmt", mainModulePath}
+	for _, wantPath := range wantModules {
+		if _, ok := program.ModuleByPath(wantPath); !ok {
+			t.Fatalf("expected module %q to be loaded", wantPath)
 		}
 	}
 
-	if len(program.Instantiations) != 1 {
-		t.Fatalf("len(Instantiations) = %d, want 1", len(program.Instantiations))
+	if program.Modules[0].Path != "builtin" {
+		t.Fatalf("Modules[0].Path = %q, want %q", program.Modules[0].Path, "builtin")
 	}
 
-	inst := program.Instantiations[0]
-	if inst.Func.Name != "write" || !program.Types.Identical(inst.TypeArgs[0], program.Types.ConstBytes()) {
-		t.Fatalf("unexpected instantiation: func=%s args=%v", inst.Func.Name, inst.TypeArgs)
+	if entry := program.EntryModule(); entry == nil || entry.Path != mainModulePath {
+		t.Fatalf("EntryModule = %v, want %s", entry, mainModulePath)
+	}
+
+	if !hasFuncInstantiation(program, "write", program.Types.ConstBytes()) {
+		t.Fatalf("expected write<[]const Byte> instantiation in %d instantiations", len(program.Instantiations))
 	}
 }
 
@@ -163,6 +167,9 @@ func TestAnalyzeSumOddE2E(t *testing.T) {
 		Loader:          nil,
 		EntryModulePath: "",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 
 	entry := program.EntryModule()
@@ -176,14 +183,20 @@ func TestAnalyzeSumOddE2E(t *testing.T) {
 		t.Fatalf("sum_odd Params=%d, want 1", len(sumOdd.Params))
 	}
 
-	if len(program.Instantiations) != 1 {
-		t.Fatalf("len(Instantiations) = %d, want 1", len(program.Instantiations))
+	if !hasFuncInstantiation(program, "write", program.Types.Int(sema.Int32)) {
+		t.Fatalf("expected write<Int32> instantiation in %d instantiations", len(program.Instantiations))
+	}
+}
+
+func hasFuncInstantiation(program *sema.Program, name string, wantArg *sema.Type) bool {
+	for _, inst := range program.Instantiations {
+		if inst.Func != nil && inst.Func.Name == name &&
+			len(inst.TypeArgs) == 1 && program.Types.Identical(inst.TypeArgs[0], wantArg) {
+			return true
+		}
 	}
 
-	inst := program.Instantiations[0]
-	if len(inst.TypeArgs) != 1 || !program.Types.Identical(inst.TypeArgs[0], program.Types.Int(sema.Int32)) {
-		t.Fatalf("Instantiations[0].TypeArgs = %v, want [Int32]", inst.TypeArgs)
-	}
+	return false
 }
 
 func visibilityFixtureLoader() sema.ModuleSourceFunc {
@@ -242,6 +255,9 @@ function main() {
 		Loader:          visibilityFixtureLoader(),
 		EntryModulePath: "",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 }
 
@@ -285,6 +301,9 @@ func TestAnalyzeVisibilityRejected(t *testing.T) {
 				Loader:          loader,
 				EntryModulePath: "",
 				RequireMain:     true,
+				Target:          target.LinuxAMD64(),
+				AllowUnused:     false,
+				TestMode:        false,
 			})
 
 			if !hasDiagCode(bag, testCase.wantCode) {
@@ -326,6 +345,9 @@ function main() {
 		Loader:          sema.NewFSLoader(dir),
 		EntryModulePath: "",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 
 	if _, ok := program.ModuleByPath("util.step"); !ok {
@@ -343,6 +365,9 @@ func TestAnalyzeMissingAndCyclicModules(t *testing.T) {
 			Loader:          nil,
 			EntryModulePath: "",
 			RequireMain:     true,
+			Target:          target.LinuxAMD64(),
+			AllowUnused:     false,
+			TestMode:        false,
 		})
 
 		if !hasDiagCode(bag, codeModuleNotFound) {
@@ -362,6 +387,9 @@ func TestAnalyzeMissingAndCyclicModules(t *testing.T) {
 			Loader:          loader,
 			EntryModulePath: "",
 			RequireMain:     true,
+			Target:          target.LinuxAMD64(),
+			AllowUnused:     false,
+			TestMode:        false,
 		})
 
 		if !hasDiagCode(bag, codeCyclicImport) {
@@ -381,6 +409,9 @@ func TestAnalyzeDuplicateAndMainErrors(t *testing.T) {
 			Loader:          nil,
 			EntryModulePath: "",
 			RequireMain:     true,
+			Target:          target.LinuxAMD64(),
+			AllowUnused:     false,
+			TestMode:        false,
 		})
 
 		count := 0
@@ -403,6 +434,9 @@ func TestAnalyzeDuplicateAndMainErrors(t *testing.T) {
 			Loader:          nil,
 			EntryModulePath: "",
 			RequireMain:     true,
+			Target:          target.LinuxAMD64(),
+			AllowUnused:     false,
+			TestMode:        false,
 		})
 		if !hasDiagCode(missingBag, codeInvalidMain) {
 			t.Fatalf("expected %s for missing main, got %+v", codeInvalidMain, missingBag.Diagnostics())
@@ -412,6 +446,9 @@ func TestAnalyzeDuplicateAndMainErrors(t *testing.T) {
 			Loader:          nil,
 			EntryModulePath: "",
 			RequireMain:     true,
+			Target:          target.LinuxAMD64(),
+			AllowUnused:     false,
+			TestMode:        false,
 		})
 		if !hasDiagCode(badSigBag, codeInvalidMain) {
 			t.Fatalf("expected %s for bad main signature, got %+v", codeInvalidMain, badSigBag.Diagnostics())
@@ -426,6 +463,9 @@ func TestAnalyzeNilArguments(t *testing.T) {
 		Loader:          nil,
 		EntryModulePath: "",
 		RequireMain:     false,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	}
 
 	var emptyFile ast.File

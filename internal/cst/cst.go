@@ -86,11 +86,12 @@ func (tree *Tree) WriteDump(writer io.Writer) error {
 
 // Node represents an immutable internal (non-terminal) CST node.
 type Node struct {
-	kind     NodeKind
-	span     source.Span
-	parent   *Node
-	index    int
-	children []Element
+	kind        NodeKind
+	span        source.Span
+	trimmedSpan source.Span
+	parent      *Node
+	index       int
+	children    []Element
 }
 
 // Kind returns the syntactic NodeKind of node, or NodeInvalid if node is nil.
@@ -114,22 +115,11 @@ func (node *Node) Span() source.Span {
 // TrimmedSpan returns the source.Span from the first non-trivia token to the last
 // non-trivia token within node, or an invalid zero Span if node contains no non-trivia tokens.
 func (node *Node) TrimmedSpan() source.Span {
-	firstTok, hasFirst := node.FirstNonTriviaToken()
-	if !hasFirst {
+	if node == nil {
 		return zeroSpan()
 	}
 
-	lastTok, hasLast := node.LastNonTriviaToken()
-	if !hasLast {
-		return zeroSpan()
-	}
-
-	merged, err := firstTok.Span().Merge(lastTok.Span())
-	if err != nil {
-		return zeroSpan()
-	}
-
-	return merged
+	return node.trimmedSpan
 }
 
 // Parent returns the parent Node of node, or nil if node is nil or the root.

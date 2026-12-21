@@ -235,3 +235,64 @@ func TestFileSetErrors(t *testing.T) {
 		t.Fatalf("FileSet.SpanRange(unknown) err = %v, want ErrFileNotFound", err)
 	}
 }
+
+func TestFileSetAttachFileNoIDCollisionAndIncludesExtras(t *testing.T) {
+	t.Parallel()
+
+	cacheBase := source.FileID(1 << 20)
+	cacheFS := source.NewFileSetWithBaseID(cacheBase)
+	cachedFile := cacheFS.Add("std/io.tmznr", "public type Writer struct {}\n")
+
+	externalFS := source.NewFileSet()
+	externalID1 := externalFS.Add("entry.tmznr", "function main() {}\n")
+
+	fileSet := source.NewFileSet()
+	fileSet.AttachFile(nil)
+	fileSet.AttachFile(externalID1)
+	// Idempotent duplicate attach must not increase Len or duplicate Files entry.
+	fileSet.AttachFile(externalID1)
+	fileSet.AttachFile(cachedFile)
+
+	// Adding after attaching ID=1 must skip ID=1 and avoid colliding with externalID1.
+	addedFile := fileSet.Add("extra.tmznr", "const x = 1i32;\n")
+	if addedFile.ID() == externalID1.ID() {
+		t.Fatalf("Add() collided with attached FileID %d", externalID1.ID())
+	}
+
+	// Attaching a different *File with an already-occupied ID must not corrupt existing entry.
+	otherFS := source.NewFileSet()
+	colliding := otherFS.Add("colliding.tmznr", "const bad = 0i32;\n")
+	fileSet.AttachFile(colliding)
+
+	wantFiles := []*source.File{externalID1, cachedFile, addedFile}
+	assertFileSetContents(t, fileSet, wantFiles)
+}
+
+func assertFileSetContents(t *testing.T, fileSet *source.FileSet, wantFiles []*source.File) {
+	t.Helper()
+
+	if fileSet.Len() != len(wantFiles) {
+		t.Fatalf("FileSet.Len() = %d, want %d", fileSet.Len(), len(wantFiles))
+	}
+
+	files := fileSet.Files()
+	if len(files) != len(wantFiles) {
+		t.Fatalf("len(FileSet.Files()) = %d, want %d", len(files), len(wantFiles))
+	}
+
+	for idx, wantFile := range wantFiles {
+		if files[idx] != wantFile {
+			t.Fatalf("Files()[%d] = %v, want %v", idx, files[idx], wantFile)
+		}
+
+		gotFile, found := fileSet.File(wantFile.ID())
+		if !found || gotFile != wantFile {
+			t.Fatalf("File(%d) = (%v, %v), want (%v, true)", wantFile.ID(), gotFile, found, wantFile)
+		}
+
+		sliced, err := fileSet.Slice(wantFile.FullSpan())
+		if err != nil || sliced != wantFile.Content() {
+			t.Fatalf("Slice(%d) = (%q, %v), want (%q, nil)", wantFile.ID(), sliced, err, wantFile.Content())
+		}
+	}
+}

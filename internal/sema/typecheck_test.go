@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/temzunari/temzunari/internal/sema"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 type diagTestCase struct {
@@ -24,6 +25,9 @@ func runDiagCases(t *testing.T, cases []diagTestCase) {
 				Loader:          nil,
 				EntryModulePath: "",
 				RequireMain:     false,
+				Target:          target.LinuxAMD64(),
+				AllowUnused:     false,
+				TestMode:        false,
 			})
 
 			if !hasDiagCode(bag, testCase.wantCode) {
@@ -38,7 +42,7 @@ func TestTypeCheckOperatorsAndConversions(t *testing.T) {
 
 	src := `function check_all(flag: Bool, a: Int32, b: Int32, port: UInt16, raw: []Byte): Int32 {
     var ro: []const Byte = raw;
-    var ro2: []const UInt8 = ro;
+    var _ro2: []const UInt8 = ro;
     var byteVal: Byte = 255u8;
     var u8Val: UInt8 = byteVal;
 
@@ -63,6 +67,9 @@ func TestTypeCheckOperatorsAndConversions(t *testing.T) {
 		Loader:          nil,
 		EntryModulePath: "",
 		RequireMain:     false,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 }
 
@@ -70,11 +77,11 @@ func TestTypeCheckNegatedSignedMinLiterals(t *testing.T) {
 	t.Parallel()
 
 	src := `function mins() {
-    const a = -128i8;
-    const b = -32768i16;
-    const c = -2147483648i32;
-    const d = -9223372036854775808i64;
-    const e = -42i32;
+    const _a = -128i8;
+    const _b = -32768i16;
+    const _c = -2147483648i32;
+    const _d = -9223372036854775808i64;
+    const _e = -42i32;
 }
 `
 
@@ -82,6 +89,9 @@ func TestTypeCheckNegatedSignedMinLiterals(t *testing.T) {
 		Loader:          nil,
 		EntryModulePath: "",
 		RequireMain:     false,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 
 	entry := program.EntryModule()
@@ -117,8 +127,8 @@ func TestTypeCheckOperatorAndAssignDiagnostics(t *testing.T) {
 			wantCode: codeTypeMismatch,
 		},
 		{
-			name:     "slice equality rejected",
-			src:      "function f() { const eq = \"a\" == \"b\"; }\n",
+			name:     "non-string slice equality rejected",
+			src:      "function f(a: []const Int32, b: []const Int32): Bool { return a == b; }\n",
 			wantCode: codeSliceComparison,
 		},
 		{
@@ -180,9 +190,12 @@ func TestTypeCheckCallAndGenericDiagnostics(t *testing.T) {
 			wantCode: codeCannotInferTypeParam,
 		},
 		{
-			name: "fmt.write rejects Bool value",
-			src: "import std.fmt;\nimport std.io;\n" +
-				"function main() { const out = io.stdout(); fmt.write(to: out, format: \"{}\", value: true); }\n",
+			name: "fmt.write rejects non-Display struct value",
+			src: "import std.fmt;\nimport std.io;\ntype NoDisplay struct { x: Int32 }\n" +
+				"function main() {\n" +
+				"    const out = io.stdout();\n" +
+				"    fmt.write(to: out, format: \"{}\", value: NoDisplay(x: 1i32));\n" +
+				"}\n",
 			wantCode: codeConstraintViolation,
 		},
 		{
@@ -292,6 +305,9 @@ const target_val = 41i32;
 		Loader:          nil,
 		EntryModulePath: "",
 		RequireMain:     false,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 }
 
@@ -309,6 +325,9 @@ func TestTypeCheckRecoveryOnMalformedAST(t *testing.T) {
 		Loader:          nil,
 		EntryModulePath: "",
 		RequireMain:     false,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 
 	if program == nil {

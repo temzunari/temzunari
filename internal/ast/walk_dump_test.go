@@ -190,3 +190,88 @@ function main() {
 		}
 	}
 }
+
+func TestLowerWalkAndDumpStaticSwitchStmtAndAssocAttr(t *testing.T) {
+	t.Parallel()
+
+	src := `trait Seq {
+    @doc("item")
+    type Item;
+}
+
+function choose(x: Int32): Int32 {
+    static switch (x) {
+    case 1i32, 2i32:
+        return 10i32;
+    default:
+        return 0i32;
+    }
+}
+`
+	_, astFile := lowerClean(t, "static_switch.tmznr", src)
+
+	assertTraitAssocAttrLowered(t, astFile)
+	assertStaticSwitchWalkAndDump(t, astFile)
+}
+
+func assertTraitAssocAttrLowered(t *testing.T, astFile *ast.File) {
+	t.Helper()
+
+	const wantDecls = 2
+	if len(astFile.Decls) != wantDecls {
+		t.Fatalf("len(Decls) = %d, want %d", len(astFile.Decls), wantDecls)
+	}
+
+	traitDecl, ok := astFile.Decls[0].(*ast.TraitDecl)
+	if !ok {
+		t.Fatalf("expected *ast.TraitDecl, got %T", astFile.Decls[0])
+	}
+
+	if len(traitDecl.Attributes) != 0 {
+		t.Fatalf("expected TraitDecl.Attributes to be empty, got %d", len(traitDecl.Attributes))
+	}
+
+	if len(traitDecl.AssocTypes) != 1 || len(traitDecl.AssocTypes[0].Attributes) != 1 {
+		t.Fatalf("expected AssocTypeDecl to own 1 attribute, got %+v", traitDecl.AssocTypes)
+	}
+}
+
+func assertStaticSwitchWalkAndDump(t *testing.T, astFile *ast.File) {
+	t.Helper()
+
+	var (
+		sawStaticSwitch bool
+		sawAttr         bool
+		caseCount       int
+	)
+
+	ast.Walk(astFile, func(node ast.Node) bool {
+		switch node.(type) {
+		case *ast.StaticSwitchStmt:
+			sawStaticSwitch = true
+		case *ast.SwitchCase:
+			caseCount++
+		case *ast.Attribute:
+			sawAttr = true
+		}
+
+		return true
+	})
+
+	const wantCases = 2
+	if !sawStaticSwitch || !sawAttr || caseCount != wantCases {
+		t.Fatalf("Walk got staticSwitch=%v attr=%v cases=%d, want true/true/2",
+			sawStaticSwitch, sawAttr, caseCount)
+	}
+
+	dumped, err := ast.Dump(astFile)
+	if err != nil {
+		t.Fatalf("ast.Dump error: %v", err)
+	}
+
+	for _, fragment := range []string{"StaticSwitchStmt@", "SwitchCase@", "SwitchCase default@"} {
+		if !strings.Contains(dumped, fragment) {
+			t.Fatalf("Dump output missing %q:\n%s", fragment, dumped)
+		}
+	}
+}

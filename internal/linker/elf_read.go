@@ -24,40 +24,55 @@ const (
 	elfTypeRel     = 1
 	elfTypeExec    = 2
 	elfMachineX64  = 62
-	elfShnUndef    = 0
-	elfShnAbs      = 0xfff1
-	elfShnCommon   = 0xfff2
-	elfShtNull     = 0
-	elfShtProgbits = 1
-	elfShtSymtab   = 2
-	elfShtStrtab   = 3
-	elfShtRela     = 4
-	elfShtNobits   = 8
-	elfShfWrite    = 0x1
-	elfShfAlloc    = 0x2
-	elfShfExec     = 0x4
-	elfStbLocal    = 0
-	elfStbGlobal   = 1
-	elfStbWeak     = 2
-	elfSttSection  = 3
-	elfPtLoad      = 1
-	elfPtGNUStack  = 0x6474e551
-	elfPfX         = 0x1
-	elfPfW         = 0x2
-	elfPfR         = 0x4
+	elfShnUndef        = 0
+	elfShnAbs          = 0xfff1
+	elfShnCommon       = 0xfff2
+	elfShnXIndex       = 0xffff
+	elfShtNull         = 0
+	elfShtProgbits     = 1
+	elfShtSymtab       = 2
+	elfShtStrtab       = 3
+	elfShtRela         = 4
+	elfShtNobits       = 8
+	elfShtInitArray    = 14
+	elfShtFiniArray    = 15
+	elfShtGroup        = 17
+	elfShtSymtabShndx  = 18
+	elfShtGNUSFrame    = 0x6ffffff4
+	elfGrpComdat       = 1
+	elfShfWrite        = 0x1
+	elfShfAlloc        = 0x2
+	elfShfExec         = 0x4
+	elfStbLocal        = 0
+	elfStbGlobal       = 1
+	elfStbWeak         = 2
+	elfSttSection      = 3
+	elfSttTLS          = 6
+	elfPtLoad          = 1
+	elfPtGNUStack      = 0x6474e551
+	elfPfX             = 0x1
+	elfPfW             = 0x2
+	elfPfR             = 0x4
 
-	relocNone  = 0
-	reloc64    = 1
-	relocPC32  = 2
-	relocPLT32 = 4
-	reloc32    = 10
-	reloc32S   = 11
-	relocPC64  = 24
+	relocNone         = 0
+	reloc64           = 1
+	relocPC32         = 2
+	relocPLT32        = 4
+	relocGOTPCREL     = 9
+	reloc32           = 10
+	reloc32S          = 11
+	relocPC64         = 24
+	relocGOTPCRELX    = 41
+	relocREXGOTPCRELX = 42
 
-	symBindShift = 4
-	symTypeMask  = 0x0f
-	relaSymShift = 32
-	relaTypeMask = 0xffffffff
+	symBindShift    = 4
+	symTypeMask     = 0x0f
+	relaSymShift    = 32
+	relaTypeMask    = 0xffffffff
+	maxSectionAlign = uint64(1 << 20) // 1 MiB safety cap against DoS/OOM
+	secNameEhFrame  = ".eh_frame"
+	secNameSFrame   = ".sframe"
+	secNameData     = ".data"
 )
 
 type sectionClass uint8
@@ -66,8 +81,15 @@ const (
 	secClassIgnore sectionClass = iota
 	secClassText
 	secClassRodata
+	secClassEhFrame
+	secClassSFrame
+	secClassRelro
 	secClassData
+	secClassInitArray
+	secClassFiniArray
 	secClassBss
+	secClassTdata
+	secClassTbss
 )
 
 type inputSection struct {
@@ -84,12 +106,18 @@ type inputSection struct {
 }
 
 type inputSymbol struct {
-	name  string
-	bind  uint8
-	typ   uint8
-	shndx uint16
-	value uint64
-	size  uint64
+	name     string
+	bind     uint8
+	typ      uint8
+	shndx    uint32
+	isAbs    bool
+	isCommon bool
+	value    uint64
+	size     uint64
+}
+
+func (sym inputSymbol) isUndef() bool {
+	return sym.shndx == elfShnUndef && !sym.isAbs && !sym.isCommon
 }
 
 type inputReloc struct {
@@ -101,10 +129,13 @@ type inputReloc struct {
 }
 
 type parsedObject struct {
-	name     string
-	sections []inputSection
-	symbols  []inputSymbol
-	relocs   []inputReloc
+	name           string
+	sections       []inputSection
+	symbols        []inputSymbol
+	relocs         []inputReloc
+	comdatGroups   []comdatGroup
+	hasCETProp     bool
+	cetFeatureBits uint32
 }
 
 type rawShdr struct {
@@ -122,8 +153,8 @@ type rawShdr struct {
 
 type elfHeaderMeta struct {
 	shoff    uint64
-	shnum    uint16
-	shstrndx uint16
+	shnum    uint32
+	shstrndx uint32
 }
 
 func parseELF64Object(name string, raw []byte) (*parsedObject, error) {
@@ -163,43 +194,69 @@ func parseELF64Object(name string, raw []byte) (*parsedObject, error) {
 		return nil, err
 	}
 
+	groups, err := readComdatGroups(name, raw, shdrs, symbols)
+	if err != nil {
+		return nil, err
+	}
+
+	hasCET, cetBits := readObjectCETProperty(name, raw, shdrs, shstrBytes)
+
 	return &parsedObject{
-		name:     name,
-		sections: sections,
-		symbols:  symbols,
-		relocs:   relocs,
+		name:           name,
+		sections:       sections,
+		symbols:        symbols,
+		relocs:         relocs,
+		comdatGroups:   groups,
+		hasCETProp:     hasCET,
+		cetFeatureBits: cetBits,
 	}, nil
 }
 
+func readObjectCETProperty(name string, raw []byte, shdrs []rawShdr, shstrBytes []byte) (bool, uint32) {
+	for _, shdr := range shdrs {
+		if shdr.shType != elfShtNote {
+			continue
+		}
+
+		secName := readCString(shstrBytes, shdr.nameOff)
+		if secName != ".note.gnu.property" {
+			continue
+		}
+
+		noteBytes, err := readSectionSlice(name, raw, shdr)
+		if err != nil {
+			continue
+		}
+
+		if bits, ok := parseGNUPropertyCET(noteBytes); ok {
+			return true, bits
+		}
+	}
+
+	return false, 0
+}
+
 func parseELF64Header(name string, raw []byte) (elfHeaderMeta, error) {
-	if len(raw) < elfHeaderSize {
-		return elfHeaderMeta{}, fmt.Errorf("%w: %s truncated ELF header", ErrInvalidObject, name)
-	}
-
-	if !bytes.Equal(raw[:4], []byte{0x7f, 'E', 'L', 'F'}) {
-		return elfHeaderMeta{}, fmt.Errorf("%w: %s invalid ELF magic", ErrInvalidObject, name)
-	}
-
-	if raw[elfIdentClass] != elfClass64 || raw[elfIdentData] != elfData2LSB {
-		return elfHeaderMeta{}, fmt.Errorf("%w: %s requires 64-bit little-endian ELF", ErrInvalidObject, name)
-	}
-
-	eType := binary.LittleEndian.Uint16(raw[16:18])
-	eMachine := binary.LittleEndian.Uint16(raw[18:20])
-
-	if eType != elfTypeRel || eMachine != elfMachineX64 {
-		return elfHeaderMeta{}, fmt.Errorf(
-			"%w: %s unsupported ELF type=%d machine=%d",
-			ErrInvalidObject, name, eType, eMachine,
-		)
+	err := validateELF64IdentAndArch(name, raw)
+	if err != nil {
+		return elfHeaderMeta{}, err
 	}
 
 	shoff := binary.LittleEndian.Uint64(raw[40:48])
 	shentsize := binary.LittleEndian.Uint16(raw[58:60])
-	shnum := binary.LittleEndian.Uint16(raw[60:62])
-	shstrndx := binary.LittleEndian.Uint16(raw[62:64])
+	rawShnum := binary.LittleEndian.Uint16(raw[60:62])
+	rawShstrndx := binary.LittleEndian.Uint16(raw[62:64])
 
-	if shentsize != elfShdrSize || shstrndx >= shnum {
+	if shentsize != elfShdrSize {
+		return elfHeaderMeta{}, fmt.Errorf("%w: %s invalid section header entry size %d", ErrInvalidObject, name, shentsize)
+	}
+
+	shnum, shstrndx, err := resolveExtendedShdrMeta(name, raw, shoff, rawShnum, rawShstrndx)
+	if err != nil {
+		return elfHeaderMeta{}, err
+	}
+
+	if shnum == 0 || shstrndx >= shnum {
 		return elfHeaderMeta{}, fmt.Errorf("%w: %s invalid section header table metadata", ErrInvalidObject, name)
 	}
 
@@ -208,6 +265,66 @@ func parseELF64Header(name string, raw []byte) (elfHeaderMeta, error) {
 		shnum:    shnum,
 		shstrndx: shstrndx,
 	}, nil
+}
+
+func validateELF64IdentAndArch(name string, raw []byte) error {
+	if len(raw) < elfHeaderSize {
+		return fmt.Errorf("%w: %s truncated ELF header", ErrInvalidObject, name)
+	}
+
+	if !bytes.Equal(raw[:4], []byte{0x7f, 'E', 'L', 'F'}) {
+		return fmt.Errorf("%w: %s invalid ELF magic", ErrInvalidObject, name)
+	}
+
+	if raw[elfIdentClass] != elfClass64 || raw[elfIdentData] != elfData2LSB {
+		return fmt.Errorf("%w: %s requires 64-bit little-endian ELF", ErrInvalidObject, name)
+	}
+
+	eType := binary.LittleEndian.Uint16(raw[16:18])
+	eMachine := binary.LittleEndian.Uint16(raw[18:20])
+
+	if eType != elfTypeRel || eMachine != elfMachineX64 {
+		return fmt.Errorf(
+			"%w: %s unsupported ELF type=%d machine=%d",
+			ErrInvalidObject, name, eType, eMachine,
+		)
+	}
+
+	return nil
+}
+
+func resolveExtendedShdrMeta(
+	name string,
+	raw []byte,
+	shoff uint64,
+	rawShnum, rawShstrndx uint16,
+) (uint32, uint32, error) {
+	shnum := uint32(rawShnum)
+	shstrndx := uint32(rawShstrndx)
+
+	if rawShnum != 0 && rawShstrndx != elfShnXIndex {
+		return shnum, shstrndx, nil
+	}
+
+	if shoff > uint64(len(raw)) || elfShdrSize > uint64(len(raw))-shoff {
+		return 0, 0, fmt.Errorf("%w: %s truncated extended section header 0", ErrInvalidObject, name)
+	}
+
+	shdr0 := raw[shoff : shoff+elfShdrSize]
+	if rawShnum == 0 {
+		extCount := binary.LittleEndian.Uint64(shdr0[32:40])
+		if extCount == 0 || extCount > math.MaxUint32 {
+			return 0, 0, fmt.Errorf("%w: %s invalid extended section count %d", ErrInvalidObject, name, extCount)
+		}
+
+		shnum = uint32(extCount)
+	}
+
+	if rawShstrndx == elfShnXIndex {
+		shstrndx = binary.LittleEndian.Uint32(shdr0[40:44])
+	}
+
+	return shnum, shstrndx, nil
 }
 
 func parseInputSections(
@@ -237,7 +354,7 @@ func parseInputSections(
 	return sections, symtabIdx, nil
 }
 
-func readSectionHeaders(name string, raw []byte, shoff uint64, shnum uint16) ([]rawShdr, error) {
+func readSectionHeaders(name string, raw []byte, shoff uint64, shnum uint32) ([]rawShdr, error) {
 	totalBytes := uint64(shnum) * elfShdrSize
 	if shoff > uint64(len(raw)) || totalBytes > uint64(len(raw))-shoff {
 		return nil, fmt.Errorf("%w: %s section header table out of bounds", ErrInvalidObject, name)
@@ -282,13 +399,20 @@ func buildInputSection(name string, raw []byte, idx int, secName string, shdr ra
 
 	var data []byte
 
-	if class == secClassText || class == secClassRodata || class == secClassData {
+	if sectionHasFileData(class) {
 		slice, err := readSectionSlice(name, raw, shdr)
 		if err != nil {
 			return inputSection{}, err
 		}
 
 		data = slice
+	}
+
+	if shdr.align != 0 && (shdr.align > maxSectionAlign || (shdr.align&(shdr.align-1)) != 0) {
+		return inputSection{}, fmt.Errorf(
+			"%w: %s section %q has invalid alignment %d",
+			ErrInvalidObject, name, secName, shdr.align,
+		)
 	}
 
 	align := max(shdr.align, 1)
@@ -307,13 +431,26 @@ func buildInputSection(name string, raw []byte, idx int, secName string, shdr ra
 	}, nil
 }
 
+func sectionHasFileData(class sectionClass) bool {
+	switch class {
+	case secClassText, secClassRodata, secClassEhFrame, secClassSFrame,
+		secClassRelro, secClassData,
+		secClassInitArray, secClassFiniArray, secClassTdata:
+		return true
+	case secClassBss, secClassTbss, secClassIgnore:
+		return false
+	default:
+		return false
+	}
+}
+
 func classifySection(secName string, shdr rawShdr) sectionClass {
-	if shdr.flags&elfShfAlloc == 0 {
+	if shdr.flags&elfShfAlloc == 0 || strings.HasPrefix(secName, ".note.") {
 		return secClassIgnore
 	}
 
-	if secName == ".eh_frame" || strings.HasPrefix(secName, ".note.") {
-		return secClassIgnore
+	if cls, matched := classifySpecialSection(secName, shdr); matched {
+		return cls
 	}
 
 	if shdr.flags&elfShfExec != 0 {
@@ -329,6 +466,50 @@ func classifySection(secName string, shdr rawShdr) sectionClass {
 	}
 
 	return secClassRodata
+}
+
+func classifySpecialSection(secName string, shdr rawShdr) (sectionClass, bool) {
+	if shdr.flags&elfShfTLS != 0 {
+		if shdr.shType == elfShtNobits {
+			return secClassTbss, true
+		}
+
+		return secClassTdata, true
+	}
+
+	if cls, ok := classifyUnwindOrRelroSection(secName, shdr.shType); ok {
+		return cls, true
+	}
+
+	if isArraySection(secName, shdr.shType, elfShtInitArray, ".init_array") {
+		return secClassInitArray, true
+	}
+
+	if isArraySection(secName, shdr.shType, elfShtFiniArray, ".fini_array") {
+		return secClassFiniArray, true
+	}
+
+	return secClassIgnore, false
+}
+
+func classifyUnwindOrRelroSection(secName string, shType uint32) (sectionClass, bool) {
+	if secName == secNameEhFrame || strings.HasPrefix(secName, secNameEhFrame+".") {
+		return secClassEhFrame, true
+	}
+
+	if shType == elfShtGNUSFrame || secName == secNameSFrame || strings.HasPrefix(secName, secNameSFrame+".") {
+		return secClassSFrame, true
+	}
+
+	if secName == ".data.rel.ro" || strings.HasPrefix(secName, ".data.rel.ro.") {
+		return secClassRelro, true
+	}
+
+	return secClassIgnore, false
+}
+
+func isArraySection(secName string, shType, targetType uint32, baseName string) bool {
+	return shType == targetType || secName == baseName || strings.HasPrefix(secName, baseName+".")
 }
 
 func readSymbolTable(name string, raw []byte, shdrs []rawShdr, symtabIdx int) ([]inputSymbol, error) {
@@ -351,6 +532,27 @@ func readSymbolTable(name string, raw []byte, shdrs []rawShdr, symtabIdx int) ([
 		return nil, fmt.Errorf("%w: %s misaligned symtab size %d", ErrInvalidObject, name, len(symBytes))
 	}
 
+	shndxTable, err := findSymtabShndxTable(name, raw, shdrs, symtabIdx)
+	if err != nil {
+		return nil, err
+	}
+
+	return decodeSymbolEntries(name, symBytes, strtab, shndxTable)
+}
+
+func findSymtabShndxTable(name string, raw []byte, shdrs []rawShdr, symtabIdx int) ([]byte, error) {
+	for _, cand := range shdrs {
+		if cand.shType == elfShtSymtabShndx && int(cand.link) == symtabIdx {
+			return readSectionSlice(name, raw, cand)
+		}
+	}
+
+	return nil, nil
+}
+
+func decodeSymbolEntries(name string, symBytes, strtab, shndxTable []byte) ([]inputSymbol, error) {
+	const shndxEntrySize = 4
+
 	count := len(symBytes) / elfSymSize
 	syms := make([]inputSymbol, count)
 
@@ -359,17 +561,91 @@ func readSymbolTable(name string, raw []byte, shdrs []rawShdr, symtabIdx int) ([
 		entry := symBytes[off : off+elfSymSize]
 		nameOff := binary.LittleEndian.Uint32(entry[0:4])
 		info := entry[4]
+		rawShndx := binary.LittleEndian.Uint16(entry[6:8])
+
+		var (
+			shndx    uint32
+			isAbs    bool
+			isCommon bool
+		)
+
+		if rawShndx == elfShnXIndex {
+			if (idx+1)*shndxEntrySize > len(shndxTable) {
+				return nil, fmt.Errorf(
+					"%w: %s symbol %d uses SHN_XINDEX without valid SHT_SYMTAB_SHNDX entry",
+					ErrInvalidObject, name, idx,
+				)
+			}
+
+			shndx = binary.LittleEndian.Uint32(shndxTable[idx*shndxEntrySize : (idx+1)*shndxEntrySize])
+		} else {
+			shndx = uint32(rawShndx)
+			isAbs = rawShndx == elfShnAbs
+			isCommon = rawShndx == elfShnCommon
+		}
+
 		syms[idx] = inputSymbol{
-			name:  readCString(strtab, nameOff),
-			bind:  info >> symBindShift,
-			typ:   info & symTypeMask,
-			shndx: binary.LittleEndian.Uint16(entry[6:8]),
-			value: binary.LittleEndian.Uint64(entry[8:16]),
-			size:  binary.LittleEndian.Uint64(entry[16:24]),
+			name:     readCString(strtab, nameOff),
+			bind:     info >> symBindShift,
+			typ:      info & symTypeMask,
+			shndx:    shndx,
+			isAbs:    isAbs,
+			isCommon: isCommon,
+			value:    binary.LittleEndian.Uint64(entry[8:16]),
+			size:     binary.LittleEndian.Uint64(entry[16:24]),
 		}
 	}
 
 	return syms, nil
+}
+
+func readComdatGroups(
+	name string,
+	raw []byte,
+	shdrs []rawShdr,
+	symbols []inputSymbol,
+) ([]comdatGroup, error) {
+	const comdatWordSize = 4
+
+	var groups []comdatGroup
+
+	for _, shdr := range shdrs {
+		if shdr.shType != elfShtGroup {
+			continue
+		}
+
+		grpBytes, err := readSectionSlice(name, raw, shdr)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(grpBytes) < comdatWordSize || len(grpBytes)%comdatWordSize != 0 {
+			continue
+		}
+
+		flags := binary.LittleEndian.Uint32(grpBytes[0:comdatWordSize])
+		if flags&elfGrpComdat == 0 {
+			continue
+		}
+
+		sig := ""
+		if int(shdr.info) < len(symbols) {
+			sig = symbols[shdr.info].name
+		}
+
+		memberBytes := grpBytes[comdatWordSize:]
+		memberCount := len(memberBytes) / comdatWordSize
+		members := make([]uint32, 0, memberCount)
+
+		for idx := range memberCount {
+			off := idx * comdatWordSize
+			members = append(members, binary.LittleEndian.Uint32(memberBytes[off:off+comdatWordSize]))
+		}
+
+		groups = append(groups, comdatGroup{signature: sig, sections: members})
+	}
+
+	return groups, nil
 }
 
 func readRelocations(name string, raw []byte, shdrs []rawShdr, secs []inputSection) ([]inputReloc, error) {

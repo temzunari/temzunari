@@ -34,9 +34,19 @@ type ResolvedCall struct {
 	TargetType  *sema.Type
 	ReturnType  *sema.Type
 	EnumVariant *sema.VariantInfo
+	Trait       *sema.TraitInfo
+	TraitMethod string
 	Receiver    ast.Expr
 	AutoAddr    bool
 	AutoDeref   bool
+}
+
+// VTableInfo describes a compiler-generated vtable for coercing a concrete type to `*dyn Trait`.
+type VTableInfo struct {
+	Symbol       string
+	ConcreteType *sema.Type
+	Trait        *sema.TraitInfo
+	Methods      []InstanceID
 }
 
 // Instance represents a single concrete function, inherent method, or trait method instantiation.
@@ -47,16 +57,21 @@ type Instance struct {
 	Module       *sema.Module
 	FuncInfo     *sema.FuncInfo
 	IsExtern     bool
+	IsVariadic   bool
 	ExternSymbol string
 	TypeArgs     []*sema.Type
 	TypeBindings map[*sema.Type]*sema.Type
 	ParamTypes   []*sema.Type
 	CaptureTypes []*sema.Type
 	ReturnType   *sema.Type
-	Calls        map[*ast.CallExpr]ResolvedCall
-	FuncValues   map[ast.Expr]InstanceID
-	ForInNext    map[*ast.ForInStmt]InstanceID
-	TraitOps     map[*ast.BinaryExpr]ResolvedCall
+	Calls         map[*ast.CallExpr]ResolvedCall
+	FuncValues    map[ast.Expr]InstanceID
+	ForInNext     map[*ast.ForInStmt]InstanceID
+	TraitOps      map[*ast.BinaryExpr]ResolvedCall
+	TryFromCalls  map[*ast.TryExpr]ResolvedCall
+	IndexCalls    map[*ast.IndexExpr]ResolvedCall
+	IndexMutCalls map[*ast.IndexExpr]ResolvedCall
+	DynCoercions  map[ast.Expr]string
 }
 
 // Body returns the AST BlockStmt body of inst, or nil if unavailable.
@@ -87,13 +102,16 @@ func (inst *Instance) ResolveType(types *sema.TypeTable, typ *sema.Type) *sema.T
 
 // Unit is the complete set of reachable monomorphized functions and globals for a Program.
 type Unit struct {
-	Program    *sema.Program
-	Entry      InstanceID
-	Instances  []*Instance
-	Globals    []*sema.Symbol
-	AsmImports []*sema.AsmImportInfo
-	GlobalCalls map[*ast.CallExpr]ResolvedCall
-	GlobalFuncValues map[ast.Expr]InstanceID
+	Program            *sema.Program
+	Entry              InstanceID
+	Instances          []*Instance
+	VTables            []*VTableInfo
+	Globals            []*sema.Symbol
+	AsmImports         []*sema.AsmImportInfo
+	GlobalCalls        map[*ast.CallExpr]ResolvedCall
+	GlobalFuncValues   map[ast.Expr]InstanceID
+	GlobalTraitOps     map[*ast.BinaryExpr]ResolvedCall
+	GlobalDynCoercions map[ast.Expr]string
 }
 
 // EntryInstance returns the concrete `main` Instance, or nil if unavailable.

@@ -37,6 +37,7 @@ func readEntryFile(rootDir, fileName, displayPath string) (string, error) {
 
 func renderDiagnostics(
 	stderr io.Writer,
+	format diag.Format,
 	color bool,
 	fileSet *source.FileSet,
 	diagnostics []diag.Diagnostic,
@@ -45,12 +46,7 @@ func renderDiagnostics(
 		return nil
 	}
 
-	renderer := diag.NewRendererWithOptions(diag.RenderOptions{
-		Color:    color,
-		TabWidth: 0,
-	})
-
-	err := renderer.RenderAll(stderr, fileSet, diagnostics)
+	err := diag.RenderFormatted(stderr, format, color, fileSet, diagnostics)
 	if err != nil {
 		return fmt.Errorf("render diagnostics: %w", err)
 	}

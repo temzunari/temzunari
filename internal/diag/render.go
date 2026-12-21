@@ -87,12 +87,15 @@ func (renderer *Renderer) Render(
 
 	state.writeHeader(diagnostic)
 
-	hasFooter := len(diagnostic.Notes) > 0 || len(unresolvedNotes) > 0 || len(diagnostic.Helps) > 0
+	hasFooter := len(diagnostic.Notes) > 0 ||
+		len(unresolvedNotes) > 0 ||
+		len(diagnostic.Helps) > 0 ||
+		len(diagnostic.Suggestions) > 0
 	if len(groups) > 0 {
 		state.writeFileGroups(diagnostic.Severity, groups, hasFooter)
 	}
 
-	state.writeFooter(diagnostic.Notes, unresolvedNotes, diagnostic.Helps)
+	state.writeFooter(fileSet, diagnostic.Notes, unresolvedNotes, diagnostic.Helps, diagnostic.Suggestions)
 
 	if state.err != nil {
 		return fmt.Errorf("render diagnostic: %w", state.err)
@@ -497,15 +500,15 @@ func (state *renderWriter) writeGroupLabels(severity Severity, group fileGroup) 
 				batchEnd++
 			}
 
-			state.writeSingleLineBatch(severity, group.file, current.startLine, group.labels[idx:batchEnd])
-			lastLine = current.startLine
+			state.writeSingleLineBatch(severity, group.file, current.startLine, group.labels[idx:batchEnd], lastLine)
+			lastLine = max(lastLine, current.startLine)
 			idx = batchEnd
 
 			continue
 		}
 
-		state.writeMultiLineLabel(severity, current)
-		lastLine = current.endLine
+		state.writeMultiLineLabel(severity, current, lastLine)
+		lastLine = max(lastLine, current.endLine)
 		idx++
 	}
 }
@@ -515,13 +518,16 @@ func (state *renderWriter) writeSingleLineBatch(
 	file *source.File,
 	lineNumber int,
 	labels []resolvedLabel,
+	lastPrintedLine int,
 ) {
 	lineText, err := file.LineText(lineNumber)
 	if err != nil {
 		return
 	}
 
-	state.writeSourceLine(lineNumber, lineText)
+	if lineNumber > lastPrintedLine {
+		state.writeSourceLine(lineNumber, lineText)
+	}
 
 	for _, item := range labels {
 		state.writeUnderline(
@@ -535,11 +541,12 @@ func (state *renderWriter) writeSingleLineBatch(
 	}
 }
 
-func (state *renderWriter) writeMultiLineLabel(severity Severity, item resolvedLabel) {
+func (state *renderWriter) writeMultiLineLabel(severity Severity, item resolvedLabel, lastPrintedLine int) {
 	totalLines := item.endLine - item.startLine + 1
 	if totalLines <= maxInlineMultiLines {
 		for lineNumber := item.startLine; lineNumber <= item.endLine; lineNumber++ {
-			state.writeMultiLineRow(severity, item, lineNumber)
+			state.writeMultiLineRow(severity, item, lineNumber, lastPrintedLine)
+			lastPrintedLine = max(lastPrintedLine, lineNumber)
 		}
 
 		return
@@ -548,7 +555,8 @@ func (state *renderWriter) writeMultiLineLabel(severity Severity, item resolvedL
 	headEnd := item.startLine + elidedEdgeLines - 1
 
 	for lineNumber := item.startLine; lineNumber <= headEnd; lineNumber++ {
-		state.writeMultiLineRow(severity, item, lineNumber)
+		state.writeMultiLineRow(severity, item, lineNumber, lastPrintedLine)
+		lastPrintedLine = max(lastPrintedLine, lineNumber)
 	}
 
 	state.writeElisionLine()
@@ -556,7 +564,8 @@ func (state *renderWriter) writeMultiLineLabel(severity Severity, item resolvedL
 	tailStart := item.endLine - elidedEdgeLines + 1
 
 	for lineNumber := tailStart; lineNumber <= item.endLine; lineNumber++ {
-		state.writeMultiLineRow(severity, item, lineNumber)
+		state.writeMultiLineRow(severity, item, lineNumber, lastPrintedLine)
+		lastPrintedLine = max(lastPrintedLine, lineNumber)
 	}
 }
 
@@ -564,13 +573,16 @@ func (state *renderWriter) writeMultiLineRow(
 	severity Severity,
 	item resolvedLabel,
 	lineNumber int,
+	lastPrintedLine int,
 ) {
 	lineText, err := item.file.LineText(lineNumber)
 	if err != nil {
 		return
 	}
 
-	state.writeSourceLine(lineNumber, lineText)
+	if lineNumber > lastPrintedLine {
+		state.writeSourceLine(lineNumber, lineText)
+	}
 
 	lineEndCol := utf8.RuneCountInString(lineText) + firstLineColumn
 	startCol := firstLineColumn
@@ -628,7 +640,11 @@ func (state *renderWriter) writeUnderline(
 	state.writeString("\n")
 }
 
-func (state *renderWriter) writeFooter(notes, unresolvedNotes, helps []string) {
+func (state *renderWriter) writeFooter(
+	fileSet *source.FileSet,
+	notes, unresolvedNotes, helps []string,
+	suggestions []Suggestion,
+) {
 	for _, note := range notes {
 		state.writeFooterLine("note", ansiBoldCyan, note)
 	}
@@ -640,6 +656,55 @@ func (state *renderWriter) writeFooter(notes, unresolvedNotes, helps []string) {
 	for _, help := range helps {
 		state.writeFooterLine("help", ansiBoldGreen, help)
 	}
+
+	for _, suggestion := range suggestions {
+		state.writeSuggestion(fileSet, suggestion)
+	}
+}
+
+func (state *renderWriter) writeSuggestion(fileSet *source.FileSet, suggestion Suggestion) {
+	msg := suggestion.Message
+	if msg == "" {
+		msg = "consider applying this fix"
+	}
+
+	state.writeFooterLine("help", ansiBoldGreen, msg)
+
+	if fileSet == nil || len(suggestion.Edits) == 0 {
+		return
+	}
+
+	for _, edit := range suggestion.Edits {
+		state.writeSuggestionEdit(fileSet, edit)
+	}
+}
+
+func (state *renderWriter) writeSuggestionEdit(fileSet *source.FileSet, edit TextEdit) {
+	if !edit.Span.IsValid() {
+		return
+	}
+
+	file, ok := fileSet.File(edit.Span.File)
+	if !ok {
+		return
+	}
+
+	spanRange, err := file.SpanRange(edit.Span)
+	if err != nil || spanRange.Start.Line != spanRange.End.Line {
+		return
+	}
+
+	lineText, err := file.LineText(spanRange.Start.Line)
+	if err != nil {
+		return
+	}
+
+	runes := []rune(lineText)
+	startIdx := max(0, min(len(runes), spanRange.Start.Column-firstLineColumn))
+	endIdx := max(startIdx, min(len(runes), spanRange.End.Column-firstLineColumn))
+
+	patched := string(runes[:startIdx]) + edit.Replacement + string(runes[endIdx:])
+	state.writeSourceLine(spanRange.Start.Line, patched)
 }
 
 func (state *renderWriter) writeFooterLine(kind, kindColor, message string) {
@@ -681,7 +746,7 @@ func displayColumn(lineText string, runeCol int, tabWidth int) int {
 		if char == '\t' {
 			offset += tabWidth
 		} else {
-			offset++
+			offset += RuneDisplayWidth(char)
 		}
 
 		consumed++

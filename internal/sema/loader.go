@@ -10,7 +10,6 @@ import (
 
 	"github.com/temzunari/temzunari/internal/ast"
 	"github.com/temzunari/temzunari/internal/diag"
-	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/source"
 	"github.com/temzunari/temzunari/std"
 )
@@ -147,6 +146,7 @@ type moduleLoader struct {
 	fileSet    *source.FileSet
 	bag        *diag.Bag
 	sourceFunc ModuleSourceFunc
+	cache      *ParsedModuleCache
 	universe   *Scope
 	nextModID  ModuleID
 	byPath     map[string]*Module
@@ -162,6 +162,7 @@ func newModuleLoader(
 	sourceFunc ModuleSourceFunc,
 	universe *Scope,
 	builtinMod *Module,
+	cache *ParsedModuleCache,
 ) *moduleLoader {
 	if sourceFunc == nil {
 		sourceFunc = NewStdOnlyLoader()
@@ -171,6 +172,7 @@ func newModuleLoader(
 		fileSet:    fileSet,
 		bag:        bag,
 		sourceFunc: sourceFunc,
+		cache:      cache,
 		universe:   universe,
 		nextModID:  BuiltinModuleID + 1,
 		byPath:     map[string]*Module{builtinModulePath: builtinMod},
@@ -215,8 +217,12 @@ func (loader *moduleLoader) allocateModule(path string, srcFile *source.File, as
 		File:       srcFile,
 		AST:        astFile,
 		Scope:      NewScope(loader.universe),
-		Imports:    make(map[string]ModuleID),
-		AsmImports: nil,
+		Imports:           make(map[string]ModuleID),
+		Reexports:         make(map[string]ModuleID),
+		ReexportSymbols:   make(map[string]*Symbol),
+		UsedImportAliases: make(map[string]bool),
+		DocComment:        "",
+		AsmImports:        nil,
 		Globals:    nil,
 		Funcs:      nil,
 		TypeDecls:  nil,
@@ -259,6 +265,10 @@ func (loader *moduleLoader) resolveModule(targetPath string, importSpan source.S
 	}
 
 	if state == loadVisiting {
+		if loader.isSamePackageCycle(targetPath) {
+			return loader.byPath[targetPath].ID, nil
+		}
+
 		loader.reportCyclicImport(targetPath, importSpan)
 
 		return NoModuleID, nil
@@ -275,16 +285,9 @@ func (loader *moduleLoader) resolveModule(targetPath string, importSpan source.S
 		return NoModuleID, nil
 	}
 
-	srcFile := loader.fileSet.Add(displayPath, content)
-
-	tree, err := parser.Parse(srcFile, loader.bag)
+	srcFile, astFile, err := loader.cache.loadOrParse(targetPath, displayPath, content, loader.fileSet, loader.bag)
 	if err != nil {
-		return NoModuleID, fmt.Errorf("parse module %q: %w", targetPath, err)
-	}
-
-	astFile, err := ast.Lower(tree, loader.bag)
-	if err != nil {
-		return NoModuleID, fmt.Errorf("lower module %q: %w", targetPath, err)
+		return NoModuleID, err
 	}
 
 	targetMod := loader.allocateModule(targetPath, srcFile, astFile)
@@ -312,6 +315,45 @@ func (loader *moduleLoader) reportModuleNotFound(targetPath string, span source.
 		WithCode(diagCodeModuleNotFound).
 		WithPrimaryLabel(span, "cannot resolve module path")
 	loader.bag.Add(diagnostic)
+}
+
+func (loader *moduleLoader) isSamePackageCycle(targetPath string) bool {
+	targetPkg, hasTargetPkg := packageRoot(targetPath)
+	if !hasTargetPkg || targetPkg == "std" || targetPkg == builtinModulePath {
+		return false
+	}
+
+	cycleStart := -1
+
+	for idx, entry := range loader.stack {
+		if entry == targetPath {
+			cycleStart = idx
+
+			break
+		}
+	}
+
+	if cycleStart < 0 {
+		return false
+	}
+
+	for _, entry := range loader.stack[cycleStart:] {
+		pkg, ok := packageRoot(entry)
+		if !ok || pkg != targetPkg {
+			return false
+		}
+	}
+
+	return true
+}
+
+func packageRoot(modPath string) (string, bool) {
+	dot := strings.IndexByte(modPath, '.')
+	if dot <= 0 {
+		return "", false
+	}
+
+	return modPath[:dot], true
 }
 
 func (loader *moduleLoader) reportCyclicImport(targetPath string, span source.Span) {

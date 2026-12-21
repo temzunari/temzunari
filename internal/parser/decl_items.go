@@ -26,7 +26,7 @@ func (parser *parser) parsePointerType() {
 	parser.startNode(cst.NodePointerType)
 	parser.bump() // Consume `*`.
 	parser.eat(lexer.TokenKeywordConst)
-	parser.parseType()
+	parser.parseBaseType()
 	parser.builder.FinishNode()
 }
 
@@ -241,27 +241,27 @@ func (parser *parser) parseTraitOrImplItem(allowBodyless bool) {
 		hasAttrs = true
 	}
 
-	hasPublic := parser.at(lexer.TokenKeywordPublic)
+	hasVis := parser.at(lexer.TokenKeywordPublic) || parser.at(lexer.TokenKeywordPackage)
 	nextKind := parser.peekKind()
 
-	if hasPublic {
+	if hasVis {
 		nextKind = parser.peekNthKind(1)
 	}
 
-	if nextKind == lexer.TokenKeywordType && !hasPublic {
-		parser.parseAssocTypeDecl()
+	if nextKind == lexer.TokenKeywordType && !hasVis {
+		parser.parseAssocTypeDeclAt(checkpoint, hasAttrs)
 
 		return
 	}
 
 	if nextKind == lexer.TokenKeywordFunction {
-		parser.parseFunctionDeclAt(hasPublic, false, allowBodyless, checkpoint, hasAttrs)
+		parser.parseFunctionDeclAt(hasVis, false, allowBodyless, checkpoint, hasAttrs)
 
 		return
 	}
 
-	if nextKind == lexer.TokenKeywordConst && parser.isConstFunctionAhead(hasPublic) {
-		parser.parseFunctionDeclAt(hasPublic, true, allowBodyless, checkpoint, hasAttrs)
+	if nextKind == lexer.TokenKeywordConst && parser.isConstFunctionAhead(hasVis) {
+		parser.parseFunctionDeclAt(hasVis, true, allowBodyless, checkpoint, hasAttrs)
 
 		return
 	}
@@ -270,8 +270,8 @@ func (parser *parser) parseTraitOrImplItem(allowBodyless bool) {
 	parser.skipIntoErrorNode(isTopLevelSync)
 }
 
-func (parser *parser) parseAssocTypeDecl() {
-	parser.startNode(cst.NodeAssocTypeDecl)
+func (parser *parser) parseAssocTypeDeclAt(checkpoint cst.Checkpoint, hasAttrs bool) {
+	parser.startDeclNode(cst.NodeAssocTypeDecl, checkpoint, hasAttrs)
 	parser.bump() // Consume `type`.
 	parser.expect(lexer.TokenIdent, "provide an associated type name")
 
@@ -298,12 +298,34 @@ func (parser *parser) parseStaticDecl(checkpoint cst.Checkpoint, hasAttrs bool) 
 		return
 	}
 
+	if nextKind == lexer.TokenKeywordFor {
+		parser.parseStaticForDeclAt(checkpoint, hasAttrs)
+
+		return
+	}
+
 	parser.reportExpected(
 		diagCodeUnexpectedTop,
-		"`if` or `switch` after `static`",
-		"use `static if (...)` or `static switch (...)`",
+		"`if`, `switch`, or `for` after `static`",
+		"use `static if (...)`, `static switch (...)`, or `static for (const x in expr)`",
 	)
 	parser.skipIntoErrorNode(isTopLevelSync)
+}
+
+func (parser *parser) parseStaticForDeclAt(checkpoint cst.Checkpoint, hasAttrs bool) {
+	parser.startDeclNode(cst.NodeStaticForDecl, checkpoint, hasAttrs)
+	parser.bump() // Consume `static`.
+	parser.bump() // Consume `for`.
+
+	parser.expect(lexer.TokenLParen, "wrap `static for` header in `(...)`")
+	parser.expect(lexer.TokenKeywordConst, "use `const <ident> in <expr>` in `static for`")
+	parser.expect(lexer.TokenIdent, "provide a loop binding identifier in `static for`")
+	parser.expect(lexer.TokenKeywordIn, "expected `in` in `static for`")
+	parser.parseExpr()
+	parser.expect(lexer.TokenRParen, "close `static for` header with `)`")
+
+	parser.parseDeclBlock()
+	parser.builder.FinishNode()
 }
 
 func (parser *parser) parseStaticIfDeclAt(checkpoint cst.Checkpoint, hasAttrs bool) {

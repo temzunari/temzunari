@@ -343,7 +343,7 @@ func TestRendererUTF8TabsAndCRLF(t *testing.T) {
 		" --> utf8.tmznr:1:17",
 		plainEmptyGutter,
 		"1 |     msg := \"あいう\" + 1;",
-		"  |                    ^ integer operand",
+		"  |                       ^ integer operand",
 		"",
 	}, "\n")
 

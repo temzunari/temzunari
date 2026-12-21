@@ -29,6 +29,7 @@ type braunBuilder struct {
 	blockPreds     map[BlockID][]predEdge
 	blockPhis      map[BlockID][]*braunPhi
 	phiByVal       map[ValueID]*braunPhi
+	phiUsers       map[ValueID][]*braunPhi
 }
 
 func newBraunBuilder(fn *Func) *braunBuilder {
@@ -41,6 +42,7 @@ func newBraunBuilder(fn *Func) *braunBuilder {
 		blockPreds:     make(map[BlockID][]predEdge),
 		blockPhis:      make(map[BlockID][]*braunPhi),
 		phiByVal:       make(map[ValueID]*braunPhi),
+		phiUsers:       make(map[ValueID][]*braunPhi),
 	}
 }
 
@@ -140,10 +142,24 @@ func (braun *braunBuilder) addPhiOperands(varID uint32, phi *braunPhi) ValueID {
 	phi.operands = make([]ValueID, len(preds))
 
 	for idx, pred := range preds {
-		phi.operands[idx] = braun.readVariable(varID, pred.from)
+		opVal := braun.readVariable(varID, pred.from)
+		phi.operands[idx] = opVal
+		braun.registerPhiUse(opVal, phi)
 	}
 
 	return braun.tryRemoveTrivialPhi(phi)
+}
+
+func (braun *braunBuilder) registerPhiUse(val ValueID, user *braunPhi) {
+	if val == user.valID || val == NoValueID {
+		return
+	}
+
+	if _, isPhi := braun.phiByVal[val]; !isPhi {
+		return
+	}
+
+	braun.phiUsers[val] = append(braun.phiUsers[val], user)
 }
 
 // tryRemoveTrivialPhi implements Algorithm 4 from Braun et al. (2013).
@@ -188,21 +204,26 @@ func (braun *braunBuilder) findUniquePhiOperand(phi *braunPhi) (ValueID, bool) {
 }
 
 func (braun *braunBuilder) cascadeTrivialPhi(removed *braunPhi, replacement ValueID) {
-	for _, candidate := range braun.phiByVal {
+	users := braun.phiUsers[removed.valID]
+	delete(braun.phiUsers, removed.valID)
+
+	for _, candidate := range users {
 		if candidate.removed || candidate == removed {
 			continue
 		}
 
+		resolvedRepl := braun.resolveAlias(replacement)
 		referenced := false
 
 		for idx, rawOp := range candidate.operands {
-			if rawOp == removed.valID && braun.resolveAlias(rawOp) == replacement {
-				candidate.operands[idx] = replacement
+			if rawOp == removed.valID {
+				candidate.operands[idx] = resolvedRepl
 				referenced = true
 			}
 		}
 
 		if referenced {
+			braun.registerPhiUse(resolvedRepl, candidate)
 			braun.tryRemoveTrivialPhi(candidate)
 		}
 	}
@@ -256,13 +277,16 @@ func (braun *braunBuilder) emitZeroAtBlockStart(block BlockID, typ Type) ValueID
 		Result:       valID,
 		ExtraResults: nil,
 		Args:         nil,
+		CallArgABI:   nil,
 		ImmInt:       0,
 		CmpPred:      CmpEq,
 		Signed:       false,
+		IsTailCall:   false,
 		Target:       NoBlockID,
 		TargetArgs:   nil,
 		ElseTarget:   NoBlockID,
 		ElseArgs:     nil,
+		SwitchCases:  nil,
 		Callee:       0,
 		RuntimeSym:   "",
 		DataID:       NoDataID,

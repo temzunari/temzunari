@@ -320,9 +320,17 @@ func assembleLinkAndRun(t *testing.T, name, src string) (string, int) {
 		InMemoryObjects: []linker.NamedObject{
 			{Name: name, Bytes: rawObj},
 		},
-		ObjectPaths: nil,
-		OutputPath:  binPath,
-		EntrySymbol: "_start",
+		ObjectPaths:    nil,
+		OutputPath:     binPath,
+		EntrySymbol:    "_start",
+		GCSections:     false,
+		PIE:            false,
+		NoRELRO:        false,
+		Strip:          linker.StripNone,
+		SplitDebugPath: "",
+		ExtraSections:  nil,
+		DWARFBuilder:   nil,
+		Report:         nil,
 	})
 	if linkErr != nil {
 		t.Fatalf("linker.LinkContext failed: %v", linkErr)

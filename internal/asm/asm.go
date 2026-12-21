@@ -29,12 +29,7 @@ var (
 
 // Assemble parses and assembles x86-64 assembly source into an elf64.Object.
 func Assemble(filename, src string) (*elf64.Object, error) {
-	tokens, err := tokenize(filename, src)
-	if err != nil {
-		return nil, err
-	}
-
-	stmts, err := parseStatements(filename, tokens)
+	stmts, err := parseSource(filename, src)
 	if err != nil {
 		return nil, err
 	}
@@ -44,17 +39,36 @@ func Assemble(filename, src string) (*elf64.Object, error) {
 
 // AssembleELF64 assembles x86-64 assembly source directly into ELF64 relocatable object bytes.
 func AssembleELF64(filename, src string) ([]byte, error) {
-	obj, err := Assemble(filename, src)
+	stmts, err := parseSource(filename, src)
 	if err != nil {
 		return nil, err
 	}
 
-	raw, err := elf64.WriteObject(obj)
+	unit, err := assembleUnit(filename, stmts)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := emitELF64Unit(unit)
 	if err != nil {
 		return nil, fmt.Errorf("encode ELF64 object for %q: %w", filename, err)
 	}
 
 	return raw, nil
+}
+
+func parseSource(filename, src string) ([]statement, error) {
+	tokens, err := tokenize(filename, src)
+	if err != nil {
+		return nil, err
+	}
+
+	expanded, err := preprocessTokens(filename, tokens)
+	if err != nil {
+		return nil, err
+	}
+
+	return parseStatements(filename, expanded)
 }
 
 func asmErr(sentinel error, filename string, line int, format string, args ...any) error {

@@ -20,3 +20,17 @@ func FuzzAssemble(f *testing.F) {
 		}
 	})
 }
+
+func FuzzAssembleExprDirectives(f *testing.F) {
+	f.Add(".data\n.quad (-9223372036854775808) / (-1)\n")
+	f.Add(".data\n.quad 1 / 0\n.long (1 << 3) | (4 ^ 2) & ~1\n")
+	f.Add(".section .rodata\n.p2align 4\nlbl:\n.byte 1, 2, 3\n.ascii \"ab\"\n.asciz \"cd\"\n.quad lbl + 4 - lbl\n")
+	f.Add(".text\n.weak wfn\nwfn:\n\tpush %rbp\n\tmov %rsp, %rbp\n\tpop %rbp\n\tret\n")
+
+	f.Fuzz(func(_ *testing.T, src string) {
+		_, err := asm.AssembleELF64("fuzz_expr.s", src)
+		if err != nil {
+			return
+		}
+	})
+}

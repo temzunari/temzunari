@@ -49,6 +49,10 @@ func (lower *lowerer) lowerFloatLit(tok *cst.Token, syntax *cst.Node) Expr {
 		return &BadExpr{Base: newBase(litSpan, syntax)}
 	}
 
+	if !lower.validateFloatUnderscores(raw, digitsRaw, litSpan) {
+		return &BadExpr{Base: newBase(litSpan, syntax)}
+	}
+
 	cleaned := strings.ReplaceAll(digitsRaw, "_", "")
 	bitSize := bitSizeFloat64
 
@@ -75,6 +79,55 @@ func (lower *lowerer) lowerFloatLit(tok *cst.Token, syntax *cst.Node) Expr {
 		Value:  val,
 		Suffix: suffix,
 	}
+}
+
+func (lower *lowerer) validateFloatUnderscores(raw, digitsRaw string, litSpan source.Span) bool {
+	if doubleIdx := strings.Index(digitsRaw, "__"); doubleIdx >= 0 {
+		badSpan := subSpan(litSpan, doubleIdx, doubleIdx+radixPrefixWidth)
+		lower.reportError(
+			diagCodeInvalidFloatLit,
+			fmt.Sprintf("consecutive underscores in floating-point literal `%s`", raw),
+			"use only a single `_` between digits",
+			"",
+			badSpan,
+		)
+
+		return false
+	}
+
+	for idx := range len(digitsRaw) {
+		if digitsRaw[idx] != '_' {
+			continue
+		}
+
+		if idx == len(digitsRaw)-1 {
+			badSpan := subSpan(litSpan, idx, idx+1)
+			lower.reportError(
+				diagCodeInvalidFloatLit,
+				fmt.Sprintf("trailing underscore before suffix in floating-point literal `%s`", raw),
+				"remove `_` immediately before the float suffix",
+				"",
+				badSpan,
+			)
+
+			return false
+		}
+
+		if idx == 0 || !isDecimalDigitByte(digitsRaw[idx-1]) || !isDecimalDigitByte(digitsRaw[idx+1]) {
+			badSpan := subSpan(litSpan, idx, idx+1)
+			lower.reportError(
+				diagCodeInvalidFloatLit,
+				fmt.Sprintf("invalid underscore placement in floating-point literal `%s`", raw),
+				"`_` must separate decimal digits",
+				"",
+				badSpan,
+			)
+
+			return false
+		}
+	}
+
+	return true
 }
 
 func (lower *lowerer) lowerByteLit(tok *cst.Token, syntax *cst.Node) Expr {
@@ -131,7 +184,7 @@ func (lower *lowerer) decodeByteLiteralInner(inner string, litSpan source.Span) 
 		return '\'', true
 	}
 
-	decoded, nextIdx, ok := lower.decodeEscape(inner, 0, litSpan)
+	decoded, nextIdx, ok := lower.decodeEscape(inner, 0, 1, litSpan)
 	if !ok {
 		return 0, false
 	}
@@ -380,9 +433,71 @@ func (lower *lowerer) lowerPointerType(node *cst.Node) *PointerType {
 	}
 
 	return &PointerType{
+		Base:    newBase(trimmedNodeSpan(node), node),
+		Const:   isConst,
+		IsMulti: false,
+		Elem:    elem,
+	}
+}
+
+func (lower *lowerer) lowerMultiPointerType(node *cst.Node) *PointerType {
+	_, isConst := node.FirstToken(lexer.TokenKeywordConst)
+
+	var elem TypeExpr
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind().IsType() {
+			elem = lower.lowerType(child)
+
+			break
+		}
+	}
+
+	if elem == nil {
+		elem = &BadType{Base: newBase(trimmedNodeSpan(node), node)}
+	}
+
+	return &PointerType{
+		Base:    newBase(trimmedNodeSpan(node), node),
+		Const:   isConst,
+		IsMulti: true,
+		Elem:    elem,
+	}
+}
+
+func (lower *lowerer) lowerDynTraitType(node *cst.Node) *DynTraitType {
+	var trait *NamedType
+
+	if namedNode, ok := node.FirstChildNode(cst.NodeNamedType); ok {
+		if typed, ok := cst.AsNamedType(namedNode); ok {
+			trait = lower.lowerNamedType(typed)
+		}
+	}
+
+	return &DynTraitType{
 		Base:  newBase(trimmedNodeSpan(node), node),
-		Const: isConst,
-		Elem:  elem,
+		Trait: trait,
+	}
+}
+
+func (lower *lowerer) lowerConstArgType(node *cst.Node) *ConstArgType {
+	var expr Expr
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind().IsExpr() {
+			expr = lower.lowerExpr(child)
+
+			break
+		}
+	}
+
+	if expr == nil {
+		expr = &BadExpr{Base: newBase(trimmedNodeSpan(node), node)}
+	}
+
+	return &ConstArgType{
+		Base: newBase(trimmedNodeSpan(node), node),
+		Expr: expr,
 	}
 }
 
@@ -427,14 +542,16 @@ func (lower *lowerer) lowerAssocTypeDecl(node *cst.Node) *AssocTypeDecl {
 	}
 
 	return &AssocTypeDecl{
-		Base: newBase(trimmedNodeSpan(node), node),
-		Name: lower.lowerIdent(nameTok, hasName),
-		Type: typ,
+		Base:       newBase(trimmedNodeSpan(node), node),
+		Attributes: lower.lowerAttributes(node),
+		Name:       lower.lowerIdent(nameTok, hasName),
+		Type:       typ,
 	}
 }
 
 func (lower *lowerer) lowerTraitDecl(node *cst.Node) *TraitDecl {
 	_, isPublic := node.FirstToken(lexer.TokenKeywordPublic)
+	_, isPackage := node.FirstToken(lexer.TokenKeywordPackage)
 	nameTok, hasName := node.FirstToken(lexer.TokenIdent)
 
 	var (
@@ -473,10 +590,11 @@ func (lower *lowerer) lowerTraitDecl(node *cst.Node) *TraitDecl {
 	}
 
 	return &TraitDecl{
-		Base:        newBase(trimmedNodeSpan(node), node),
-		Attributes:  lower.lowerAttributes(node),
-		Public:      isPublic,
-		Name:        lower.lowerIdent(nameTok, hasName),
+		Base:           newBase(trimmedNodeSpan(node), node),
+		Attributes:     lower.lowerAttributes(node),
+		Public:         isPublic,
+		PackageVisible: isPackage,
+		Name:           lower.lowerIdent(nameTok, hasName),
 		TypeParams:  typeParams,
 		SuperTraits: superTraits,
 		Where:       lower.lowerWhereClause(node),
@@ -519,8 +637,13 @@ func (lower *lowerer) lowerImplementDecl(node *cst.Node) *ImplementDecl {
 		targetType = typesSeen[0]
 	}
 
+	span := trimmedNodeSpan(node)
+	if targetType == nil {
+		targetType = &BadType{Base: newBase(span, node)}
+	}
+
 	return &ImplementDecl{
-		Base:       newBase(trimmedNodeSpan(node), node),
+		Base:       newBase(span, node),
 		Attributes: lower.lowerAttributes(node),
 		TypeParams: typeParams,
 		Trait:      traitType,
@@ -560,8 +683,13 @@ func (lower *lowerer) lowerStaticIfDecl(node *cst.Node) *StaticIfDecl {
 		elseDecls = lower.lowerDeclBlockChildren(blocks[1])
 	}
 
+	span := trimmedNodeSpan(node)
+	if cond == nil {
+		cond = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &StaticIfDecl{
-		Base:       newBase(trimmedNodeSpan(node), node),
+		Base:       newBase(span, node),
 		Attributes: lower.lowerAttributes(node),
 		Cond:       cond,
 		Then:       thenDecls,
@@ -599,8 +727,13 @@ func (lower *lowerer) lowerStaticSwitchDecl(node *cst.Node) *StaticSwitchDecl {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &StaticSwitchDecl{
-		Base:       newBase(trimmedNodeSpan(node), node),
+		Base:       newBase(span, node),
 		Attributes: lower.lowerAttributes(node),
 		Target:     target,
 		Cases:      cases,
@@ -635,15 +768,160 @@ func (lower *lowerer) lowerStaticSwitchCase(node *cst.Node) *StaticSwitchCase {
 	}
 }
 
+func (lower *lowerer) lowerStaticForDecl(node *cst.Node) *StaticForDecl {
+	nameTok, hasName := node.FirstToken(lexer.TokenIdent)
+
+	var (
+		iterExpr Expr
+		body     []Decl
+	)
+
+	for _, child := range node.ChildNodes() {
+		if iterExpr == nil && child.Kind().IsExpr() {
+			iterExpr = lower.lowerExpr(child)
+
+			continue
+		}
+
+		if child.Kind() == cst.NodeBlock {
+			body = lower.lowerDeclBlockChildren(child)
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	if iterExpr == nil {
+		iterExpr = &BadExpr{Base: newBase(span, node)}
+	}
+
+	return &StaticForDecl{
+		Base:       newBase(span, node),
+		Attributes: lower.lowerAttributes(node),
+		Binding:    lower.lowerIdent(nameTok, hasName),
+		Iter:       iterExpr,
+		Body:       body,
+	}
+}
+
+func (lower *lowerer) lowerStaticIfStmt(node *cst.Node) *StaticIfStmt {
+	var (
+		cond      Expr
+		thenBlock *BlockStmt
+		elseIf    *StaticIfStmt
+		elseBlock *BlockStmt
+	)
+
+	for _, child := range node.ChildNodes() {
+		if cond == nil && child.Kind().IsExpr() {
+			cond = lower.lowerExpr(child)
+
+			continue
+		}
+
+		if child.Kind() == cst.NodeStaticIfStmt {
+			elseIf = lower.lowerStaticIfStmt(child)
+
+			continue
+		}
+
+		if child.Kind() == cst.NodeBlock {
+			blockNode, _ := cst.AsBlock(child)
+			if thenBlock == nil {
+				thenBlock = lower.lowerBlock(blockNode)
+			} else {
+				elseBlock = lower.lowerBlock(blockNode)
+			}
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	if cond == nil {
+		cond = &BadExpr{Base: newBase(span, node)}
+	}
+
+	return &StaticIfStmt{
+		Base:   newBase(span, node),
+		Cond:   cond,
+		Then:   thenBlock,
+		ElseIf: elseIf,
+		Else:   elseBlock,
+	}
+}
+
+func (lower *lowerer) lowerStaticSwitchStmt(node *cst.Node) *StaticSwitchStmt {
+	var (
+		target Expr
+		cases  []*SwitchCase
+	)
+
+	for _, child := range node.ChildNodes() {
+		if target == nil && child.Kind().IsExpr() {
+			target = lower.lowerExpr(child)
+
+			continue
+		}
+
+		if child.Kind() == cst.NodeSwitchCase {
+			cases = append(cases, lower.lowerSwitchCase(child, false))
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
+	return &StaticSwitchStmt{
+		Base:   newBase(span, node),
+		Target: target,
+		Cases:  cases,
+	}
+}
+
+func (lower *lowerer) lowerStaticForStmt(node *cst.Node) *StaticForStmt {
+	nameTok, hasName := node.FirstToken(lexer.TokenIdent)
+
+	var (
+		iterExpr Expr
+		body     *BlockStmt
+	)
+
+	for _, child := range node.ChildNodes() {
+		if iterExpr == nil && child.Kind().IsExpr() {
+			iterExpr = lower.lowerExpr(child)
+
+			continue
+		}
+
+		if child.Kind() == cst.NodeBlock {
+			blockNode, _ := cst.AsBlock(child)
+			body = lower.lowerBlock(blockNode)
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	if iterExpr == nil {
+		iterExpr = &BadExpr{Base: newBase(span, node)}
+	}
+
+	return &StaticForStmt{
+		Base:    newBase(span, node),
+		Binding: lower.lowerIdent(nameTok, hasName),
+		Iter:    iterExpr,
+		Body:    body,
+	}
+}
+
 func (lower *lowerer) lowerMacroDecl(node *cst.Node) *MacroDecl {
 	_, isPublic := node.FirstToken(lexer.TokenKeywordPublic)
+	_, isPackage := node.FirstToken(lexer.TokenKeywordPackage)
 	nameTok, hasName := node.FirstToken(lexer.TokenIdent)
 
 	decl := &MacroDecl{
-		Base:         newBase(trimmedNodeSpan(node), node),
-		Attributes:   lower.lowerAttributes(node),
-		Public:       isPublic,
-		Name:         lower.lowerIdent(nameTok, hasName),
+		Base:           newBase(trimmedNodeSpan(node), node),
+		Attributes:     lower.lowerAttributes(node),
+		Public:         isPublic,
+		PackageVisible: isPackage,
+		Name:           lower.lowerIdent(nameTok, hasName),
 		TypeParams:   nil,
 		Params:       nil,
 		Binders:      nil,
@@ -851,8 +1129,13 @@ func (lower *lowerer) lowerForInStmt(node *cst.Node) *ForInStmt {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if state.iter == nil {
+		state.iter = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &ForInStmt{
-		Base:    newBase(trimmedNodeSpan(node), node),
+		Base:    newBase(span, node),
 		Label:   state.label,
 		Mutable: state.mutable,
 		Binding: state.binding,
@@ -930,8 +1213,13 @@ func (lower *lowerer) lowerDeferStmt(node *cst.Node) *DeferStmt {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if body == nil {
+		body = &BadStmt{Base: newBase(span, node)}
+	}
+
 	return &DeferStmt{
-		Base:  newBase(trimmedNodeSpan(node), node),
+		Base:  newBase(span, node),
 		IsErr: isErr,
 		Body:  body,
 	}
@@ -955,8 +1243,13 @@ func (lower *lowerer) lowerSwitchStmt(node *cst.Node) *SwitchStmt {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &SwitchStmt{
-		Base:   newBase(trimmedNodeSpan(node), node),
+		Base:   newBase(span, node),
 		Target: target,
 		Cases:  cases,
 	}
@@ -980,8 +1273,13 @@ func (lower *lowerer) lowerSwitchExpr(node *cst.Node) *SwitchExpr {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &SwitchExpr{
-		Base:   newBase(trimmedNodeSpan(node), node),
+		Base:   newBase(span, node),
 		Target: target,
 		Cases:  cases,
 	}
@@ -1062,6 +1360,14 @@ func (lower *lowerer) applySwitchCaseBodyNode(sub *cst.Node, isExpr bool, state 
 func (lower *lowerer) lowerPattern(node *cst.Node) *Pattern {
 	span := trimmedNodeSpan(node)
 
+	if sliceNode, ok := node.FirstChildNode(cst.NodeSlicePattern); ok {
+		return lower.lowerSlicePattern(node, sliceNode, span)
+	}
+
+	if tupleNode, ok := node.FirstChildNode(cst.NodeTuplePattern); ok {
+		return lower.lowerTuplePattern(node, tupleNode, span)
+	}
+
 	if pathNode, ok := node.FirstChildNode(cst.NodePath); ok {
 		return lower.lowerPathPattern(node, pathNode, span)
 	}
@@ -1069,10 +1375,126 @@ func (lower *lowerer) lowerPattern(node *cst.Node) *Pattern {
 	return lower.lowerLiteralOrRangePattern(node, span)
 }
 
+func (lower *lowerer) lowerTuplePattern(parent *cst.Node, tupleNode *cst.Node, span source.Span) *Pattern {
+	var elems []*Pattern
+
+	for _, child := range tupleNode.ChildNodes() {
+		if child.Kind() == cst.NodePattern {
+			elems = append(elems, lower.lowerPattern(child))
+		}
+	}
+
+	return &Pattern{
+		Base:           newBase(span, parent),
+		Kind:           PatternTuple,
+		IsLeadingDot:   false,
+		Name:           Ident{Name: "", Span: zeroSpan()},
+		Path:           Path{Segments: nil, Span: zeroSpan()},
+		Literal:        nil,
+		RangeEnd:       nil,
+		RangeExclusive: false,
+		HasRest:        false,
+		VariantArgs:    nil,
+		SlicePrefix:    nil,
+		SliceSuffix:    nil,
+		TupleElems:     elems,
+	}
+}
+
+func (lower *lowerer) lowerSlicePattern(parent *cst.Node, sliceNode *cst.Node, span source.Span) *Pattern {
+	var (
+		prefix  []*Pattern
+		suffix  []*Pattern
+		hasRest bool
+	)
+
+	for _, child := range sliceNode.NonTriviaChildren() {
+		if tok, ok := child.AsToken(); ok {
+			if tok.Kind() == lexer.TokenDotDot {
+				hasRest = true
+			}
+
+			continue
+		}
+
+		if sub, ok := child.AsNode(); ok && sub.Kind() == cst.NodePattern {
+			pat := lower.lowerPattern(sub)
+			if !hasRest {
+				prefix = append(prefix, pat)
+			} else {
+				suffix = append(suffix, pat)
+			}
+		}
+	}
+
+	return &Pattern{
+		Base:           newBase(span, parent),
+		Kind:           PatternSlice,
+		Name:           Ident{Name: "", Span: zeroSpan()},
+		Path:           Path{Segments: nil, Span: zeroSpan()},
+		IsLeadingDot:   false,
+		Literal:        nil,
+		RangeEnd:       nil,
+		RangeExclusive: false,
+		HasRest:        hasRest,
+		VariantArgs:    nil,
+		SlicePrefix:    prefix,
+		SliceSuffix:    suffix,
+		TupleElems:     nil,
+	}
+}
+
 func (lower *lowerer) lowerPathPattern(node *cst.Node, pathNode *cst.Node, span source.Span) *Pattern {
 	typedPath, _ := cst.AsPath(pathNode)
 	path := lower.lowerPath(typedPath, true)
+	_, isLeadingDot := node.FirstToken(lexer.TokenDot)
+	_, hasRest := node.FirstToken(lexer.TokenDotDot)
+	variantArgs := lower.lowerVariantPatternArgs(node)
+	_, hasParen := node.FirstToken(lexer.TokenLParen)
 
+	if !isLeadingDot && len(path.Segments) == 1 && len(variantArgs) == 0 && !hasParen {
+		seg := path.Segments[0]
+		kind := PatternIdent
+
+		if seg.Name == "_" {
+			kind = PatternWildcard
+		}
+
+		return &Pattern{
+			Base:           newBase(span, node),
+			Kind:           kind,
+			IsLeadingDot:   false,
+			Name:           seg,
+			Path:           Path{Segments: nil, Span: zeroSpan()},
+			Literal:        nil,
+			RangeEnd:       nil,
+			RangeExclusive: false,
+			HasRest:        false,
+			VariantArgs:    nil,
+			SlicePrefix:    nil,
+			SliceSuffix:    nil,
+			TupleElems:     nil,
+		}
+	}
+
+	return &Pattern{
+		Base:           newBase(span, node),
+		Kind:           PatternVariant,
+		IsLeadingDot:   isLeadingDot,
+		Name:           Ident{Name: "", Span: zeroSpan()},
+		Path:           path,
+		Literal:        nil,
+		RangeEnd:       nil,
+		RangeExclusive: false,
+		HasRest:        hasRest,
+		VariantArgs:    variantArgs,
+		SlicePrefix:    nil,
+		SliceSuffix:    nil,
+		TupleElems:     nil,
+	}
+}
+
+func (lower *lowerer) lowerVariantPatternArgs(node *cst.Node) []*VariantPatternArg {
 	var variantArgs []*VariantPatternArg
 
 	for _, child := range node.ChildNodes() {
@@ -1094,40 +1516,7 @@ func (lower *lowerer) lowerPathPattern(node *cst.Node, pathNode *cst.Node, span 
 		})
 	}
 
-	if len(path.Segments) == 1 && len(variantArgs) == 0 {
-		seg := path.Segments[0]
-		if seg.Name == "_" {
-			return &Pattern{
-				Base:        newBase(span, node),
-				Kind:        PatternWildcard,
-				Name:        seg,
-				Path:        Path{Segments: nil, Span: zeroSpan()},
-				Literal:     nil,
-				RangeEnd:    nil,
-				VariantArgs: nil,
-			}
-		}
-
-		return &Pattern{
-			Base:        newBase(span, node),
-			Kind:        PatternIdent,
-			Name:        seg,
-			Path:        Path{Segments: nil, Span: zeroSpan()},
-			Literal:     nil,
-			RangeEnd:    nil,
-			VariantArgs: nil,
-		}
-	}
-
-	return &Pattern{
-		Base:        newBase(span, node),
-		Kind:        PatternVariant,
-		Name:        Ident{Name: "", Span: zeroSpan()},
-		Path:        path,
-		Literal:     nil,
-		RangeEnd:    nil,
-		VariantArgs: variantArgs,
-	}
+	return variantArgs
 }
 
 func (lower *lowerer) lowerLiteralOrRangePattern(node *cst.Node, span source.Span) *Pattern {
@@ -1135,6 +1524,7 @@ func (lower *lowerer) lowerLiteralOrRangePattern(node *cst.Node, span source.Spa
 		startExpr Expr
 		endExpr   Expr
 		isRange   bool
+		exclusive bool
 		negNext   bool
 	)
 
@@ -1144,20 +1534,14 @@ func (lower *lowerer) lowerLiteralOrRangePattern(node *cst.Node, span source.Spa
 			continue
 		}
 
-		if tok.Kind() == lexer.TokenDotDotEqual {
-			isRange = true
-			negNext = false
-
-			continue
-		}
-
-		if tok.Kind() == lexer.TokenMinus {
+		switch {
+		case tok.Kind() == lexer.TokenDotDotEqual:
+			isRange, exclusive, negNext = true, false, false
+		case tok.Kind() == lexer.TokenDotDot:
+			isRange, exclusive, negNext = true, true, false
+		case tok.Kind() == lexer.TokenMinus:
 			negNext = true
-
-			continue
-		}
-
-		if tok.Kind().IsLiteral() {
+		case tok.Kind().IsLiteral():
 			litExpr := lower.lowerPatternLiteralToken(tok, node, negNext, span)
 			negNext = false
 
@@ -1175,13 +1559,19 @@ func (lower *lowerer) lowerLiteralOrRangePattern(node *cst.Node, span source.Spa
 	}
 
 	return &Pattern{
-		Base:        newBase(span, node),
-		Kind:        kind,
-		Name:        Ident{Name: "", Span: zeroSpan()},
-		Path:        Path{Segments: nil, Span: zeroSpan()},
-		Literal:     startExpr,
-		RangeEnd:    endExpr,
-		VariantArgs: nil,
+		Base:           newBase(span, node),
+		Kind:           kind,
+		Name:           Ident{Name: "", Span: zeroSpan()},
+		Path:           Path{Segments: nil, Span: zeroSpan()},
+		IsLeadingDot:   false,
+		Literal:        startExpr,
+		RangeEnd:       endExpr,
+		RangeExclusive: exclusive,
+		HasRest:        false,
+		VariantArgs:    nil,
+		SlicePrefix:    nil,
+		SliceSuffix:    nil,
+		TupleElems:     nil,
 	}
 }
 
@@ -1274,8 +1664,19 @@ func (lower *lowerer) lowerPostfixExpr(node *cst.Node) (Expr, bool) {
 }
 
 func (lower *lowerer) lowerStructuredExpr(node *cst.Node) (Expr, bool) {
-	kind := node.Kind()
+	if expr, ok := lower.lowerAggregateOrFlowExpr(node); ok {
+		return expr, true
+	}
 
+	return lower.lowerMacroOrShorthandExpr(node)
+}
+
+func (lower *lowerer) lowerAggregateOrFlowExpr(node *cst.Node) (Expr, bool) {
+	if expr, ok := lower.lowerControlFlowExpr(node); ok {
+		return expr, true
+	}
+
+	kind := node.Kind()
 	if kind == cst.NodeArrayLitExpr {
 		return lower.lowerArrayLitExpr(node), true
 	}
@@ -1284,10 +1685,261 @@ func (lower *lowerer) lowerStructuredExpr(node *cst.Node) (Expr, bool) {
 		return lower.lowerFuncLitExpr(node), true
 	}
 
+	if kind == cst.NodeTupleExpr {
+		return lower.lowerTupleExpr(node), true
+	}
+
+	if kind == cst.NodeRangeExpr {
+		return lower.lowerRangeExpr(node), true
+	}
+
+	return nil, false
+}
+
+func (lower *lowerer) lowerControlFlowExpr(node *cst.Node) (Expr, bool) {
+	kind := node.Kind()
 	if kind == cst.NodeSwitchExpr {
 		return lower.lowerSwitchExpr(node), true
 	}
 
+	if kind == cst.NodeIfExpr {
+		return lower.lowerIfExpr(node), true
+	}
+
+	if kind == cst.NodeLabeledBlockExpr {
+		return lower.lowerLabeledBlockExpr(node), true
+	}
+
+	if kind == cst.NodeIsExpr {
+		return lower.lowerIsExpr(node), true
+	}
+
+	if kind == cst.NodeLoopExpr {
+		return lower.lowerLoopExpr(node), true
+	}
+
+	return nil, false
+}
+
+func (lower *lowerer) lowerWhileLetStmt(node *cst.Node) *WhileLetStmt {
+	var (
+		pat    *Pattern
+		target Expr
+		body   *BlockStmt
+	)
+
+	label := lower.extractLeadingLabel(node)
+
+	for _, child := range node.ChildNodes() {
+		kind := child.Kind()
+		if kind == cst.NodePattern {
+			pat = lower.lowerPattern(child)
+
+			continue
+		}
+
+		if kind == cst.NodeBlock {
+			body = lower.lowerLoopBlockNode(child)
+
+			continue
+		}
+
+		if target == nil && kind.IsExpr() {
+			target = lower.lowerExpr(child)
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
+	return &WhileLetStmt{
+		Base:    newBase(span, node),
+		Label:   label,
+		Pattern: pat,
+		Target:  target,
+		Body:    body,
+	}
+}
+
+func (lower *lowerer) extractLeadingLabel(node *cst.Node) *Ident {
+	if !hasToken(node, lexer.TokenColon) {
+		return nil
+	}
+
+	labelTok, ok := node.FirstToken(lexer.TokenIdent)
+	if !ok {
+		return nil
+	}
+
+	ident := lower.lowerIdent(labelTok, true)
+
+	return &ident
+}
+
+func (lower *lowerer) lowerLoopBlockNode(child *cst.Node) *BlockStmt {
+	block, ok := cst.AsBlock(child)
+	if !ok {
+		return nil
+	}
+
+	lower.loopDepth++
+	body := lower.lowerBlock(block)
+	lower.loopDepth--
+
+	return body
+}
+
+func (lower *lowerer) lowerIfExpr(node *cst.Node) *IfExpr {
+	var (
+		pat   *Pattern
+		exprs []Expr
+	)
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind() == cst.NodePattern && pat == nil {
+			pat = lower.lowerPattern(child)
+
+			continue
+		}
+
+		if child.Kind().IsExpr() {
+			exprs = append(exprs, lower.lowerExpr(child))
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	cond := exprAtOrBad(exprs, 0, span, node)
+	thenExpr := exprAtOrBad(exprs, 1, span, node)
+
+	const elseExprIndex = 2
+
+	var elseExpr Expr
+	if len(exprs) > elseExprIndex {
+		elseExpr = exprs[elseExprIndex]
+	}
+
+	return &IfExpr{
+		Base:    newBase(span, node),
+		Pattern: pat,
+		Cond:    cond,
+		Then:    thenExpr,
+		Else:    elseExpr,
+	}
+}
+
+func exprAtOrBad(exprs []Expr, idx int, span source.Span, syntax *cst.Node) Expr {
+	if idx < len(exprs) {
+		return exprs[idx]
+	}
+
+	return &BadExpr{Base: newBase(span, syntax)}
+}
+
+func (lower *lowerer) lowerLabeledBlockExpr(node *cst.Node) *LabeledBlockExpr {
+	label := lower.extractLeadingLabel(node)
+	body := lower.lowerLabeledBlockBody(node, label != nil)
+	tailExpr := extractBlockTailExpr(body)
+
+	return &LabeledBlockExpr{
+		Base:     newBase(trimmedNodeSpan(node), node),
+		Label:    label,
+		Body:     body,
+		TailExpr: tailExpr,
+	}
+}
+
+func (lower *lowerer) lowerLabeledBlockBody(node *cst.Node, hasLabel bool) *BlockStmt {
+	blockNode, ok := node.FirstChildNode(cst.NodeBlock)
+	if !ok {
+		return nil
+	}
+
+	if hasLabel {
+		return lower.lowerLoopBlockNode(blockNode)
+	}
+
+	block, isBlk := cst.AsBlock(blockNode)
+	if !isBlk {
+		return nil
+	}
+
+	return lower.lowerBlock(block)
+}
+
+func extractBlockTailExpr(body *BlockStmt) Expr {
+	if body == nil || len(body.Stmts) == 0 {
+		return nil
+	}
+
+	last := body.Stmts[len(body.Stmts)-1]
+	exprStmt, isExpr := last.(*ExprStmt)
+
+	if !isExpr || exprStmt.Syntax() == nil || hasToken(exprStmt.Syntax(), lexer.TokenSemicolon) {
+		return nil
+	}
+
+	body.Stmts = body.Stmts[:len(body.Stmts)-1]
+
+	return exprStmt.Expr
+}
+
+func (lower *lowerer) lowerIsExpr(node *cst.Node) *IsExpr {
+	var (
+		target Expr
+		pat    *Pattern
+		guard  Expr
+	)
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind() == cst.NodePattern && pat == nil {
+			pat = lower.lowerPattern(child)
+
+			continue
+		}
+
+		if !child.Kind().IsExpr() {
+			continue
+		}
+
+		if target == nil {
+			target = lower.lowerExpr(child)
+		} else if guard == nil {
+			guard = lower.lowerExpr(child)
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
+	return &IsExpr{
+		Base:    newBase(span, node),
+		Target:  target,
+		Pattern: pat,
+		Guard:   guard,
+	}
+}
+
+func (lower *lowerer) lowerLoopExpr(node *cst.Node) *LoopExpr {
+	var loop *ForStmt
+
+	if forNode, ok := node.FirstChildNode(cst.NodeForStmt); ok {
+		if typedFor, isFor := cst.AsForStmt(forNode); isFor {
+			loop = lower.lowerForStmt(typedFor)
+		}
+	}
+
+	return &LoopExpr{
+		Base: newBase(trimmedNodeSpan(node), node),
+		Loop: loop,
+	}
+}
+
+func (lower *lowerer) lowerMacroOrShorthandExpr(node *cst.Node) (Expr, bool) {
+	kind := node.Kind()
 	if kind == cst.NodeMacroCallExpr {
 		return lower.lowerMacroCallExpr(node), true
 	}
@@ -1296,11 +1948,155 @@ func (lower *lowerer) lowerStructuredExpr(node *cst.Node) (Expr, bool) {
 		return lower.lowerQuoteExpr(node), true
 	}
 
+	if kind == cst.NodeLeadingDotExpr {
+		return lower.lowerLeadingDotExpr(node), true
+	}
+
 	if kind == cst.NodeMetaVarExpr {
 		return lower.lowerMetaVarExpr(node), true
 	}
 
 	return nil, false
+}
+
+func (lower *lowerer) lowerTupleType(node *cst.Node) TypeExpr {
+	var elems []TypeExpr
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind().IsType() {
+			elems = append(elems, lower.lowerType(child))
+		}
+	}
+
+	_, hasComma := node.FirstToken(lexer.TokenComma)
+	if len(elems) == 1 && !hasComma {
+		return elems[0]
+	}
+
+	return &TupleType{
+		Base:  newBase(trimmedNodeSpan(node), node),
+		Elems: elems,
+	}
+}
+
+func (lower *lowerer) lowerCapturingType(node *cst.Node) *CapturingType {
+	var (
+		inner     TypeExpr
+		universal = true
+		captures  []CaptureRef
+	)
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind() == cst.NodeCaptureSet {
+			universal = false
+			captures = lower.lowerCaptureSet(child)
+
+			continue
+		}
+
+		if inner == nil && child.Kind().IsType() {
+			inner = lower.lowerType(child)
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+	if inner == nil {
+		inner = &BadType{Base: newBase(span, node)}
+	}
+
+	return &CapturingType{
+		Base:      newBase(span, node),
+		Inner:     inner,
+		Universal: universal,
+		Captures:  captures,
+	}
+}
+
+func (lower *lowerer) lowerCaptureSet(node *cst.Node) []CaptureRef {
+	var refs []CaptureRef
+
+	children := node.NonTriviaChildren()
+	for idx := 0; idx < len(children); idx++ {
+		tok, ok := children[idx].AsToken()
+		if !ok || tok.Kind() != lexer.TokenIdent {
+			continue
+		}
+
+		isReach := false
+
+		if idx+1 < len(children) {
+			if nextTok, okNext := children[idx+1].AsToken(); okNext && nextTok.Kind() == lexer.TokenStar {
+				isReach = true
+				idx++
+			}
+		}
+
+		refs = append(refs, CaptureRef{
+			Name:    lower.lowerIdent(tok, true),
+			IsReach: isReach,
+		})
+	}
+
+	return refs
+}
+
+func (lower *lowerer) lowerTupleExpr(node *cst.Node) *TupleExpr {
+	var elems []Expr
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind().IsExpr() {
+			elems = append(elems, lower.lowerExpr(child))
+		}
+	}
+
+	return &TupleExpr{
+		Base:  newBase(trimmedNodeSpan(node), node),
+		Elems: elems,
+	}
+}
+
+func (lower *lowerer) lowerRangeExpr(node *cst.Node) *RangeExpr {
+	var exprs []Expr
+
+	for _, child := range node.ChildNodes() {
+		if child.Kind().IsExpr() {
+			exprs = append(exprs, lower.lowerExpr(child))
+		}
+	}
+
+	span := trimmedNodeSpan(node)
+
+	var start, end Expr
+	if len(exprs) >= 1 {
+		start = exprs[0]
+	} else {
+		start = &BadExpr{Base: newBase(span, node)}
+	}
+
+	const rangePairCount = 2
+	if len(exprs) >= rangePairCount {
+		end = exprs[1]
+	} else {
+		end = &BadExpr{Base: newBase(span, node)}
+	}
+
+	_, inclusive := node.FirstToken(lexer.TokenDotDotEqual)
+
+	return &RangeExpr{
+		Base:      newBase(span, node),
+		Start:     start,
+		End:       end,
+		Inclusive: inclusive,
+	}
+}
+
+func (lower *lowerer) lowerLeadingDotExpr(node *cst.Node) *LeadingDotExpr {
+	memberTok, hasMember := node.FirstToken(lexer.TokenIdent)
+
+	return &LeadingDotExpr{
+		Base:   newBase(trimmedNodeSpan(node), node),
+		Member: lower.lowerIdent(memberTok, hasMember),
+	}
 }
 
 func (lower *lowerer) lowerDerefExpr(node *cst.Node) *DerefExpr {
@@ -1314,8 +2110,13 @@ func (lower *lowerer) lowerDerefExpr(node *cst.Node) *DerefExpr {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &DerefExpr{
-		Base:   newBase(trimmedNodeSpan(node), node),
+		Base:   newBase(span, node),
 		Target: target,
 	}
 }
@@ -1331,8 +2132,13 @@ func (lower *lowerer) lowerTryExpr(node *cst.Node) *TryExpr {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &TryExpr{
-		Base:   newBase(trimmedNodeSpan(node), node),
+		Base:   newBase(span, node),
 		Target: target,
 	}
 }
@@ -1356,8 +2162,17 @@ func (lower *lowerer) lowerIndexExpr(node *cst.Node) *IndexExpr {
 		index = exprs[1]
 	}
 
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
+	if index == nil {
+		index = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &IndexExpr{
-		Base:   newBase(trimmedNodeSpan(node), node),
+		Base:   newBase(span, node),
 		Target: target,
 		Index:  index,
 	}
@@ -1365,20 +2180,16 @@ func (lower *lowerer) lowerIndexExpr(node *cst.Node) *IndexExpr {
 
 func (lower *lowerer) lowerSliceExpr(node *cst.Node) *SliceExpr {
 	var (
-		target     Expr
-		low        Expr
-		high       Expr
+		target      Expr
+		low         Expr
+		high        Expr
 		seenBracket bool
 		seenColon   bool
 	)
 
 	for _, child := range node.NonTriviaChildren() {
 		if tok, ok := child.AsToken(); ok {
-			if tok.Kind() == lexer.TokenLBracket {
-				seenBracket = true
-			} else if tok.Kind() == lexer.TokenColon {
-				seenColon = true
-			}
+			updateSliceDelimiters(tok.Kind(), &seenBracket, &seenColon)
 
 			continue
 		}
@@ -1388,23 +2199,42 @@ func (lower *lowerer) lowerSliceExpr(node *cst.Node) *SliceExpr {
 			continue
 		}
 
-		expr := lower.lowerExpr(sub)
+		assignSlicePart(lower.lowerExpr(sub), seenBracket, seenColon, &target, &low, &high)
+	}
 
-		switch {
-		case !seenBracket:
-			target = expr
-		case !seenColon:
-			low = expr
-		default:
-			high = expr
-		}
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
 	}
 
 	return &SliceExpr{
-		Base:   newBase(trimmedNodeSpan(node), node),
+		Base:   newBase(span, node),
 		Target: target,
 		Low:    low,
 		High:   high,
+	}
+}
+
+func updateSliceDelimiters(kind lexer.TokenKind, seenBracket, seenColon *bool) {
+	if kind == lexer.TokenLBracket {
+		*seenBracket = true
+
+		return
+	}
+
+	if kind == lexer.TokenColon {
+		*seenColon = true
+	}
+}
+
+func assignSlicePart(expr Expr, seenBracket, seenColon bool, target, low, high *Expr) {
+	switch {
+	case !seenBracket:
+		*target = expr
+	case !seenColon:
+		*low = expr
+	default:
+		*high = expr
 	}
 }
 
@@ -1423,8 +2253,13 @@ func (lower *lowerer) lowerTypeInstExpr(node *cst.Node) *TypeInstExpr {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if target == nil {
+		target = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &TypeInstExpr{
-		Base:     newBase(trimmedNodeSpan(node), node),
+		Base:     newBase(span, node),
 		Target:   target,
 		TypeArgs: typeArgs,
 	}
@@ -1448,8 +2283,17 @@ func (lower *lowerer) lowerArrayLitExpr(node *cst.Node) *ArrayLitExpr {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if arrType == nil {
+		arrType = &ArrayType{
+			Base: newBase(span, node),
+			Len:  &BadExpr{Base: newBase(span, node)},
+			Elem: &BadType{Base: newBase(span, node)},
+		}
+	}
+
 	return &ArrayLitExpr{
-		Base:  newBase(trimmedNodeSpan(node), node),
+		Base:  newBase(span, node),
 		Type:  arrType,
 		Elems: elems,
 	}
@@ -1546,8 +2390,13 @@ func (lower *lowerer) lowerMacroCallExpr(node *cst.Node) *MacroCallExpr {
 		}
 	}
 
+	span := trimmedNodeSpan(node)
+	if callee == nil {
+		callee = &BadExpr{Base: newBase(span, node)}
+	}
+
 	return &MacroCallExpr{
-		Base:    newBase(trimmedNodeSpan(node), node),
+		Base:    newBase(span, node),
 		Callee:  callee,
 		Args:    args,
 		Binders: binders,

@@ -19,6 +19,10 @@ const (
 	NodeAttribute
 	// NodeImportDecl represents an import declaration (e.g. `import std.fmt;`).
 	NodeImportDecl
+	// NodeImportList represents a selective import list (`{Vec, HashMap as Map}`).
+	NodeImportList
+	// NodeImportItem represents a single entry inside a selective import list.
+	NodeImportItem
 	// NodeImportAsmDecl represents an external assembly import (`import asm "file.s" as alias { ... }`).
 	NodeImportAsmDecl
 	// NodeAsmItem represents a single symbol binding inside an `import asm` block.
@@ -67,6 +71,8 @@ const (
 	NodeStaticSwitchDecl
 	// NodeStaticSwitchCase represents a case/default branch inside `static switch`.
 	NodeStaticSwitchCase
+	// NodeStaticForDecl represents a compile-time `static for` declaration.
+	NodeStaticForDecl
 	// NodeMacroDecl represents a hygienic macro declaration (`macro name(...) { ... }`).
 	NodeMacroDecl
 	// NodeMacroParam represents a macro parameter (`$data: value<T>`, `...$fields: value<Int32>`).
@@ -94,6 +100,8 @@ const (
 	NodeForStmt
 	// NodeForInStmt represents a `for (const x in expr)` iteration loop.
 	NodeForInStmt
+	// NodeWhileLetStmt represents a `while let pat = expr { ... }` loop.
+	NodeWhileLetStmt
 	// NodeForInit wraps the initializer clause of a for loop.
 	NodeForInit
 	// NodeForCond wraps the condition expression of a for loop.
@@ -122,6 +130,16 @@ const (
 	NodeExprStmt
 	// NodeMetaVarStmt represents a macro splice statement (`$body`) inside a `quote` block.
 	NodeMetaVarStmt
+	// NodeStaticIfStmt represents a block-level `static if` statement.
+	NodeStaticIfStmt
+	// NodeStaticForStmt represents a block-level `static for` statement.
+	NodeStaticForStmt
+	// NodeStaticSwitchStmt represents a block-level `static switch` statement.
+	NodeStaticSwitchStmt
+	// NodeSlicePattern represents a slice or array destructuring pattern (`[a, .., b]`).
+	NodeSlicePattern
+	// NodeTuplePattern represents a tuple destructuring pattern (`(a, b)`).
+	NodeTuplePattern
 
 	// NodeCallExpr represents a function or constructor call expression.
 	NodeCallExpr
@@ -131,6 +149,8 @@ const (
 	NodeArg
 	// NodeSelectorExpr represents a member selection expression (`io.stdout`).
 	NodeSelectorExpr
+	// NodeLeadingDotExpr represents a leading-dot enum shorthand (`.None`, `.Some`).
+	NodeLeadingDotExpr
 	// NodeDerefExpr represents a Zig-style postfix dereference (`p.*`).
 	NodeDerefExpr
 	// NodeTryExpr represents a postfix error-propagation expression (`expr?`).
@@ -151,6 +171,14 @@ const (
 	NodeCaptureItem
 	// NodeSwitchExpr represents a `switch` expression.
 	NodeSwitchExpr
+	// NodeIfExpr represents an `if` / `if let` expression.
+	NodeIfExpr
+	// NodeLabeledBlockExpr represents a Zig-style labeled block expression (`blk: { ... }`) or block expression.
+	NodeLabeledBlockExpr
+	// NodeIsExpr represents a pattern test expression (`expr is Pattern` or `matches!(expr, Pattern)`).
+	NodeIsExpr
+	// NodeLoopExpr represents a value-producing loop expression (`for (...) { break val; }`).
+	NodeLoopExpr
 	// NodeMacroCallExpr represents a macro invocation expression (`fmt.write!(...)`, `each!(...) |x| { ... }`).
 	NodeMacroCallExpr
 	// NodeMacroArgBinder represents a caller binder list (`|item|`) in a macro invocation.
@@ -165,6 +193,10 @@ const (
 	NodeUnaryExpr
 	// NodeParenExpr represents a parenthesized expression (`(expr)`).
 	NodeParenExpr
+	// NodeTupleExpr represents a tuple literal expression (`()`, `(a,)`, `(a, b)`).
+	NodeTupleExpr
+	// NodeRangeExpr represents a first-class range expression (`a..b`, `a..=b`).
+	NodeRangeExpr
 	// NodeIdentExpr represents an identifier reference expression.
 	NodeIdentExpr
 	// NodeLiteralExpr represents a literal value expression (int, float, byte, string, bool).
@@ -178,8 +210,20 @@ const (
 	NodeArrayType
 	// NodePointerType represents a single-object pointer type (`*T` or `*const T`).
 	NodePointerType
+	// NodeMultiPointerType represents an arithmetic multi-element pointer type (`[*]T` or `[*]const T`).
+	NodeMultiPointerType
+	// NodeDynTraitType represents a trait object type (`dyn Trait`).
+	NodeDynTraitType
+	// NodeConstArgType represents a compile-time constant expression in a generic argument list.
+	NodeConstArgType
 	// NodeFuncType represents a function type (`function(item: Int32): Bool`).
 	NodeFuncType
+	// NodeTupleType represents a tuple type (`()`, `(A, B)`).
+	NodeTupleType
+	// NodeCapturingType represents a System Capless capturing type (`T^`, `T^{s}`, `T^{a, b*}`).
+	NodeCapturingType
+	// NodeCaptureSet represents a `{s, a*}` capture set annotation on a capturing type.
+	NodeCaptureSet
 	// NodeTypeArgList represents a generic type argument list (`<Int32>`).
 	NodeTypeArgList
 
@@ -203,6 +247,7 @@ func (kind NodeKind) IsDecl() bool {
 		NodeImplementDecl,
 		NodeStaticIfDecl,
 		NodeStaticSwitchDecl,
+		NodeStaticForDecl,
 		NodeMacroDecl,
 		NodeMacroCallDecl,
 		NodeVarDecl,
@@ -212,7 +257,7 @@ func (kind NodeKind) IsDecl() bool {
 
 // IsStmt reports whether kind represents a statement node (including local declarations and blocks).
 func (kind NodeKind) IsStmt() bool {
-	return kind >= NodeBlock && kind <= NodeMetaVarStmt &&
+	return kind >= NodeBlock && kind <= NodeStaticSwitchStmt &&
 		kind != NodeElseClause &&
 		kind != NodeForInit &&
 		kind != NodeForCond &&
@@ -239,7 +284,12 @@ func (kind NodeKind) IsType() bool {
 		NodeSliceType,
 		NodeArrayType,
 		NodePointerType,
+		NodeMultiPointerType,
+		NodeDynTraitType,
+		NodeConstArgType,
 		NodeFuncType,
+		NodeTupleType,
+		NodeCapturingType,
 		NodeStructType,
 		NodeEnumType,
 	}, kind)
@@ -255,7 +305,7 @@ func (kind NodeKind) String() string {
 		return declNodeName(kind)
 	}
 
-	if kind <= NodeMetaVarStmt {
+	if kind <= NodeTuplePattern {
 		return stmtNodeName(kind)
 	}
 
@@ -269,6 +319,8 @@ func declNodeName(kind NodeKind) string {
 		NodeSourceFile:        "SOURCE_FILE",
 		NodeAttribute:         "ATTRIBUTE",
 		NodeImportDecl:        "IMPORT_DECL",
+		NodeImportList:        "IMPORT_LIST",
+		NodeImportItem:        "IMPORT_ITEM",
 		NodeImportAsmDecl:     "IMPORT_ASM_DECL",
 		NodeAsmItem:           "ASM_ITEM",
 		NodePath:              "PATH",
@@ -293,6 +345,7 @@ func declNodeName(kind NodeKind) string {
 		NodeStaticIfDecl:      "STATIC_IF_DECL",
 		NodeStaticSwitchDecl:  "STATIC_SWITCH_DECL",
 		NodeStaticSwitchCase:  "STATIC_SWITCH_CASE",
+		NodeStaticForDecl:     "STATIC_FOR_DECL",
 		NodeMacroDecl:         "MACRO_DECL",
 		NodeMacroParam:        "MACRO_PARAM",
 		NodeMacroBinderClause: "MACRO_BINDER_CLAUSE",
@@ -313,6 +366,7 @@ func stmtNodeName(kind NodeKind) string {
 		NodeElseClause - NodeBlock:        "ELSE_CLAUSE",
 		NodeForStmt - NodeBlock:           "FOR_STMT",
 		NodeForInStmt - NodeBlock:         "FOR_IN_STMT",
+		NodeWhileLetStmt - NodeBlock:      "WHILE_LET_STMT",
 		NodeForInit - NodeBlock:           "FOR_INIT",
 		NodeForCond - NodeBlock:           "FOR_COND",
 		NodeForPost - NodeBlock:           "FOR_POST",
@@ -327,6 +381,11 @@ func stmtNodeName(kind NodeKind) string {
 		NodeIncDecStmt - NodeBlock:        "INC_DEC_STMT",
 		NodeExprStmt - NodeBlock:          "EXPR_STMT",
 		NodeMetaVarStmt - NodeBlock:       "META_VAR_STMT",
+		NodeStaticIfStmt - NodeBlock:      "STATIC_IF_STMT",
+		NodeStaticForStmt - NodeBlock:     "STATIC_FOR_STMT",
+		NodeStaticSwitchStmt - NodeBlock:  "STATIC_SWITCH_STMT",
+		NodeSlicePattern - NodeBlock:      "SLICE_PATTERN",
+		NodeTuplePattern - NodeBlock:      "TUPLE_PATTERN",
 	}
 
 	return names[kind-NodeBlock]
@@ -338,6 +397,7 @@ func exprAndTypeNodeName(kind NodeKind) string {
 		NodeArgList - NodeCallExpr:          "ARG_LIST",
 		NodeArg - NodeCallExpr:              "ARG",
 		NodeSelectorExpr - NodeCallExpr:     "SELECTOR_EXPR",
+		NodeLeadingDotExpr - NodeCallExpr:   "LEADING_DOT_EXPR",
 		NodeDerefExpr - NodeCallExpr:        "DEREF_EXPR",
 		NodeTryExpr - NodeCallExpr:          "TRY_EXPR",
 		NodeIndexExpr - NodeCallExpr:        "INDEX_EXPR",
@@ -348,6 +408,10 @@ func exprAndTypeNodeName(kind NodeKind) string {
 		NodeCaptureList - NodeCallExpr:      "CAPTURE_LIST",
 		NodeCaptureItem - NodeCallExpr:      "CAPTURE_ITEM",
 		NodeSwitchExpr - NodeCallExpr:       "SWITCH_EXPR",
+		NodeIfExpr - NodeCallExpr:           "IF_EXPR",
+		NodeLabeledBlockExpr - NodeCallExpr: "LABELED_BLOCK_EXPR",
+		NodeIsExpr - NodeCallExpr:           "IS_EXPR",
+		NodeLoopExpr - NodeCallExpr:         "LOOP_EXPR",
 		NodeMacroCallExpr - NodeCallExpr:    "MACRO_CALL_EXPR",
 		NodeMacroArgBinder - NodeCallExpr:   "MACRO_ARG_BINDER",
 		NodeQuoteExpr - NodeCallExpr:        "QUOTE_EXPR",
@@ -355,13 +419,21 @@ func exprAndTypeNodeName(kind NodeKind) string {
 		NodeBinaryExpr - NodeCallExpr:       "BINARY_EXPR",
 		NodeUnaryExpr - NodeCallExpr:        "UNARY_EXPR",
 		NodeParenExpr - NodeCallExpr:        "PAREN_EXPR",
+		NodeTupleExpr - NodeCallExpr:        "TUPLE_EXPR",
+		NodeRangeExpr - NodeCallExpr:        "RANGE_EXPR",
 		NodeIdentExpr - NodeCallExpr:        "IDENT_EXPR",
 		NodeLiteralExpr - NodeCallExpr:      "LITERAL_EXPR",
 		NodeNamedType - NodeCallExpr:        "NAMED_TYPE",
 		NodeSliceType - NodeCallExpr:        "SLICE_TYPE",
 		NodeArrayType - NodeCallExpr:        "ARRAY_TYPE",
 		NodePointerType - NodeCallExpr:      "POINTER_TYPE",
+		NodeMultiPointerType - NodeCallExpr: "MULTI_POINTER_TYPE",
+		NodeDynTraitType - NodeCallExpr:     "DYN_TRAIT_TYPE",
+		NodeConstArgType - NodeCallExpr:     "CONST_ARG_TYPE",
 		NodeFuncType - NodeCallExpr:         "FUNC_TYPE",
+		NodeTupleType - NodeCallExpr:        "TUPLE_TYPE",
+		NodeCapturingType - NodeCallExpr:    "CAPTURING_TYPE",
+		NodeCaptureSet - NodeCallExpr:       "CAPTURE_SET",
 		NodeTypeArgList - NodeCallExpr:      "TYPE_ARG_LIST",
 	}
 

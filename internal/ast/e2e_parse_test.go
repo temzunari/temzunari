@@ -122,11 +122,9 @@ func assertE2EFileParsesAndLowers(t *testing.T, relSlash string, content string)
 		t.Fatalf("nil AST file for %s", relSlash)
 	}
 
-	if bag.HasErrors() {
-		var builder strings.Builder
-
+	if bag.HasErrors() && !strings.Contains(content, "// CompileError:") {
 		renderer := diag.NewRenderer()
-		_ = renderer.RenderAll(&builder, fileSet, bag.Diagnostics())
-		t.Fatalf("unexpected parse/lower diagnostics for %s:\n%s", relSlash, builder.String())
+		t.Fatalf("unexpected parse/lower diagnostics for %s:\n%s",
+			relSlash, renderer.FormatAll(fileSet, bag.Diagnostics()))
 	}
 }

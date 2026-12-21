@@ -1,6 +1,7 @@
 package sema
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -22,6 +23,10 @@ func (state *analyzer) checkExprWithExpected(expr ast.Expr, expected *Type) *Typ
 }
 
 func (state *analyzer) evalExprTypeWithExpected(expr ast.Expr, expected *Type) *Type {
+	if typ, ok := state.evalControlExprWithExpected(expr, expected); ok {
+		return typ
+	}
+
 	switch typed := expr.(type) {
 	case *ast.ParenExpr:
 		return state.checkExprWithExpected(typed.Expr, expected)
@@ -29,10 +34,31 @@ func (state *analyzer) evalExprTypeWithExpected(expr ast.Expr, expected *Type) *
 		return state.checkCallExprWithExpected(typed, expected)
 	case *ast.SelectorExpr:
 		return state.checkSelectorExprWithExpected(typed, expected)
-	case *ast.SwitchExpr:
-		return state.checkSwitchExpr(typed, expected)
+	case *ast.LeadingDotExpr:
+		return state.checkLeadingDotExpr(typed, expected)
+	case *ast.TupleExpr:
+		return state.checkTupleExpr(typed, expected)
+	case *ast.RangeExpr:
+		return state.checkRangeExpr(typed)
 	default:
 		return state.evalExprType(expr)
+	}
+}
+
+func (state *analyzer) evalControlExprWithExpected(expr ast.Expr, expected *Type) (*Type, bool) {
+	switch typed := expr.(type) {
+	case *ast.IfExpr:
+		return state.checkIfExpr(typed, expected), true
+	case *ast.LabeledBlockExpr:
+		return state.checkLabeledBlockExpr(typed, expected), true
+	case *ast.IsExpr:
+		return state.checkIsExpr(typed), true
+	case *ast.LoopExpr:
+		return state.checkLoopExpr(typed, expected), true
+	case *ast.SwitchExpr:
+		return state.checkSwitchExpr(typed, expected), true
+	default:
+		return nil, false
 	}
 }
 
@@ -54,6 +80,10 @@ func (state *analyzer) evalCompoundExpr(expr ast.Expr) (*Type, bool) {
 }
 
 func (state *analyzer) evalStructuredExpr(expr ast.Expr) (*Type, bool) {
+	if typ, ok := state.evalControlExprWithExpected(expr, nil); ok {
+		return typ, true
+	}
+
 	switch typed := expr.(type) {
 	case *ast.SliceExpr:
 		return state.checkSliceExpr(typed), true
@@ -63,8 +93,12 @@ func (state *analyzer) evalStructuredExpr(expr ast.Expr) (*Type, bool) {
 		return state.checkArrayLitExpr(typed), true
 	case *ast.FuncLitExpr:
 		return state.checkFuncLitExpr(typed), true
-	case *ast.SwitchExpr:
-		return state.checkSwitchExpr(typed, nil), true
+	case *ast.LeadingDotExpr:
+		return state.checkLeadingDotExpr(typed, nil), true
+	case *ast.TupleExpr:
+		return state.checkTupleExpr(typed, nil), true
+	case *ast.RangeExpr:
+		return state.checkRangeExpr(typed), true
 	default:
 		return nil, false
 	}
@@ -92,9 +126,31 @@ func (state *analyzer) checkUnaryAddr(unary *ast.UnaryExpr) *Type {
 	switch target := unary.Operand.(type) {
 	case *ast.IdentExpr:
 		isConst = state.checkIdentAddrConst(target)
-	case *ast.SelectorExpr:
-		isConst = !state.isExprMutableAddressable(target)
-	case *ast.IndexExpr:
+	case *ast.SelectorExpr, *ast.IndexExpr, *ast.DerefExpr:
+		if !state.isExprAddressable(target) {
+			state.reportError(
+				diagCodeInvalidOperator,
+				"cannot take address of temporary value",
+				"operand is not addressable",
+				"",
+				unary.Operand.Span(),
+			)
+
+			return state.types.Invalid()
+		}
+
+		if sel, ok := target.(*ast.SelectorExpr); ok && state.isPackedStructFieldAccess(sel) {
+			state.reportError(
+				diagCodePackedFieldAddr,
+				fmt.Sprintf("cannot take address of field `%s` in `@packed` struct", sel.Member.Name),
+				"taking a reference to an unaligned `@packed` field is forbidden",
+				"copy the field value to a local variable instead",
+				unary.Span(),
+			)
+
+			return state.types.Invalid()
+		}
+
 		isConst = !state.isExprMutableAddressable(target)
 	default:
 		state.reportError(
@@ -109,6 +165,70 @@ func (state *analyzer) checkUnaryAddr(unary *ast.UnaryExpr) *Type {
 	}
 
 	return state.types.Pointer(operandType, isConst)
+}
+
+func (state *analyzer) isPackedStructFieldAccess(sel *ast.SelectorExpr) bool {
+	if sel == nil {
+		return false
+	}
+
+	baseType := state.currentMod.Info.ExprTypes[sel.BaseExpr]
+	if baseType != nil && baseType.IsPointer() {
+		baseType = baseType.PtrElem
+	}
+
+	if baseType == nil || baseType.Kind != TypeStruct || baseType.Struct == nil || baseType.Struct.Decl == nil {
+		return false
+	}
+
+	return hasAttributeName(baseType.Struct.Decl.Attributes, "packed")
+}
+
+func (state *analyzer) isExprAddressable(expr ast.Expr) bool {
+	switch typed := expr.(type) {
+	case *ast.ParenExpr:
+		return state.isExprAddressable(typed.Expr)
+	case *ast.IdentExpr:
+		return state.isIdentAddressable(typed)
+	case *ast.DerefExpr:
+		ptrType := state.currentMod.Info.ExprTypes[typed.Target]
+
+		return ptrType != nil && ptrType.IsPointer()
+	case *ast.SelectorExpr:
+		return state.isSelectorAddressable(typed)
+	case *ast.IndexExpr:
+		return state.isIndexAddressable(typed)
+	default:
+		return false
+	}
+}
+
+func (state *analyzer) isIdentAddressable(ident *ast.IdentExpr) bool {
+	sym, ok := state.currentMod.Info.Uses[ident]
+
+	return ok && sym != nil && (sym.Kind == SymVar || sym.Kind == SymConst || sym.Kind == SymParam)
+}
+
+func (state *analyzer) isSelectorAddressable(sel *ast.SelectorExpr) bool {
+	if sym, ok := state.currentMod.Info.Uses[sel]; ok && sym != nil && sym.IsGlobal {
+		return true
+	}
+
+	baseType := state.currentMod.Info.ExprTypes[sel.BaseExpr]
+	if baseType != nil && baseType.IsPointer() {
+		return true
+	}
+
+	return state.isExprAddressable(sel.BaseExpr)
+}
+
+func (state *analyzer) isIndexAddressable(idx *ast.IndexExpr) bool {
+	baseType := state.currentMod.Info.ExprTypes[idx.Target]
+	if baseType != nil && (baseType.IsSlice() || baseType.IsPointer()) {
+		return true
+	}
+
+	return state.isExprAddressable(idx.Target)
 }
 
 func (state *analyzer) checkIdentAddrConst(target *ast.IdentExpr) bool {
@@ -164,7 +284,15 @@ func (state *analyzer) isIndexMutableAddressable(idx *ast.IndexExpr) bool {
 		return !baseType.SliceConst
 	}
 
+	if baseType.IsMultiPointer() {
+		return !baseType.PtrConst
+	}
+
 	if baseType.IsArray() {
+		return state.isExprMutableAddressable(idx.Target)
+	}
+
+	if state.currentMod.Info.IndexMutCalls[idx] != nil {
 		return state.isExprMutableAddressable(idx.Target)
 	}
 
@@ -197,6 +325,18 @@ func (state *analyzer) checkDerefExpr(deref *ast.DerefExpr) *Type {
 const resultTypeArgCount = 2
 
 func (state *analyzer) checkTryExpr(tryExpr *ast.TryExpr) *Type {
+	if state.deferDepth > 0 {
+		state.reportError(
+			diagCodeInvalidTryOp,
+			"operator `?` is not allowed inside `defer` or `errdefer`",
+			"cannot propagate errors out of deferred statement",
+			"",
+			tryExpr.Span(),
+		)
+
+		return state.types.Invalid()
+	}
+
 	targetType := state.checkExpr(tryExpr.Target)
 	targetType = state.rejectNonValueType(targetType, tryExpr.Target.Span())
 
@@ -221,12 +361,11 @@ func (state *analyzer) checkTryExpr(tryExpr *ast.TryExpr) *Type {
 		return state.types.Invalid()
 	}
 
-	enumInfo := targetType.Enum
-	if enumInfo.Name == "Result" && len(enumInfo.TypeArgs) == resultTypeArgCount {
+	if isStdResultType(targetType) {
 		return state.checkTryResultExpr(tryExpr, targetType, retType)
 	}
 
-	if enumInfo.Name == typeNameOption && len(enumInfo.TypeArgs) == 1 {
+	if isStdOptionType(targetType) {
 		return state.checkTryOptionExpr(tryExpr, targetType, retType)
 	}
 
@@ -251,28 +390,43 @@ func (state *analyzer) currentFuncReturnType() *Type {
 }
 
 func (state *analyzer) checkTryResultExpr(tryExpr *ast.TryExpr, targetType, retType *Type) *Type {
-	if !isEnumWithArity(retType, "Result", resultTypeArgCount) {
-		state.reportError(
+	if !isStdResultType(retType) {
+		state.reportErrorWithSecondary(
 			diagCodeInvalidTryOp,
 			fmt.Sprintf("`?` on `Result` requires enclosing function to return `Result`, found `%s`", retType.String()),
 			"enclosing function does not return `Result`",
 			"",
 			tryExpr.Span(),
+			state.currentFuncReturnSpan(),
+			fmt.Sprintf("function returns `%s` here", retType.String()),
 		)
 
 		return state.types.Invalid()
 	}
 
 	enumInfo := targetType.Enum
-	if !state.types.Identical(enumInfo.TypeArgs[1], retType.Enum.TypeArgs[1]) {
-		msg := fmt.Sprintf(
-			"`?` error type `%s` does not match function return error type `%s`",
-			enumInfo.TypeArgs[1].String(),
-			retType.Enum.TypeArgs[1].String(),
-		)
-		state.reportError(diagCodeTypeMismatch, msg, "mismatched error type", "", tryExpr.Span())
+	srcErr := enumInfo.TypeArgs[1]
+	dstErr := retType.Enum.TypeArgs[1]
 
-		return state.types.Invalid()
+	if !state.types.Identical(srcErr, dstErr) {
+		if !state.tryRecordFromConversion(tryExpr, srcErr, dstErr) {
+			msg := fmt.Sprintf(
+				"`?` error type `%s` does not match function return error type `%s`",
+				srcErr.String(),
+				dstErr.String(),
+			)
+			state.reportErrorWithSecondary(
+				diagCodeTypeMismatch,
+				msg,
+				"mismatched error type",
+				fmt.Sprintf("implement `From<%s>` for `%s` to convert automatically with `?`", srcErr.String(), dstErr.String()),
+				tryExpr.Span(),
+				state.currentFuncReturnSpan(),
+				fmt.Sprintf("function returns `%s` here", retType.String()),
+			)
+
+			return state.types.Invalid()
+		}
 	}
 
 	state.currentMod.Info.TryKinds[tryExpr] = targetType
@@ -280,14 +434,49 @@ func (state *analyzer) checkTryResultExpr(tryExpr *ast.TryExpr, targetType, retT
 	return enumInfo.TypeArgs[0]
 }
 
+func (state *analyzer) tryRecordFromConversion(tryExpr *ast.TryExpr, srcErr, dstErr *Type) bool {
+	if state.program.BuiltinTraits == nil || state.program.BuiltinTraits.From == nil {
+		return false
+	}
+
+	fromTrait := state.program.BuiltinTraits.From
+
+	impl, implBindings := state.program.LookupTraitImplWithArgs(fromTrait, []*Type{srcErr}, dstErr)
+	if impl == nil {
+		return false
+	}
+
+	fromSym, ok := impl.Methods["from"]
+	if !ok || fromSym == nil {
+		return false
+	}
+
+	callInfo := newBaseCallInfo(CallTraitMethod, dstErr)
+	callInfo.Target = fromSym
+	callInfo.Trait = fromTrait
+	callInfo.TraitArgs = []*Type{srcErr}
+	callInfo.TraitMethod = "from"
+	callInfo.TraitSelfType = dstErr
+
+	if len(impl.TypeParams) > 0 {
+		callInfo.ImplTypeArgs = resolveImplTypeArgSlice(impl.TypeParams, implBindings)
+	}
+
+	state.currentMod.Info.TryFromCalls[tryExpr] = callInfo
+
+	return true
+}
+
 func (state *analyzer) checkTryOptionExpr(tryExpr *ast.TryExpr, targetType, retType *Type) *Type {
-	if !isEnumWithArity(retType, typeNameOption, 1) {
-		state.reportError(
+	if !isStdOptionType(retType) {
+		state.reportErrorWithSecondary(
 			diagCodeInvalidTryOp,
 			fmt.Sprintf("`?` on `Option` requires enclosing function to return `Option`, found `%s`", retType.String()),
 			"enclosing function does not return `Option`",
 			"",
 			tryExpr.Span(),
+			state.currentFuncReturnSpan(),
+			fmt.Sprintf("function returns `%s` here", retType.String()),
 		)
 
 		return state.types.Invalid()
@@ -298,8 +487,32 @@ func (state *analyzer) checkTryOptionExpr(tryExpr *ast.TryExpr, targetType, retT
 	return targetType.Enum.TypeArgs[0]
 }
 
-func isEnumWithArity(typ *Type, name string, arity int) bool {
-	return typ.IsEnum() && typ.Enum != nil && typ.Enum.Name == name && len(typ.Enum.TypeArgs) == arity
+func isStdOptionType(typ *Type) bool {
+	return typ != nil && typ.IsEnum() && typ.Enum != nil &&
+		typ.Enum.Name == typeNameOption &&
+		typ.Enum.ModulePath == stdOptionPath &&
+		len(typ.Enum.TypeArgs) == 1
+}
+
+func isStdResultType(typ *Type) bool {
+	return typ != nil && typ.IsEnum() && typ.Enum != nil &&
+		typ.Enum.Name == typeNameResult &&
+		typ.Enum.ModulePath == stdResultPath &&
+		len(typ.Enum.TypeArgs) == resultTypeArgCount
+}
+
+func resolveImplTypeArgSlice(typeParams []*Type, bindings map[*Type]*Type) []*Type {
+	implArgs := make([]*Type, len(typeParams))
+
+	for idx, tp := range typeParams {
+		if bound, exists := bindings[tp]; exists {
+			implArgs[idx] = bound
+		} else {
+			implArgs[idx] = tp
+		}
+	}
+
+	return implArgs
 }
 
 func (state *analyzer) checkIndexExpr(idx *ast.IndexExpr) *Type {
@@ -308,6 +521,34 @@ func (state *analyzer) checkIndexExpr(idx *ast.IndexExpr) *Type {
 
 	indexType := state.checkExpr(idx.Index)
 	indexType = state.rejectNonValueType(indexType, idx.Index.Span())
+
+	if targetType.IsInvalid() {
+		return state.types.Invalid()
+	}
+
+	if elemType, isBuiltin := state.checkBuiltinIndexExpr(idx, targetType, indexType); isBuiltin {
+		return elemType
+	}
+
+	if outType, ok := state.tryCheckIndexTraitExpr(idx, targetType, indexType); ok {
+		return outType
+	}
+
+	state.reportError(
+		diagCodeInvalidOperator,
+		fmt.Sprintf("cannot index value of type `%s`", targetType.String()),
+		"expected array, slice, multi-pointer `[*]T`, or type implementing `Index`",
+		"",
+		idx.Target.Span(),
+	)
+
+	return state.types.Invalid()
+}
+
+func (state *analyzer) checkBuiltinIndexExpr(idx *ast.IndexExpr, targetType, indexType *Type) (*Type, bool) {
+	if !targetType.IsSlice() && !targetType.IsArray() && !targetType.IsMultiPointer() {
+		return nil, false
+	}
 
 	if !indexType.IsInvalid() && (!indexType.IsInt() || indexType.IntKind != USize) {
 		state.reportError(
@@ -319,27 +560,56 @@ func (state *analyzer) checkIndexExpr(idx *ast.IndexExpr) *Type {
 		)
 	}
 
-	if targetType.IsInvalid() {
-		return state.types.Invalid()
-	}
-
 	if targetType.IsSlice() {
-		return targetType.SliceElem
+		return targetType.SliceElem, true
 	}
 
 	if targetType.IsArray() {
-		return targetType.ArrayElem
+		return targetType.ArrayElem, true
 	}
 
-	state.reportError(
-		diagCodeInvalidOperator,
-		fmt.Sprintf("cannot index value of type `%s`", targetType.String()),
-		"expected array or slice",
-		"",
-		idx.Target.Span(),
-	)
+	return targetType.PtrElem, true
+}
 
-	return state.types.Invalid()
+func (state *analyzer) tryCheckIndexTraitExpr(idx *ast.IndexExpr, targetType, indexType *Type) (*Type, bool) {
+	if state.program.BuiltinTraits == nil || state.program.BuiltinTraits.Index == nil || indexType.IsInvalid() {
+		return nil, false
+	}
+
+	derefBase := targetType
+	autoAddr := true
+
+	if targetType.IsPointer() && !targetType.IsMultiPointer() && !targetType.IsDynPointer() {
+		derefBase = targetType.PtrElem
+		autoAddr = false
+	}
+
+	indexTrait := state.program.BuiltinTraits.Index
+
+	impl, implBindings := state.program.LookupTraitImplWithArgs(indexTrait, []*Type{indexType}, derefBase)
+	if impl == nil {
+		return nil, false
+	}
+
+	rawOutput, hasOutput := impl.AssocTypes["Output"]
+	if !hasOutput || rawOutput == nil {
+		return state.types.Invalid(), true
+	}
+
+	outputType := state.types.Substitute(rawOutput, implBindings)
+	indexSym := impl.Methods[paramNameIndex]
+
+	callInfo := newBaseCallInfo(CallTraitMethod, state.types.Pointer(outputType, true))
+	callInfo.Target = indexSym
+	callInfo.Trait = indexTrait
+	callInfo.TraitArgs = []*Type{indexType}
+	callInfo.TraitMethod = paramNameIndex
+	callInfo.TraitSelfType = derefBase
+	callInfo.Receiver = idx.Target
+	callInfo.AutoAddr = autoAddr
+	state.currentMod.Info.IndexCalls[idx] = callInfo
+
+	return outputType, true
 }
 
 func (state *analyzer) checkSliceExpr(sliceExpr *ast.SliceExpr) *Type {
@@ -357,7 +627,35 @@ func (state *analyzer) checkSliceExpr(sliceExpr *ast.SliceExpr) *Type {
 		return targetType
 	}
 
+	if targetType.IsMultiPointer() {
+		if sliceExpr.Low == nil || sliceExpr.High == nil {
+			state.reportError(
+				diagCodeInvalidOperator,
+				"slicing a multi-pointer `[*]T` requires explicit start and end bounds `[lo:hi]`",
+				"missing slice bound",
+				"specify both start and end bounds, e.g. `ptr[0usize:n]`",
+				sliceExpr.Span(),
+			)
+
+			return state.types.Invalid()
+		}
+
+		return state.types.Slice(targetType.PtrElem, targetType.PtrConst)
+	}
+
 	if targetType.IsArray() {
+		if !state.isExprAddressable(sliceExpr.Target) {
+			state.reportError(
+				diagCodeInvalidOperator,
+				"cannot slice temporary array value",
+				"array operand must be addressable",
+				"bind the array to a local variable first",
+				sliceExpr.Target.Span(),
+			)
+
+			return state.types.Invalid()
+		}
+
 		isConst := !state.isExprMutableAddressable(sliceExpr.Target)
 
 		return state.types.Slice(targetType.ArrayElem, isConst)
@@ -411,11 +709,15 @@ func (state *analyzer) checkTypeInstExpr(inst *ast.TypeInstExpr) *Type {
 
 	typeArgs := make([]*Type, len(inst.TypeArgs))
 	for idx, arg := range inst.TypeArgs {
-		typeArgs[idx] = state.resolveValueTypeExpr(arg, state.currentScope)
+		typeArgs[idx] = state.resolveTypeArgExpr(arg, state.currentScope)
 	}
 
 	base := targetType.MetaTarget
-	if instType, ok := state.instantiateGenericMetaType(base, typeArgs); ok {
+	if instType, ok := state.instantiateGenericMetaType(base, typeArgs, inst.TypeArgs, inst.Span()); ok {
+		if instType.IsInvalid() {
+			return state.types.Invalid()
+		}
+
 		return state.types.MetaType(instType)
 	}
 
@@ -430,13 +732,30 @@ func (state *analyzer) checkTypeInstExpr(inst *ast.TypeInstExpr) *Type {
 	return state.types.Invalid()
 }
 
-func (state *analyzer) instantiateGenericMetaType(base *Type, typeArgs []*Type) (*Type, bool) {
-	if base.Kind == TypeStruct && base.Struct != nil && len(base.Struct.TypeParams) == len(typeArgs) {
-		return state.types.InstantiateStruct(base, typeArgs), true
+func (state *analyzer) instantiateGenericMetaType(
+	base *Type,
+	typeArgs []*Type,
+	argASTs []ast.TypeExpr,
+	span source.Span,
+) (*Type, bool) {
+	if base.Kind == TypeStruct && base.Struct != nil {
+		if filled, ok := state.fillDefaultTypeArgs(base.Struct.TypeParams, typeArgs); ok {
+			if !state.validateGenericTypeArgs(base.Struct.TypeParams, filled, argASTs, span) {
+				return state.types.Invalid(), true
+			}
+
+			return state.types.InstantiateStruct(base, filled), true
+		}
 	}
 
-	if base.IsEnum() && base.Enum != nil && len(base.Enum.TypeParams) == len(typeArgs) {
-		return state.types.InstantiateEnum(base, typeArgs), true
+	if base.IsEnum() && base.Enum != nil {
+		if filled, ok := state.fillDefaultTypeArgs(base.Enum.TypeParams, typeArgs); ok {
+			if !state.validateGenericTypeArgs(base.Enum.TypeParams, filled, argASTs, span) {
+				return state.types.Invalid(), true
+			}
+
+			return state.types.InstantiateEnum(base, filled), true
+		}
 	}
 
 	return nil, false
@@ -466,7 +785,7 @@ func (state *analyzer) checkArrayLitExpr(lit *ast.ArrayLitExpr) *Type {
 		elemType := state.checkExprWithExpected(elem, arrType.ArrayElem)
 		elemType = state.rejectNonValueType(elemType, elem.Span())
 
-		if !state.types.Assignable(arrType.ArrayElem, elemType) {
+		if !state.checkAssignableExpr(arrType.ArrayElem, elemType, elem) {
 			state.reportError(
 				diagCodeTypeMismatch,
 				fmt.Sprintf("array element expects `%s`, found `%s`", arrType.ArrayElem.String(), elemType.String()),
@@ -480,6 +799,32 @@ func (state *analyzer) checkArrayLitExpr(lit *ast.ArrayLitExpr) *Type {
 	return arrType
 }
 
+func newClosureFuncInfo(
+	closureSym *Symbol,
+	lit *ast.FuncLitExpr,
+	paramSyms, capSyms []*Symbol,
+) *FuncInfo {
+	return &FuncInfo{
+		Symbol:        closureSym,
+		Decl:          nil,
+		Params:        paramSyms,
+		Captures:      capSyms,
+		OwnerImpl:     nil,
+		IsClosure:     true,
+		ClosureLit:    lit,
+		IsExtern:      false,
+		ExternABI:     "",
+		ExternSymbol:  "",
+		IsVariadic:    false,
+		CanIgnoreUse:  false,
+		IsTest:        false,
+		ExpectTrap:    false,
+		ExpectTrapMsg: "",
+		IsBench:       false,
+		IsFuzz:        false,
+	}
+}
+
 func (state *analyzer) checkFuncLitExpr(lit *ast.FuncLitExpr) *Type {
 	captures, allowed := state.resolveClosureCaptures(lit.Captures)
 
@@ -487,19 +832,23 @@ func (state *analyzer) checkFuncLitExpr(lit *ast.FuncLitExpr) *Type {
 	closureScope := state.newClosureScope()
 
 	params := state.resolveFuncParams(lit.Params, closureScope)
+	retScope := state.makeCaptureReturnScope(closureScope, params, state.currentMod.ID)
 
 	retType := state.types.Void()
 	if lit.ReturnType != nil {
-		retType = state.resolveTypeExpr(lit.ReturnType, closureScope)
+		retType = state.resolveTypeExpr(lit.ReturnType, retScope)
 	}
 
 	fnType := state.types.NewFunc(&FuncTypeInfo{
-		TypeParams: nil,
-		Params:     params,
-		Return:     retType,
-		Bounds:     nil,
-		IsClosure:  len(captures) > 0,
-		Captures:   captures,
+		TypeParams:    nil,
+		Params:        params,
+		Return:        retType,
+		ReturnCapture: state.extractTypeExprCapture(lit.ReturnType),
+		Bounds:        nil,
+		IsClosure:     len(captures) > 0,
+		Captures:      captures,
+		ExternABI:     "",
+		IsVariadic:    false,
 	})
 
 	closureSym := newBaseSymbol(
@@ -514,17 +863,7 @@ func (state *analyzer) checkFuncLitExpr(lit *ast.FuncLitExpr) *Type {
 
 	paramSyms, capSyms := state.bindClosureScopeSymbols(lit, params, captures, closureScope)
 
-	fnInfo := &FuncInfo{
-		Symbol:       closureSym,
-		Decl:         nil,
-		Params:       paramSyms,
-		Captures:     capSyms,
-		OwnerImpl:    nil,
-		IsClosure:    true,
-		ClosureLit:   lit,
-		IsExtern:     false,
-		ExternSymbol: "",
-	}
+	fnInfo := newClosureFuncInfo(closureSym, lit, paramSyms, capSyms)
 	state.currentMod.Funcs = append(state.currentMod.Funcs, fnInfo)
 	state.currentMod.Info.Closures[lit] = &ClosureInfo{
 		Expr:     lit,
@@ -644,11 +983,13 @@ func (state *analyzer) checkClosureBody(
 	prevScope := state.currentScope
 	prevLoop := state.loopDepth
 	prevLabels := state.loopLabels
+	prevBreaks := state.breakTargets
 
 	state.currentFunc = fnInfo
 	state.currentScope = closureScope
 	state.loopDepth = 0
 	state.loopLabels = nil
+	state.breakTargets = nil
 	state.closureStack = append(state.closureStack, &closureContext{
 		lit:      lit,
 		allowed:  allowed,
@@ -659,7 +1000,7 @@ func (state *analyzer) checkClosureBody(
 	if lit.Body != nil {
 		state.checkBlockStatements(lit.Body, closureScope)
 
-		if !retType.IsVoid() && !retType.IsInvalid() && !definitelyReturns(lit.Body) {
+		if !retType.IsVoid() && !retType.IsInvalid() && !state.definitelyReturns(lit.Body) {
 			state.reportError(
 				diagCodeMissingReturn,
 				"missing return at end of anonymous function",
@@ -675,6 +1016,7 @@ func (state *analyzer) checkClosureBody(
 	state.currentScope = prevScope
 	state.loopDepth = prevLoop
 	state.loopLabels = prevLabels
+	state.breakTargets = prevBreaks
 }
 
 func (state *analyzer) checkImplicitClosureCapture(ident *ast.IdentExpr) bool {
@@ -701,6 +1043,11 @@ func (state *analyzer) checkImplicitClosureCapture(ident *ast.IdentExpr) bool {
 
 func (state *analyzer) checkSelectorExprWithExpected(sel *ast.SelectorExpr, expected *Type) *Type {
 	baseType := state.checkExpr(sel.BaseExpr)
+
+	return state.checkSelectorExprWithBase(sel, baseType, expected)
+}
+
+func (state *analyzer) checkSelectorExprWithBase(sel *ast.SelectorExpr, baseType, expected *Type) *Type {
 	if baseType.IsInvalid() || !sel.Member.IsValid() {
 		return state.types.Invalid()
 	}
@@ -764,6 +1111,26 @@ func (state *analyzer) checkMetaSelector(sel *ast.SelectorExpr, targetType *Type
 		}
 	}
 
+	if targetType.IsFloat() {
+		if builtinID, ok := lookupFloatAssocBuiltin(targetType.FloatKind, sel.Member.Name); ok {
+			sym := newBaseSymbol(0, SymBuiltinFunc, sel.Member.Name, NoModuleID, zeroSpan())
+			sym.Type = state.types.MetaType(targetType)
+			sym.Builtin = builtinID
+			state.currentMod.Info.Uses[sel] = sym
+
+			return state.types.MetaType(targetType)
+		}
+	}
+
+	if isUnsafeCellType(targetType) && sel.Member.Name == "new" {
+		sym := newBaseSymbol(0, SymBuiltinFunc, sel.Member.Name, BuiltinModuleID, zeroSpan())
+		sym.Type = state.types.MetaType(targetType)
+		sym.Builtin = BuiltinUnsafeCellNew
+		state.currentMod.Info.Uses[sel] = sym
+
+		return state.types.MetaType(targetType)
+	}
+
 	state.reportError(
 		diagCodeUndefinedSymbol,
 		fmt.Sprintf("type `%s` has no associated item `%s`", targetType.String(), sel.Member.Name),
@@ -806,17 +1173,142 @@ func resolveExpectedEnumType(targetType, expected *Type) *Type {
 	return targetType
 }
 
+func (state *analyzer) checkTupleExpr(expr *ast.TupleExpr, expected *Type) *Type {
+	if len(expr.Elems) == 0 {
+		return state.types.Void()
+	}
+
+	var expectedFields []*FieldInfo
+	if expected != nil && expected.IsTuple() && len(expected.Struct.Fields) == len(expr.Elems) {
+		expectedFields = expected.Struct.Fields
+	}
+
+	elemTypes := make([]*Type, len(expr.Elems))
+
+	for idx, elemExpr := range expr.Elems {
+		var elemExpected *Type
+		if idx < len(expectedFields) {
+			elemExpected = expectedFields[idx].Type
+		}
+
+		elemType := state.checkExprWithExpected(elemExpr, elemExpected)
+		elemTypes[idx] = state.rejectNonValueType(elemType, elemExpr.Span())
+	}
+
+	return state.types.Tuple(elemTypes)
+}
+
+func (state *analyzer) checkRangeExpr(expr *ast.RangeExpr) *Type {
+	startType := state.checkExpr(expr.Start)
+	startType = state.rejectNonValueType(startType, expr.Start.Span())
+
+	endType := state.checkExpr(expr.End)
+	endType = state.rejectNonValueType(endType, expr.End.Span())
+
+	if startType.IsInvalid() || endType.IsInvalid() {
+		return state.types.Invalid()
+	}
+
+	if !startType.IsInt() {
+		state.reportError(
+			diagCodeTypeMismatch,
+			fmt.Sprintf("range bounds must have an integer type, found `%s`", startType.String()),
+			"expected integer type",
+			"",
+			expr.Start.Span(),
+		)
+
+		return state.types.Invalid()
+	}
+
+	if !state.types.Identical(startType, endType) {
+		state.reportError(
+			diagCodeTypeMismatch,
+			fmt.Sprintf("range bounds must have the same type: found `%s` and `%s`", startType.String(), endType.String()),
+			fmt.Sprintf("expected `%s`", startType.String()),
+			"",
+			expr.End.Span(),
+		)
+
+		return state.types.Invalid()
+	}
+
+	return state.instantiateStdRangeType(startType, expr.Inclusive, expr.Span())
+}
+
+func (state *analyzer) instantiateStdRangeType(elemType *Type, inclusive bool, span source.Span) *Type {
+	rangeMod, ok := state.ensureStdModule(stdRangePath)
+	if !ok {
+		state.reportError(
+			diagCodeUndefinedSymbol,
+			"`std.range` module is not available for range expressions",
+			"missing `std.range`",
+			"",
+			span,
+		)
+
+		return state.types.Invalid()
+	}
+
+	typeName := "Range"
+	if inclusive {
+		typeName = "RangeInclusive"
+	}
+
+	sym, found := rangeMod.Scope.LookupLocal(typeName)
+	if !found || sym.Type == nil {
+		return state.types.Invalid()
+	}
+
+	return state.types.InstantiateStruct(sym.Type, []*Type{elemType})
+}
+
+func (state *analyzer) checkLeadingDotExpr(expr *ast.LeadingDotExpr, expected *Type) *Type {
+	if expected == nil || !expected.IsEnum() || expected.Enum == nil {
+		state.reportError(
+			diagCodeCannotInferTypeParam,
+			fmt.Sprintf("cannot infer enum type for leading-dot `.%s`", expr.Member.Name),
+			"no expected enum type in this context",
+			"add an explicit type annotation or write `EnumName."+expr.Member.Name+"`",
+			expr.Span(),
+		)
+
+		return state.types.Invalid()
+	}
+
+	variant, found := expected.Enum.Variant(expr.Member.Name)
+	if !found {
+		state.reportError(
+			diagCodeUndefinedSymbol,
+			fmt.Sprintf("enum `%s` has no variant `%s`", expected.Enum.Name, expr.Member.Name),
+			"unknown variant",
+			"",
+			expr.Member.Span,
+		)
+
+		return state.types.Invalid()
+	}
+
+	state.currentMod.Info.EnumValues[expr] = variant
+
+	if len(variant.Fields) == 0 {
+		return expected
+	}
+
+	return state.types.MetaType(expected)
+}
+
 func (state *analyzer) checkInherentMetaSelector(sel *ast.SelectorExpr, targetType *Type) (*Type, bool) {
 	sym, _, bindings := state.program.LookupInherentMethod(targetType, sel.Member.Name)
 	if sym == nil {
 		return nil, false
 	}
 
-	if sym.Module != state.currentMod.ID && !sym.Public {
+	if !state.isVisibleFrom(sym.Module, sym.Public, sym.PackageVisible) {
 		state.reportError(
 			diagCodeInaccessibleItem,
 			fmt.Sprintf("method `%s.%s` is private", targetType.String(), sel.Member.Name),
-			"not marked `public`",
+			"not accessible from this module",
 			"",
 			sel.Member.Span,
 		)
@@ -846,6 +1338,25 @@ func (state *analyzer) checkTraitSelector(sel *ast.SelectorExpr, traitInfo *Trai
 	state.currentMod.Info.Uses[sel] = method.Symbol
 
 	return method.Symbol.Type
+}
+
+func lookupFloatAssocBuiltin(kind FloatKind, name string) (BuiltinID, bool) {
+	switch name {
+	case "from_bits":
+		if kind == Float32 {
+			return BuiltinF32FromBits, true
+		}
+
+		return BuiltinF64FromBits, true
+	case "to_bits":
+		if kind == Float32 {
+			return BuiltinF32ToBits, true
+		}
+
+		return BuiltinF64ToBits, true
+	default:
+		return BuiltinNone, false
+	}
 }
 
 func lookupIntAssocBuiltin(name string) (BuiltinID, bool) {
@@ -912,11 +1423,20 @@ func (state *analyzer) ensureStdModule(modPath string) (*Module, bool) {
 	savedSelf := state.currentSelf
 	savedLoop := state.loopDepth
 	savedLabels := state.loopLabels
+	savedBreaks := state.breakTargets
+	savedDefer := state.deferDepth
+	savedDeferBase := state.deferLoopBase
+
+	toAnalyze := make([]*Module, 0, len(newMods))
 
 	for _, mod := range newMods {
 		if mod.ID != BuiltinModuleID && mod.AST != nil {
-			state.analyzeModule(mod)
+			toAnalyze = append(toAnalyze, mod)
 		}
+	}
+
+	if len(toAnalyze) > 0 {
+		state.analyzeLoadedModules(toAnalyze)
 	}
 
 	state.currentMod = savedMod
@@ -927,6 +1447,9 @@ func (state *analyzer) ensureStdModule(modPath string) (*Module, bool) {
 	state.currentSelf = savedSelf
 	state.loopDepth = savedLoop
 	state.loopLabels = savedLabels
+	state.breakTargets = savedBreaks
+	state.deferDepth = savedDefer
+	state.deferLoopBase = savedDeferBase
 
 	return state.program.ModulesByID[targetID], true
 }
@@ -949,7 +1472,7 @@ func (state *analyzer) checkDistinctCastCall(call *ast.CallExpr, targetType *Typ
 	argTypes := state.evaluateCallArgs(call)
 
 	castParams := []*ParamInfo{
-		{Name: paramNameValue, Type: targetType, Span: zeroSpan()},
+		{Name: paramNameValue, Type: targetType, Span: zeroSpan(), OmitLabel: false},
 	}
 	countMatch := state.checkArgCount(call, 1, targetType.String())
 	state.checkNamedArgLabels(call, castParams, targetType.String())
@@ -986,22 +1509,30 @@ func (state *analyzer) isDistinctCastCompatible(targetType, srcType *Type) bool 
 
 func (state *analyzer) checkEnumVariantCall(
 	call *ast.CallExpr,
-	sel *ast.SelectorExpr,
+	calleeExpr ast.Expr,
 	enumType *Type,
 	variant *VariantInfo,
 	expected *Type,
 ) *Type {
-	argTypes := state.evaluateCallArgs(call)
-	countMatch := state.checkArgCount(call, len(variant.Fields), enumType.Enum.Name+"."+variant.Name)
-	state.checkNamedArgLabels(call, variant.Fields, enumType.Enum.Name+"."+variant.Name)
+	enumType = resolveExpectedEnumType(enumType, expected)
+	if concreteVar, ok := enumType.Enum.Variant(variant.Name); ok {
+		variant = concreteVar
+	}
 
+	argTypes := state.evaluateEnumVariantArgs(call, variant)
 	concreteEnum, resolvedVariant := state.inferEnumVariantType(call, enumType, variant, argTypes, expected)
+	isVoidShorthand := len(call.Args) == 0 && len(resolvedVariant.Fields) == 1 && resolvedVariant.Fields[0].Type.IsVoid()
 
-	if countMatch && !concreteEnum.ContainsTypeParam() {
+	countMatch := isVoidShorthand
+	if !isVoidShorthand {
+		countMatch = state.checkEnumVariantLabels(call, enumType.Enum.Name+"."+variant.Name, resolvedVariant)
+	}
+
+	if countMatch && !isVoidShorthand && !concreteEnum.ContainsTypeParam() {
 		state.checkFuncArgTypes(call, resolvedVariant.Fields, argTypes, nil)
 	}
 
-	state.currentMod.Info.ExprTypes[sel] = concreteEnum
+	state.currentMod.Info.ExprTypes[calleeExpr] = concreteEnum
 
 	callInfo := newBaseCallInfo(CallEnumCtor, concreteEnum)
 	callInfo.TargetType = concreteEnum
@@ -1009,6 +1540,47 @@ func (state *analyzer) checkEnumVariantCall(
 	state.currentMod.Info.Calls[call] = callInfo
 
 	return concreteEnum
+}
+
+func (state *analyzer) evaluateEnumVariantArgs(call *ast.CallExpr, variant *VariantInfo) []*Type {
+	argTypes := make([]*Type, len(call.Args))
+
+	for idx, arg := range call.Args {
+		var argExpected *Type
+
+		if idx < len(variant.Fields) && !variant.Fields[idx].Type.ContainsTypeParam() {
+			argExpected = variant.Fields[idx].Type
+		}
+
+		argType := state.checkExprWithExpected(arg.Value, argExpected)
+		if !argType.IsVoid() {
+			argType = state.rejectNonValueType(argType, arg.Value.Span())
+		}
+
+		argTypes[idx] = argType
+	}
+
+	return argTypes
+}
+
+func (state *analyzer) checkEnumVariantLabels(call *ast.CallExpr, fullName string, variant *VariantInfo) bool {
+	declSpan := zeroSpan()
+	if variant.Decl != nil {
+		declSpan = variant.Decl.Name.Span
+	}
+
+	countMatch := state.checkArgCountWithDecl(call, len(variant.Fields), fullName, declSpan)
+
+	labelParams := variant.Fields
+	if len(labelParams) == 1 && !labelParams[0].OmitLabel {
+		single := *labelParams[0]
+		single.OmitLabel = true
+		labelParams = []*ParamInfo{&single}
+	}
+
+	state.checkNamedArgLabels(call, labelParams, fullName)
+
+	return countMatch
 }
 
 func (state *analyzer) inferEnumVariantType(
@@ -1085,16 +1657,24 @@ func (state *analyzer) collectEnumVariantTypeArgs(
 	return typeArgs, allResolved
 }
 
-func (state *analyzer) checkMethodCallExpr(call *ast.CallExpr, sel *ast.SelectorExpr, expected *Type) (*Type, bool) {
+func (state *analyzer) checkMethodCallExpr(
+	call *ast.CallExpr,
+	sel *ast.SelectorExpr,
+	expected *Type,
+) (*Type, *Type, bool) {
 	baseType := state.checkExpr(sel.BaseExpr)
 	if !isMethodCallableBase(baseType) {
-		return nil, false
+		return nil, baseType, false
+	}
+
+	if baseType.IsDynPointer() {
+		return state.checkDynMethodCall(call, sel, baseType, expected), baseType, true
 	}
 
 	methodName := sel.Member.Name
 
 	if retType, handled := state.checkBuiltinInstanceMethod(call, sel, baseType, methodName); handled {
-		return retType, true
+		return retType, baseType, true
 	}
 
 	derefBase := baseType
@@ -1104,19 +1684,19 @@ func (state *analyzer) checkMethodCallExpr(call *ast.CallExpr, sel *ast.Selector
 
 	if derefBase.Kind == TypeTypeParam {
 		if retTyp, ok := state.checkTypeParamMethodCall(call, sel, baseType, derefBase, methodName); ok {
-			return retTyp, true
+			return retTyp, baseType, true
 		}
 	}
 
 	if mSym, impl, implBindings := state.program.LookupInherentMethod(derefBase, methodName); mSym != nil {
-		return state.checkResolvedMethodCall(call, sel, baseType, mSym, impl, implBindings, expected), true
+		return state.checkResolvedMethodCall(call, sel, baseType, mSym, impl, implBindings, expected), baseType, true
 	}
 
 	if mSym, impl, implBindings := state.lookupTraitMethodForType(derefBase, methodName); mSym != nil {
-		return state.checkResolvedMethodCall(call, sel, baseType, mSym, impl, implBindings, expected), true
+		return state.checkResolvedMethodCall(call, sel, baseType, mSym, impl, implBindings, expected), baseType, true
 	}
 
-	return nil, false
+	return nil, baseType, false
 }
 
 func isMethodCallableBase(baseType *Type) bool {
@@ -1136,38 +1716,170 @@ func (state *analyzer) checkBuiltinInstanceMethod(
 		}
 	}
 
+	if baseType.IsFloat() && methodName == "to_bits" {
+		return state.checkFloatToBitsInstanceCall(call, sel, baseType), true
+	}
+
 	if baseType.IsSlice() && methodName == "iter" {
 		return state.checkSliceIterCall(call, sel, baseType), true
 	}
 
+	if retType, handled := state.checkUnsafeCellInstanceMethod(call, sel, baseType, methodName); handled {
+		return retType, true
+	}
+
 	return nil, false
+}
+
+func (state *analyzer) checkUnsafeCellNewCall(
+	call *ast.CallExpr,
+	targetCell *Type,
+	expected *Type,
+) *Type {
+	if targetCell == nil || targetCell.Struct == nil {
+		return state.types.Invalid()
+	}
+
+	elemExpected := resolveUnsafeCellExpectedElem(targetCell, expected)
+	argTypes := state.evalUnsafeCellNewArgs(call, elemExpected)
+	countMatch := state.checkArgCount(call, 1, "UnsafeCell.new")
+	elemType := inferUnsafeCellNewElem(state, call, elemExpected, argTypes, countMatch)
+
+	if elemType == nil || elemType.IsInvalid() {
+		return state.types.Invalid()
+	}
+
+	params := []*ParamInfo{{Name: paramNameValue, Type: elemType, Span: zeroSpan(), OmitLabel: false}}
+	state.checkNamedArgLabels(call, params, "UnsafeCell.new")
+
+	if countMatch {
+		state.checkFuncArgTypes(call, params, argTypes, nil)
+	}
+
+	cellType := state.types.InstantiateStruct(targetCell, []*Type{elemType})
+	callInfo := newBaseCallInfo(CallBuiltin, cellType)
+	callInfo.Builtin = BuiltinUnsafeCellNew
+	callInfo.TargetType = cellType
+	callInfo.TypeArgs = []*Type{elemType}
+	state.currentMod.Info.Calls[call] = callInfo
+
+	return cellType
+}
+
+func (state *analyzer) evalUnsafeCellNewArgs(call *ast.CallExpr, elemExpected *Type) []*Type {
+	var expectedParams []*ParamInfo
+	if elemExpected != nil {
+		expectedParams = []*ParamInfo{{Name: paramNameValue, Type: elemExpected, Span: zeroSpan(), OmitLabel: false}}
+	}
+
+	return state.evaluateCallArgsWithExpected(call, expectedParams, nil)
+}
+
+func inferUnsafeCellNewElem(
+	state *analyzer,
+	call *ast.CallExpr,
+	elemExpected *Type,
+	argTypes []*Type,
+	countMatch bool,
+) *Type {
+	if elemExpected != nil && !elemExpected.ContainsTypeParam() {
+		return elemExpected
+	}
+
+	if countMatch && len(argTypes) == 1 {
+		return state.rejectNonValueType(argTypes[0], call.Args[0].Value.Span())
+	}
+
+	return elemExpected
+}
+
+func resolveUnsafeCellExpectedElem(targetCell, expected *Type) *Type {
+	if len(targetCell.Struct.TypeArgs) == 1 && !targetCell.Struct.TypeArgs[0].ContainsTypeParam() {
+		return targetCell.Struct.TypeArgs[0]
+	}
+
+	if isUnsafeCellType(expected) && len(expected.Struct.TypeArgs) == 1 {
+		return expected.Struct.TypeArgs[0]
+	}
+
+	return nil
+}
+
+func (state *analyzer) checkUnsafeCellInstanceMethod(
+	call *ast.CallExpr,
+	sel *ast.SelectorExpr,
+	baseType *Type,
+	methodName string,
+) (*Type, bool) {
+	cellType := baseType
+	isPtr := false
+
+	if baseType.IsPointer() {
+		cellType = baseType.PtrElem
+		isPtr = true
+	}
+
+	if !isUnsafeCellType(cellType) || len(cellType.Struct.TypeArgs) != 1 {
+		return nil, false
+	}
+
+	elemType := cellType.Struct.TypeArgs[0]
+
+	switch methodName {
+	case "get":
+		_ = state.evaluateCallArgs(call)
+		state.checkArgCount(call, 0, "UnsafeCell.get")
+
+		retType := state.types.Pointer(elemType, false)
+		callInfo := newBaseCallInfo(CallBuiltin, retType)
+		callInfo.Builtin = BuiltinUnsafeCellGet
+		callInfo.TargetType = cellType
+		callInfo.TypeArgs = []*Type{elemType}
+		callInfo.Receiver = sel.BaseExpr
+		callInfo.AutoAddr = !isPtr
+		state.currentMod.Info.Calls[call] = callInfo
+
+		return retType, true
+	case "into_inner":
+		_ = state.evaluateCallArgs(call)
+		state.checkArgCount(call, 0, "UnsafeCell.into_inner")
+
+		callInfo := newBaseCallInfo(CallBuiltin, elemType)
+		callInfo.Builtin = BuiltinUnsafeCellIntoInner
+		callInfo.TargetType = cellType
+		callInfo.TypeArgs = []*Type{elemType}
+		callInfo.Receiver = sel.BaseExpr
+		callInfo.AutoDeref = isPtr
+		state.currentMod.Info.Calls[call] = callInfo
+
+		return elemType, true
+	default:
+		return nil, false
+	}
 }
 
 func (state *analyzer) lookupTraitMethodForType(
 	derefBase *Type,
 	methodName string,
 ) (*Symbol, *ImplInfo, map[*Type]*Type) {
-	for _, impl := range state.program.Impls {
-		if impl.Trait == nil {
-			continue
-		}
+	state.program.syncImplIndex()
 
+	for _, impl := range state.program.traitMethodIndex[methodName] {
 		mSym, exists := impl.Methods[methodName]
 		if !exists {
 			continue
 		}
 
-		var implBindings map[*Type]*Type
-
-		matched := state.types.Identical(impl.Target, derefBase)
-		if !matched && len(impl.TypeParams) > 0 {
-			implBindings = make(map[*Type]*Type)
-			matched = matchTypePattern(state.types, impl.Target, derefBase, implBindings)
+		implBindings, matched := state.program.matchImplTargetAndArgs(impl, nil, derefBase)
+		if !matched {
+			continue
 		}
 
-		if matched {
-			return mSym, impl, implBindings
+		if !state.program.implBoundsSatisfied(impl, implBindings, 1) {
+			continue
 		}
+
+		return mSym, impl, implBindings
 	}
 
 	return nil, nil, nil
@@ -1179,33 +1891,14 @@ func (state *analyzer) checkIntAssocMethodCall(
 	builtinID BuiltinID,
 ) *Type {
 	argTypes := state.evaluateCallArgs(call)
-	params := []*ParamInfo{{Name: paramNameValue, Type: targetInt, Span: zeroSpan()}}
+	params := []*ParamInfo{{Name: paramNameValue, Type: targetInt, Span: zeroSpan(), OmitLabel: false}}
 	countMatch := state.checkArgCount(call, 1, targetInt.String()+"."+builtinID.String())
 	state.checkNamedArgLabels(call, params, targetInt.String()+"."+builtinID.String())
 
 	var srcType *Type
 	if countMatch && len(argTypes) == 1 {
 		srcType = argTypes[0]
-		if !srcType.IsInvalid() && !srcType.IsInt() {
-			msg := fmt.Sprintf(
-				"`%s.%s` expects an integer argument, found `%s`",
-				targetInt.String(),
-				builtinID.String(),
-				srcType.String(),
-			)
-			state.reportError(diagCodeTypeMismatch, msg, "expected integer", "", call.Args[0].Value.Span())
-		}
-
-		if builtinID == BuiltinIntBitCast && !srcType.IsInvalid() && srcType.IsInt() &&
-			srcType.IntKind.BitWidth() != targetInt.IntKind.BitWidth() {
-			state.reportError(
-				diagCodeTypeMismatch,
-				fmt.Sprintf("`bit_cast` requires equal bit widths: `%s` vs `%s`", srcType.String(), targetInt.String()),
-				"mismatched bit width",
-				"",
-				call.Args[0].Value.Span(),
-			)
-		}
+		state.checkIntAssocSourceType(call, targetInt, srcType, builtinID)
 	}
 
 	retType := targetInt
@@ -1222,6 +1915,118 @@ func (state *analyzer) checkIntAssocMethodCall(
 	return retType
 }
 
+func (state *analyzer) checkIntAssocSourceType(
+	call *ast.CallExpr,
+	targetInt, srcType *Type,
+	builtinID BuiltinID,
+) {
+	if srcType == nil || srcType.IsInvalid() {
+		return
+	}
+
+	allowFloat := builtinID == BuiltinIntTruncate
+	if !srcType.IsInt() && (!allowFloat || !srcType.IsFloat()) {
+		expectKind := "integer"
+		if allowFloat {
+			expectKind = "integer or floating-point"
+		}
+
+		msg := fmt.Sprintf(
+			"`%s.%s` expects an %s argument, found `%s`",
+			targetInt.String(),
+			builtinID.String(),
+			expectKind,
+			srcType.String(),
+		)
+		state.reportError(diagCodeTypeMismatch, msg, "expected "+expectKind, "", call.Args[0].Value.Span())
+
+		return
+	}
+
+	if builtinID == BuiltinIntBitCast && srcType.IsInt() && srcType.IntKind.BitWidth() != targetInt.IntKind.BitWidth() {
+		state.reportError(
+			diagCodeTypeMismatch,
+			fmt.Sprintf("`bit_cast` requires equal bit widths: `%s` vs `%s`", srcType.String(), targetInt.String()),
+			"mismatched bit width",
+			"",
+			call.Args[0].Value.Span(),
+		)
+	}
+}
+
+func (state *analyzer) checkFloatAssocMethodCall(
+	call *ast.CallExpr,
+	targetFloat *Type,
+	builtinID BuiltinID,
+) *Type {
+	argTypes := state.evaluateCallArgs(call)
+
+	wantArgType, retType, ok := state.floatAssocBuiltinSig(targetFloat, builtinID)
+	if !ok {
+		return state.types.Invalid()
+	}
+
+	params := []*ParamInfo{{Name: paramNameValue, Type: wantArgType, Span: zeroSpan(), OmitLabel: false}}
+	countMatch := state.checkArgCount(call, 1, targetFloat.String()+"."+builtinID.String())
+	state.checkNamedArgLabels(call, params, targetFloat.String()+"."+builtinID.String())
+
+	if countMatch {
+		state.checkFuncArgTypes(call, params, argTypes, nil)
+	}
+
+	callInfo := newBaseCallInfo(CallBuiltin, retType)
+	callInfo.Builtin = builtinID
+	callInfo.TargetType = targetFloat
+	state.currentMod.Info.Calls[call] = callInfo
+
+	return retType
+}
+
+func (state *analyzer) floatAssocBuiltinSig(targetFloat *Type, builtinID BuiltinID) (*Type, *Type, bool) {
+	if builtinID == BuiltinF64FromBits {
+		return state.types.Int(UInt64), targetFloat, true
+	}
+
+	if builtinID == BuiltinF32FromBits {
+		return state.types.Int(UInt32), targetFloat, true
+	}
+
+	if builtinID == BuiltinF64ToBits {
+		return targetFloat, state.types.Int(UInt64), true
+	}
+
+	if builtinID == BuiltinF32ToBits {
+		return targetFloat, state.types.Int(UInt32), true
+	}
+
+	return nil, nil, false
+}
+
+func (state *analyzer) checkFloatToBitsInstanceCall(
+	call *ast.CallExpr,
+	sel *ast.SelectorExpr,
+	floatType *Type,
+) *Type {
+	_ = state.evaluateCallArgs(call)
+	state.checkArgCount(call, 0, floatType.String()+".to_bits")
+
+	builtinID := BuiltinF64ToBits
+	retType := state.types.Int(UInt64)
+
+	if floatType.FloatKind == Float32 {
+		builtinID = BuiltinF32ToBits
+		retType = state.types.Int(UInt32)
+	}
+
+	callInfo := newBaseCallInfo(CallBuiltin, retType)
+	callInfo.Builtin = builtinID
+	callInfo.TargetType = floatType
+	callInfo.Receiver = sel.BaseExpr
+	state.currentMod.Info.Calls[call] = callInfo
+
+	return retType
+}
+
 func (state *analyzer) checkIntInstanceMethodCall(
 	call *ast.CallExpr,
 	sel *ast.SelectorExpr,
@@ -1229,7 +2034,7 @@ func (state *analyzer) checkIntInstanceMethodCall(
 	builtinID BuiltinID,
 ) *Type {
 	argTypes := state.evaluateCallArgs(call)
-	params := []*ParamInfo{{Name: "other", Type: intType, Span: zeroSpan()}}
+	params := []*ParamInfo{{Name: "other", Type: intType, Span: zeroSpan(), OmitLabel: false}}
 	countMatch := state.checkArgCount(call, 1, intType.String()+"."+builtinID.String())
 	state.checkNamedArgLabels(call, params, intType.String()+"."+builtinID.String())
 
@@ -1327,10 +2132,17 @@ func (state *analyzer) checkBoundTraitMethodCall(
 	argTypes := state.evaluateCallArgs(call)
 	paramsNoSelf, autoAddr, autoDeref := state.adaptTraitMethodReceiver(sel, baseType, fnType)
 
-	state.checkArgCount(call, len(paramsNoSelf), bound.Trait.Name+"."+methodName)
+	state.checkArgCountWithDecl(call, len(paramsNoSelf), bound.Trait.Name+"."+methodName, traitMethod.Symbol.Span)
 	state.checkNamedArgLabels(call, paramsNoSelf, bound.Trait.Name+"."+methodName)
 
 	bindings := buildSelfParamBindings(fnType, typeParam)
+
+	for idx, traitTP := range bound.Trait.TypeParams {
+		if idx < len(bound.TypeArgs) {
+			bindings[traitTP] = bound.TypeArgs[idx]
+		}
+	}
+
 	retType := state.substituteTraitAssoc(fnType.Return, bound, bindings)
 
 	if len(argTypes) == len(paramsNoSelf) {
@@ -1355,7 +2167,7 @@ func (state *analyzer) adaptTraitMethodReceiver(
 	baseType *Type,
 	fnType *FuncTypeInfo,
 ) ([]*ParamInfo, bool, bool) {
-	hasSelf := len(fnType.Params) > 0 && fnType.Params[0].Name == "self"
+	hasSelf := len(fnType.Params) > 0 && fnType.Params[0].Name == paramNameSelf
 	if !hasSelf {
 		return fnType.Params, false, false
 	}
@@ -1390,7 +2202,7 @@ func (state *analyzer) checkTraitMethodArgs(
 ) {
 	for idx, param := range params {
 		want := state.substituteTraitAssoc(param.Type, bound, bindings)
-		if !state.types.Assignable(want, argTypes[idx]) {
+		if !state.checkAssignableExpr(want, argTypes[idx], call.Args[idx].Value) {
 			state.reportError(
 				diagCodeTypeMismatch,
 				fmt.Sprintf("argument `%s` expects `%s`, found `%s`", param.Name, want.String(), argTypes[idx].String()),
@@ -1407,23 +2219,46 @@ func collectSelfParam(typ *Type, replacement *Type, bindings map[*Type]*Type) {
 		return
 	}
 
-	switch typ.Kind {
-	case TypeTypeParam:
+	if typ.Kind == TypeTypeParam {
 		if typ.Name == typeNameSelf {
 			bindings[typ] = replacement
 		}
+
+		return
+	}
+
+	collectCompoundSelfParam(typ, replacement, bindings)
+}
+
+func collectCompoundSelfParam(typ *Type, replacement *Type, bindings map[*Type]*Type) {
+	switch typ.Kind {
 	case TypePointer:
 		collectSelfParam(typ.PtrElem, replacement, bindings)
 	case TypeSlice:
 		collectSelfParam(typ.SliceElem, replacement, bindings)
+	case TypeArray:
+		collectSelfParam(typ.ArrayElem, replacement, bindings)
 	case TypeEnum:
 		collectEnumSelfParam(typ.Enum, replacement, bindings)
 	case TypeStruct:
 		collectStructSelfParam(typ.Struct, replacement, bindings)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat,
-		TypeArray, TypeDistinct, TypeFunc, TypeTrait, TypeModule, TypeMeta:
+	case TypeFunc:
+		collectFuncSelfParam(typ.Func, replacement, bindings)
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat,
+		TypeDistinct, TypeTypeParam, TypeTrait, TypeDynTrait, TypeConstVal, TypeModule, TypeMeta:
+	}
+}
+
+func collectFuncSelfParam(info *FuncTypeInfo, replacement *Type, bindings map[*Type]*Type) {
+	if info == nil {
 		return
 	}
+
+	for _, param := range info.Params {
+		collectSelfParam(param.Type, replacement, bindings)
+	}
+
+	collectSelfParam(info.Return, replacement, bindings)
 }
 
 func collectEnumSelfParam(info *EnumInfo, replacement *Type, bindings map[*Type]*Type) {
@@ -1457,11 +2292,88 @@ func (state *analyzer) substituteTraitAssoc(
 		return concrete
 	}
 
-	if typ.Kind == TypeEnum && typ.Enum != nil && len(typ.Enum.TypeArgs) > 0 {
-		return state.substituteTraitAssocEnum(typ, bound, bindings)
+	if substituted, ok := state.substituteTraitAssocCompound(typ, bound, bindings); ok {
+		return substituted
 	}
 
 	return state.types.Substitute(typ, bindings)
+}
+
+func (state *analyzer) substituteTraitAssocCompound(
+	typ *Type,
+	bound *TraitBoundInfo,
+	bindings map[*Type]*Type,
+) (*Type, bool) {
+	if typ.Kind == TypePointer {
+		return state.types.Pointer(state.substituteTraitAssoc(typ.PtrElem, bound, bindings), typ.PtrConst), true
+	}
+
+	if typ.Kind == TypeSlice {
+		return state.types.Slice(state.substituteTraitAssoc(typ.SliceElem, bound, bindings), typ.SliceConst), true
+	}
+
+	if typ.Kind == TypeArray {
+		return state.types.Array(state.substituteTraitAssoc(typ.ArrayElem, bound, bindings), typ.ArrayLen), true
+	}
+
+	return state.substituteTraitAssocNominalOrFunc(typ, bound, bindings)
+}
+
+func (state *analyzer) substituteTraitAssocNominalOrFunc(
+	typ *Type,
+	bound *TraitBoundInfo,
+	bindings map[*Type]*Type,
+) (*Type, bool) {
+	if typ.Kind == TypeEnum && typ.Enum != nil && len(typ.Enum.TypeArgs) > 0 {
+		return state.substituteTraitAssocEnum(typ, bound, bindings), true
+	}
+
+	if typ.Kind == TypeStruct && typ.Struct != nil && len(typ.Struct.TypeArgs) > 0 {
+		return state.substituteTraitAssocStruct(typ, bound, bindings), true
+	}
+
+	if typ.Kind == TypeFunc && typ.Func != nil {
+		return state.substituteTraitAssocFunc(typ.Func, bound, bindings), true
+	}
+
+	return nil, false
+}
+
+func (state *analyzer) substituteTraitAssocStruct(
+	typ *Type,
+	bound *TraitBoundInfo,
+	bindings map[*Type]*Type,
+) *Type {
+	newArgs := make([]*Type, len(typ.Struct.TypeArgs))
+	for idx, arg := range typ.Struct.TypeArgs {
+		newArgs[idx] = state.substituteTraitAssoc(arg, bound, bindings)
+	}
+
+	if typ.Struct.Origin != nil && typ.Struct.Origin.Type != nil {
+		return state.types.InstantiateStruct(typ.Struct.Origin.Type, newArgs)
+	}
+
+	return typ
+}
+
+func (state *analyzer) substituteTraitAssocFunc(
+	info *FuncTypeInfo,
+	bound *TraitBoundInfo,
+	bindings map[*Type]*Type,
+) *Type {
+	params := make([]*ParamInfo, len(info.Params))
+	for idx, param := range info.Params {
+		params[idx] = &ParamInfo{
+			Name:      param.Name,
+			Type:      state.substituteTraitAssoc(param.Type, bound, bindings),
+			Span:      param.Span,
+			OmitLabel: param.OmitLabel,
+		}
+	}
+
+	retType := state.substituteTraitAssoc(info.Return, bound, bindings)
+
+	return state.types.NewFunc(newFuncTypeInfo(info.TypeParams, params, retType, info.Bounds))
 }
 
 func lookupBoundAssocType(typ *Type, bound *TraitBoundInfo) (*Type, bool) {
@@ -1521,8 +2433,8 @@ func (state *analyzer) checkResolvedMethodCall(
 	autoAddr, autoDeref := state.checkReceiverAdaptation(sel.BaseExpr, baseType, selfParamType, sel.Member.Span)
 
 	paramsNoSelf := fnType.Params[1:]
-	argTypes := state.evaluateCallArgs(call)
-	countMatch := state.checkArgCount(call, len(paramsNoSelf), mSym.Name)
+	argTypes := state.evaluateCallArgsWithExpected(call, paramsNoSelf, implBindings)
+	countMatch := state.checkArgCountWithDecl(call, len(paramsNoSelf), mSym.Name, mSym.Span)
 	state.checkNamedArgLabels(call, paramsNoSelf, mSym.Name)
 
 	bindings, allResolvedTypeArgs, typeArgsOK := state.bindMethodTypeArgs(
@@ -1557,11 +2469,11 @@ func (state *analyzer) checkResolvedMethodCall(
 }
 
 func (state *analyzer) validateMethodCallTarget(mSym *Symbol, memberSpan source.Span) bool {
-	if mSym.Module != state.currentMod.ID && !mSym.Public {
+	if !state.isVisibleFrom(mSym.Module, mSym.Public, mSym.PackageVisible) {
 		state.reportError(
 			diagCodeInaccessibleItem,
 			fmt.Sprintf("method `%s` is private", mSym.Name),
-			"not marked `public`",
+			"not accessible from this module",
 			"",
 			memberSpan,
 		)
@@ -1682,7 +2594,13 @@ func (state *analyzer) bindExplicitMethodTypeArgs(
 	methodTypeParams []*Type,
 	bindings map[*Type]*Type,
 ) bool {
-	if len(call.TypeArgs) != len(methodTypeParams) {
+	resolved := make([]*Type, len(call.TypeArgs))
+	for idx, arg := range call.TypeArgs {
+		resolved[idx] = state.resolveTypeArgExpr(arg, state.currentScope)
+	}
+
+	filled, ok := state.fillDefaultTypeArgs(methodTypeParams, resolved)
+	if !ok {
 		msg := fmt.Sprintf(
 			"method `%s` expects %d type argument(s), got %d",
 			methodName,
@@ -1695,7 +2613,7 @@ func (state *analyzer) bindExplicitMethodTypeArgs(
 	}
 
 	for idx, typeParam := range methodTypeParams {
-		bindings[typeParam] = state.resolveValueTypeExpr(call.TypeArgs[idx], state.currentScope)
+		bindings[typeParam] = filled[idx]
 	}
 
 	return true
@@ -1772,6 +2690,49 @@ func (state *analyzer) checkPointerReceiverAdaptation(
 	return true, false
 }
 
+func sortedBoundTypeParams(bounds map[*Type][]*TraitBoundInfo) []*Type {
+	params := make([]*Type, 0, len(bounds))
+	for typeParam := range bounds {
+		params = append(params, typeParam)
+	}
+
+	slices.SortFunc(params, func(left, right *Type) int {
+		if left == right {
+			return 0
+		}
+
+		var (
+			leftOwner, rightOwner SymbolID
+			leftIdx, rightIdx     int
+			leftName, rightName   string
+		)
+
+		if left != nil && left.TypeParam != nil {
+			leftOwner = left.TypeParam.Owner
+			leftIdx = left.TypeParam.Index
+			leftName = left.TypeParam.Name
+		}
+
+		if right != nil && right.TypeParam != nil {
+			rightOwner = right.TypeParam.Owner
+			rightIdx = right.TypeParam.Index
+			rightName = right.TypeParam.Name
+		}
+
+		if leftOwner != rightOwner {
+			return cmp.Compare(leftOwner, rightOwner)
+		}
+
+		if leftIdx != rightIdx {
+			return cmp.Compare(leftIdx, rightIdx)
+		}
+
+		return cmp.Compare(leftName, rightName)
+	})
+
+	return params
+}
+
 func (state *analyzer) inferTypeParamsFromBounds(
 	bounds map[*Type][]*TraitBoundInfo,
 	bindings map[*Type]*Type,
@@ -1781,16 +2742,27 @@ func (state *analyzer) inferTypeParamsFromBounds(
 		return
 	}
 
-	for range 2 {
-		for typeParam, boundList := range bounds {
+	const extraBoundPasses = 2
+
+	orderedParams := sortedBoundTypeParams(bounds)
+	maxPasses := len(orderedParams) + extraBoundPasses
+
+	for range maxPasses {
+		beforeCount := len(bindings)
+
+		for _, typeParam := range orderedParams {
 			concrete, ok := bindings[typeParam]
 			if !ok || concrete == nil || concrete.IsInvalid() {
 				continue
 			}
 
-			for _, bound := range boundList {
+			for _, bound := range bounds[typeParam] {
 				state.inferFromSingleBound(concrete, bound, bindings, span)
 			}
+		}
+
+		if len(bindings) == beforeCount {
+			break
 		}
 	}
 }
@@ -1827,7 +2799,16 @@ func (state *analyzer) inferFromAssocConstraints(
 		return
 	}
 
-	for assocName, wantType := range bound.AssocConstraints {
+	assocNames := make([]string, 0, len(bound.AssocConstraints))
+	for assocName := range bound.AssocConstraints {
+		assocNames = append(assocNames, assocName)
+	}
+
+	slices.Sort(assocNames)
+
+	for _, assocName := range assocNames {
+		wantType := bound.AssocConstraints[assocName]
+
 		if actualAssoc, ok := impl.AssocTypes[assocName]; ok {
 			resolvedAssoc := state.types.Substitute(actualAssoc, implBindings)
 			_ = state.unifyTypeParam(wantType, resolvedAssoc, bindings, span)
@@ -1861,9 +2842,10 @@ func (state *analyzer) substituteTraitBound(
 		params := make([]*ParamInfo, len(bound.Callable.Params))
 		for idx, param := range bound.Callable.Params {
 			params[idx] = &ParamInfo{
-				Name: param.Name,
-				Type: state.types.Substitute(param.Type, bindings),
-				Span: param.Span,
+				Name:      param.Name,
+				Type:      state.types.Substitute(param.Type, bindings),
+				Span:      param.Span,
+				OmitLabel: param.OmitLabel,
 			}
 		}
 
@@ -1882,7 +2864,9 @@ func (state *analyzer) checkCallBounds(
 		return
 	}
 
-	for typeParam, boundList := range bounds {
+	for _, typeParam := range sortedBoundTypeParams(bounds) {
+		boundList := bounds[typeParam]
+
 		concrete, ok := bindings[typeParam]
 		if !ok || concrete == nil || concrete.IsInvalid() || concrete.ContainsTypeParam() {
 			continue
@@ -1927,8 +2911,9 @@ func (state *analyzer) checkTraitStaticCall(
 
 	fnType := traitMethod.Symbol.Type.Func
 	argTypes := state.evaluateCallArgs(call)
-	countMatch := state.checkArgCount(call, len(fnType.Params), traitInfo.Name+"."+traitMethod.Name)
-	state.checkNamedArgLabels(call, fnType.Params, traitInfo.Name+"."+traitMethod.Name)
+	targetName := traitInfo.Name + "." + traitMethod.Name
+	countMatch := state.checkArgCountWithDecl(call, len(fnType.Params), targetName, traitMethod.Symbol.Span)
+	state.checkNamedArgLabels(call, fnType.Params, targetName)
 
 	selfType := state.inferTraitStaticSelf(fnType, argTypes)
 

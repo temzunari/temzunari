@@ -3,6 +3,7 @@ package sema
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/temzunari/temzunari/internal/ast"
 	"github.com/temzunari/temzunari/internal/source"
@@ -71,6 +72,12 @@ func (state *analyzer) checkIntLit(lit *ast.IntLit) *Type {
 }
 
 func (state *analyzer) checkIdentExpr(ident *ast.IdentExpr) *Type {
+	if originModID, hasOrigin := state.macroOrigins[ident]; hasOrigin {
+		if typ, resolved := state.resolveHygienicMacroIdent(ident, originModID); resolved {
+			return typ
+		}
+	}
+
 	sym, ok := state.currentScope.Lookup(ident.Name)
 	if !ok {
 		if state.checkImplicitClosureCapture(ident) {
@@ -89,8 +96,64 @@ func (state *analyzer) checkIdentExpr(ident *ast.IdentExpr) *Type {
 	}
 
 	state.currentMod.Info.Uses[ident] = sym
+	if state.currentMod.UsedImportAliases != nil {
+		state.currentMod.UsedImportAliases[ident.Name] = true
+	}
+
+	state.checkConstFuncGlobalVarPurity(ident, sym)
 
 	return state.symbolExprType(sym)
+}
+
+func (state *analyzer) checkConstFuncGlobalVarPurity(ident *ast.IdentExpr, sym *Symbol) {
+	if state.currentFunc == nil || state.currentFunc.Symbol == nil || !state.currentFunc.Symbol.IsConstFunc {
+		return
+	}
+
+	if sym == nil || !sym.IsGlobal || !sym.Mutable {
+		return
+	}
+
+	state.reportError(
+		diagCodeInvalidConstExpr,
+		fmt.Sprintf("mutable global `%s` cannot be accessed inside `const function`", sym.Name),
+		"mutable global state is forbidden in `const` context",
+		"use an immutable `const` global or pass the value as a parameter",
+		ident.Span(),
+	)
+}
+
+// resolveHygienicMacroIdent implements Flatt's Sets of Scopes hygiene (POPL 2016):
+// identifiers introduced by `quote` resolve macro-introduced locals (`__hyg_...`) or
+// bindings in the macro's definition module, and are NEVER shadowed by caller locals.
+func (state *analyzer) resolveHygienicMacroIdent(ident *ast.IdentExpr, originModID ModuleID) (*Type, bool) {
+	if strings.HasPrefix(ident.Name, "__hyg_") {
+		if sym, found := state.lookupLocalOnly(ident.Name); found {
+			state.currentMod.Info.Uses[ident] = sym
+
+			return state.symbolExprType(sym), true
+		}
+	}
+
+	if originMod, okMod := state.program.ModulesByID[originModID]; okMod {
+		if sym, found := originMod.Scope.Lookup(ident.Name); found {
+			state.currentMod.Info.Uses[ident] = sym
+
+			return state.symbolExprType(sym), true
+		}
+	}
+
+	return nil, false
+}
+
+func (state *analyzer) lookupLocalOnly(name string) (*Symbol, bool) {
+	for scope := state.currentScope; scope != nil && scope != state.currentMod.Scope; scope = scope.Parent() {
+		if sym, ok := scope.LookupLocal(name); ok {
+			return sym, true
+		}
+	}
+
+	return nil, false
 }
 
 func (state *analyzer) checkSelectorExpr(sel *ast.SelectorExpr) *Type {
@@ -116,12 +179,12 @@ func (state *analyzer) checkModuleSelector(sel *ast.SelectorExpr, targetModID Mo
 		return state.types.Invalid()
 	}
 
-	if targetMod.ID != state.currentMod.ID && !sym.Public {
+	if !state.isModuleItemVisible(targetMod, sel.Member.Name, sym) {
 		state.reportError(
 			diagCodeInaccessibleItem,
 			fmt.Sprintf("item `%s.%s` is private", targetMod.Path, sel.Member.Name),
-			"not marked `public`",
-			fmt.Sprintf("mark `%s` with `public` in module `%s`", sel.Member.Name, targetMod.Path),
+			"not accessible from this module",
+			fmt.Sprintf("mark `%s` with `public` or `package` in module `%s`", sel.Member.Name, targetMod.Path),
 			sel.Member.Span,
 		)
 
@@ -134,20 +197,8 @@ func (state *analyzer) checkModuleSelector(sel *ast.SelectorExpr, targetModID Mo
 }
 
 func (state *analyzer) symbolExprType(sym *Symbol) *Type {
-	if sym.Kind == SymTrait {
-		if sym.Type == nil {
-			return state.types.Invalid()
-		}
-
-		return sym.Type
-	}
-
-	if sym.Kind == SymType || sym.Kind == SymTypeParam {
-		if sym.Type == nil {
-			return state.types.Invalid()
-		}
-
-		return state.types.MetaType(sym.Type)
+	if typ, handled := state.metaOrTraitSymbolExprType(sym); handled {
+		return typ
 	}
 
 	if sym.IsGlobal && sym.Type == nil {
@@ -156,11 +207,35 @@ func (state *analyzer) symbolExprType(sym *Symbol) *Type {
 		}
 	}
 
-	if sym.Type == nil {
+	return state.typeOrInvalid(sym.Type)
+}
+
+func (state *analyzer) metaOrTraitSymbolExprType(sym *Symbol) (*Type, bool) {
+	if sym.Kind == SymTrait {
+		return state.typeOrInvalid(sym.Type), true
+	}
+
+	if sym.Kind == SymTypeParam && sym.Type != nil && sym.Type.IsConstParam() {
+		return state.typeOrInvalid(sym.Type.TypeParam.ConstType), true
+	}
+
+	if sym.Kind == SymType || sym.Kind == SymTypeParam {
+		if sym.Type == nil {
+			return state.types.Invalid(), true
+		}
+
+		return state.types.MetaType(sym.Type), true
+	}
+
+	return nil, false
+}
+
+func (state *analyzer) typeOrInvalid(typ *Type) *Type {
+	if typ == nil {
 		return state.types.Invalid()
 	}
 
-	return sym.Type
+	return typ
 }
 
 func (state *analyzer) checkStructFieldSelector(sel *ast.SelectorExpr, info *StructInfo) *Type {
@@ -177,7 +252,7 @@ func (state *analyzer) checkStructFieldSelector(sel *ast.SelectorExpr, info *Str
 		return state.types.Invalid()
 	}
 
-	if info.Module != state.currentMod.ID && !field.Public {
+	if !state.isVisibleFrom(info.Module, field.Public, field.PackageVisible) {
 		state.reportError(
 			diagCodeInaccessibleItem,
 			fmt.Sprintf("field `%s.%s` is private", info.Name, field.Name),
@@ -357,12 +432,10 @@ func (state *analyzer) checkBinaryOpWithNode(
 		return state.checkEqualityBinary(binary, binOp, leftType, rightType, opSpan, fullSpan)
 	case ast.BinaryLt, ast.BinaryLe, ast.BinaryGt, ast.BinaryGe:
 		return state.checkOrderedBinary(binary, binOp, leftType, rightType, fullSpan)
-	case ast.BinaryAdd, ast.BinarySub, ast.BinaryMul, ast.BinaryDiv:
-		if leftType.IsFloat() || rightType.IsFloat() {
-			return state.checkFloatBinary(binOp, leftType, rightType, fullSpan)
-		}
-
-		return state.checkIntBinary(binOp, leftType, rightType, fullSpan)
+	case ast.BinaryAdd, ast.BinarySub:
+		return state.checkAddSubBinary(binOp, leftType, rightType, fullSpan)
+	case ast.BinaryMul, ast.BinaryDiv:
+		return state.checkNumericBinary(binOp, leftType, rightType, fullSpan)
 	case ast.BinaryRem,
 		ast.BinaryBitOr, ast.BinaryBitXor, ast.BinaryBitAnd, ast.BinaryShl, ast.BinaryShr:
 		return state.checkIntBinary(binOp, leftType, rightType, fullSpan)
@@ -371,6 +444,32 @@ func (state *analyzer) checkBinaryOpWithNode(
 	default:
 		return state.types.Invalid()
 	}
+}
+
+func (state *analyzer) checkAddSubBinary(
+	binOp ast.BinaryOp,
+	leftType *Type,
+	rightType *Type,
+	fullSpan source.Span,
+) *Type {
+	if leftType.IsMultiPointer() {
+		return state.checkMultiPointerArith(binOp, leftType, rightType, fullSpan)
+	}
+
+	return state.checkNumericBinary(binOp, leftType, rightType, fullSpan)
+}
+
+func (state *analyzer) checkNumericBinary(
+	binOp ast.BinaryOp,
+	leftType *Type,
+	rightType *Type,
+	fullSpan source.Span,
+) *Type {
+	if leftType.IsFloat() || rightType.IsFloat() {
+		return state.checkFloatBinary(binOp, leftType, rightType, fullSpan)
+	}
+
+	return state.checkIntBinary(binOp, leftType, rightType, fullSpan)
 }
 
 func (state *analyzer) checkLogicalBinary(
@@ -409,6 +508,10 @@ func (state *analyzer) checkEqualityBinary(
 	fullSpan source.Span,
 ) *Type {
 	if leftType.IsSlice() || rightType.IsSlice() {
+		if isConstByteSlice(leftType) && isConstByteSlice(rightType) {
+			return state.types.Bool()
+		}
+
 		state.reportSliceComparisonError(binOp, opSpan, fullSpan)
 
 		return state.types.Invalid()
@@ -426,11 +529,19 @@ func (state *analyzer) checkEqualityBinary(
 		return state.types.Invalid()
 	}
 
-	if isBuiltinComparable(leftType) {
-		return state.types.Bool()
+	if leftType.IsDynPointer() || rightType.IsDynPointer() {
+		state.reportError(
+			diagCodeInvalidOperator,
+			fmt.Sprintf("trait object pointers `%s` cannot be compared with `%s`", leftType.String(), binOp.String()),
+			"direct equality comparison on `*dyn Trait` fat pointers is not supported",
+			"cast to a raw address with `builtin.ptr_to_addr` if you need pointer identity comparison",
+			fullSpan,
+		)
+
+		return state.types.Invalid()
 	}
 
-	if state.recordPartialEqOp(binary, binOp, leftType) {
+	if state.supportsEqualityOp(binary, binOp, leftType) {
 		return state.types.Bool()
 	}
 
@@ -443,6 +554,14 @@ func (state *analyzer) checkEqualityBinary(
 	)
 
 	return state.types.Invalid()
+}
+
+func (state *analyzer) supportsEqualityOp(binary *ast.BinaryExpr, binOp ast.BinaryOp, leftType *Type) bool {
+	if isBuiltinComparable(leftType) || state.isTupleComparable(leftType) {
+		return true
+	}
+
+	return state.recordPartialEqOp(binary, binOp, leftType)
 }
 
 func (state *analyzer) reportSliceComparisonError(
@@ -464,8 +583,59 @@ func (state *analyzer) reportSliceComparisonError(
 	)
 }
 
+func isConstByteSlice(typ *Type) bool {
+	return typ != nil && typ.IsSlice() && typ.SliceConst && typ.SliceElem != nil &&
+		typ.SliceElem.Kind == TypeInt && typ.SliceElem.IntKind == UInt8
+}
+
 func isBuiltinComparable(typ *Type) bool {
-	return typ.IsInt() || typ.IsBool() || typ.IsFloat() || isUnitEnum(typ)
+	return typ.IsInt() || typ.IsBool() || typ.IsFloat() || isUnitEnum(typ) || (typ.IsPointer() && !typ.IsDynPointer())
+}
+
+func (state *analyzer) isTupleComparable(typ *Type) bool {
+	if !typ.IsTuple() {
+		return false
+	}
+
+	for _, field := range typ.Struct.Fields {
+		elem := field.Type
+		if isBuiltinComparable(elem) || isConstByteSlice(elem) || state.isTupleComparable(elem) {
+			continue
+		}
+
+		if state.program.BuiltinTraits != nil && state.typeHasTrait(elem, state.program.BuiltinTraits.PartialEq) {
+			continue
+		}
+
+		return false
+	}
+
+	return true
+}
+
+func (state *analyzer) checkMultiPointerArith(
+	binOp ast.BinaryOp,
+	leftType *Type,
+	rightType *Type,
+	fullSpan source.Span,
+) *Type {
+	if rightType.IsInt() && (rightType.IntKind == USize || rightType.IntKind == ISize) {
+		return leftType
+	}
+
+	if binOp == ast.BinarySub && rightType.IsMultiPointer() && state.types.Identical(leftType.PtrElem, rightType.PtrElem) {
+		return state.types.Int(ISize)
+	}
+
+	state.reportError(
+		diagCodeInvalidOperator,
+		fmt.Sprintf("invalid pointer arithmetic `%s %s %s`", leftType.String(), binOp.String(), rightType.String()),
+		"multi-pointer arithmetic requires `USize`/`ISize` offset or matching `[*]T` subtraction",
+		"",
+		fullSpan,
+	)
+
+	return state.types.Invalid()
 }
 
 func (state *analyzer) recordPartialEqOp(binary *ast.BinaryExpr, binOp ast.BinaryOp, leftType *Type) bool {
@@ -524,11 +694,30 @@ func (state *analyzer) checkOrderedBinary(
 		return state.types.Invalid()
 	}
 
-	if leftType.IsInt() || leftType.IsFloat() {
+	if leftType.IsInt() || leftType.IsFloat() || leftType.IsMultiPointer() {
 		return state.types.Bool()
 	}
 
-	if state.program.BuiltinTraits != nil && state.typeHasTrait(leftType, state.program.BuiltinTraits.Ord) {
+	if state.recordOrderedTraitOp(binary, binOp, leftType) {
+		return state.types.Bool()
+	}
+
+	msg := fmt.Sprintf(
+		"operator `%s` is not supported for type `%s`",
+		binOp.String(),
+		leftType.String(),
+	)
+	state.reportError(diagCodeInvalidOperator, msg, "type does not implement `Ord` or `PartialOrd`", "", fullSpan)
+
+	return state.types.Invalid()
+}
+
+func (state *analyzer) recordOrderedTraitOp(binary *ast.BinaryExpr, binOp ast.BinaryOp, leftType *Type) bool {
+	if state.program.BuiltinTraits == nil {
+		return false
+	}
+
+	if state.typeHasTrait(leftType, state.program.BuiltinTraits.Ord) {
 		if binary != nil {
 			state.currentMod.Info.TraitOps[binary] = &TraitOpInfo{
 				Trait:      state.program.BuiltinTraits.Ord,
@@ -538,17 +727,23 @@ func (state *analyzer) checkOrderedBinary(
 			}
 		}
 
-		return state.types.Bool()
+		return true
 	}
 
-	msg := fmt.Sprintf(
-		"operator `%s` is not supported for type `%s`",
-		binOp.String(),
-		leftType.String(),
-	)
-	state.reportError(diagCodeInvalidOperator, msg, "type does not implement `Ord`", "", fullSpan)
+	if state.typeHasTrait(leftType, state.program.BuiltinTraits.PartialOrd) {
+		if binary != nil {
+			state.currentMod.Info.TraitOps[binary] = &TraitOpInfo{
+				Trait:      state.program.BuiltinTraits.PartialOrd,
+				MethodName: "partial_compare",
+				SelfType:   leftType,
+				Op:         binOp,
+			}
+		}
 
-	return state.types.Invalid()
+		return true
+	}
+
+	return false
 }
 
 func (state *analyzer) checkFloatBinary(

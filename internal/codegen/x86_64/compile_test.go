@@ -14,6 +14,7 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 const codegenSampleSrc = `function fib(n: Int32): Int32 {
@@ -59,6 +60,9 @@ func buildIRForCodegen(tb testing.TB, src string, mode mir.BuildMode) *ir.Module
 		Loader:          nil,
 		EntryModulePath: "main",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if semaErr != nil || bag.HasErrors() {
 		tb.Fatalf("sema failed: err=%v diags=%v", semaErr, bag.Diagnostics())

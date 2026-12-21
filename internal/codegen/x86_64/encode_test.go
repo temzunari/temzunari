@@ -18,8 +18,11 @@ const (
 
 func buildDiffProbeFunc() *x86_64.MachFunc {
 	return &x86_64.MachFunc{
-		Name:   "diff_probe",
-		Global: true,
+		Name:             "diff_probe",
+		Global:           true,
+		Naked:            false,
+		OmitFramePointer:  false,
+		DisableStackClash: false,
 		Blocks: []x86_64.MachBlock{
 			{
 				ID:     0,
@@ -36,11 +39,16 @@ func buildDiffProbeFunc() *x86_64.MachFunc {
 				Succs:  nil,
 			},
 		},
-		NextVReg:    0,
-		StackSlots:  nil,
-		SlotOffsets: nil,
-		FrameSize:   0,
-		CalleeSaved: nil,
+		NextVReg:     0,
+		VRegBanks:    nil,
+		StackSlots:   nil,
+		SlotOffsets:  nil,
+		FrameSize:         0,
+		CalleeSaved:       nil,
+		SwitchTables:      nil,
+		UseStackProtector: false,
+		HasCanary:         false,
+		CanaryOffset:      0,
 	}
 }
 
@@ -104,8 +112,9 @@ func writeDiffProbeObject(t *testing.T) string {
 	text, syms, relocs, err := x86_64.EncodeModule(&x86_64.MachModule{
 		EntrySymbol: "diff_probe",
 		Funcs:       []*x86_64.MachFunc{buildDiffProbeFunc()},
-		Rodata:      []x86_64.DataBlob{{Symbol: probeMsgSym, Bytes: []byte("abc"), Align: 1}},
+		Rodata:      []x86_64.DataBlob{{Symbol: probeMsgSym, Bytes: []byte("abc"), Align: 1, Relocs: nil}},
 		Bss:         nil,
+		EmitCET:     false,
 	})
 	if err != nil {
 		t.Fatalf("EncodeModule failed: %v", err)
@@ -136,6 +145,7 @@ func writeDiffProbeObject(t *testing.T) string {
 
 	objBytes, err := elf64.WriteObject(&elf64.Object{
 		Text: text, Rodata: []byte("abc"), Data: nil, BssSize: 0,
+		TextAlign: 0, RodataAlign: 0, DataAlign: 0, BssAlign: 0,
 		Symbols: elfSyms, Relocs: elfRelocs, RodataRelocs: nil, DataRelocs: nil,
 	})
 	if err != nil {

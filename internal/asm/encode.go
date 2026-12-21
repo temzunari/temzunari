@@ -11,12 +11,15 @@ const (
 	pfxRepNE  byte = 0xF2
 	pfxRep    byte = 0xF3
 	pfxOp16   byte = 0x66
+	pfxAddr32 byte = 0x67
 	pfxREX    byte = 0x40
 	rexW      byte = 0x08
 	rexR      byte = 0x04
 	rexX      byte = 0x02
 	rexB      byte = 0x01
 	escTwoB   byte = 0x0F
+	esc38     byte = 0x38
+	esc3A     byte = 0x3A
 	sibAbs32  byte = 0x25
 	sibNoIdx  byte = 0x24
 	rmMask    byte = 0x07
@@ -49,6 +52,8 @@ const (
 	opMovSXD      byte = 0x63
 	opCallRel32   byte = 0xE8
 	opJmpRel32    byte = 0xE9
+	opJmpRel8     byte = 0xEB
+	opJccRel8Base byte = 0x70
 	opGroupFF     byte = 0xFF
 	opRet         byte = 0xC3
 	opNop         byte = 0x90
@@ -78,7 +83,8 @@ const (
 type fixupKind uint8
 
 const (
-	fixupBranchRel32 fixupKind = iota
+	fixupBranchRel8 fixupKind = iota
+	fixupBranchRel32
 	fixupCallPLT32
 	fixupRIPRel32
 	fixupImm32S
@@ -99,20 +105,28 @@ type encodedInst struct {
 }
 
 type encState struct {
-	filename string
-	line     int
-	constCtx evalContext
-	buf      []byte
-	fixups   []instFixup
+	filename    string
+	line        int
+	constCtx    evalContext
+	shortBranch bool
+	buf         []byte
+	fixups      []instFixup
 }
 
-func encodeInstruction(filename string, line int, inst instStmt, constCtx evalContext) (encodedInst, error) {
+func encodeInstruction(
+	filename string,
+	line int,
+	inst instStmt,
+	constCtx evalContext,
+	shortBranch bool,
+) (encodedInst, error) {
 	enc := &encState{
-		filename: filename,
-		line:     line,
-		constCtx: constCtx,
-		buf:      nil,
-		fixups:   nil,
+		filename:    filename,
+		line:        line,
+		constCtx:    constCtx,
+		shortBranch: shortBranch,
+		buf:         nil,
+		fixups:      nil,
 	}
 
 	err := enc.emitInst(inst)
@@ -143,6 +157,10 @@ func (e *encState) emitInst(inst instStmt) error {
 		return err
 	}
 
+	if handled, err := e.encodeVEX(inst); handled {
+		return err
+	}
+
 	if handled, err := e.encodeSSE(inst); handled {
 		return err
 	}
@@ -169,59 +187,98 @@ func (e *encState) encodeZeroOperand(inst instStmt) bool {
 		return false
 	}
 
-	fixed := map[string][]byte{
-		"nop":     {opNop},
-		mnemRet:   {opRet},
-		"int3":    {opInt3},
-		"ud2":     {escTwoB, op2UD2},
-		"syscall": {escTwoB, op2Syscall},
-		"hlt":     {0xF4},
-		"pause":   {pfxRep, opNop},
-		"cpuid":   {escTwoB, 0xA2},
-		"rdtsc":   {escTwoB, 0x31},
-		"lfence":  {escTwoB, 0xAE, 0xE8},
-		"mfence":  {escTwoB, 0xAE, 0xF0},
-		"sfence":  {escTwoB, 0xAE, 0xF8},
-		"cld":     {0xFC},
-		"std":     {0xFD},
-		"clc":     {0xF8},
-		"stc":     {0xF9},
-		"cmc":     {0xF5},
-		mnemCbw:   {pfxOp16, opCbw},
-		mnemCwde:  {opCbw},
-		mnemCdqe:  {pfxREX | rexW, opCbw},
-		mnemCwd:   {pfxOp16, opCwd},
-		mnemCdq:   {opCwd},
-		mnemCqo:   {pfxREX | rexW, opCwd},
-		"movsb":   {0xA4},
-		"movsw":   {pfxOp16, 0xA5},
-		"movsl":   {0xA5},
-		mnemMovSD: {0xA5},
-		"movsq":   {pfxREX | rexW, 0xA5},
-		"stosb":   {0xAA},
-		"stosw":   {pfxOp16, 0xAB},
-		"stosl":   {0xAB},
-		"stosd":   {0xAB},
-		"stosq":   {pfxREX | rexW, 0xAB},
-		"scasb":   {0xAE},
-		"scasw":   {pfxOp16, 0xAF},
-		"scasl":   {0xAF},
-		"scasd":   {0xAF},
-		"scasq":   {pfxREX | rexW, 0xAF},
-		"cmpsb":   {0xA6},
-		"cmpsw":   {pfxOp16, 0xA7},
-		"cmpsl":   {0xA7},
-		"cmpsd":   {0xA7},
-		"cmpsq":   {pfxREX | rexW, 0xA7},
+	if raw, nBytes, ok := lookupZeroOpFixed(inst.mnemonic); ok {
+		e.buf = append(e.buf, raw[:nBytes]...)
+
+		return true
 	}
 
-	if raw, ok := fixed[inst.mnemonic]; ok {
-		e.buf = append(e.buf, raw...)
+	if raw, nBytes, ok := lookupZeroOpString(inst.mnemonic); ok {
+		e.buf = append(e.buf, raw[:nBytes]...)
 
 		return true
 	}
 
 	return false
+}
+
+type fixedOpEntry struct {
+	mnem string
+	raw  [4]byte
+	size uint8
+}
+
+func lookupZeroOpFixed(mnem string) ([4]byte, uint8, bool) {
+	entries := [...]fixedOpEntry{
+		{mnem: "nop", raw: [4]byte{opNop}, size: fixedLen1},
+		{mnem: mnemRet, raw: [4]byte{opRet}, size: fixedLen1},
+		{mnem: "int3", raw: [4]byte{opInt3}, size: fixedLen1},
+		{mnem: "ud2", raw: [4]byte{escTwoB, op2UD2}, size: fixedLen2},
+		{mnem: "syscall", raw: [4]byte{escTwoB, op2Syscall}, size: fixedLen2},
+		{mnem: "hlt", raw: [4]byte{0xF4}, size: fixedLen1},
+		{mnem: "pause", raw: [4]byte{pfxRep, opNop}, size: fixedLen2},
+		{mnem: "cpuid", raw: [4]byte{escTwoB, 0xA2}, size: fixedLen2},
+		{mnem: "rdtsc", raw: [4]byte{escTwoB, 0x31}, size: fixedLen2},
+		{mnem: mnemEndbr64, raw: [4]byte{pfxRep, escTwoB, 0x1E, 0xFA}, size: fixedLen4},
+		{mnem: mnemEndbr32, raw: [4]byte{pfxRep, escTwoB, 0x1E, 0xFB}, size: fixedLen4},
+		{mnem: "vzeroupper", raw: [4]byte{0xC5, 0xF8, 0x77}, size: fixedLen3},
+		{mnem: "vzeroall", raw: [4]byte{0xC5, 0xFC, 0x77}, size: fixedLen3},
+		{mnem: "lfence", raw: [4]byte{escTwoB, 0xAE, 0xE8}, size: fixedLen3},
+		{mnem: "mfence", raw: [4]byte{escTwoB, 0xAE, 0xF0}, size: fixedLen3},
+		{mnem: "sfence", raw: [4]byte{escTwoB, 0xAE, 0xF8}, size: fixedLen3},
+		{mnem: "cld", raw: [4]byte{0xFC}, size: fixedLen1},
+		{mnem: "std", raw: [4]byte{0xFD}, size: fixedLen1},
+		{mnem: "clc", raw: [4]byte{0xF8}, size: fixedLen1},
+		{mnem: "stc", raw: [4]byte{0xF9}, size: fixedLen1},
+		{mnem: "cmc", raw: [4]byte{0xF5}, size: fixedLen1},
+		{mnem: mnemCbw, raw: [4]byte{pfxOp16, opCbw}, size: fixedLen2},
+		{mnem: mnemCwde, raw: [4]byte{opCbw}, size: fixedLen1},
+		{mnem: mnemCdqe, raw: [4]byte{pfxREX | rexW, opCbw}, size: fixedLen2},
+		{mnem: mnemCwd, raw: [4]byte{pfxOp16, opCwd}, size: fixedLen2},
+		{mnem: mnemCdq, raw: [4]byte{opCwd}, size: fixedLen1},
+		{mnem: mnemCqo, raw: [4]byte{pfxREX | rexW, opCwd}, size: fixedLen2},
+	}
+
+	for idx := range entries {
+		if entries[idx].mnem == mnem {
+			return entries[idx].raw, entries[idx].size, true
+		}
+	}
+
+	return [4]byte{}, 0, false
+}
+
+func lookupZeroOpString(mnem string) ([4]byte, uint8, bool) {
+	entries := [...]fixedOpEntry{
+		{mnem: "movsb", raw: [4]byte{0xA4}, size: fixedLen1},
+		{mnem: "movsw", raw: [4]byte{pfxOp16, 0xA5}, size: fixedLen2},
+		{mnem: "movsl", raw: [4]byte{0xA5}, size: fixedLen1},
+		{mnem: mnemMovSD, raw: [4]byte{0xA5}, size: fixedLen1},
+		{mnem: "movsq", raw: [4]byte{pfxREX | rexW, 0xA5}, size: fixedLen2},
+		{mnem: "stosb", raw: [4]byte{0xAA}, size: fixedLen1},
+		{mnem: "stosw", raw: [4]byte{pfxOp16, 0xAB}, size: fixedLen2},
+		{mnem: "stosl", raw: [4]byte{0xAB}, size: fixedLen1},
+		{mnem: "stosd", raw: [4]byte{0xAB}, size: fixedLen1},
+		{mnem: "stosq", raw: [4]byte{pfxREX | rexW, 0xAB}, size: fixedLen2},
+		{mnem: "scasb", raw: [4]byte{0xAE}, size: fixedLen1},
+		{mnem: "scasw", raw: [4]byte{pfxOp16, 0xAF}, size: fixedLen2},
+		{mnem: "scasl", raw: [4]byte{0xAF}, size: fixedLen1},
+		{mnem: "scasd", raw: [4]byte{0xAF}, size: fixedLen1},
+		{mnem: "scasq", raw: [4]byte{pfxREX | rexW, 0xAF}, size: fixedLen2},
+		{mnem: "cmpsb", raw: [4]byte{0xA6}, size: fixedLen1},
+		{mnem: "cmpsw", raw: [4]byte{pfxOp16, 0xA7}, size: fixedLen2},
+		{mnem: "cmpsl", raw: [4]byte{0xA7}, size: fixedLen1},
+		{mnem: "cmpsd", raw: [4]byte{0xA7}, size: fixedLen1},
+		{mnem: "cmpsq", raw: [4]byte{pfxREX | rexW, 0xA7}, size: fixedLen2},
+	}
+
+	for idx := range entries {
+		if entries[idx].mnem == mnem {
+			return entries[idx].raw, entries[idx].size, true
+		}
+	}
+
+	return [4]byte{}, 0, false
 }
 
 func (e *encState) encodeControl(inst instStmt) (bool, error) {
@@ -249,18 +306,7 @@ func (e *encState) encodeJumpOrCall(inst instStmt, isJmp bool) error {
 
 	target := inst.operands[0]
 	if target.kind == opSym {
-		opcode := opCallRel32
-		fixKind := fixupCallPLT32
-
-		if isJmp {
-			opcode = opJmpRel32
-			fixKind = fixupBranchRel32
-		}
-
-		e.buf = append(e.buf, opcode)
-		e.emitRel32Placeholder(fixKind, target.expr)
-
-		return nil
+		return e.encodeDirectJumpOrCall(target.expr, isJmp)
 	}
 
 	ext := extCallInd
@@ -283,9 +329,38 @@ func (e *encState) encodeJumpOrCall(inst instStmt, isJmp bool) error {
 	return asmErr(ErrOperand, e.filename, e.line, "invalid %s target operand", inst.mnemonic)
 }
 
+func (e *encState) encodeDirectJumpOrCall(expr *exprNode, isJmp bool) error {
+	if isJmp && e.shortBranch {
+		e.buf = append(e.buf, opJmpRel8)
+		e.emitRel8Placeholder(expr)
+
+		return nil
+	}
+
+	opcode := opCallRel32
+	fixKind := fixupCallPLT32
+
+	if isJmp {
+		opcode = opJmpRel32
+		fixKind = fixupBranchRel32
+	}
+
+	e.buf = append(e.buf, opcode)
+	e.emitRel32Placeholder(fixKind, expr)
+
+	return nil
+}
+
 func (e *encState) encodeJcc(inst instStmt, condCode byte) error {
 	if len(inst.operands) != opCountOne || inst.operands[0].kind != opSym {
 		return asmErr(ErrOperand, e.filename, e.line, "%s expects a branch label operand", inst.mnemonic)
+	}
+
+	if e.shortBranch {
+		e.buf = append(e.buf, opJccRel8Base|condCode)
+		e.emitRel8Placeholder(inst.operands[0].expr)
+
+		return nil
 	}
 
 	e.buf = append(e.buf, escTwoB, op2JccBase|condCode)
@@ -305,24 +380,37 @@ func (e *encState) encodeDataMove(inst instStmt) (bool, error) {
 		return true, e.encodeMov(inst)
 	}
 
-	handlers := map[string]func(instStmt) error{
-		"mov":      e.encodeMov,
-		mnemMovAbs: e.encodeMovAbs,
-		mnemMovZX:  func(ins instStmt) error { return e.encodeMovExtend(ins, false) },
-		mnemMovSX:  func(ins instStmt) error { return e.encodeMovExtend(ins, true) },
-		mnemMovSXD: e.encodeMovSXD,
-		"lea":      e.encodeLea,
-		"xchg":     e.encodeXchg,
-		"push":     e.encodePush,
-		"pop":      e.encodePop,
-		"bswap":    e.encodeBswap,
+	switch inst.mnemonic {
+	case "mov":
+		return true, e.encodeMov(inst)
+	case mnemMovAbs:
+		return true, e.encodeMovAbs(inst)
+	case mnemMovZX:
+		return true, e.encodeMovExtend(inst, false)
+	case mnemMovSX:
+		return true, e.encodeMovExtend(inst, true)
+	case mnemMovSXD:
+		return true, e.encodeMovSXD(inst)
+	default:
+		return e.encodeDataMoveExtra(inst)
 	}
+}
 
-	if handler, ok := handlers[inst.mnemonic]; ok {
-		return true, handler(inst)
+func (e *encState) encodeDataMoveExtra(inst instStmt) (bool, error) {
+	switch inst.mnemonic {
+	case "lea":
+		return true, e.encodeLea(inst)
+	case "xchg":
+		return true, e.encodeXchg(inst)
+	case "push":
+		return true, e.encodePush(inst)
+	case "pop":
+		return true, e.encodePop(inst)
+	case "bswap":
+		return true, e.encodeBswap(inst)
+	default:
+		return false, nil
 	}
-
-	return false, nil
 }
 
 func (e *encState) encodeMov(inst instStmt) error {
@@ -528,7 +616,40 @@ func (e *encState) encodeMovSXD(inst instStmt) error {
 		return asmErr(ErrOperand, e.filename, e.line, "movsxd expects reg64, r/m32")
 	}
 
-	return e.emitOpcodeRegObjRM(size64, false, opMovSXD, inst.operands[0].reg, inst.operands[1])
+	dst := inst.operands[0].reg
+	src := inst.operands[1]
+
+	if dst.class != regGPR || dst.size != size64 {
+		return asmErr(ErrOperand, e.filename, e.line, "movsxd requires 64-bit GPR destination")
+	}
+
+	err := e.validateMovSXDSource(src)
+	if err != nil {
+		return err
+	}
+
+	return e.emitOpcodeRegObjRM(size64, false, opMovSXD, dst, src)
+}
+
+func (e *encState) validateMovSXDSource(src operand) error {
+	switch src.kind {
+	case opReg:
+		if src.reg.class != regGPR || src.reg.size != size32 {
+			return asmErr(ErrOperand, e.filename, e.line, "movsxd requires 32-bit GPR or memory source")
+		}
+
+		return nil
+	case opMem:
+		if src.mem.sizeHint != sizeNone && src.mem.sizeHint != size32 {
+			return asmErr(ErrOperand, e.filename, e.line, "movsxd memory source must be 32-bit")
+		}
+
+		return nil
+	case opNone, opImm, opSym:
+		return asmErr(ErrOperand, e.filename, e.line, "movsxd requires 32-bit GPR or memory source")
+	default:
+		return asmErr(ErrOperand, e.filename, e.line, "movsxd requires 32-bit GPR or memory source")
+	}
 }
 
 func (e *encState) encodeLea(inst instStmt) error {
@@ -579,15 +700,20 @@ func (e *encState) encodePush(inst instStmt) error {
 		return asmErr(ErrOperand, e.filename, e.line, "push expects 1 operand")
 	}
 
+	err := e.validatePushPopExplicitSize(inst.opSize, "push")
+	if err != nil {
+		return err
+	}
+
 	target := inst.operands[0]
 
 	switch target.kind {
 	case opReg:
-		return e.encodePushPopReg(target.reg, opPushRegBase, "push")
+		return e.encodePushPopReg(inst.opSize, target.reg, opPushRegBase, "push")
 	case opImm:
-		return e.encodePushImm(target.expr)
+		return e.encodePushImm(inst.opSize, target.expr)
 	case opMem:
-		return e.emitOpcodeRegRM(sizeNone, false, opGroupFF, extPushMem, target)
+		return e.encodePushPopMem(inst.opSize, opGroupFF, extPushMem, target, "push")
 	case opNone, opSym:
 		return asmErr(ErrOperand, e.filename, e.line, "invalid push operand")
 	default:
@@ -595,7 +721,19 @@ func (e *encState) encodePush(inst instStmt) error {
 	}
 }
 
-func (e *encState) encodePushImm(expr *exprNode) error {
+func (e *encState) validatePushPopExplicitSize(opSize uint8, name string) error {
+	if opSize != sizeNone && opSize != size16 && opSize != size64 {
+		return asmErr(ErrOperand, e.filename, e.line, "%s only supports 16-bit or 64-bit operands", name)
+	}
+
+	return nil
+}
+
+func (e *encState) encodePushImm(opSize uint8, expr *exprNode) error {
+	if opSize == size16 {
+		e.buf = append(e.buf, pfxOp16)
+	}
+
 	val, isConst := e.tryEvalConst(expr)
 	if isConst && val >= minImm8 && val <= maxImm8 {
 		e.buf = append(e.buf, opPushImm8, int64LowByte(val))
@@ -605,12 +743,21 @@ func (e *encState) encodePushImm(expr *exprNode) error {
 
 	e.buf = append(e.buf, opPushImm32)
 
-	return e.emitImmExpr(expr, size32, fixupImm32S)
+	immSize := size32
+	if opSize == size16 {
+		immSize = size16
+	}
+
+	return e.emitImmExpr(expr, immSize, fixupImm32S)
 }
 
-func (e *encState) encodePushPopReg(reg regInfo, baseOp byte, name string) error {
+func (e *encState) encodePushPopReg(explicitSize uint8, reg regInfo, baseOp byte, name string) error {
 	if reg.class != regGPR || (reg.size != size64 && reg.size != size16) {
 		return asmErr(ErrOperand, e.filename, e.line, "%s requires 64-bit or 16-bit GPR", name)
+	}
+
+	if explicitSize != sizeNone && explicitSize != reg.size {
+		return asmErr(ErrOperand, e.filename, e.line, "%s operand size mismatch (%d vs %d)", name, explicitSize, reg.size)
 	}
 
 	if reg.size == size16 {
@@ -627,18 +774,46 @@ func (e *encState) encodePushPopReg(reg regInfo, baseOp byte, name string) error
 	return nil
 }
 
+func (e *encState) encodePushPopMem(explicitSize uint8, opcode, ext byte, target operand, name string) error {
+	hint := target.mem.sizeHint
+	if explicitSize != sizeNone && hint != sizeNone && explicitSize != hint {
+		return asmErr(ErrOperand, e.filename, e.line, "%s operand size mismatch (%d vs %d)", name, explicitSize, hint)
+	}
+
+	effSize := explicitSize
+	if effSize == sizeNone {
+		effSize = hint
+	}
+
+	if effSize != sizeNone && effSize != size16 && effSize != size64 {
+		return asmErr(ErrOperand, e.filename, e.line, "%s only supports 16-bit or 64-bit memory operands", name)
+	}
+
+	emitSize := sizeNone
+	if effSize == size16 {
+		emitSize = size16
+	}
+
+	return e.emitOpcodeRegRM(emitSize, false, opcode, ext, target)
+}
+
 func (e *encState) encodePop(inst instStmt) error {
 	if len(inst.operands) != opCountOne {
 		return asmErr(ErrOperand, e.filename, e.line, "pop expects 1 operand")
 	}
 
+	err := e.validatePushPopExplicitSize(inst.opSize, "pop")
+	if err != nil {
+		return err
+	}
+
 	target := inst.operands[0]
 	if target.kind == opReg {
-		return e.encodePushPopReg(target.reg, opPopRegBase, "pop")
+		return e.encodePushPopReg(inst.opSize, target.reg, opPopRegBase, "pop")
 	}
 
 	if target.kind == opMem {
-		return e.emitOpcodeRegRM(sizeNone, false, opPopMem, 0, target)
+		return e.encodePushPopMem(inst.opSize, opPopMem, 0, target, "pop")
 	}
 
 	return asmErr(ErrOperand, e.filename, e.line, "invalid pop operand")
@@ -684,6 +859,110 @@ func (e *encState) emitOpcodeRegRM(size uint8, twoByte bool, opcode, regExt byte
 	return e.emitPrefixedModRM(0, wBit, twoByte, opcode, regExt, false, false, false, rmOp)
 }
 
+func (e *encState) emitThreeByteModRM(
+	legacyOp16 bool,
+	mandatoryPfx byte,
+	wBit bool,
+	esc2, opcode byte,
+	reg regInfo,
+	rmOp operand,
+) error {
+	if rmOp.kind == opMem {
+		err := e.emitMemAddrPrefix(rmOp.mem)
+		if err != nil {
+			return err
+		}
+	}
+
+	if legacyOp16 {
+		e.buf = append(e.buf, pfxOp16)
+	}
+
+	if mandatoryPfx != 0 {
+		e.buf = append(e.buf, mandatoryPfx)
+	}
+
+	if rmOp.kind == opReg {
+		return e.emitThreeByteReg(wBit, esc2, opcode, reg, rmOp.reg)
+	}
+
+	if rmOp.kind != opMem {
+		return asmErr(ErrOperand, e.filename, e.line, "expected register or memory operand")
+	}
+
+	return e.emitThreeByteMem(wBit, esc2, opcode, reg, rmOp.mem)
+}
+
+func (e *encState) emitThreeByteReg(wBit bool, esc2, opcode byte, reg, rmReg regInfo) error {
+	err := e.emitREX(
+		wBit, reg.isExtended(), false, rmReg.isExtended(),
+		reg.needREX || rmReg.needREX, reg.high8 || rmReg.high8,
+	)
+	if err != nil {
+		return err
+	}
+
+	e.buf = append(e.buf, escTwoB, esc2, opcode, modRM(modReg, reg.num, rmReg.num))
+
+	return nil
+}
+
+func (e *encState) emitThreeByteMem(wBit bool, esc2, opcode byte, reg regInfo, mem memOperand) error {
+	xBit := mem.index.isValid() && mem.index.isExtended()
+	bBit := mem.base.isValid() && mem.base.isExtended()
+
+	err := e.emitREX(wBit, reg.isExtended(), xBit, bBit, reg.needREX, reg.high8)
+	if err != nil {
+		return err
+	}
+
+	e.buf = append(e.buf, escTwoB, esc2, opcode)
+
+	return e.emitMemAddressing(reg.num, mem)
+}
+
+func (e *encState) validateMemAddrRegs(mem memOperand) (bool, error) {
+	if mem.ripRel {
+		if mem.base.isValid() || mem.index.isValid() {
+			return false, asmErr(ErrOperand, e.filename, e.line, "RIP-relative operand cannot have base or index register")
+		}
+
+		return false, nil
+	}
+
+	base32, err := e.checkMemReg(mem.base, "base")
+	if err != nil {
+		return false, err
+	}
+
+	idx32, err := e.checkMemReg(mem.index, "index")
+	if err != nil {
+		return false, err
+	}
+
+	if mem.base.isValid() && mem.index.isValid() && base32 != idx32 {
+		return false, asmErr(ErrOperand, e.filename, e.line, "cannot mix 32-bit and 64-bit address registers")
+	}
+
+	return base32 || idx32, nil
+}
+
+func (e *encState) checkMemReg(reg regInfo, role string) (bool, error) {
+	if !reg.isValid() {
+		return false, nil
+	}
+
+	if reg.class != regGPR {
+		return false, asmErr(ErrOperand, e.filename, e.line, "memory %s register must be a GPR", role)
+	}
+
+	if reg.size != size64 && reg.size != size32 {
+		return false, asmErr(ErrOperand, e.filename, e.line, "memory %s register must be 32-bit or 64-bit", role)
+	}
+
+	return reg.size == size32, nil
+}
+
 func (e *encState) emitPrefixedModRM(
 	mandatoryPfx byte,
 	wBit, twoByte bool,
@@ -691,26 +970,19 @@ func (e *encState) emitPrefixedModRM(
 	regExt, regNeedREX, regHigh8 bool,
 	rmOp operand,
 ) error {
+	if rmOp.kind == opMem {
+		err := e.emitMemAddrPrefix(rmOp.mem)
+		if err != nil {
+			return err
+		}
+	}
+
 	if mandatoryPfx != 0 {
 		e.buf = append(e.buf, mandatoryPfx)
 	}
 
 	if rmOp.kind == opReg {
-		err := e.emitREX(
-			wBit, regExt, false, rmOp.reg.isExtended(),
-			regNeedREX || rmOp.reg.needREX, regHigh8 || rmOp.reg.high8,
-		)
-		if err != nil {
-			return err
-		}
-
-		if twoByte {
-			e.buf = append(e.buf, escTwoB)
-		}
-
-		e.buf = append(e.buf, opcode, modRM(modReg, regField, rmOp.reg.num))
-
-		return nil
+		return e.emitRegModRM(wBit, twoByte, opcode, regField, regExt, regNeedREX, regHigh8, rmOp.reg)
 	}
 
 	if rmOp.kind != opMem {
@@ -718,6 +990,42 @@ func (e *encState) emitPrefixedModRM(
 	}
 
 	return e.emitMemModRM(wBit, twoByte, opcode, regField, regExt, regNeedREX, regHigh8, rmOp.mem)
+}
+
+func (e *encState) emitMemAddrPrefix(mem memOperand) error {
+	addr32, err := e.validateMemAddrRegs(mem)
+	if err != nil {
+		return err
+	}
+
+	if addr32 {
+		e.buf = append(e.buf, pfxAddr32)
+	}
+
+	return nil
+}
+
+func (e *encState) emitRegModRM(
+	wBit, twoByte bool,
+	opcode, regField byte,
+	regExt, regNeedREX, regHigh8 bool,
+	rmReg regInfo,
+) error {
+	err := e.emitREX(
+		wBit, regExt, false, rmReg.isExtended(),
+		regNeedREX || rmReg.needREX, regHigh8 || rmReg.high8,
+	)
+	if err != nil {
+		return err
+	}
+
+	if twoByte {
+		e.buf = append(e.buf, escTwoB)
+	}
+
+	e.buf = append(e.buf, opcode, modRM(modReg, regField, rmReg.num))
+
+	return nil
 }
 
 func (e *encState) emitMemModRM(
@@ -843,6 +1151,10 @@ func (e *encState) emitDisp32(expr *exprNode) error {
 
 	val, isConst := e.tryEvalConst(expr)
 	if isConst {
+		if val < math.MinInt32 || val > math.MaxInt32 {
+			return asmErr(ErrOperand, e.filename, e.line, "32-bit displacement %d out of range", val)
+		}
+
 		e.emitU32(int64ToU32(val))
 
 		return nil
@@ -854,6 +1166,19 @@ func (e *encState) emitDisp32(expr *exprNode) error {
 	e.emitU32(0)
 
 	return nil
+}
+
+func (e *encState) emitRel8Placeholder(expr *exprNode) {
+	if expr == nil {
+		e.buf = append(e.buf, 0)
+
+		return
+	}
+
+	e.fixups = append(e.fixups, instFixup{
+		kind: fixupBranchRel8, offset: lenToUint64(len(e.buf)), endOffset: 0, expr: expr,
+	})
+	e.buf = append(e.buf, 0)
 }
 
 func (e *encState) emitRel32Placeholder(kind fixupKind, expr *exprNode) {
@@ -897,6 +1222,11 @@ func (e *encState) emitImmExpr(expr *exprNode, size uint8, symFixup fixupKind) e
 }
 
 func (e *encState) emitConstImm(val int64, size uint8) error {
+	err := validateIntWidthRange(val, size, e.filename, e.line)
+	if err != nil {
+		return err
+	}
+
 	raw := int64ToU64(val)
 
 	switch size {
@@ -911,8 +1241,6 @@ func (e *encState) emitConstImm(val int64, size uint8) error {
 		e.emitU32(uint32(raw & math.MaxUint32))
 	case size64:
 		e.emitU64(raw)
-	default:
-		return asmErr(ErrEncode, e.filename, e.line, "invalid immediate size %d", size)
 	}
 
 	return nil
@@ -1000,6 +1328,16 @@ func inferOperandSize(oper operand) uint8 {
 func hasXMMOperand(ops []operand) bool {
 	for _, oper := range ops {
 		if oper.kind == opReg && oper.reg.class == regXMM {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasVectorOperand(ops []operand) bool {
+	for _, oper := range ops {
+		if oper.kind == opReg && (oper.reg.class == regXMM || oper.reg.class == regYMM) {
 			return true
 		}
 	}

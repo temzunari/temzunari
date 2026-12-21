@@ -1,5 +1,7 @@
 package asm
 
+import "math"
+
 const (
 	op2MovDQToXMM   byte = 0x6E
 	op2MovDQFromXMM byte = 0x7E
@@ -24,6 +26,18 @@ const (
 	op2PAnd         byte = 0xDB
 	op2POr          byte = 0xEB
 	op2PXor         byte = 0xEF
+
+	op3PMinSD    byte = 0x39
+	op3PMinUD    byte = 0x3B
+	op3PMaxSD    byte = 0x3D
+	op3PMaxUD    byte = 0x3F
+	op3PMullD    byte = 0x40
+	op3RoundSS   byte = 0x0A
+	op3RoundSD   byte = 0x0B
+	op3PCmpEstrm byte = 0x60
+	op3PCmpEstri byte = 0x61
+	op3PCmpIstrm byte = 0x62
+	op3PCmpIstri byte = 0x63
 )
 
 type sseBinSpec struct {
@@ -32,31 +46,40 @@ type sseBinSpec struct {
 }
 
 func lookupSSEBinSpec(mnem string) (sseBinSpec, bool) {
-	table := map[string]sseBinSpec{
-		"addss":    {prefix: pfxRep, opcode: op2AddS},
-		"addsd":    {prefix: pfxRepNE, opcode: op2AddS},
-		"subss":    {prefix: pfxRep, opcode: op2SubS},
-		"subsd":    {prefix: pfxRepNE, opcode: op2SubS},
-		"mulss":    {prefix: pfxRep, opcode: op2MulS},
-		"mulsd":    {prefix: pfxRepNE, opcode: op2MulS},
-		"divss":    {prefix: pfxRep, opcode: op2DivS},
-		"divsd":    {prefix: pfxRepNE, opcode: op2DivS},
-		"sqrtss":   {prefix: pfxRep, opcode: op2Sqrt},
-		"sqrtsd":   {prefix: pfxRepNE, opcode: op2Sqrt},
-		"ucomiss":  {prefix: 0, opcode: op2UComi},
-		"ucomisd":  {prefix: pfxOp16, opcode: op2UComi},
-		"pxor":     {prefix: pfxOp16, opcode: op2PXor},
-		"por":      {prefix: pfxOp16, opcode: op2POr},
-		"pand":     {prefix: pfxOp16, opcode: op2PAnd},
-		"xorps":    {prefix: 0, opcode: op2XorP},
-		"xorpd":    {prefix: pfxOp16, opcode: op2XorP},
-		"cvtss2sd": {prefix: pfxRep, opcode: op2CvtF2F},
-		"cvtsd2ss": {prefix: pfxRepNE, opcode: op2CvtF2F},
+	type entry struct {
+		name string
+		spec sseBinSpec
 	}
 
-	spec, ok := table[mnem]
+	table := [...]entry{
+		{name: "addss", spec: sseBinSpec{prefix: pfxRep, opcode: op2AddS}},
+		{name: "addsd", spec: sseBinSpec{prefix: pfxRepNE, opcode: op2AddS}},
+		{name: "subss", spec: sseBinSpec{prefix: pfxRep, opcode: op2SubS}},
+		{name: "subsd", spec: sseBinSpec{prefix: pfxRepNE, opcode: op2SubS}},
+		{name: "mulss", spec: sseBinSpec{prefix: pfxRep, opcode: op2MulS}},
+		{name: "mulsd", spec: sseBinSpec{prefix: pfxRepNE, opcode: op2MulS}},
+		{name: "divss", spec: sseBinSpec{prefix: pfxRep, opcode: op2DivS}},
+		{name: "divsd", spec: sseBinSpec{prefix: pfxRepNE, opcode: op2DivS}},
+		{name: "sqrtss", spec: sseBinSpec{prefix: pfxRep, opcode: op2Sqrt}},
+		{name: "sqrtsd", spec: sseBinSpec{prefix: pfxRepNE, opcode: op2Sqrt}},
+		{name: "ucomiss", spec: sseBinSpec{prefix: 0, opcode: op2UComi}},
+		{name: "ucomisd", spec: sseBinSpec{prefix: pfxOp16, opcode: op2UComi}},
+		{name: "pxor", spec: sseBinSpec{prefix: pfxOp16, opcode: op2PXor}},
+		{name: "por", spec: sseBinSpec{prefix: pfxOp16, opcode: op2POr}},
+		{name: "pand", spec: sseBinSpec{prefix: pfxOp16, opcode: op2PAnd}},
+		{name: "xorps", spec: sseBinSpec{prefix: 0, opcode: op2XorP}},
+		{name: "xorpd", spec: sseBinSpec{prefix: pfxOp16, opcode: op2XorP}},
+		{name: "cvtss2sd", spec: sseBinSpec{prefix: pfxRep, opcode: op2CvtF2F}},
+		{name: "cvtsd2ss", spec: sseBinSpec{prefix: pfxRepNE, opcode: op2CvtF2F}},
+	}
 
-	return spec, ok
+	for idx := range table {
+		if table[idx].name == mnem {
+			return table[idx].spec, true
+		}
+	}
+
+	return sseBinSpec{prefix: 0, opcode: 0}, false
 }
 
 type sseMoveSpec struct {
@@ -66,20 +89,65 @@ type sseMoveSpec struct {
 }
 
 func lookupSSEMoveSpec(mnem string) (sseMoveSpec, bool) {
-	table := map[string]sseMoveSpec{
-		"movss":  {prefix: pfxRep, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore},
-		mnemMovSD: {prefix: pfxRepNE, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore},
-		"movups": {prefix: 0, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore},
-		"movupd": {prefix: pfxOp16, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore},
-		"movaps": {prefix: 0, loadOp: op2MovAPXLoad, storeOp: op2MovAPXStore},
-		"movapd": {prefix: pfxOp16, loadOp: op2MovAPXLoad, storeOp: op2MovAPXStore},
-		"movdqa": {prefix: pfxOp16, loadOp: op2MovDQALoad, storeOp: op2MovDQAStore},
-		"movdqu": {prefix: pfxRep, loadOp: op2MovDQALoad, storeOp: op2MovDQAStore},
+	type entry struct {
+		name string
+		spec sseMoveSpec
 	}
 
-	spec, ok := table[mnem]
+	table := [...]entry{
+		{name: "movss", spec: sseMoveSpec{prefix: pfxRep, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore}},
+		{name: mnemMovSD, spec: sseMoveSpec{prefix: pfxRepNE, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore}},
+		{name: "movups", spec: sseMoveSpec{prefix: 0, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore}},
+		{name: "movupd", spec: sseMoveSpec{prefix: pfxOp16, loadOp: op2MovSSSDLoad, storeOp: op2MovSSSDStore}},
+		{name: "movaps", spec: sseMoveSpec{prefix: 0, loadOp: op2MovAPXLoad, storeOp: op2MovAPXStore}},
+		{name: "movapd", spec: sseMoveSpec{prefix: pfxOp16, loadOp: op2MovAPXLoad, storeOp: op2MovAPXStore}},
+		{name: "movdqa", spec: sseMoveSpec{prefix: pfxOp16, loadOp: op2MovDQALoad, storeOp: op2MovDQAStore}},
+		{name: "movdqu", spec: sseMoveSpec{prefix: pfxRep, loadOp: op2MovDQALoad, storeOp: op2MovDQAStore}},
+	}
 
-	return spec, ok
+	for idx := range table {
+		if table[idx].name == mnem {
+			return table[idx].spec, true
+		}
+	}
+
+	return sseMoveSpec{prefix: 0, loadOp: 0, storeOp: 0}, false
+}
+
+func lookupSSE4BinOpcode(mnem string) (byte, bool) {
+	switch mnem {
+	case "pminsd":
+		return op3PMinSD, true
+	case "pminud":
+		return op3PMinUD, true
+	case "pmaxsd":
+		return op3PMaxSD, true
+	case "pmaxud":
+		return op3PMaxUD, true
+	case "pmulld":
+		return op3PMullD, true
+	default:
+		return 0, false
+	}
+}
+
+func lookupSSE4ImmOpcode(mnem string) (byte, bool) {
+	switch mnem {
+	case "roundss":
+		return op3RoundSS, true
+	case "roundsd":
+		return op3RoundSD, true
+	case "pcmpestrm":
+		return op3PCmpEstrm, true
+	case "pcmpestri":
+		return op3PCmpEstri, true
+	case "pcmpistrm":
+		return op3PCmpIstrm, true
+	case "pcmpistri":
+		return op3PCmpIstri, true
+	default:
+		return 0, false
+	}
 }
 
 func (e *encState) encodeSSE(inst instStmt) (bool, error) {
@@ -95,6 +163,18 @@ func (e *encState) encodeSSE(inst instStmt) (bool, error) {
 		return true, e.encodeSSEBin(inst, spec)
 	}
 
+	if op3, ok := lookupSSE4BinOpcode(inst.mnemonic); ok {
+		return true, e.encodeSSE4Bin(inst, op3)
+	}
+
+	if op3, ok := lookupSSE4ImmOpcode(inst.mnemonic); ok {
+		return true, e.encodeSSE4Imm(inst, op3)
+	}
+
+	return e.encodeSSEConvert(inst)
+}
+
+func (e *encState) encodeSSEConvert(inst instStmt) (bool, error) {
 	switch inst.mnemonic {
 	case mnemCvtSI2SS:
 		return true, e.encodeCvtIntToFloat(inst, pfxRep)
@@ -107,6 +187,37 @@ func (e *encState) encodeSSE(inst instStmt) (bool, error) {
 	default:
 		return false, nil
 	}
+}
+
+func (e *encState) encodeSSE4Bin(inst instStmt, opcode byte) error {
+	if len(inst.operands) != opCountTwo || !isXMMOp(inst.operands[0]) || !isXMMOrMemOp(inst.operands[1]) {
+		return asmErr(ErrOperand, e.filename, e.line, "%s expects xmm, xmm/mem", inst.mnemonic)
+	}
+
+	return e.emitThreeByteModRM(false, pfxOp16, false, esc38, opcode, inst.operands[0].reg, inst.operands[1])
+}
+
+func (e *encState) encodeSSE4Imm(inst instStmt, opcode byte) error {
+	if len(inst.operands) != opCountThree ||
+		!isXMMOp(inst.operands[0]) ||
+		!isXMMOrMemOp(inst.operands[1]) ||
+		inst.operands[2].kind != opImm {
+		return asmErr(ErrOperand, e.filename, e.line, "%s expects xmm, xmm/mem, imm8", inst.mnemonic)
+	}
+
+	immVal, isConst := e.tryEvalConst(inst.operands[2].expr)
+	if !isConst || immVal < 0 || immVal > math.MaxUint8 {
+		return asmErr(ErrOperand, e.filename, e.line, "%s immediate must be constant in [0..255]", inst.mnemonic)
+	}
+
+	err := e.emitThreeByteModRM(false, pfxOp16, false, esc3A, opcode, inst.operands[0].reg, inst.operands[1])
+	if err != nil {
+		return err
+	}
+
+	e.buf = append(e.buf, int64LowByte(immVal))
+
+	return nil
 }
 
 func (e *encState) encodeMovDQ(inst instStmt, isQuad bool) error {
@@ -140,6 +251,19 @@ func (e *encState) encodeMovDQToXMM(mnem string, dst regInfo, src operand, isQua
 		return e.emitPrefixedModRM(pfxRep, false, true, op2MovQXX, dst.num, dst.isExtended(), false, false, src)
 	}
 
+	wantSize := size32
+	if isQuad {
+		wantSize = size64
+	}
+
+	if src.kind == opReg {
+		if src.reg.class != regGPR || src.reg.size != wantSize {
+			return asmErr(ErrOperand, e.filename, e.line, "%s requires %d-byte GPR or memory source", mnem, wantSize)
+		}
+	} else if src.kind != opMem {
+		return asmErr(ErrOperand, e.filename, e.line, "invalid %s source operand", mnem)
+	}
+
 	return e.emitPrefixedModRM(pfxOp16, isQuad, true, op2MovDQToXMM, dst.num, dst.isExtended(), false, false, src)
 }
 
@@ -148,6 +272,19 @@ func (e *encState) encodeMovDQFromXMM(dst operand, src regInfo, isQuad bool) err
 		return e.emitPrefixedModRM(
 			pfxOp16, false, true, op2MovQXXStore, src.num, src.isExtended(), false, false, dst,
 		)
+	}
+
+	wantSize := size32
+	if isQuad {
+		wantSize = size64
+	}
+
+	if dst.kind == opReg {
+		if dst.reg.class != regGPR || dst.reg.size != wantSize {
+			return asmErr(ErrOperand, e.filename, e.line, "movd/movq destination must be %d-byte GPR", wantSize)
+		}
+	} else if dst.kind != opMem {
+		return asmErr(ErrOperand, e.filename, e.line, "invalid movd/movq destination operand")
 	}
 
 	return e.emitPrefixedModRM(
@@ -159,6 +296,10 @@ func isXMMOp(oper operand) bool {
 	return oper.kind == opReg && oper.reg.class == regXMM
 }
 
+func isXMMOrMemOp(oper operand) bool {
+	return isXMMOp(oper) || oper.kind == opMem
+}
+
 func (e *encState) encodeSSEMove(inst instStmt, spec sseMoveSpec) error {
 	if len(inst.operands) != opCountTwo {
 		return asmErr(ErrOperand, e.filename, e.line, "%s expects 2 operands", inst.mnemonic)
@@ -166,7 +307,7 @@ func (e *encState) encodeSSEMove(inst instStmt, spec sseMoveSpec) error {
 
 	dst, src := inst.operands[0], inst.operands[1]
 
-	if isXMMOp(dst) {
+	if isXMMOp(dst) && isXMMOrMemOp(src) {
 		return e.emitPrefixedModRM(
 			spec.prefix, false, true, spec.loadOp, dst.reg.num, dst.reg.isExtended(), false, false, src,
 		)
@@ -182,7 +323,7 @@ func (e *encState) encodeSSEMove(inst instStmt, spec sseMoveSpec) error {
 }
 
 func (e *encState) encodeSSEBin(inst instStmt, spec sseBinSpec) error {
-	if len(inst.operands) != opCountTwo || !isXMMOp(inst.operands[0]) {
+	if len(inst.operands) != opCountTwo || !isXMMOp(inst.operands[0]) || !isXMMOrMemOp(inst.operands[1]) {
 		return asmErr(ErrOperand, e.filename, e.line, "%s expects xmm, xmm/mem", inst.mnemonic)
 	}
 
@@ -197,6 +338,9 @@ func (e *encState) encodeCvtIntToFloat(inst instStmt, pfx byte) error {
 	}
 
 	dst, src := inst.operands[0].reg, inst.operands[1]
+	if src.kind != opMem && (src.kind != opReg || src.reg.class != regGPR) {
+		return asmErr(ErrOperand, e.filename, e.line, "%s requires GPR or memory integer source", inst.mnemonic)
+	}
 
 	size, err := e.resolveOpSize(inst.opSize, src)
 	if err != nil {
@@ -216,6 +360,10 @@ func (e *encState) encodeCvtFloatToInt(inst instStmt, pfx byte) error {
 	}
 
 	dst, src := inst.operands[0].reg, inst.operands[1]
+	if !isXMMOrMemOp(src) {
+		return asmErr(ErrOperand, e.filename, e.line, "%s requires xmm or memory source", inst.mnemonic)
+	}
+
 	if dst.size != size32 && dst.size != size64 {
 		return asmErr(ErrOperand, e.filename, e.line, "%s requires 32-bit or 64-bit GPR destination", inst.mnemonic)
 	}

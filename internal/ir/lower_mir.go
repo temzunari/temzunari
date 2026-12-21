@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"strconv"
@@ -49,20 +50,24 @@ type localRepr struct {
 	braunVars []uint32
 	slotID    StackSlotID
 	paramAddr ValueID
+	isRegAgg  bool
+	regAggABI layout.SysVABIInfo
 }
 
 type funcLowerer struct {
-	mod       *Module
-	mirProg   *mir.Program
-	mirFn     *mir.Func
-	layouts   *layout.Engine
-	fn        *Func
-	braun     *braunBuilder
-	locals    []localRepr
-	hasSRet   bool
-	sretVal   ValueID
-	blockMap  map[mir.BlockID]BlockID
-	nextVarID uint32
+	mod        *Module
+	mirProg    *mir.Program
+	mirFn      *mir.Func
+	layouts    *layout.Engine
+	fn         *Func
+	braun      *braunBuilder
+	locals     []localRepr
+	hasSRet    bool
+	retIsRegAg bool
+	retABI     layout.SysVABIInfo
+	sretVal    ValueID
+	blockMap   map[mir.BlockID]BlockID
+	nextVarID  uint32
 }
 
 func newLocalRepr(kind localKind, semaType *sema.Type) localRepr {
@@ -73,6 +78,8 @@ func newLocalRepr(kind localKind, semaType *sema.Type) localRepr {
 		braunVars: nil,
 		slotID:    0,
 		paramAddr: NoValueID,
+		isRegAgg:  false,
+		regAggABI: layout.SysVABIInfo{InMemory: false, Size: 0, Align: 1, Eightbytes: nil},
 	}
 }
 
@@ -103,6 +110,7 @@ func LowerFromMIR(mirProg *mir.Program, layouts *layout.Engine) (*Module, error)
 
 	mod := NewModule()
 	mod.EntryFunc = FuncID(mirProg.EntryFunc)
+	mod.EntryReturnKind = classifyEntryReturnKind(mirProg)
 	mod.HasInitFunc = mirProg.HasInitFunc
 	mod.InitFunc = FuncID(mirProg.InitFunc)
 
@@ -116,6 +124,8 @@ func LowerFromMIR(mirProg *mir.Program, layouts *layout.Engine) (*Module, error)
 		return nil, err
 	}
 
+	lowerVTables(mod, mirProg)
+
 	for idx, mirFn := range mirProg.Funcs {
 		if mirFn.IsExtern {
 			continue
@@ -128,6 +138,25 @@ func LowerFromMIR(mirProg *mir.Program, layouts *layout.Engine) (*Module, error)
 	}
 
 	return mod, nil
+}
+
+func classifyEntryReturnKind(mirProg *mir.Program) EntryReturnKind {
+	if int(mirProg.EntryFunc) >= len(mirProg.Funcs) {
+		return EntryRetVoid
+	}
+
+	retType := mirProg.Funcs[mirProg.EntryFunc].ReturnType
+
+	switch {
+	case retType == nil || retType.IsVoid() || retType.IsNever():
+		return EntryRetVoid
+	case retType.Kind == sema.TypeInt:
+		return EntryRetInt
+	case retType.Kind == sema.TypeEnum:
+		return EntryRetResult
+	default:
+		return EntryRetVoid
+	}
 }
 
 func lowerGlobals(mod *Module, mirProg *mir.Program, layouts *layout.Engine) error {
@@ -150,10 +179,11 @@ func lowerGlobals(mod *Module, mirProg *mir.Program, layouts *layout.Engine) err
 		}
 
 		mod.Globals[idx] = GlobalObject{
-			Symbol:   global.LinkName,
-			Size:     size,
-			Align:    align,
-			IsExtern: global.IsExtern,
+			Symbol:        global.LinkName,
+			Size:          size,
+			Align:         align,
+			IsExtern:      global.IsExtern,
+			IsThreadLocal: global.IsThreadLocal,
 		}
 	}
 
@@ -164,7 +194,7 @@ func declareFuncs(mod *Module, mirProg *mir.Program, layouts *layout.Engine) err
 	mod.Funcs = make([]*Func, len(mirProg.Funcs))
 
 	for idx, mirFn := range mirProg.Funcs {
-		paramTypes, retTypes, err := computeFuncSignature(mirFn, layouts)
+		paramTypes, paramABI, retTypes, err := computeFuncSignatureABI(mirFn, layouts)
 		if err != nil {
 			return err
 		}
@@ -174,17 +204,48 @@ func declareFuncs(mod *Module, mirProg *mir.Program, layouts *layout.Engine) err
 			LinkName:    mirFn.LinkName,
 			DisplayName: mirFn.DisplayName,
 			IsExtern:    mirFn.IsExtern,
+			IsVariadic:  mirFn.IsVariadic,
 			ParamTypes:  paramTypes,
+			ParamABI:    paramABI,
 			ReturnTypes: retTypes,
 			EntryBlock:  0,
 			Blocks:      nil,
 			Insts:       nil,
 			Values:      nil,
 			StackSlots:  nil,
+			useLists:    nil,
+			useValid:    false,
 		}
 	}
 
 	return nil
+}
+
+func lowerVTables(mod *Module, mirProg *mir.Program) {
+	const (
+		ptrBytes      = 8
+		vtableHdrSize = 16
+	)
+
+	for _, vtable := range mirProg.VTables {
+		blob := make([]byte, vtableHdrSize+len(vtable.Methods)*ptrBytes)
+		binary.LittleEndian.PutUint64(blob[0:ptrBytes], vtable.Size)
+		binary.LittleEndian.PutUint64(blob[ptrBytes:vtableHdrSize], vtable.Align)
+
+		relocs := make([]DataReloc, 0, len(vtable.Methods))
+
+		for idx, fnID := range vtable.Methods {
+			if int(fnID) < len(mirProg.Funcs) {
+				relocs = append(relocs, DataReloc{
+					Offset: vtableHdrSize + uint64(idx)*ptrBytes,
+					Symbol: mirProg.Funcs[fnID].LinkName,
+					Addend: 0,
+				})
+			}
+		}
+
+		mod.AddRelocData(vtable.Symbol, blob, ptrBytes, relocs)
+	}
 }
 
 func unwrapDistinct(typ *sema.Type) *sema.Type {
@@ -195,13 +256,17 @@ func unwrapDistinct(typ *sema.Type) *sema.Type {
 	return typ
 }
 
+func isZeroSizedResultType(typ *sema.Type) bool {
+	return typ == nil || typ.IsVoid() || typ.IsNever()
+}
+
 func classifyType(typ *sema.Type, layouts *layout.Engine) (valueClass, []Type, error) {
-	if typ == nil || typ.IsVoid() {
+	if isZeroSizedResultType(typ) {
 		return classVoid, nil, nil
 	}
 
 	base := unwrapDistinct(typ)
-	if base == nil || base.IsVoid() {
+	if isZeroSizedResultType(base) {
 		return classVoid, nil, nil
 	}
 
@@ -234,6 +299,10 @@ func classifyDirectType(base *sema.Type) (valueClass, []Type, bool) {
 	}
 
 	if base.Kind == sema.TypePointer {
+		if base.IsDynPointer() {
+			return classSlice, []Type{TypePtr, TypePtr}, true
+		}
+
 		return classScalar, []Type{TypePtr}, true
 	}
 
@@ -267,37 +336,6 @@ func classifyAggregateType(base *sema.Type, layouts *layout.Engine) (valueClass,
 	}
 
 	return classMemory, []Type{TypePtr}, nil
-}
-
-func computeFuncSignature(mirFn *mir.Func, layouts *layout.Engine) ([]Type, []Type, error) {
-	retClass, retParts, err := classifyType(mirFn.ReturnType, layouts)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var (
-		paramTypes []Type
-		retTypes   []Type
-	)
-
-	if retClass == classMemory {
-		paramTypes = append(paramTypes, TypePtr) // hidden sret pointer
-	} else {
-		retTypes = retParts
-	}
-
-	for idx := range mirFn.ParamCount {
-		pClass, pParts, pErr := classifyType(mirFn.Locals[idx].Type, layouts)
-		if pErr != nil {
-			return nil, nil, pErr
-		}
-
-		if pClass != classVoid {
-			paramTypes = append(paramTypes, pParts...)
-		}
-	}
-
-	return paramTypes, retTypes, nil
 }
 
 func intKindToIRType(kind sema.IntKind) Type {
@@ -337,23 +375,25 @@ func lowerFunc(
 	irFunc *Func,
 	layouts *layout.Engine,
 ) error {
-	retClass, _, err := classifyType(mirFn.ReturnType, layouts)
+	retPlan, err := planParamABI(mirFn.ReturnType, layouts)
 	if err != nil {
 		return err
 	}
 
 	lowerer := &funcLowerer{
-		mod:       mod,
-		mirProg:   mirProg,
-		mirFn:     mirFn,
-		layouts:   layouts,
-		fn:        irFunc,
-		braun:     newBraunBuilder(irFunc),
-		locals:    make([]localRepr, len(mirFn.Locals)),
-		hasSRet:   retClass == classMemory,
-		sretVal:   NoValueID,
-		blockMap:  make(map[mir.BlockID]BlockID),
-		nextVarID: 0,
+		mod:        mod,
+		mirProg:    mirProg,
+		mirFn:      mirFn,
+		layouts:    layouts,
+		fn:         irFunc,
+		braun:      newBraunBuilder(irFunc),
+		locals:     make([]localRepr, len(mirFn.Locals)),
+		hasSRet:    retPlan.byVal,
+		retIsRegAg: retPlan.regAgg,
+		retABI:     retPlan.abiInfo,
+		sretVal:    NoValueID,
+		blockMap:   make(map[mir.BlockID]BlockID),
+		nextVarID:  0,
 	}
 
 	err = lowerer.initLocals()
@@ -407,11 +447,7 @@ func (lowerer *funcLowerer) initLocal(idx int, local mir.Local) error {
 	}
 
 	if cls == classMemory && local.IsParam {
-		repr := newLocalRepr(localParamAddr, local.Type)
-		repr.irTypes = parts
-		lowerer.locals[idx] = repr
-
-		return nil
+		return lowerer.initMemoryParamLocal(idx, local.Type, parts)
 	}
 
 	if cls == classMemory || local.AddrTaken {
@@ -450,6 +486,30 @@ func (lowerer *funcLowerer) initLocal(idx int, local mir.Local) error {
 	return nil
 }
 
+func (lowerer *funcLowerer) initMemoryParamLocal(idx int, typ *sema.Type, parts []Type) error {
+	pPlan, err := planParamABI(typ, lowerer.layouts)
+	if err != nil {
+		return err
+	}
+
+	if pPlan.regAgg {
+		repr := newLocalRepr(localStackSlot, typ)
+		repr.irTypes = pPlan.irTypes
+		repr.slotID = lowerer.fn.NewStackSlot(pPlan.abiInfo.Size, pPlan.abiInfo.Align)
+		repr.isRegAgg = true
+		repr.regAggABI = pPlan.abiInfo
+		lowerer.locals[idx] = repr
+
+		return nil
+	}
+
+	repr := newLocalRepr(localParamAddr, typ)
+	repr.irTypes = parts
+	lowerer.locals[idx] = repr
+
+	return nil
+}
+
 func (lowerer *funcLowerer) bindEntryParams() error {
 	entryBB := lowerer.fn.EntryBlock
 
@@ -458,34 +518,45 @@ func (lowerer *funcLowerer) bindEntryParams() error {
 	}
 
 	for localIdx := range lowerer.mirFn.ParamCount {
-		repr := &lowerer.locals[localIdx]
-
-		switch repr.kind {
-		case localVoid:
-			continue
-		case localParamAddr:
-			repr.paramAddr = lowerer.fn.NewBlockParam(entryBB, TypePtr)
-		case localStackSlot:
-			paramVals := make([]ValueID, len(repr.irTypes))
-			for slotIdx, irType := range repr.irTypes {
-				paramVals[slotIdx] = lowerer.fn.NewBlockParam(entryBB, irType)
-			}
-
-			slotAddr := lowerer.emitStackAddr(entryBB, repr.slotID)
-
-			err := lowerer.storeValueToAddr(entryBB, slotAddr, paramVals, repr.semaType)
-			if err != nil {
-				return err
-			}
-		case localBraunScalar, localBraunSlice:
-			for slotIdx, irType := range repr.irTypes {
-				paramVal := lowerer.fn.NewBlockParam(entryBB, irType)
-				lowerer.braun.writeVariable(repr.braunVars[slotIdx], entryBB, paramVal)
-			}
+		err := lowerer.bindSingleEntryParam(entryBB, &lowerer.locals[localIdx])
+		if err != nil {
+			return err
 		}
 	}
 
 	lowerer.braun.sealBlock(entryBB)
+
+	return nil
+}
+
+func (lowerer *funcLowerer) bindSingleEntryParam(entryBB BlockID, repr *localRepr) error {
+	switch repr.kind {
+	case localVoid:
+		return nil
+	case localParamAddr:
+		repr.paramAddr = lowerer.fn.NewBlockParam(entryBB, TypePtr)
+
+		return nil
+	case localStackSlot:
+		paramVals := make([]ValueID, len(repr.irTypes))
+		for slotIdx, irType := range repr.irTypes {
+			paramVals[slotIdx] = lowerer.fn.NewBlockParam(entryBB, irType)
+		}
+
+		slotAddr := lowerer.emitStackAddr(entryBB, repr.slotID)
+		if repr.isRegAgg {
+			lowerer.storeEightbytesToAddr(entryBB, slotAddr, paramVals, repr.regAggABI)
+
+			return nil
+		}
+
+		return lowerer.storeValueToAddr(entryBB, slotAddr, paramVals, repr.semaType)
+	case localBraunScalar, localBraunSlice:
+		for slotIdx, irType := range repr.irTypes {
+			paramVal := lowerer.fn.NewBlockParam(entryBB, irType)
+			lowerer.braun.writeVariable(repr.braunVars[slotIdx], entryBB, paramVal)
+		}
+	}
 
 	return nil
 }
@@ -830,8 +901,8 @@ func (lowerer *funcLowerer) loadValueFromAddr(irBB BlockID, addr ValueID, typ *s
 	case classScalar:
 		return []ValueID{lowerer.emitLoad(irBB, parts[0], addr, 0)}, nil
 	case classSlice:
-		ptrVal := lowerer.emitLoad(irBB, TypePtr, addr, 0)
-		lenVal := lowerer.emitLoad(irBB, TypeI64, addr, sliceLenOffset)
+		ptrVal := lowerer.emitLoad(irBB, parts[0], addr, 0)
+		lenVal := lowerer.emitLoad(irBB, parts[1], addr, sliceLenOffset)
 
 		return []ValueID{ptrVal, lenVal}, nil
 	case classMemory:
@@ -1032,8 +1103,8 @@ func (lowerer *funcLowerer) lowerZeroOperand(typ *sema.Type, irBB BlockID) ([]Va
 		return []ValueID{lowerer.emitConstInt(irBB, parts[0], 0)}, nil
 	case classSlice:
 		return []ValueID{
-			lowerer.emitConstInt(irBB, TypePtr, 0),
-			lowerer.emitConstInt(irBB, TypeI64, 0),
+			lowerer.emitConstInt(irBB, parts[0], 0),
+			lowerer.emitConstInt(irBB, parts[1], 0),
 		}, nil
 	case classMemory:
 		tLayout, layoutErr := layoutOf(lowerer.layouts, typ)
@@ -1102,7 +1173,7 @@ func computeMIRPredCounts(mirFn *mir.Func, order []mir.BlockID) map[mir.BlockID]
 
 func mirSuccessors(block *mir.BasicBlock) []mir.BlockID {
 	switch block.Term.Kind {
-	case mir.TermGoto, mir.TermCall, mir.TermCallIndirect, mir.TermCallBuiltin, mir.TermAssert:
+	case mir.TermGoto, mir.TermCall, mir.TermCallIndirect, mir.TermCallDyn, mir.TermCallBuiltin, mir.TermAssert:
 		return []mir.BlockID{block.Term.Target}
 	case mir.TermBranch:
 		return []mir.BlockID{block.Term.TrueTarget, block.Term.FalseTarget}

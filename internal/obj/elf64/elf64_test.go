@@ -60,8 +60,12 @@ func writeSampleObject(t *testing.T) string {
 	raw, err := elf64.WriteObject(&elf64.Object{
 		Text:    text,
 		Rodata:  rodata,
-		Data:    data,
-		BssSize: 0,
+		Data:        data,
+		BssSize:     0,
+		TextAlign:   0,
+		RodataAlign: 0,
+		DataAlign:   0,
+		BssAlign:    0,
 		Symbols: []elf64.Symbol{
 			{
 				Name: testMsgLabel, Section: elf64.SectionRodata, Offset: 0,

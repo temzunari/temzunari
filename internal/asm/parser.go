@@ -251,10 +251,22 @@ func (p *parser) parseDirective() (statement, bool, error) {
 		return emptyStmt(), true, err
 	}
 
-	if isIgnoredMetadataDirective(name) {
+	if name == ".ident" {
 		p.skipRestOfStmt()
 
 		return emptyStmt(), true, nil
+	}
+
+	if strings.HasPrefix(name, ".cfi_") {
+		return p.parseCFIDirective(name, tok.line)
+	}
+
+	if name == dirFile {
+		return p.parseFileDirective(tok.line)
+	}
+
+	if name == dirLoc {
+		return p.parseLocDirective(tok.line)
 	}
 
 	dir, err := p.parseDirectiveBody(name, tok.line)
@@ -297,16 +309,154 @@ func (p *parser) handleSyntaxDirective(name string) (bool, error) {
 	return false, nil
 }
 
-func isIgnoredMetadataDirective(name string) bool {
-	if strings.HasPrefix(name, ".cfi_") {
-		return true
+func (p *parser) parseCFIDirective(name string, line int) (statement, bool, error) {
+	switch name {
+	case ".cfi_startproc", ".cfi_endproc", ".cfi_remember_state", ".cfi_restore_state":
+		p.skipRestOfStmt()
+
+		return makeDirStmt(line, directiveStmt{name: name, idents: nil, strs: nil, exprs: nil}), false, nil
+	case ".cfi_def_cfa_offset", ".cfi_adjust_cfa_offset":
+		return p.parseCFIExprOnly(name, line)
+	case ".cfi_def_cfa_register", ".cfi_restore", ".cfi_same_value", ".cfi_undefined":
+		return p.parseCFIRegOnly(name, line)
+	case ".cfi_def_cfa", ".cfi_offset", ".cfi_rel_offset":
+		return p.parseCFIRegAndExpr(name, line)
+	default:
+		p.skipRestOfStmt()
+
+		return emptyStmt(), true, nil
+	}
+}
+
+func (p *parser) parseCFIExprOnly(name string, line int) (statement, bool, error) {
+	expr, err := p.parseExpr()
+	if err != nil {
+		return emptyStmt(), false, err
 	}
 
-	switch name {
-	case ".file", ".ident", ".loc":
-		return true
-	default:
-		return false
+	endErr := p.consumeStmtEnd()
+	if endErr != nil {
+		return emptyStmt(), false, endErr
+	}
+
+	return makeDirStmt(line, directiveStmt{name: name, idents: nil, strs: nil, exprs: []*exprNode{expr}}), false, nil
+}
+
+func (p *parser) parseCFIRegOnly(name string, line int) (statement, bool, error) {
+	regName, err := p.parseCFIRegArg(name, line)
+	if err != nil {
+		return emptyStmt(), false, err
+	}
+
+	endErr := p.consumeStmtEnd()
+	if endErr != nil {
+		return emptyStmt(), false, endErr
+	}
+
+	return makeDirStmt(line, directiveStmt{name: name, idents: []string{regName}, strs: nil, exprs: nil}), false, nil
+}
+
+func (p *parser) parseCFIRegAndExpr(name string, line int) (statement, bool, error) {
+	regName, err := p.parseCFIRegArg(name, line)
+	if err != nil {
+		return emptyStmt(), false, err
+	}
+
+	if p.peek().kind != tokComma {
+		return emptyStmt(), false, asmErr(ErrDirective, p.filename, line, "expected ',' in %s", name)
+	}
+
+	p.next()
+
+	expr, err := p.parseExpr()
+	if err != nil {
+		return emptyStmt(), false, err
+	}
+
+	endErr := p.consumeStmtEnd()
+	if endErr != nil {
+		return emptyStmt(), false, endErr
+	}
+
+	return makeDirStmt(line, directiveStmt{
+		name: name, idents: []string{regName}, strs: nil, exprs: []*exprNode{expr},
+	}), false, nil
+}
+
+func (p *parser) parseCFIRegArg(name string, line int) (string, error) {
+	tok := p.peek()
+	if tok.kind == tokReg || tok.kind == tokIdent || tok.kind == tokInt {
+		p.next()
+
+		return tok.text, nil
+	}
+
+	return "", asmErr(ErrDirective, p.filename, line, "expected register in %s, got %q", name, tok.text)
+}
+
+func (p *parser) parseFileDirective(line int) (statement, bool, error) {
+	// `.file "filename"` is file-symbol metadata; `.file N "filename"` defines a DWARF file entry.
+	if p.peek().kind == tokString {
+		p.skipRestOfStmt()
+
+		return emptyStmt(), true, nil
+	}
+
+	numExpr, err := p.parseExpr()
+	if err != nil {
+		return emptyStmt(), false, err
+	}
+
+	var strs []string
+	for p.peek().kind == tokString {
+		strs = append(strs, p.next().text)
+	}
+
+	if len(strs) == 0 {
+		return emptyStmt(), false, asmErr(ErrDirective, p.filename, line, "expected filename string in .file")
+	}
+
+	p.skipRestOfStmt()
+
+	return makeDirStmt(line, directiveStmt{
+		name: dirFile, idents: nil, strs: strs, exprs: []*exprNode{numExpr},
+	}), false, nil
+}
+
+func (p *parser) parseLocDirective(line int) (statement, bool, error) {
+	fileExpr, err := p.parseExpr()
+	if err != nil {
+		return emptyStmt(), false, err
+	}
+
+	lineExpr, err := p.parseExpr()
+	if err != nil {
+		return emptyStmt(), false, err
+	}
+
+	exprs := []*exprNode{fileExpr, lineExpr}
+
+	if p.peek().kind == tokInt {
+		colExpr, colErr := p.parseExpr()
+		if colErr != nil {
+			return emptyStmt(), false, colErr
+		}
+
+		exprs = append(exprs, colExpr)
+	}
+
+	// Ignore optional `.loc` flags (`prologue_end`, `is_stmt 1`, `discriminator N`, etc.).
+	p.skipRestOfStmt()
+
+	return makeDirStmt(line, directiveStmt{
+		name: dirLoc, idents: nil, strs: nil, exprs: exprs,
+	}), false, nil
+}
+
+func makeDirStmt(line int, dir directiveStmt) statement {
+	return statement{
+		line: line, kind: stmtDirective, labelName: "", numLabel: 0,
+		dir: dir, inst: emptyInst(),
 	}
 }
 
@@ -339,28 +489,46 @@ func (p *parser) parseSectionDirective(line int) (directiveStmt, error) {
 	}
 
 	strs := []string{}
-	idents := []string{secName}
+	idents := make([]string, 1, opCountTwo)
+	idents[0] = secName
+
+	var exprs []*exprNode
+
+	if p.peek().kind != tokComma {
+		return directiveStmt{name: dirSection, idents: idents, strs: strs, exprs: exprs}, nil
+	}
+
+	p.next()
+
+	if p.peek().kind == tokString {
+		strs = append(strs, p.next().text)
+	}
+
+	if p.peek().kind != tokComma {
+		return directiveStmt{name: dirSection, idents: idents, strs: strs, exprs: exprs}, nil
+	}
+
+	p.next()
+
+	secType, attrErr := p.parseAttrName(line)
+	if attrErr != nil {
+		return emptyDir(), attrErr
+	}
+
+	idents = append(idents, secType)
 
 	if p.peek().kind == tokComma {
 		p.next()
 
-		if p.peek().kind == tokString {
-			strs = append(strs, p.next().text)
+		entExpr, entErr := p.parseExpr()
+		if entErr != nil {
+			return emptyDir(), entErr
 		}
 
-		if p.peek().kind == tokComma {
-			p.next()
-
-			secType, attrErr := p.parseAttrName(line)
-			if attrErr != nil {
-				return emptyDir(), attrErr
-			}
-
-			idents = append(idents, secType)
-		}
+		exprs = append(exprs, entExpr)
 	}
 
-	return directiveStmt{name: dirSection, idents: idents, strs: strs, exprs: nil}, nil
+	return directiveStmt{name: dirSection, idents: idents, strs: strs, exprs: exprs}, nil
 }
 
 func (p *parser) parseSectionName(line int) (string, error) {
@@ -579,17 +747,8 @@ func (p *parser) parseInstruction() (statement, error) {
 func (p *parser) parseInstPrefixes() instPrefix {
 	prefixes := prefixNone
 
-	prefixMap := map[string]instPrefix{
-		"lock":  prefixLock,
-		"rep":   prefixRep,
-		"repe":  prefixRep,
-		"repz":  prefixRep,
-		"repne": prefixRepNE,
-		"repnz": prefixRepNE,
-	}
-
 	for p.peek().kind == tokIdent {
-		bit, ok := prefixMap[strings.ToLower(p.peek().text)]
+		bit, ok := lookupInstPrefix(strings.ToLower(p.peek().text))
 		if !ok {
 			return prefixes
 		}
@@ -600,6 +759,19 @@ func (p *parser) parseInstPrefixes() instPrefix {
 	}
 
 	return prefixes
+}
+
+func lookupInstPrefix(name string) (instPrefix, bool) {
+	switch name {
+	case "lock":
+		return prefixLock, true
+	case "rep", "repe", "repz":
+		return prefixRep, true
+	case "repne", "repnz":
+		return prefixRepNE, true
+	default:
+		return prefixNone, false
+	}
 }
 
 func reverseOperands(ops []operand) {

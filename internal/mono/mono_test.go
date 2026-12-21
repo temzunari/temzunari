@@ -12,6 +12,7 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 func analyzeHelloProgram(t *testing.T) *sema.Program {
@@ -54,6 +55,9 @@ func analyzeHelloProgram(t *testing.T) *sema.Program {
 		Loader:          sema.NewFSLoader(helloDir),
 		EntryModulePath: "main",
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if err != nil {
 		t.Fatalf("analyze failed: %v", err)
@@ -76,14 +80,25 @@ func TestCollectHelloWorldReachableInstances(t *testing.T) {
 		t.Fatalf("mono.Collect failed: %v", err)
 	}
 
-	const expectedInstances = 6
-	if len(unit.Instances) != expectedInstances {
+	expectedLinks := []string{
+		"tmznr__main__main",
+		"tmznr__std_io__stdout",
+		"tmznr__std_fmt__write__T_cslice_uint8",
+		"tmznr__std_fmt__validate_single_format",
+		"tmznr__std_io__write_all",
+		"tmznr__std_fmt__impl__Display__for__cslice_uint8__format",
+		"tmznr__std_io__write_all_checked",
+		"tmznr__std_io__impl__RawWriter__for__std_io_FdWriter__write_once",
+		"tmznr__std_io__error_from_errno",
+	}
+
+	if len(unit.Instances) != len(expectedLinks) {
 		names := make([]string, 0, len(unit.Instances))
 		for _, inst := range unit.Instances {
 			names = append(names, inst.DisplayName+" ("+inst.LinkName+")")
 		}
 
-		t.Fatalf("got %d instances (%s), want %d", len(unit.Instances), strings.Join(names, ", "), expectedInstances)
+		t.Fatalf("got %d instances (%s), want %d", len(unit.Instances), strings.Join(names, ", "), len(expectedLinks))
 	}
 
 	seenLink := make(map[string]bool, len(unit.Instances))
@@ -93,6 +108,12 @@ func TestCollectHelloWorldReachableInstances(t *testing.T) {
 		}
 
 		seenLink[inst.LinkName] = true
+	}
+
+	for _, want := range expectedLinks {
+		if !seenLink[want] {
+			t.Errorf("missing expected reachable instance %q", want)
+		}
 	}
 
 	if unit.EntryInstance() == nil || unit.EntryInstance().LinkName != "tmznr__main__main" {

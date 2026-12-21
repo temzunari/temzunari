@@ -28,6 +28,8 @@ const (
 	TypeInvalid TypeKind = iota
 	// TypeVoid represents the absence of a value (e.g. a function without a return type).
 	TypeVoid
+	// TypeNever represents the uninhabited bottom type for diverging expressions/functions.
+	TypeNever
 	// TypeBool represents the boolean type `Bool`.
 	TypeBool
 	// TypeInt represents a fixed-width or pointer-sized integer type.
@@ -52,6 +54,10 @@ const (
 	TypeTypeParam
 	// TypeTrait represents a trait declaration reference.
 	TypeTrait
+	// TypeDynTrait represents a dynamically dispatched trait object (`dyn Trait<...>`).
+	TypeDynTrait
+	// TypeConstVal represents a concrete compile-time constant generic argument value.
+	TypeConstVal
 	// TypeModule represents a module namespace referenced in expressions.
 	TypeModule
 	// TypeMeta represents a type referenced as a value (for constructors and explicit conversions).
@@ -204,21 +210,23 @@ func IntKindFromSuffix(suffix ast.IntSuffix) IntKind {
 
 // FieldInfo describes a single resolved field in a struct type.
 type FieldInfo struct {
-	Name   string
-	Public bool
-	Type   *Type
-	Index  int
-	Decl   *ast.FieldDecl
-	Symbol *Symbol
+	Name           string
+	Public         bool
+	PackageVisible bool
+	Type           *Type
+	Index          int
+	Decl           *ast.FieldDecl
+	Symbol         *Symbol
 }
 
-// StructInfo describes a nominal struct type definition.
+// StructInfo describes a nominal struct type definition (or structural tuple when IsTuple is true).
 type StructInfo struct {
 	Name       string
 	Module     ModuleID
 	ModulePath string
 	Origin     *Symbol
 	Decl       *ast.TypeDecl
+	IsTuple    bool
 	TypeParams []*Type
 	TypeArgs   []*Type
 	Fields     []*FieldInfo
@@ -256,48 +264,59 @@ func (structInfo *StructInfo) HasPrivateFields() bool {
 
 // ParamInfo describes a single parameter in a resolved function signature.
 type ParamInfo struct {
-	Name string
-	Type *Type
-	Span source.Span
+	Name      string
+	Type      *Type
+	Span      source.Span
+	OmitLabel bool
 }
 
 // FuncTypeInfo describes a resolved function signature, optionally generic.
 type FuncTypeInfo struct {
-	TypeParams []*Type
-	Params     []*ParamInfo
-	Return     *Type
-	Bounds     map[*Type][]*TraitBoundInfo
-	IsClosure  bool
-	Captures   []*CaptureInfo
+	TypeParams    []*Type
+	Params        []*ParamInfo
+	Return        *Type
+	ReturnCapture *CaptureSet
+	Bounds        map[*Type][]*TraitBoundInfo
+	IsClosure     bool
+	Captures      []*CaptureInfo
+	ExternABI     string
+	IsVariadic    bool
 }
 
-// TypeParamInfo describes a generic type parameter bound to a declaration.
+// TypeParamInfo describes a generic type or const parameter bound to a declaration.
 type TypeParamInfo struct {
-	Name  string
-	Index int
-	Owner SymbolID
+	Name      string
+	Index     int
+	Owner     SymbolID
+	IsConst   bool
+	ConstType *Type
+	Default   *Type
 }
 
 // Type represents a resolved, interned Temzunari type.
 type Type struct {
-	Kind       TypeKind
-	Name       string
-	IntKind    IntKind
-	FloatKind  FloatKind
-	SliceElem  *Type
-	SliceConst bool
-	ArrayElem  *Type
-	ArrayLen   uint64
-	PtrElem    *Type
-	PtrConst   bool
-	Struct     *StructInfo
-	Enum       *EnumInfo
-	Distinct   *DistinctInfo
-	Trait      *TraitInfo
-	Func       *FuncTypeInfo
-	TypeParam  *TypeParamInfo
-	ModuleID   ModuleID
-	MetaTarget *Type
+	Kind          TypeKind
+	Name          string
+	IntKind       IntKind
+	FloatKind     FloatKind
+	SliceElem     *Type
+	SliceConst    bool
+	ArrayElem     *Type
+	ArrayLen      uint64
+	ArrayLenParam *Type
+	PtrElem       *Type
+	PtrConst      bool
+	PtrMulti      bool
+	Struct        *StructInfo
+	Enum          *EnumInfo
+	Distinct      *DistinctInfo
+	Trait         *TraitInfo
+	DynTrait      *DynTraitInfo
+	ConstVal      *ConstValInfo
+	Func          *FuncTypeInfo
+	TypeParam     *TypeParamInfo
+	ModuleID      ModuleID
+	MetaTarget    *Type
 }
 
 // IsInvalid reports whether typ is nil or the poison TypeInvalid.
@@ -325,6 +344,11 @@ func (typ *Type) IsVoid() bool {
 	return typ != nil && typ.Kind == TypeVoid
 }
 
+// IsNever reports whether typ is Never (the uninhabited bottom type).
+func (typ *Type) IsNever() bool {
+	return typ != nil && typ.Kind == TypeNever
+}
+
 // IsSlice reports whether typ is a slice type (`[]T` or `[]const T`).
 func (typ *Type) IsSlice() bool {
 	return typ != nil && typ.Kind == TypeSlice
@@ -348,14 +372,12 @@ func (typ *Type) ContainsTypeParam() bool {
 	case TypeSlice:
 		return typ.SliceElem.ContainsTypeParam()
 	case TypeArray:
-		return typ.ArrayElem.ContainsTypeParam()
+		return typ.ArrayElem.ContainsTypeParam() || typ.ArrayLenParam != nil
 	case TypePointer:
 		return typ.PtrElem.ContainsTypeParam()
-	case TypeMeta:
-		return typ.MetaTarget.ContainsTypeParam()
-	case TypeStruct, TypeEnum, TypeFunc:
+	case TypeStruct, TypeEnum, TypeFunc, TypeDynTrait, TypeMeta:
 		return namedOrFuncContainsTypeParam(typ)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeDistinct, TypeTrait, TypeModule:
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeDistinct, TypeTrait, TypeConstVal, TypeModule:
 		return false
 	}
 
@@ -370,8 +392,12 @@ func namedOrFuncContainsTypeParam(typ *Type) bool {
 		return enumContainsTypeParam(typ.Enum)
 	case TypeFunc:
 		return funcTypeContainsTypeParam(typ.Func)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeSlice, TypeArray,
-		TypePointer, TypeDistinct, TypeTypeParam, TypeTrait, TypeModule, TypeMeta:
+	case TypeDynTrait:
+		return dynTraitContainsTypeParam(typ.DynTrait)
+	case TypeMeta:
+		return typ.MetaTarget.ContainsTypeParam()
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeSlice, TypeArray,
+		TypePointer, TypeDistinct, TypeTypeParam, TypeTrait, TypeConstVal, TypeModule:
 		return false
 	}
 
@@ -438,7 +464,9 @@ func formatScalarType(typ *Type) (string, bool) {
 	case TypeInvalid:
 		return invalidTypeName, true
 	case TypeVoid:
-		return "Void", true
+		return typeNameVoid, true
+	case TypeNever:
+		return typeNameNever, true
 	case TypeBool:
 		return "Bool", true
 	case TypeInt:
@@ -447,7 +475,8 @@ func formatScalarType(typ *Type) (string, bool) {
 		return typ.FloatKind.String(), true
 	case TypeTypeParam:
 		return typ.Name, true
-	case TypeSlice, TypeArray, TypePointer, TypeStruct, TypeEnum, TypeDistinct, TypeTrait, TypeFunc, TypeModule, TypeMeta:
+	case TypeSlice, TypeArray, TypePointer, TypeStruct, TypeEnum, TypeDistinct, TypeTrait,
+		TypeDynTrait, TypeConstVal, TypeFunc, TypeModule, TypeMeta:
 		return "", false
 	default:
 		return unknownTypeName, true
@@ -468,9 +497,9 @@ func formatCompoundType(typ *Type) string {
 		return formatStructType(typ)
 	case TypeEnum:
 		return formatEnumType(typ)
-	case TypeDistinct, TypeTrait, TypeFunc, TypeModule, TypeMeta:
+	case TypeDistinct, TypeTrait, TypeDynTrait, TypeConstVal, TypeFunc, TypeModule, TypeMeta:
 		return formatNamedOrSpecialType(typ)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeTypeParam:
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeTypeParam:
 		return invalidTypeName
 	}
 
@@ -483,13 +512,17 @@ func formatNamedOrSpecialType(typ *Type) string {
 		return typ.Name
 	case TypeTrait:
 		return "trait " + typ.Name
+	case TypeDynTrait:
+		return formatDynTraitType(typ.DynTrait)
+	case TypeConstVal:
+		return formatConstValType(typ.ConstVal)
 	case TypeFunc:
 		return formatFuncType(typ.Func)
 	case TypeModule:
 		return "module " + typ.Name
 	case TypeMeta:
 		return "type " + typ.MetaTarget.String()
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeSlice, TypeArray,
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeSlice, TypeArray,
 		TypePointer, TypeStruct, TypeEnum, TypeTypeParam:
 		return invalidTypeName
 	}
@@ -513,6 +546,10 @@ func formatSliceType(typ *Type) string {
 func formatStructType(typ *Type) string {
 	if typ.Struct == nil {
 		return typ.Name
+	}
+
+	if typ.Struct.IsTuple {
+		return typ.Struct.Name
 	}
 
 	name := typ.Struct.Name
@@ -582,26 +619,42 @@ type arrayCacheKey struct {
 	length uint64
 }
 
+type arrayParamCacheKey struct {
+	elem  *Type
+	param *Type
+}
+
 type pointerCacheKey struct {
 	elem    *Type
 	isConst bool
+	isMulti bool
+}
+
+// IsTuple reports whether typ is a structural tuple type `(A, B)`.
+func (typ *Type) IsTuple() bool {
+	return typ != nil && typ.Kind == TypeStruct && typ.Struct != nil && typ.Struct.IsTuple
 }
 
 // TypeTable interns canonical Temzunari types for a semantic analysis session.
 type TypeTable struct {
 	invalid     *Type
 	void        *Type
+	never       *Type
 	boolType    *Type
 	ints        [intKindCount]*Type
 	floats      [floatKindCount]*Type
 	constBytes  *Type
 	slices      map[sliceCacheKey]*Type
 	arrays      map[arrayCacheKey]*Type
+	arrayParams map[arrayParamCacheKey]*Type
 	pointers    map[pointerCacheKey]*Type
 	structInsts map[string]*Type
 	enumInsts   map[string]*Type
+	tuples      map[string]*Type
 	metas       map[*Type]*Type
 	modules     map[ModuleID]*Type
+	pointerSize uint64
+	instDepth   int
 }
 
 // NewTypeTable creates a TypeTable pre-populated with all primitive types.
@@ -609,17 +662,22 @@ func NewTypeTable() *TypeTable {
 	table := &TypeTable{
 		invalid:     newSimpleType(TypeInvalid, invalidTypeName),
 		void:        newSimpleType(TypeVoid, "Void"),
+		never:       newSimpleType(TypeNever, typeNameNever),
 		boolType:    newSimpleType(TypeBool, "Bool"),
 		ints:        [intKindCount]*Type{},
 		floats:      [floatKindCount]*Type{},
 		constBytes:  nil,
 		slices:      make(map[sliceCacheKey]*Type),
 		arrays:      make(map[arrayCacheKey]*Type),
+		arrayParams: make(map[arrayParamCacheKey]*Type),
 		pointers:    make(map[pointerCacheKey]*Type),
 		structInsts: make(map[string]*Type),
 		enumInsts:   make(map[string]*Type),
+		tuples:      make(map[string]*Type),
 		metas:       make(map[*Type]*Type),
 		modules:     make(map[ModuleID]*Type),
+		pointerSize: pointerByteSize,
+		instDepth:   0,
 	}
 
 	for kind := Int8; kind < intKindCount; kind++ {
@@ -641,24 +699,28 @@ func NewTypeTable() *TypeTable {
 
 func newBaseType(kind TypeKind, name string, modID ModuleID) *Type {
 	return &Type{
-		Kind:       kind,
-		Name:       name,
-		IntKind:    IntInvalid,
-		FloatKind:  FloatInvalid,
-		SliceElem:  nil,
-		SliceConst: false,
-		ArrayElem:  nil,
-		ArrayLen:   0,
-		PtrElem:    nil,
-		PtrConst:   false,
-		Struct:     nil,
-		Enum:       nil,
-		Distinct:   nil,
-		Trait:      nil,
-		Func:       nil,
-		TypeParam:  nil,
-		ModuleID:   modID,
-		MetaTarget: nil,
+		Kind:          kind,
+		Name:          name,
+		IntKind:       IntInvalid,
+		FloatKind:     FloatInvalid,
+		SliceElem:     nil,
+		SliceConst:    false,
+		ArrayElem:     nil,
+		ArrayLen:      0,
+		ArrayLenParam: nil,
+		PtrElem:       nil,
+		PtrConst:      false,
+		PtrMulti:      false,
+		Struct:        nil,
+		Enum:          nil,
+		Distinct:      nil,
+		Trait:         nil,
+		DynTrait:      nil,
+		ConstVal:      nil,
+		Func:          nil,
+		TypeParam:     nil,
+		ModuleID:      modID,
+		MetaTarget:    nil,
 	}
 }
 
@@ -674,6 +736,11 @@ func (table *TypeTable) Invalid() *Type {
 // Void returns the canonical Void type.
 func (table *TypeTable) Void() *Type {
 	return table.void
+}
+
+// Never returns the canonical Never bottom type.
+func (table *TypeTable) Never() *Type {
+	return table.never
 }
 
 // Bool returns the canonical Bool type.
@@ -793,9 +860,9 @@ func (table *TypeTable) Identical(left, right *Type) bool {
 		return left.FloatKind == right.FloatKind
 	case TypeSlice, TypeArray, TypePointer, TypeMeta:
 		return table.identicalComposite(left, right)
-	case TypeStruct, TypeEnum, TypeDistinct, TypeFunc:
+	case TypeStruct, TypeEnum, TypeDistinct, TypeFunc, TypeDynTrait, TypeConstVal:
 		return table.identicalNominalOrFunc(left, right)
-	case TypeInvalid, TypeVoid, TypeBool, TypeTypeParam, TypeTrait, TypeModule:
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeTypeParam, TypeTrait, TypeModule:
 		return false
 	}
 
@@ -808,6 +875,10 @@ func (table *TypeTable) Identical(left, right *Type) bool {
 // and mutable pointers (`*T`) widen implicitly to read-only pointers (`*const T`).
 func (table *TypeTable) Assignable(dst, src *Type) bool {
 	if dst.IsInvalid() || src.IsInvalid() {
+		return true
+	}
+
+	if src.IsNever() {
 		return true
 	}
 
@@ -849,7 +920,9 @@ func (table *TypeTable) Substitute(typ *Type, bindings map[*Type]*Type) *Type {
 		return table.substituteEnum(typ, bindings)
 	case TypeFunc:
 		return table.substituteFunc(typ, bindings)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeDistinct, TypeTrait, TypeModule:
+	case TypeDynTrait:
+		return table.substituteDynTrait(typ, bindings)
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeDistinct, TypeTrait, TypeConstVal, TypeModule:
 		return typ
 	}
 
@@ -874,19 +947,9 @@ func (table *TypeTable) substituteWrapper(typ *Type, bindings map[*Type]*Type) *
 
 		return table.Slice(elem, typ.SliceConst)
 	case TypeArray:
-		elem := table.Substitute(typ.ArrayElem, bindings)
-		if elem == typ.ArrayElem {
-			return typ
-		}
-
-		return table.Array(elem, typ.ArrayLen)
+		return table.substituteArrayType(typ, bindings)
 	case TypePointer:
-		elem := table.Substitute(typ.PtrElem, bindings)
-		if elem == typ.PtrElem {
-			return typ
-		}
-
-		return table.Pointer(elem, typ.PtrConst)
+		return table.substitutePointerType(typ, bindings)
 	case TypeMeta:
 		target := table.Substitute(typ.MetaTarget, bindings)
 		if target == typ.MetaTarget {
@@ -894,12 +957,48 @@ func (table *TypeTable) substituteWrapper(typ *Type, bindings map[*Type]*Type) *
 		}
 
 		return table.MetaType(target)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeStruct,
-		TypeEnum, TypeDistinct, TypeFunc, TypeTypeParam, TypeTrait, TypeModule:
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeStruct,
+		TypeEnum, TypeDistinct, TypeFunc, TypeTypeParam, TypeTrait, TypeDynTrait, TypeConstVal, TypeModule:
 		return typ
 	}
 
 	return typ
+}
+
+func (table *TypeTable) substituteArrayType(typ *Type, bindings map[*Type]*Type) *Type {
+	elem := table.Substitute(typ.ArrayElem, bindings)
+
+	if typ.ArrayLenParam != nil {
+		boundLen := table.Substitute(typ.ArrayLenParam, bindings)
+		if boundLen != nil && boundLen.Kind == TypeConstVal && boundLen.ConstVal != nil {
+			return table.Array(elem, boundLen.ConstVal.UintVal)
+		}
+
+		if elem == typ.ArrayElem && boundLen == typ.ArrayLenParam {
+			return typ
+		}
+
+		return table.ArrayWithParam(elem, boundLen)
+	}
+
+	if elem == typ.ArrayElem {
+		return typ
+	}
+
+	return table.Array(elem, typ.ArrayLen)
+}
+
+func (table *TypeTable) substitutePointerType(typ *Type, bindings map[*Type]*Type) *Type {
+	elem := table.Substitute(typ.PtrElem, bindings)
+	if elem == typ.PtrElem {
+		return typ
+	}
+
+	if typ.PtrMulti {
+		return table.MultiPointer(elem, typ.PtrConst)
+	}
+
+	return table.Pointer(elem, typ.PtrConst)
 }
 
 func (table *TypeTable) identicalComposite(left, right *Type) bool {
@@ -907,17 +1006,29 @@ func (table *TypeTable) identicalComposite(left, right *Type) bool {
 	case TypeSlice:
 		return left.SliceConst == right.SliceConst && table.Identical(left.SliceElem, right.SliceElem)
 	case TypeArray:
-		return left.ArrayLen == right.ArrayLen && table.Identical(left.ArrayElem, right.ArrayElem)
+		return table.identicalArrayTypes(left, right)
 	case TypePointer:
-		return left.PtrConst == right.PtrConst && table.Identical(left.PtrElem, right.PtrElem)
+		return table.identicalPointerTypes(left, right)
 	case TypeMeta:
 		return table.Identical(left.MetaTarget, right.MetaTarget)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeStruct,
-		TypeEnum, TypeDistinct, TypeFunc, TypeTypeParam, TypeTrait, TypeModule:
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeStruct,
+		TypeEnum, TypeDistinct, TypeFunc, TypeTypeParam, TypeTrait, TypeDynTrait, TypeConstVal, TypeModule:
 		return false
 	}
 
 	return false
+}
+
+func (table *TypeTable) identicalArrayTypes(left, right *Type) bool {
+	return left.ArrayLen == right.ArrayLen &&
+		table.Identical(left.ArrayLenParam, right.ArrayLenParam) &&
+		table.Identical(left.ArrayElem, right.ArrayElem)
+}
+
+func (table *TypeTable) identicalPointerTypes(left, right *Type) bool {
+	return left.PtrConst == right.PtrConst &&
+		left.PtrMulti == right.PtrMulti &&
+		table.Identical(left.PtrElem, right.PtrElem)
 }
 
 func (table *TypeTable) identicalNominalOrFunc(left, right *Type) bool {
@@ -930,7 +1041,11 @@ func (table *TypeTable) identicalNominalOrFunc(left, right *Type) bool {
 		return left.Distinct != nil && left.Distinct == right.Distinct
 	case TypeFunc:
 		return table.identicalFuncTypes(left.Func, right.Func)
-	case TypeInvalid, TypeVoid, TypeBool, TypeInt, TypeFloat, TypeSlice,
+	case TypeDynTrait:
+		return table.identicalDynTraits(left.DynTrait, right.DynTrait)
+	case TypeConstVal:
+		return table.identicalConstVals(left.ConstVal, right.ConstVal)
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeSlice,
 		TypeArray, TypePointer, TypeTypeParam, TypeTrait, TypeModule, TypeMeta:
 		return false
 	}
@@ -951,16 +1066,24 @@ func (table *TypeTable) identicalStructs(left, right *StructInfo) bool {
 		return true
 	}
 
-	if left == nil || right == nil || left.Origin == nil || left.Origin != right.Origin {
+	if left == nil || right == nil {
 		return false
 	}
 
-	if len(left.TypeArgs) != len(right.TypeArgs) {
+	if left.IsTuple || right.IsTuple {
+		return left.IsTuple && right.IsTuple && table.identicalTypeSlice(left.TypeArgs, right.TypeArgs)
+	}
+
+	return left.Origin != nil && left.Origin == right.Origin && table.identicalTypeSlice(left.TypeArgs, right.TypeArgs)
+}
+
+func (table *TypeTable) identicalTypeSlice(left, right []*Type) bool {
+	if len(left) != len(right) {
 		return false
 	}
 
-	for idx := range left.TypeArgs {
-		if !table.Identical(left.TypeArgs[idx], right.TypeArgs[idx]) {
+	for idx := range left {
+		if !table.Identical(left[idx], right[idx]) {
 			return false
 		}
 	}
@@ -998,6 +1121,7 @@ func (table *TypeTable) canWidenSlice(dst, src *Type) bool {
 
 func (table *TypeTable) canWidenPointer(dst, src *Type) bool {
 	return dst.Kind == TypePointer && src.Kind == TypePointer &&
+		dst.PtrMulti == src.PtrMulti &&
 		dst.PtrConst && !src.PtrConst &&
 		table.Identical(dst.PtrElem, src.PtrElem)
 }
@@ -1019,7 +1143,15 @@ func (table *TypeTable) substituteStruct(typ *Type, bindings map[*Type]*Type) *T
 		}
 	}
 
-	if !changed || typ.Struct.Origin == nil || typ.Struct.Origin.Type == nil {
+	if !changed {
+		return typ
+	}
+
+	if typ.Struct.IsTuple {
+		return table.Tuple(nextArgs)
+	}
+
+	if typ.Struct.Origin == nil || typ.Struct.Origin.Type == nil {
 		return typ
 	}
 
@@ -1064,7 +1196,12 @@ func (table *TypeTable) substituteFunc(typ *Type, bindings map[*Type]*Type) *Typ
 			changed = true
 		}
 
-		nextParams[idx] = &ParamInfo{Name: param.Name, Type: sub, Span: param.Span}
+		nextParams[idx] = &ParamInfo{
+			Name:      param.Name,
+			Type:      sub,
+			Span:      param.Span,
+			OmitLabel: param.OmitLabel,
+		}
 	}
 
 	nextRet := table.Substitute(typ.Func.Return, bindings)
@@ -1077,11 +1214,14 @@ func (table *TypeTable) substituteFunc(typ *Type, bindings map[*Type]*Type) *Typ
 	}
 
 	return table.NewFunc(&FuncTypeInfo{
-		TypeParams: typ.Func.TypeParams,
-		Params:     nextParams,
-		Return:     nextRet,
-		Bounds:     typ.Func.Bounds,
-		IsClosure:  typ.Func.IsClosure,
-		Captures:   typ.Func.Captures,
+		TypeParams:    typ.Func.TypeParams,
+		Params:        nextParams,
+		Return:        nextRet,
+		ReturnCapture: typ.Func.ReturnCapture,
+		Bounds:        typ.Func.Bounds,
+		IsClosure:     typ.Func.IsClosure,
+		Captures:      typ.Func.Captures,
+		ExternABI:     typ.Func.ExternABI,
+		IsVariadic:    typ.Func.IsVariadic,
 	})
 }

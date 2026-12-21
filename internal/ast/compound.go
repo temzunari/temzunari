@@ -99,17 +99,62 @@ type ArrayType struct {
 	Elem TypeExpr
 }
 
+// TupleType represents a tuple type (`()`, `(A,)`, `(A, B)`).
+type TupleType struct {
+	Base
+
+	Elems []TypeExpr
+}
+
+func (*TupleType) typeExprNode() {}
+
+// CaptureRef represents a single entry (`s` or reach capability `v*`) in a capturing type set.
+type CaptureRef struct {
+	Name    Ident
+	IsReach bool
+}
+
+// CapturingType represents a System Capless capturing type (`T^`, `T^{s}`, `T^{a, b*}`).
+type CapturingType struct {
+	Base
+
+	Inner     TypeExpr
+	Universal bool
+	Captures  []CaptureRef
+}
+
+func (*CapturingType) typeExprNode() {}
+
 func (*ArrayType) typeExprNode() {}
 
-// PointerType represents a non-null single-object pointer type (`*T` or `*const T`).
+// PointerType represents a non-null single-object (`*T`) or multi-element (`[*]T`) pointer type.
 type PointerType struct {
 	Base
 
-	Const bool
-	Elem  TypeExpr
+	Const   bool
+	IsMulti bool
+	Elem    TypeExpr
 }
 
 func (*PointerType) typeExprNode() {}
+
+// DynTraitType represents a dynamically dispatched trait object type (`dyn Trait<...>`).
+type DynTraitType struct {
+	Base
+
+	Trait *NamedType
+}
+
+func (*DynTraitType) typeExprNode() {}
+
+// ConstArgType wraps a compile-time constant expression passed in a generic argument list.
+type ConstArgType struct {
+	Base
+
+	Expr Expr
+}
+
+func (*ConstArgType) typeExprNode() {}
 
 // FuncType represents a function pointer or callable signature type (`function(x: Int32): Bool`).
 type FuncType struct {
@@ -125,8 +170,9 @@ func (*FuncType) typeExprNode() {}
 type AssocTypeDecl struct {
 	Base
 
-	Name Ident
-	Type TypeExpr
+	Attributes []*Attribute
+	Name       Ident
+	Type       TypeExpr
 }
 
 func (*AssocTypeDecl) declNode() {}
@@ -135,9 +181,10 @@ func (*AssocTypeDecl) declNode() {}
 type TraitDecl struct {
 	Base
 
-	Attributes  []*Attribute
-	Public      bool
-	Name        Ident
+	Attributes     []*Attribute
+	Public         bool
+	PackageVisible bool
+	Name           Ident
 	TypeParams  []*TypeParam
 	SuperTraits []*TraitBound
 	Where       []*WherePredicate
@@ -195,6 +242,51 @@ type StaticSwitchDecl struct {
 
 func (*StaticSwitchDecl) declNode() {}
 
+// StaticForDecl represents a compile-time `static for` declaration block.
+type StaticForDecl struct {
+	Base
+
+	Attributes []*Attribute
+	Binding    Ident
+	Iter       Expr
+	Body       []Decl
+}
+
+func (*StaticForDecl) declNode() {}
+
+// StaticIfStmt represents a compile-time `static if` statement block inside a function.
+type StaticIfStmt struct {
+	Base
+
+	Cond   Expr
+	Then   *BlockStmt
+	ElseIf *StaticIfStmt
+	Else   *BlockStmt
+}
+
+func (*StaticIfStmt) stmtNode() {}
+
+// StaticForStmt represents a compile-time `static for` statement block inside a function.
+type StaticForStmt struct {
+	Base
+
+	Binding Ident
+	Iter    Expr
+	Body    *BlockStmt
+}
+
+func (*StaticForStmt) stmtNode() {}
+
+// StaticSwitchStmt represents a compile-time `static switch` statement block inside a function.
+type StaticSwitchStmt struct {
+	Base
+
+	Target Expr
+	Cases  []*SwitchCase
+}
+
+func (*StaticSwitchStmt) stmtNode() {}
+
 // MacroParam represents a single parameter of a hygienic macro declaration.
 type MacroParam struct {
 	Base
@@ -209,9 +301,10 @@ type MacroParam struct {
 type MacroDecl struct {
 	Base
 
-	Attributes   []*Attribute
-	Public       bool
-	Name         Ident
+	Attributes     []*Attribute
+	Public         bool
+	PackageVisible bool
+	Name           Ident
 	TypeParams   []*TypeParam
 	Params       []*MacroParam
 	Binders      []*MacroParam
@@ -245,6 +338,18 @@ type ForInStmt struct {
 
 func (*ForInStmt) stmtNode() {}
 
+// WhileLetStmt represents a `while let pat = expr { ... }` loop.
+type WhileLetStmt struct {
+	Base
+
+	Label   *Ident
+	Pattern *Pattern
+	Target  Expr
+	Body    *BlockStmt
+}
+
+func (*WhileLetStmt) stmtNode() {}
+
 // DeferStmt represents a `defer` or `errdefer` statement.
 type DeferStmt struct {
 	Base
@@ -267,13 +372,17 @@ const (
 	PatternIdent
 	// PatternLiteral represents a literal value (`'0'`, `true`, `42i32`, `-1i32`).
 	PatternLiteral
-	// PatternRange represents an inclusive range pattern (`'0'..='9'`).
+	// PatternRange represents an inclusive (`..=`) or exclusive (`..`) range pattern.
 	PatternRange
-	// PatternVariant represents an enum variant path with optional field sub-patterns.
+	// PatternVariant represents an enum variant or struct pattern with optional field sub-patterns.
 	PatternVariant
+	// PatternSlice represents a slice/array destructuring pattern (`[a, .., b]`).
+	PatternSlice
+	// PatternTuple represents a tuple destructuring pattern (`(a, b)`).
+	PatternTuple
 )
 
-// VariantPatternArg represents a named field sub-pattern inside an enum variant pattern.
+// VariantPatternArg represents a named field sub-pattern inside an enum variant or struct pattern.
 type VariantPatternArg struct {
 	Base
 
@@ -285,12 +394,18 @@ type VariantPatternArg struct {
 type Pattern struct {
 	Base
 
-	Kind        PatternKind
-	Name        Ident
-	Path        Path
-	Literal     Expr
-	RangeEnd    Expr
-	VariantArgs []*VariantPatternArg
+	Kind           PatternKind
+	IsLeadingDot   bool
+	Name           Ident
+	Path           Path
+	Literal        Expr
+	RangeEnd       Expr
+	RangeExclusive bool
+	HasRest        bool
+	VariantArgs    []*VariantPatternArg
+	SlicePrefix    []*Pattern
+	SliceSuffix    []*Pattern
+	TupleElems     []*Pattern
 }
 
 // SwitchCase represents a single `case` or `default` arm in a SwitchStmt or SwitchExpr.
@@ -343,6 +458,35 @@ type ByteLit struct {
 }
 
 func (*ByteLit) exprNode() {}
+
+// LeadingDotExpr represents a leading-dot enum variant shorthand (`.None`, `.Some`).
+type LeadingDotExpr struct {
+	Base
+
+	Member Ident
+}
+
+func (*LeadingDotExpr) exprNode() {}
+
+// TupleExpr represents a tuple literal expression (`()`, `(a,)`, `(a, b)`).
+type TupleExpr struct {
+	Base
+
+	Elems []Expr
+}
+
+func (*TupleExpr) exprNode() {}
+
+// RangeExpr represents a first-class range expression (`start..end`, `start..=end`).
+type RangeExpr struct {
+	Base
+
+	Start     Expr
+	End       Expr
+	Inclusive bool
+}
+
+func (*RangeExpr) exprNode() {}
 
 // DerefExpr represents a Zig-style postfix dereference (`p.*`).
 type DerefExpr struct {
@@ -432,6 +576,50 @@ type SwitchExpr struct {
 }
 
 func (*SwitchExpr) exprNode() {}
+
+// IfExpr represents an `if` or `if let` expression returning a value.
+type IfExpr struct {
+	Base
+
+	Pattern *Pattern
+	Cond    Expr
+	Then    Expr
+	Else    Expr
+}
+
+func (*IfExpr) exprNode() {}
+
+// LabeledBlockExpr represents a Zig-style labeled block expression (`blk: { ... break :blk val; }`)
+// or an anonymous block expression (`{ ...; expr }`).
+type LabeledBlockExpr struct {
+	Base
+
+	Label    *Ident
+	Body     *BlockStmt
+	TailExpr Expr
+}
+
+func (*LabeledBlockExpr) exprNode() {}
+
+// IsExpr represents a pattern test expression (`expr is Pattern` or `matches!(expr, Pattern [if guard])`).
+type IsExpr struct {
+	Base
+
+	Target  Expr
+	Pattern *Pattern
+	Guard   Expr
+}
+
+func (*IsExpr) exprNode() {}
+
+// LoopExpr represents a value-producing loop expression (`for (...) { ... break val; }`).
+type LoopExpr struct {
+	Base
+
+	Loop *ForStmt
+}
+
+func (*LoopExpr) exprNode() {}
 
 // MacroCallExpr represents a hygienic macro invocation (`fmt.write!(...)`, `each!(...) |item| { ... }`).
 type MacroCallExpr struct {

@@ -1,11 +1,14 @@
 package sema
 
 import (
+	"bytes"
+	"maps"
 	"math"
-	"runtime"
+	"slices"
 
 	"github.com/temzunari/temzunari/internal/ast"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 type comptimeKind uint8
@@ -18,29 +21,39 @@ const (
 	ctFloat
 	ctBytes
 	ctEnumVariant
+	ctArray
+	ctStruct
 )
 
 type comptimeVal struct {
-	kind     comptimeKind
-	boolVal  bool
-	intVal   int64
-	uintVal  uint64
-	floatVal float64
-	bytesVal []byte
-	enumName string
-	variant  string
+	kind       comptimeKind
+	intKind    IntKind
+	boolVal    bool
+	intVal     int64
+	uintVal    uint64
+	floatVal   float64
+	bytesVal   []byte
+	enumName   string
+	variant    string
+	arrayVal   []comptimeVal
+	structName string
+	fields     map[string]comptimeVal
 }
 
 func ctInvalidVal() comptimeVal {
 	return comptimeVal{
-		kind:     ctInvalid,
-		boolVal:  false,
-		intVal:   0,
-		uintVal:  0,
-		floatVal: 0,
-		bytesVal: nil,
-		enumName: "",
-		variant:  "",
+		kind:       ctInvalid,
+		intKind:    IntInvalid,
+		boolVal:    false,
+		intVal:     0,
+		uintVal:    0,
+		floatVal:   0,
+		bytesVal:   nil,
+		enumName:   "",
+		variant:    "",
+		arrayVal:   nil,
+		structName: "",
+		fields:     nil,
 	}
 }
 
@@ -53,16 +66,26 @@ func ctBoolVal(val bool) comptimeVal {
 }
 
 func ctIntVal(val int64) comptimeVal {
+	return ctTypedIntVal(val, Int64)
+}
+
+func ctTypedIntVal(val int64, kind IntKind) comptimeVal {
 	res := ctInvalidVal()
 	res.kind = ctInt
+	res.intKind = kind
 	res.intVal = val
 
 	return res
 }
 
 func ctUintVal(val uint64) comptimeVal {
+	return ctTypedUintVal(val, USize)
+}
+
+func ctTypedUintVal(val uint64, kind IntKind) comptimeVal {
 	res := ctInvalidVal()
 	res.kind = ctUint
+	res.intKind = kind
 	res.uintVal = val
 
 	return res
@@ -103,24 +126,16 @@ func (val comptimeVal) asUint64() (uint64, bool) {
 		}
 
 		return 0, false
-	case ctInvalid, ctBool, ctFloat, ctBytes, ctEnumVariant:
+	case ctInvalid, ctBool, ctFloat, ctBytes, ctEnumVariant, ctArray, ctStruct:
 		return 0, false
 	}
 
 	return 0, false
 }
 
-func hostArchVariant() string {
-	if runtime.GOARCH == "arm64" {
-		return "Arm64"
-	}
-
-	return "X86_64"
-}
-
-func (state *analyzer) evaluateModuleConditionals(mod *Module) {
+func (state *analyzer) evaluateModuleConditionals(mod *Module) bool {
 	if mod == nil || mod.AST == nil {
-		return
+		return false
 	}
 
 	if state.comptimeConsts[mod.ID] == nil {
@@ -137,8 +152,457 @@ func (state *analyzer) evaluateModuleConditionals(mod *Module) {
 		state.registerComptimeCandidate(mod, decl)
 	}
 
-	expanded := state.expandConditionalDecls(mod, mod.AST.Decls)
+	expanded, declsChanged := state.expandConditionalDecls(mod, mod.AST.Decls)
+	stmtsChanged := false
+
+	for _, decl := range expanded {
+		if state.expandStaticStmtsInDecl(mod, decl) {
+			stmtsChanged = true
+		}
+	}
+
 	mod.AST.Decls = expanded
+
+	return declsChanged || stmtsChanged
+}
+
+func (state *analyzer) expandStaticStmtsInModule(mod *Module) {
+	if mod == nil || mod.AST == nil {
+		return
+	}
+
+	for _, decl := range mod.AST.Decls {
+		_ = state.expandStaticStmtsInDecl(mod, decl)
+	}
+}
+
+func (state *analyzer) expandStaticStmtsInDecl(mod *Module, decl ast.Decl) bool {
+	switch typed := decl.(type) {
+	case *ast.FunctionDecl:
+		if typed.Body != nil {
+			return state.expandStaticStmtsInBlock(mod, typed.Body, nil)
+		}
+	case *ast.ImplementDecl:
+		return state.expandStaticStmtsInMethods(mod, typed.Methods)
+	case *ast.TraitDecl:
+		return state.expandStaticStmtsInMethods(mod, typed.Methods)
+	case *ast.VarDecl:
+		return state.expandStaticStmtsInExpr(mod, typed.Init, nil)
+	case *ast.ConstDecl:
+		return state.expandStaticStmtsInExpr(mod, typed.Init, nil)
+	}
+
+	return false
+}
+
+func (state *analyzer) expandStaticStmtsInMethods(mod *Module, methods []*ast.FunctionDecl) bool {
+	changed := false
+
+	for _, method := range methods {
+		if method != nil && method.Body != nil {
+			if state.expandStaticStmtsInBlock(mod, method.Body, nil) {
+				changed = true
+			}
+		}
+	}
+
+	return changed
+}
+
+func (state *analyzer) expandStaticStmtsInBlock(mod *Module, block *ast.BlockStmt, env map[string]comptimeVal) bool {
+	if block == nil {
+		return false
+	}
+
+	nextStmts, changed := state.expandStaticStmtSlice(mod, block.Stmts, env)
+	block.Stmts = nextStmts
+
+	return changed
+}
+
+func (state *analyzer) expandStaticStmtSlice(
+	mod *Module,
+	stmts []ast.Stmt,
+	env map[string]comptimeVal,
+) ([]ast.Stmt, bool) {
+	nextStmts := make([]ast.Stmt, 0, len(stmts))
+	changed := false
+
+	for _, stmt := range stmts {
+		var stmtChanged bool
+
+		nextStmts, stmtChanged = state.expandStaticStmt(mod, stmt, env, nextStmts)
+		if stmtChanged {
+			changed = true
+		}
+	}
+
+	return nextStmts, changed
+}
+
+func (state *analyzer) expandStaticStmt(
+	mod *Module,
+	stmt ast.Stmt,
+	env map[string]comptimeVal,
+	nextStmts []ast.Stmt,
+) ([]ast.Stmt, bool) {
+	switch typed := stmt.(type) {
+	case *ast.StaticIfStmt:
+		branch, evaluated := state.evalStaticIfStmtBranch(mod, typed, env)
+		if !evaluated {
+			return append(nextStmts, typed), false
+		}
+
+		if branch != nil {
+			_ = state.expandStaticStmtsInBlock(mod, branch, env)
+			nextStmts = append(nextStmts, branch.Stmts...)
+		}
+
+		return nextStmts, true
+	case *ast.StaticSwitchStmt:
+		stmts, evaluated := state.evalStaticSwitchStmtBranch(mod, typed, env)
+		if !evaluated {
+			return append(nextStmts, typed), false
+		}
+
+		for _, sub := range stmts {
+			nextStmts, _ = state.expandStaticStmt(mod, sub, env, nextStmts)
+		}
+
+		return nextStmts, true
+	case *ast.StaticForStmt:
+		unrolled, evaluated := state.evalStaticForStmtUnroll(mod, typed, env)
+		if !evaluated {
+			return append(nextStmts, typed), false
+		}
+
+		return append(nextStmts, unrolled...), true
+	default:
+		nestedChanged := state.expandNestedStaticStmts(mod, stmt, env)
+
+		return append(nextStmts, stmt), nestedChanged
+	}
+}
+
+func (state *analyzer) expandNestedStaticStmts(mod *Module, stmt ast.Stmt, env map[string]comptimeVal) bool {
+	if stmt == nil {
+		return false
+	}
+
+	switch typed := stmt.(type) {
+	case *ast.BlockStmt:
+		return state.expandStaticStmtsInBlock(mod, typed, env)
+	case *ast.IfStmt:
+		condChanged := state.expandStaticStmtsInExpr(mod, typed.Cond, env)
+		thenChanged := state.expandStaticStmtsInBlock(mod, typed.Then, env)
+		elseChanged := state.expandNestedStaticStmts(mod, typed.Else, env)
+
+		return condChanged || thenChanged || elseChanged
+	case *ast.DeferStmt:
+		return state.expandNestedStaticStmts(mod, typed.Body, env)
+	case *ast.SwitchStmt:
+		return state.expandStaticStmtsInSwitchStmt(mod, typed, env)
+	default:
+		return state.expandNestedLoopOrSimpleStaticStmts(mod, stmt, env)
+	}
+}
+
+func (state *analyzer) expandNestedLoopOrSimpleStaticStmts(
+	mod *Module,
+	stmt ast.Stmt,
+	env map[string]comptimeVal,
+) bool {
+	switch typed := stmt.(type) {
+	case *ast.ForStmt:
+		return state.expandStaticStmtsInForStmt(mod, typed, env)
+	case *ast.ForInStmt:
+		iterChanged := state.expandStaticStmtsInExpr(mod, typed.Iter, env)
+		bodyChanged := state.expandStaticStmtsInBlock(mod, typed.Body, env)
+
+		return iterChanged || bodyChanged
+	case *ast.WhileLetStmt:
+		targetChanged := state.expandStaticStmtsInExpr(mod, typed.Target, env)
+		bodyChanged := state.expandStaticStmtsInBlock(mod, typed.Body, env)
+
+		return targetChanged || bodyChanged
+	default:
+		return state.expandNestedStaticStmtsInSimple(mod, stmt, env)
+	}
+}
+
+func (state *analyzer) expandStaticStmtsInForStmt(
+	mod *Module,
+	stmt *ast.ForStmt,
+	env map[string]comptimeVal,
+) bool {
+	if stmt == nil {
+		return false
+	}
+
+	initChanged := state.expandNestedStaticStmts(mod, stmt.Init, env)
+	condChanged := state.expandStaticStmtsInExpr(mod, stmt.Cond, env)
+	postChanged := state.expandNestedStaticStmts(mod, stmt.Post, env)
+	bodyChanged := state.expandStaticStmtsInBlock(mod, stmt.Body, env)
+
+	return initChanged || condChanged || postChanged || bodyChanged
+}
+
+func (state *analyzer) expandStaticStmtsInSwitchStmt(
+	mod *Module,
+	stmt *ast.SwitchStmt,
+	env map[string]comptimeVal,
+) bool {
+	changed := state.expandStaticStmtsInExpr(mod, stmt.Target, env)
+
+	for _, arm := range stmt.Cases {
+		if arm == nil {
+			continue
+		}
+
+		if state.expandStaticStmtsInExpr(mod, arm.Guard, env) {
+			changed = true
+		}
+
+		nextStmts, armChanged := state.expandStaticStmtSlice(mod, arm.Stmts, env)
+		arm.Stmts = nextStmts
+
+		if armChanged {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func (state *analyzer) expandNestedStaticStmtsInSimple(
+	mod *Module,
+	stmt ast.Stmt,
+	env map[string]comptimeVal,
+) bool {
+	switch typed := stmt.(type) {
+	case *ast.VarDecl:
+		return state.expandStaticStmtsInExpr(mod, typed.Init, env)
+	case *ast.ConstDecl:
+		return state.expandStaticStmtsInExpr(mod, typed.Init, env)
+	case *ast.ReturnStmt:
+		return state.expandStaticStmtsInExpr(mod, typed.Value, env)
+	case *ast.AssignStmt:
+		targetChanged := state.expandStaticStmtsInExpr(mod, typed.Target, env)
+		valChanged := state.expandStaticStmtsInExpr(mod, typed.Value, env)
+
+		return targetChanged || valChanged
+	case *ast.ExprStmt:
+		return state.expandStaticStmtsInExpr(mod, typed.Expr, env)
+	case *ast.BreakStmt:
+		return state.expandStaticStmtsInExpr(mod, typed.Value, env)
+	default:
+		return false
+	}
+}
+
+func (state *analyzer) expandStaticStmtsInExpr(mod *Module, expr ast.Expr, env map[string]comptimeVal) bool {
+	if expr == nil {
+		return false
+	}
+
+	changed := false
+
+	ast.Walk(expr, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.FuncLitExpr:
+			if state.expandStaticStmtsInBlock(mod, typed.Body, env) {
+				changed = true
+			}
+
+			return false
+		case *ast.LabeledBlockExpr:
+			if state.expandStaticStmtsInBlock(mod, typed.Body, env) {
+				changed = true
+			}
+
+			if state.expandStaticStmtsInExpr(mod, typed.TailExpr, env) {
+				changed = true
+			}
+
+			return false
+		case *ast.LoopExpr:
+			if state.expandStaticStmtsInForStmt(mod, typed.Loop, env) {
+				changed = true
+			}
+
+			return false
+		}
+
+		return true
+	})
+
+	return changed
+}
+
+func (state *analyzer) evalStaticIfStmtBranch(
+	mod *Module,
+	stmt *ast.StaticIfStmt,
+	env map[string]comptimeVal,
+) (*ast.BlockStmt, bool) {
+	val, ok := state.evalComptimeExpr(mod, stmt.Cond, env, 0)
+	if !ok || val.kind != ctBool {
+		return nil, false
+	}
+
+	if val.boolVal {
+		return stmt.Then, true
+	}
+
+	if stmt.ElseIf != nil {
+		return state.evalStaticIfStmtBranch(mod, stmt.ElseIf, env)
+	}
+
+	return stmt.Else, true
+}
+
+func (state *analyzer) evalStaticForStmtUnroll(
+	mod *Module,
+	stmt *ast.StaticForStmt,
+	env map[string]comptimeVal,
+) ([]ast.Stmt, bool) {
+	iterVal, ok := state.evalComptimeExpr(mod, stmt.Iter, env, 0)
+	if !ok || (iterVal.kind != ctArray && iterVal.kind != ctBytes) || stmt.Body == nil {
+		return nil, false
+	}
+
+	var items []comptimeVal
+	if iterVal.kind == ctArray {
+		items = iterVal.arrayVal
+	} else {
+		items = make([]comptimeVal, len(iterVal.bytesVal))
+		for idx, b := range iterVal.bytesVal {
+			items[idx] = ctTypedUintVal(uint64(b), UInt8)
+		}
+	}
+
+	var out []ast.Stmt
+
+	for _, item := range items {
+		litExpr := comptimeValToExpr(item, stmt.Binding.Span)
+		if litExpr == nil {
+			continue
+		}
+
+		clonedBody := cloneBlockStmt(stmt.Body, nil, nil)
+		state.copyMacroHygiene(stmt.Body, clonedBody)
+		constBind := &ast.ConstDecl{
+			Base:           astBase(stmt.Binding.Span),
+			Attributes:     nil,
+			Public:         false,
+			PackageVisible: false,
+			MetaName:       false,
+			Name:           stmt.Binding,
+			BindingPattern: nil,
+			Type:           nil,
+			Init:           litExpr,
+		}
+		wrapped := &ast.BlockStmt{
+			Base:  clonedBody.Base,
+			Stmts: append([]ast.Stmt{constBind}, clonedBody.Stmts...),
+		}
+
+		childEnv := make(map[string]comptimeVal, len(env)+1)
+		maps.Copy(childEnv, env)
+
+		childEnv[stmt.Binding.Name] = item
+		state.expandStaticStmtsInBlock(mod, wrapped, childEnv)
+		out = append(out, wrapped)
+	}
+
+	return out, true
+}
+
+func comptimeValToExpr(val comptimeVal, span source.Span) ast.Expr {
+	switch val.kind {
+	case ctBool:
+		return &ast.BoolLit{Base: astBase(span), Value: val.boolVal}
+	case ctInt:
+		if val.intVal < 0 {
+			return &ast.UnaryExpr{
+				Base:   astBase(span),
+				Op:     ast.UnaryNeg,
+				OpSpan: span,
+				Operand: &ast.IntLit{
+					Base:   astBase(span),
+					Raw:    "",
+					Value:  uint64(-val.intVal),
+					Radix:  0,
+					Suffix: ast.IntSuffixI64,
+				},
+			}
+		}
+
+		return &ast.IntLit{
+			Base:   astBase(span),
+			Raw:    "",
+			Value:  uint64(val.intVal),
+			Radix:  0,
+			Suffix: ast.IntSuffixI64,
+		}
+	case ctUint:
+		return &ast.IntLit{
+			Base:   astBase(span),
+			Raw:    "",
+			Value:  val.uintVal,
+			Radix:  0,
+			Suffix: ast.IntSuffixUSize,
+		}
+	case ctFloat:
+		return &ast.FloatLit{Base: astBase(span), Raw: "", Value: val.floatVal, Suffix: ast.FloatSuffixF64}
+	case ctBytes:
+		return &ast.StringLit{Base: astBase(span), Raw: "", Value: slices.Clone(val.bytesVal)}
+	case ctStruct:
+		return comptimeStructToExpr(val, span)
+	case ctInvalid, ctEnumVariant, ctArray:
+		return nil
+	}
+
+	return nil
+}
+
+func comptimeStructToExpr(val comptimeVal, span source.Span) ast.Expr {
+	if val.structName != typeNameFieldInfo {
+		return nil
+	}
+
+	fieldOrder := []string{fieldNameName, fieldNameTypeName, fieldNameOffset, fieldNameSize, fieldNameIsPublic}
+	args := make([]*ast.CallArg, 0, len(fieldOrder))
+
+	for _, fName := range fieldOrder {
+		fVal, exists := val.fields[fName]
+		if !exists {
+			return nil
+		}
+
+		fExpr := comptimeValToExpr(fVal, span)
+		if fExpr == nil {
+			return nil
+		}
+
+		args = append(args, &ast.CallArg{
+			Base:  astBase(span),
+			Label: &ast.Ident{Name: fName, Span: span},
+			Value: fExpr,
+		})
+	}
+
+	callee := &ast.SelectorExpr{
+		Base:     astBase(span),
+		BaseExpr: &ast.IdentExpr{Base: astBase(span), Name: builtinModulePath},
+		Member:   ast.Ident{Name: typeNameFieldInfo, Span: span},
+	}
+
+	return &ast.CallExpr{
+		Base:     astBase(span),
+		Callee:   callee,
+		TypeArgs: nil,
+		Args:     args,
+	}
 }
 
 func (state *analyzer) registerComptimeCandidate(mod *Module, decl ast.Decl) {
@@ -156,28 +620,40 @@ func (state *analyzer) registerComptimeCandidate(mod *Module, decl ast.Decl) {
 	}
 }
 
-func (state *analyzer) expandConditionalDecls(mod *Module, decls []ast.Decl) []ast.Decl {
+func (state *analyzer) expandConditionalDecls(mod *Module, decls []ast.Decl) ([]ast.Decl, bool) {
 	result := make([]ast.Decl, 0, len(decls))
+	changed := false
 
 	for _, decl := range decls {
 		if !state.checkDeclAttributes(mod, decl) {
+			changed = true
+
 			continue
 		}
 
 		switch typed := decl.(type) {
 		case *ast.StaticIfDecl:
 			branch := state.evalStaticIfDecl(mod, typed)
-			result = append(result, state.expandConditionalDecls(mod, branch)...)
+			nested, _ := state.expandConditionalDecls(mod, branch)
+			result = append(result, nested...)
+			changed = true
 		case *ast.StaticSwitchDecl:
 			branch := state.evalStaticSwitchDecl(mod, typed)
-			result = append(result, state.expandConditionalDecls(mod, branch)...)
+			nested, _ := state.expandConditionalDecls(mod, branch)
+			result = append(result, nested...)
+			changed = true
+		case *ast.StaticForDecl:
+			expanded := state.evalStaticForDecl(mod, typed)
+			nested, _ := state.expandConditionalDecls(mod, expanded)
+			result = append(result, nested...)
+			changed = true
 		default:
 			state.registerComptimeCandidate(mod, decl)
 			result = append(result, decl)
 		}
 	}
 
-	return result
+	return result, changed
 }
 
 func (state *analyzer) checkDeclAttributes(mod *Module, decl ast.Decl) bool {
@@ -245,6 +721,8 @@ func itemDeclAttributes(decl ast.Decl) []*ast.Attribute {
 		return typed.Attributes
 	case *ast.StaticSwitchDecl:
 		return typed.Attributes
+	case *ast.StaticForDecl:
+		return typed.Attributes
 	case *ast.MacroDecl:
 		return typed.Attributes
 	default:
@@ -275,6 +753,35 @@ func (state *analyzer) evalStaticIfDecl(mod *Module, decl *ast.StaticIfDecl) []a
 	}
 
 	return decl.Else
+}
+
+func (state *analyzer) evalStaticSwitchStmtBranch(
+	mod *Module,
+	stmt *ast.StaticSwitchStmt,
+	env map[string]comptimeVal,
+) ([]ast.Stmt, bool) {
+	targetVal, ok := state.evalComptimeExpr(mod, stmt.Target, env, 0)
+	if !ok {
+		return nil, false
+	}
+
+	var defaultStmts []ast.Stmt
+
+	for _, arm := range stmt.Cases {
+		if arm.IsDefault {
+			defaultStmts = arm.Stmts
+
+			continue
+		}
+
+		for _, pat := range arm.Patterns {
+			if state.matchComptimePattern(mod, targetVal, pat) {
+				return arm.Stmts, true
+			}
+		}
+	}
+
+	return defaultStmts, true
 }
 
 func (state *analyzer) evalStaticSwitchDecl(mod *Module, decl *ast.StaticSwitchDecl) []ast.Decl {
@@ -319,13 +826,7 @@ func (state *analyzer) matchComptimePattern(mod *Module, target comptimeVal, pat
 	case ast.PatternWildcard:
 		return true
 	case ast.PatternVariant:
-		if target.kind != ctEnumVariant || len(pat.Path.Segments) == 0 {
-			return false
-		}
-
-		variantName := pat.Path.Segments[len(pat.Path.Segments)-1].Name
-
-		return variantName == target.variant
+		return matchComptimeVariantPattern(target, pat)
 	case ast.PatternLiteral:
 		patVal, ok := state.evalComptimeExpr(mod, pat.Literal, nil, 0)
 		if !ok {
@@ -333,14 +834,33 @@ func (state *analyzer) matchComptimePattern(mod *Module, target comptimeVal, pat
 		}
 
 		return comptimeValsEqual(target, patVal)
-	case ast.PatternInvalid, ast.PatternIdent, ast.PatternRange:
+	case ast.PatternInvalid, ast.PatternIdent, ast.PatternRange, ast.PatternSlice, ast.PatternTuple:
 		return false
 	}
 
 	return false
 }
 
-const maxComptimeCallDepth = 128
+func matchComptimeVariantPattern(target comptimeVal, pat *ast.Pattern) bool {
+	if target.kind != ctEnumVariant {
+		return false
+	}
+
+	if pat.IsLeadingDot && pat.Name.IsValid() {
+		return pat.Name.Name == target.variant
+	}
+
+	if len(pat.Path.Segments) == 0 {
+		return false
+	}
+
+	return pat.Path.Segments[len(pat.Path.Segments)-1].Name == target.variant
+}
+
+const (
+	maxComptimeCallDepth = 128
+	maxComptimeSteps     = 100_000
+)
 
 func (state *analyzer) evalComptimeUint64(mod *Module, expr ast.Expr, span source.Span) (uint64, bool) {
 	val, evalOK := state.evalComptimeExpr(mod, expr, nil, 0)
@@ -378,7 +898,12 @@ func (state *analyzer) evalComptimeExpr(
 	env map[string]comptimeVal,
 	depth int,
 ) (comptimeVal, bool) {
-	if expr == nil || depth > maxComptimeCallDepth {
+	if depth == 0 {
+		state.comptimeSteps = 0
+	}
+
+	state.comptimeSteps++
+	if expr == nil || depth > maxComptimeCallDepth || state.comptimeSteps > maxComptimeSteps {
 		return ctInvalidVal(), false
 	}
 
@@ -388,13 +913,13 @@ func (state *analyzer) evalComptimeExpr(
 
 	switch typed := expr.(type) {
 	case *ast.ParenExpr:
-		return state.evalComptimeExpr(mod, typed.Expr, env, depth)
+		return state.evalComptimeExpr(mod, typed.Expr, env, depth+1)
 	case *ast.IdentExpr:
-		return state.evalComptimeIdent(mod, typed.Name, env, depth)
+		return state.evalComptimeIdent(mod, typed.Name, env, depth+1)
 	case *ast.SelectorExpr:
-		return state.evalComptimeSelector(mod, typed, env, depth)
+		return state.evalComptimeSelector(mod, typed, env, depth+1)
 	default:
-		return state.evalComptimeOpOrCall(mod, expr, env, depth)
+		return state.evalComptimeOpOrCall(mod, expr, env, depth+1)
 	}
 }
 
@@ -411,6 +936,12 @@ func (state *analyzer) evalComptimeOpOrCall(
 		return state.evalComptimeBinary(mod, typed, env, depth)
 	case *ast.CallExpr:
 		return state.evalComptimeCall(mod, typed, env, depth)
+	case *ast.ArrayLitExpr:
+		return state.evalComptimeArrayLit(mod, typed, env, depth)
+	case *ast.IndexExpr:
+		return state.evalComptimeIndex(mod, typed, env, depth)
+	case *ast.SwitchExpr:
+		return state.evalComptimeSwitchExpr(mod, typed, env, depth)
 	default:
 		return ctInvalidVal(), false
 	}
@@ -421,17 +952,19 @@ func evalComptimeLiteral(expr ast.Expr) (comptimeVal, bool, bool) {
 	case *ast.BoolLit:
 		return ctBoolVal(typed.Value), true, true
 	case *ast.IntLit:
+		kind := IntKindFromSuffix(typed.Suffix)
+
 		if typed.Suffix.IsSigned() {
 			if typed.Value > math.MaxInt64 {
 				return ctInvalidVal(), true, false
 			}
 
-			return ctIntVal(int64(typed.Value)), true, true
+			return ctTypedIntVal(int64(typed.Value), kind), true, true
 		}
 
-		return ctUintVal(typed.Value), true, true
+		return ctTypedUintVal(typed.Value, kind), true, true
 	case *ast.ByteLit:
-		return ctUintVal(uint64(typed.Value)), true, true
+		return ctTypedUintVal(uint64(typed.Value), UInt8), true, true
 	case *ast.FloatLit:
 		return ctFloatVal(typed.Value), true, true
 	case *ast.StringLit:
@@ -496,7 +1029,7 @@ func (state *analyzer) evalComptimeSelector(
 	env map[string]comptimeVal,
 	depth int,
 ) (comptimeVal, bool) {
-	if val, ok := evalBuiltinTargetSelector(sel); ok {
+	if val, ok := state.evalBuiltinTargetSelector(sel); ok {
 		return val, true
 	}
 
@@ -504,13 +1037,17 @@ func (state *analyzer) evalComptimeSelector(
 		return val, true
 	}
 
-	_ = env
-	_ = depth
+	baseVal, okBase := state.evalComptimeExpr(mod, sel.BaseExpr, env, depth+1)
+	if okBase && baseVal.kind == ctStruct && baseVal.fields != nil {
+		if fieldVal, exists := baseVal.fields[sel.Member.Name]; exists {
+			return fieldVal, true
+		}
+	}
 
 	return ctInvalidVal(), false
 }
 
-func evalBuiltinTargetSelector(sel *ast.SelectorExpr) (comptimeVal, bool) {
+func (state *analyzer) evalBuiltinTargetSelector(sel *ast.SelectorExpr) (comptimeVal, bool) {
 	inner, ok := sel.BaseExpr.(*ast.SelectorExpr)
 	if !ok {
 		return ctInvalidVal(), false
@@ -521,15 +1058,69 @@ func evalBuiltinTargetSelector(sel *ast.SelectorExpr) (comptimeVal, bool) {
 		return ctInvalidVal(), false
 	}
 
-	if inner.Member.Name == "target" && sel.Member.Name == fieldNameArch {
-		return ctEnumVal(typeNameArch, hostArchVariant()), true
+	if inner.Member.Name == "target" {
+		return state.evalBuiltinTargetField(sel.Member.Name)
 	}
 
 	if inner.Member.Name == typeNameArch {
 		return ctEnumVal(typeNameArch, sel.Member.Name), true
 	}
 
+	if inner.Member.Name == "OS" {
+		return ctEnumVal("OS", sel.Member.Name), true
+	}
+
 	return ctInvalidVal(), false
+}
+
+func (state *analyzer) evalBuiltinTargetField(fieldName string) (comptimeVal, bool) {
+	spec := state.program.Target
+	if spec.PointerSize == 0 {
+		spec = target.LinuxAMD64()
+	}
+
+	switch fieldName {
+	case fieldNameArch:
+		return ctEnumVal(typeNameArch, targetArchVariant(spec.Arch)), true
+	case "os":
+		return ctEnumVal("OS", targetOSVariant(spec.OS)), true
+	case "pointer_width":
+		return ctUintVal(spec.PointerBits()), true
+	default:
+		return ctInvalidVal(), false
+	}
+}
+
+func targetArchVariant(arch target.Arch) string {
+	switch arch {
+	case target.ArchX86_64:
+		return "X86_64"
+	case target.ArchAArch64:
+		return "Arm64"
+	case target.ArchWasm32:
+		return "Wasm32"
+	default:
+		return "X86_64"
+	}
+}
+
+func targetOSVariant(osKind target.OS) string {
+	switch osKind {
+	case target.OSLinux:
+		return "Linux"
+	case target.OSFreestanding:
+		return "Freestanding"
+	case target.OSWasi:
+		return "Wasi"
+	case target.OSUEFI:
+		return "UEFI"
+	case target.OSMacOS:
+		return "MacOS"
+	case target.OSWindows:
+		return "Windows"
+	default:
+		return "Linux"
+	}
 }
 
 func (state *analyzer) evalImportedConstSelector(mod *Module, sel *ast.SelectorExpr) (comptimeVal, bool) {
@@ -598,17 +1189,42 @@ func (state *analyzer) evalComptimeUnary(
 			return ctBoolVal(!val.boolVal), true
 		}
 	case ast.UnaryNeg:
-		if val.kind == ctInt {
-			return ctIntVal(-val.intVal), true
-		}
-
-		if val.kind == ctFloat {
-			return ctFloatVal(-val.floatVal), true
-		}
+		return applyComptimeNeg(val)
+	case ast.UnaryBitNot:
+		return applyComptimeBitNot(val)
 	case ast.UnaryPlus:
 		return val, true
-	case ast.UnaryInvalid, ast.UnaryBitNot, ast.UnaryAddr:
+	case ast.UnaryInvalid, ast.UnaryAddr:
 		return ctInvalidVal(), false
+	}
+
+	return ctInvalidVal(), false
+}
+
+func applyComptimeNeg(val comptimeVal) (comptimeVal, bool) {
+	if val.kind == ctInt {
+		kind := effectiveSignedKind(val.intKind)
+		if val.intVal == kind.MinSigned() {
+			return ctInvalidVal(), false
+		}
+
+		return ctTypedIntVal(-val.intVal, kind), true
+	}
+
+	if val.kind == ctFloat {
+		return ctFloatVal(-val.floatVal), true
+	}
+
+	return ctInvalidVal(), false
+}
+
+func applyComptimeBitNot(val comptimeVal) (comptimeVal, bool) {
+	if val.kind == ctInt {
+		return ctIntVal(^val.intVal), true
+	}
+
+	if val.kind == ctUint {
+		return ctUintVal(^val.uintVal), true
 	}
 
 	return ctInvalidVal(), false
@@ -647,11 +1263,15 @@ func applyComptimeBinaryOp(binOp ast.BinaryOp, left, right comptimeVal) (comptim
 	}
 
 	if left.kind == ctUint && right.kind == ctUint {
-		return applyComptimeUintOp(binOp, left.uintVal, right.uintVal)
+		return applyComptimeUintOp(binOp, left.uintVal, right.uintVal, effectiveUnsignedKind(left.intKind, right.intKind))
 	}
 
 	if left.kind == ctInt && right.kind == ctInt {
-		return applyComptimeIntOp(binOp, left.intVal, right.intVal)
+		return applyComptimeIntOp(binOp, left.intVal, right.intVal, effectiveSignedKindPair(left.intKind, right.intKind))
+	}
+
+	if left.kind == ctFloat && right.kind == ctFloat {
+		return applyComptimeFloatOp(binOp, left.floatVal, right.floatVal)
 	}
 
 	return ctInvalidVal(), false
@@ -702,21 +1322,63 @@ func comptimeValsEqual(left, right comptimeVal) bool {
 		return left.floatVal == right.floatVal
 	case ctEnumVariant:
 		return left.enumName == right.enumName && left.variant == right.variant
-	case ctInvalid, ctBytes:
+	case ctBytes:
+		return bytes.Equal(left.bytesVal, right.bytesVal)
+	case ctInvalid, ctArray, ctStruct:
 		return false
 	}
 
 	return false
 }
 
-func applyComptimeUintOp(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal, bool) {
+func effectiveSignedKind(kind IntKind) IntKind {
+	if kind.IsSigned() {
+		return kind
+	}
+
+	return Int64
+}
+
+func effectiveSignedKindPair(left, right IntKind) IntKind {
+	if left.IsSigned() {
+		return left
+	}
+
+	if right.IsSigned() {
+		return right
+	}
+
+	return Int64
+}
+
+func effectiveUnsignedKind(left, right IntKind) IntKind {
+	if left != IntInvalid && !left.IsSigned() {
+		return left
+	}
+
+	if right != IntInvalid && !right.IsSigned() {
+		return right
+	}
+
+	return USize
+}
+
+func unsignedKindMax(kind IntKind) uint64 {
+	if width := kind.BitWidth(); width > 0 && width < bitWidth64 {
+		return (uint64(1) << uint(width)) - 1
+	}
+
+	return math.MaxUint64
+}
+
+func applyComptimeUintOp(binOp ast.BinaryOp, lhs, rhs uint64, kind IntKind) (comptimeVal, bool) {
 	switch binOp {
 	case ast.BinaryAdd, ast.BinarySub, ast.BinaryMul, ast.BinaryDiv, ast.BinaryRem:
-		return applyComptimeUintArith(binOp, lhs, rhs)
+		return applyComptimeUintArith(binOp, lhs, rhs, kind)
 	case ast.BinaryLt, ast.BinaryLe, ast.BinaryGt, ast.BinaryGe:
 		return applyComptimeUintCompare(binOp, lhs, rhs)
 	case ast.BinaryBitAnd, ast.BinaryBitOr, ast.BinaryBitXor, ast.BinaryShl, ast.BinaryShr:
-		return applyComptimeUintBitwise(binOp, lhs, rhs)
+		return applyComptimeUintBitwise(binOp, lhs, rhs, kind)
 	case ast.BinaryInvalid, ast.BinaryOr, ast.BinaryAnd, ast.BinaryEq, ast.BinaryNe:
 		return ctInvalidVal(), false
 	}
@@ -724,30 +1386,20 @@ func applyComptimeUintOp(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal, bool
 	return ctInvalidVal(), false
 }
 
-func applyComptimeUintArith(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal, bool) {
+func applyComptimeUintArith(binOp ast.BinaryOp, lhs, rhs uint64, kind IntKind) (comptimeVal, bool) {
+	maxVal := unsignedKindMax(kind)
+
 	switch binOp {
 	case ast.BinaryAdd:
-		return ctUintVal(lhs + rhs), true
+		return checkedUintAdd(lhs, rhs, maxVal, kind)
 	case ast.BinarySub:
-		if rhs > lhs {
-			return ctInvalidVal(), false
-		}
-
-		return ctUintVal(lhs - rhs), true
+		return checkedUintSub(lhs, rhs, kind)
 	case ast.BinaryMul:
-		return ctUintVal(lhs * rhs), true
+		return checkedUintMul(lhs, rhs, maxVal, kind)
 	case ast.BinaryDiv:
-		if rhs == 0 {
-			return ctInvalidVal(), false
-		}
-
-		return ctUintVal(lhs / rhs), true
+		return checkedUintDiv(lhs, rhs, kind)
 	case ast.BinaryRem:
-		if rhs == 0 {
-			return ctInvalidVal(), false
-		}
-
-		return ctUintVal(lhs % rhs), true
+		return checkedUintRem(lhs, rhs, kind)
 	case ast.BinaryInvalid, ast.BinaryOr, ast.BinaryAnd, ast.BinaryEq, ast.BinaryNe,
 		ast.BinaryLt, ast.BinaryLe, ast.BinaryGt, ast.BinaryGe,
 		ast.BinaryBitOr, ast.BinaryBitXor, ast.BinaryBitAnd, ast.BinaryShl, ast.BinaryShr:
@@ -755,6 +1407,46 @@ func applyComptimeUintArith(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal, b
 	}
 
 	return ctInvalidVal(), false
+}
+
+func checkedUintAdd(lhs, rhs, maxVal uint64, kind IntKind) (comptimeVal, bool) {
+	if rhs > maxVal-lhs {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedUintVal(lhs+rhs, kind), true
+}
+
+func checkedUintSub(lhs, rhs uint64, kind IntKind) (comptimeVal, bool) {
+	if rhs > lhs {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedUintVal(lhs-rhs, kind), true
+}
+
+func checkedUintMul(lhs, rhs, maxVal uint64, kind IntKind) (comptimeVal, bool) {
+	if lhs != 0 && rhs > maxVal/lhs {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedUintVal(lhs*rhs, kind), true
+}
+
+func checkedUintDiv(lhs, rhs uint64, kind IntKind) (comptimeVal, bool) {
+	if rhs == 0 {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedUintVal(lhs/rhs, kind), true
+}
+
+func checkedUintRem(lhs, rhs uint64, kind IntKind) (comptimeVal, bool) {
+	if rhs == 0 {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedUintVal(lhs%rhs, kind), true
 }
 
 func applyComptimeUintCompare(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal, bool) {
@@ -776,18 +1468,31 @@ func applyComptimeUintCompare(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal,
 	return ctInvalidVal(), false
 }
 
-func applyComptimeUintBitwise(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal, bool) {
+func applyComptimeUintBitwise(binOp ast.BinaryOp, lhs, rhs uint64, kind IntKind) (comptimeVal, bool) {
+	width := uint64(bitWidth64)
+	if bitW := kind.BitWidth(); bitW > 0 {
+		width = uint64(bitW)
+	}
+
 	switch binOp {
 	case ast.BinaryBitAnd:
-		return ctUintVal(lhs & rhs), true
+		return ctTypedUintVal(lhs&rhs, kind), true
 	case ast.BinaryBitOr:
-		return ctUintVal(lhs | rhs), true
+		return ctTypedUintVal(lhs|rhs, kind), true
 	case ast.BinaryBitXor:
-		return ctUintVal(lhs ^ rhs), true
+		return ctTypedUintVal(lhs^rhs, kind), true
 	case ast.BinaryShl:
-		return ctUintVal(lhs << rhs), true
+		if rhs >= width {
+			return ctInvalidVal(), false
+		}
+
+		return ctTypedUintVal((lhs<<rhs)&unsignedKindMax(kind), kind), true
 	case ast.BinaryShr:
-		return ctUintVal(lhs >> rhs), true
+		if rhs >= width {
+			return ctInvalidVal(), false
+		}
+
+		return ctTypedUintVal(lhs>>rhs, kind), true
 	case ast.BinaryInvalid, ast.BinaryOr, ast.BinaryAnd, ast.BinaryEq, ast.BinaryNe,
 		ast.BinaryLt, ast.BinaryLe, ast.BinaryGt, ast.BinaryGe,
 		ast.BinaryAdd, ast.BinarySub, ast.BinaryMul, ast.BinaryDiv, ast.BinaryRem:
@@ -797,40 +1502,36 @@ func applyComptimeUintBitwise(binOp ast.BinaryOp, lhs, rhs uint64) (comptimeVal,
 	return ctInvalidVal(), false
 }
 
-func applyComptimeIntOp(binOp ast.BinaryOp, lhs, rhs int64) (comptimeVal, bool) {
+func applyComptimeIntOp(binOp ast.BinaryOp, lhs, rhs int64, kind IntKind) (comptimeVal, bool) {
 	switch binOp {
 	case ast.BinaryAdd, ast.BinarySub, ast.BinaryMul, ast.BinaryDiv, ast.BinaryRem:
-		return applyComptimeIntArith(binOp, lhs, rhs)
+		return applyComptimeIntArith(binOp, lhs, rhs, kind)
 	case ast.BinaryLt, ast.BinaryLe, ast.BinaryGt, ast.BinaryGe:
 		return applyComptimeIntCompare(binOp, lhs, rhs)
-	case ast.BinaryInvalid, ast.BinaryOr, ast.BinaryAnd, ast.BinaryEq, ast.BinaryNe,
-		ast.BinaryBitOr, ast.BinaryBitXor, ast.BinaryBitAnd, ast.BinaryShl, ast.BinaryShr:
+	case ast.BinaryBitAnd, ast.BinaryBitOr, ast.BinaryBitXor, ast.BinaryShl, ast.BinaryShr:
+		return applyComptimeIntBitwise(binOp, lhs, rhs)
+	case ast.BinaryInvalid, ast.BinaryOr, ast.BinaryAnd, ast.BinaryEq, ast.BinaryNe:
 		return ctInvalidVal(), false
 	}
 
 	return ctInvalidVal(), false
 }
 
-func applyComptimeIntArith(binOp ast.BinaryOp, lhs, rhs int64) (comptimeVal, bool) {
+func applyComptimeIntArith(binOp ast.BinaryOp, lhs, rhs int64, kind IntKind) (comptimeVal, bool) {
+	minVal := kind.MinSigned()
+	maxVal := maxSignedForKind(kind)
+
 	switch binOp {
 	case ast.BinaryAdd:
-		return ctIntVal(lhs + rhs), true
+		return checkedSignedAdd(lhs, rhs, minVal, maxVal, kind)
 	case ast.BinarySub:
-		return ctIntVal(lhs - rhs), true
+		return checkedSignedSub(lhs, rhs, minVal, maxVal, kind)
 	case ast.BinaryMul:
-		return ctIntVal(lhs * rhs), true
+		return checkedSignedMulVal(lhs, rhs, minVal, maxVal, kind)
 	case ast.BinaryDiv:
-		if rhs == 0 {
-			return ctInvalidVal(), false
-		}
-
-		return ctIntVal(lhs / rhs), true
+		return checkedSignedDiv(lhs, rhs, minVal, kind)
 	case ast.BinaryRem:
-		if rhs == 0 {
-			return ctInvalidVal(), false
-		}
-
-		return ctIntVal(lhs % rhs), true
+		return checkedSignedRem(lhs, rhs, minVal, kind)
 	case ast.BinaryInvalid, ast.BinaryOr, ast.BinaryAnd, ast.BinaryEq, ast.BinaryNe,
 		ast.BinaryLt, ast.BinaryLe, ast.BinaryGt, ast.BinaryGe,
 		ast.BinaryBitOr, ast.BinaryBitXor, ast.BinaryBitAnd, ast.BinaryShl, ast.BinaryShr:
@@ -838,6 +1539,74 @@ func applyComptimeIntArith(binOp ast.BinaryOp, lhs, rhs int64) (comptimeVal, boo
 	}
 
 	return ctInvalidVal(), false
+}
+
+func checkedSignedAdd(lhs, rhs, minVal, maxVal int64, kind IntKind) (comptimeVal, bool) {
+	if (rhs > 0 && lhs > maxVal-rhs) || (rhs < 0 && lhs < minVal-rhs) {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedIntVal(lhs+rhs, kind), true
+}
+
+func checkedSignedSub(lhs, rhs, minVal, maxVal int64, kind IntKind) (comptimeVal, bool) {
+	if (rhs < 0 && lhs > maxVal+rhs) || (rhs > 0 && lhs < minVal+rhs) {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedIntVal(lhs-rhs, kind), true
+}
+
+func checkedSignedDiv(lhs, rhs, minVal int64, kind IntKind) (comptimeVal, bool) {
+	if rhs == 0 || (lhs == minVal && rhs == -1) {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedIntVal(lhs/rhs, kind), true
+}
+
+func checkedSignedRem(lhs, rhs, minVal int64, kind IntKind) (comptimeVal, bool) {
+	if rhs == 0 || (lhs == minVal && rhs == -1) {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedIntVal(lhs%rhs, kind), true
+}
+
+func checkedSignedMulVal(lhs, rhs, minVal, maxVal int64, kind IntKind) (comptimeVal, bool) {
+	if lhs == 0 || rhs == 0 {
+		return ctTypedIntVal(0, kind), true
+	}
+
+	if sameSignMulOverflows(lhs, rhs, maxVal) || diffSignMulOverflows(lhs, rhs, minVal) {
+		return ctInvalidVal(), false
+	}
+
+	return ctTypedIntVal(lhs*rhs, kind), true
+}
+
+func sameSignMulOverflows(lhs, rhs, maxVal int64) bool {
+	if lhs > 0 && rhs > 0 {
+		return lhs > maxVal/rhs
+	}
+
+	if lhs < 0 && rhs < 0 {
+		return lhs < maxVal/rhs
+	}
+
+	return false
+}
+
+func diffSignMulOverflows(lhs, rhs, minVal int64) bool {
+	if lhs > 0 && rhs < 0 {
+		return rhs < minVal/lhs
+	}
+
+	if lhs < 0 && rhs > 0 {
+		return lhs < minVal/rhs
+	}
+
+	return false
 }
 
 func applyComptimeIntCompare(binOp ast.BinaryOp, lhs, rhs int64) (comptimeVal, bool) {
@@ -865,81 +1634,52 @@ func (state *analyzer) evalComptimeCall(
 	env map[string]comptimeVal,
 	depth int,
 ) (comptimeVal, bool) {
-	calleeIdent, isIdent := call.Callee.(*ast.IdentExpr)
-	if !isIdent {
+	if val, handled, ok := state.evalComptimeSpecialCall(mod, call, env, depth); handled {
+		return val, ok
+	}
+
+	targetMod, fnDecl := state.resolveComptimeFuncCallee(mod, call.Callee)
+	if fnDecl == nil || fnDecl.Body == nil || len(call.Args) != len(fnDecl.Params) {
 		return ctInvalidVal(), false
 	}
 
-	fnDecl, found := state.comptimeFuncs[mod.ID][calleeIdent.Name]
-	if !found || fnDecl == nil || fnDecl.Body == nil || len(call.Args) != len(fnDecl.Params) {
+	fnEnv, argsOK := state.bindComptimeCallArgs(mod, call, fnDecl.Params, env, depth)
+	if !argsOK {
 		return ctInvalidVal(), false
 	}
 
-	fnEnv := make(map[string]comptimeVal, len(fnDecl.Params))
-
-	for idx, param := range fnDecl.Params {
-		argVal, argOK := state.evalComptimeExpr(mod, call.Args[idx].Value, env, depth+1)
-		if !argOK {
-			return ctInvalidVal(), false
-		}
-
-		fnEnv[param.Name.Name] = argVal
-	}
-
-	retVal, returned, blockOK := state.evalComptimeBlock(mod, fnDecl.Body, fnEnv, depth+1)
-	if !blockOK || !returned {
+	retVal, sig, blockOK := state.evalComptimeBlockWithFlow(targetMod, fnDecl.Body, fnEnv, depth+1)
+	if !blockOK || sig != cfReturn {
 		return ctInvalidVal(), false
 	}
 
 	return retVal, true
 }
 
-func (state *analyzer) evalComptimeBlock(
+func (state *analyzer) bindComptimeCallArgs(
 	mod *Module,
-	block *ast.BlockStmt,
+	call *ast.CallExpr,
+	params []*ast.Param,
 	env map[string]comptimeVal,
 	depth int,
-) (comptimeVal, bool, bool) {
-	if block == nil {
-		return ctInvalidVal(), false, true
-	}
+) (map[string]comptimeVal, bool) {
+	fnEnv := make(map[string]comptimeVal, len(params))
 
-	for _, stmt := range block.Stmts {
-		retVal, returned, ok := state.evalComptimeStmt(mod, stmt, env, depth)
-		if !ok {
-			return ctInvalidVal(), false, false
+	for idx, param := range params {
+		if call.Args[idx].Label != nil && call.Args[idx].Label.IsValid() &&
+			call.Args[idx].Label.Name != param.Name.Name {
+			return nil, false
 		}
 
-		if returned {
-			return retVal, true, true
+		argVal, argOK := state.evalComptimeExpr(mod, call.Args[idx].Value, env, depth+1)
+		if !argOK {
+			return nil, false
 		}
+
+		fnEnv[param.Name.Name] = argVal
 	}
 
-	return ctInvalidVal(), false, true
-}
-
-func (state *analyzer) evalComptimeStmt(
-	mod *Module,
-	stmt ast.Stmt,
-	env map[string]comptimeVal,
-	depth int,
-) (comptimeVal, bool, bool) {
-	switch typed := stmt.(type) {
-	case *ast.ConstDecl:
-		return state.evalComptimeBinding(mod, typed.Name.Name, typed.Init, env, depth)
-	case *ast.VarDecl:
-		return state.evalComptimeBinding(mod, typed.Name.Name, typed.Init, env, depth)
-	case *ast.AssignStmt:
-		return state.evalComptimeAssignStmt(mod, typed, env, depth)
-	case *ast.ReturnStmt:
-		return state.evalComptimeReturnStmt(mod, typed, env, depth)
-	case *ast.IfStmt:
-		return state.evalComptimeIfStmt(mod, typed, env, depth)
-	case *ast.BlockStmt:
-		return state.evalComptimeBlock(mod, typed, env, depth)
-	default:
-		return ctInvalidVal(), false, false
-	}
+	return fnEnv, true
 }
 
 func (state *analyzer) evalComptimeBinding(
@@ -948,15 +1688,15 @@ func (state *analyzer) evalComptimeBinding(
 	initExpr ast.Expr,
 	env map[string]comptimeVal,
 	depth int,
-) (comptimeVal, bool, bool) {
+) bool {
 	val, ok := state.evalComptimeExpr(mod, initExpr, env, depth)
 	if !ok {
-		return ctInvalidVal(), false, false
+		return false
 	}
 
 	env[name] = val
 
-	return ctInvalidVal(), false, true
+	return true
 }
 
 func (state *analyzer) evalComptimeAssignStmt(
@@ -964,38 +1704,38 @@ func (state *analyzer) evalComptimeAssignStmt(
 	stmt *ast.AssignStmt,
 	env map[string]comptimeVal,
 	depth int,
-) (comptimeVal, bool, bool) {
+) bool {
 	ident, isIdent := stmt.Target.(*ast.IdentExpr)
 	if !isIdent {
-		return ctInvalidVal(), false, false
+		return false
 	}
 
 	rhs, rhsOK := state.evalComptimeExpr(mod, stmt.Value, env, depth)
 	if !rhsOK {
-		return ctInvalidVal(), false, false
+		return false
 	}
 
 	if stmt.Op == ast.Assign {
 		env[ident.Name] = rhs
 
-		return ctInvalidVal(), false, true
+		return true
 	}
 
 	binOp, hasBin := stmt.Op.BinaryOp()
 	cur, exists := env[ident.Name]
 
 	if !hasBin || !exists {
-		return ctInvalidVal(), false, false
+		return false
 	}
 
 	next, opOK := applyComptimeBinaryOp(binOp, cur, rhs)
 	if !opOK {
-		return ctInvalidVal(), false, false
+		return false
 	}
 
 	env[ident.Name] = next
 
-	return ctInvalidVal(), false, true
+	return true
 }
 
 func (state *analyzer) evalComptimeReturnStmt(
@@ -1014,26 +1754,4 @@ func (state *analyzer) evalComptimeReturnStmt(
 	}
 
 	return val, true, true
-}
-
-func (state *analyzer) evalComptimeIfStmt(
-	mod *Module,
-	stmt *ast.IfStmt,
-	env map[string]comptimeVal,
-	depth int,
-) (comptimeVal, bool, bool) {
-	cond, ok := state.evalComptimeExpr(mod, stmt.Cond, env, depth)
-	if !ok || cond.kind != ctBool {
-		return ctInvalidVal(), false, false
-	}
-
-	if cond.boolVal {
-		return state.evalComptimeBlock(mod, stmt.Then, env, depth)
-	}
-
-	if stmt.Else != nil {
-		return state.evalComptimeStmt(mod, stmt.Else, env, depth)
-	}
-
-	return ctInvalidVal(), false, true
 }

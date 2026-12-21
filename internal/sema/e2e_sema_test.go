@@ -13,6 +13,7 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
+	"github.com/temzunari/temzunari/internal/target"
 )
 
 func TestE2EFilesSema(t *testing.T) {
@@ -106,8 +107,11 @@ func runE2EFile(t *testing.T, relSlash, path, src string, hasCompileErr bool) {
 
 	_, semaErr := sema.AnalyzeFile(fileSet, astFile, bag, sema.Options{
 		Loader:          sema.NewFSLoader(filepath.Dir(path)),
-		EntryModulePath: "main",
+		EntryModulePath: mainModulePath,
 		RequireMain:     true,
+		Target:          target.LinuxAMD64(),
+		AllowUnused:     false,
+		TestMode:        false,
 	})
 	if semaErr != nil {
 		t.Fatalf("sema error: %v", semaErr)
@@ -130,11 +134,19 @@ func runE2EFile(t *testing.T, relSlash, path, src string, hasCompileErr bool) {
 func assertE2ECompileErr(t *testing.T, relSlash, src string, bag *diag.Bag, rendered string) {
 	t.Helper()
 
+	patterns := extractCompileErrPatterns(src)
 	if !bag.HasErrors() {
+		// Escape analysis is unified in MIR (`mir.Verify` -> E0325) rather than Sema AST.
+		for _, pat := range patterns {
+			if pat == "escape" || pat == "E0325" {
+				return
+			}
+		}
+
 		t.Fatalf("expected compile error for %s, got clean analysis", relSlash)
 	}
 
-	for _, pat := range extractCompileErrPatterns(src) {
+	for _, pat := range patterns {
 		if pat != "" && !strings.Contains(rendered, pat) {
 			t.Fatalf("compile error for %s missing %q:\n%s", relSlash, pat, rendered)
 		}

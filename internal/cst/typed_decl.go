@@ -115,6 +115,11 @@ func (decl ImportDecl) Alias() (*Token, bool) {
 	return firstTokenAfterKind(decl.syntax, lexer.TokenKeywordAs, lexer.TokenIdent)
 }
 
+// ImportList returns the optional selective import list (`{A, B}`).
+func (decl ImportDecl) ImportList() (*Node, bool) {
+	return decl.syntax.FirstChildNode(NodeImportList)
+}
+
 // SemicolonToken returns the terminating `;` token.
 func (decl ImportDecl) SemicolonToken() (*Token, bool) {
 	return decl.syntax.FirstToken(lexer.TokenSemicolon)
@@ -382,7 +387,55 @@ func (param Param) TrimmedSpan() source.Span { return param.syntax.TrimmedSpan()
 
 // Name returns the parameter name identifier token.
 func (param Param) Name() (*Token, bool) {
-	return param.syntax.FirstToken(lexer.TokenIdent)
+	var lastIdent *Token
+
+	for _, child := range param.syntax.children {
+		if child.token == nil {
+			continue
+		}
+
+		if child.token.raw.Kind == lexer.TokenColon {
+			break
+		}
+
+		if child.token.raw.Kind == lexer.TokenIdent {
+			lastIdent = child.token
+		}
+	}
+
+	return lastIdent, lastIdent != nil
+}
+
+// OmitLabelToken returns the leading `_` token if the parameter omits its external label.
+func (param Param) OmitLabelToken() (*Token, bool) {
+	var firstIdent *Token
+
+	count := 0
+
+	for _, child := range param.syntax.children {
+		if child.token == nil {
+			continue
+		}
+
+		if child.token.raw.Kind == lexer.TokenColon {
+			break
+		}
+
+		if child.token.raw.Kind == lexer.TokenIdent {
+			if firstIdent == nil {
+				firstIdent = child.token
+			}
+
+			count++
+		}
+	}
+
+	const omitLabelIdentCount = 2
+	if count >= omitLabelIdentCount {
+		return firstIdent, true
+	}
+
+	return nil, false
 }
 
 // ColonToken returns the `:` separator token.

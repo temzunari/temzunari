@@ -19,6 +19,10 @@ const (
 	TokenNewline
 	// TokenLineComment represents a single-line comment ("//...") excluding its newline.
 	TokenLineComment
+	// TokenBlockComment represents a nestable block comment ("/* ... */").
+	TokenBlockComment
+	// TokenShebang represents a leading "#!..." interpreter directive on line 1.
+	TokenShebang
 
 	// TokenIdent represents a non-keyword identifier ([A-Za-z_][A-Za-z0-9_]*).
 	TokenIdent
@@ -45,12 +49,16 @@ const (
 	TokenKeywordDefault
 	// TokenKeywordDefer represents the "defer" keyword.
 	TokenKeywordDefer
+	// TokenKeywordDyn represents the "dyn" keyword.
+	TokenKeywordDyn
 	// TokenKeywordElse represents the "else" keyword.
 	TokenKeywordElse
 	// TokenKeywordEnum represents the "enum" keyword.
 	TokenKeywordEnum
 	// TokenKeywordErrdefer represents the "errdefer" keyword.
 	TokenKeywordErrdefer
+	// TokenKeywordExtern represents the "extern" keyword.
+	TokenKeywordExtern
 	// TokenKeywordFalse represents the "false" keyword.
 	TokenKeywordFalse
 	// TokenKeywordFor represents the "for" keyword.
@@ -67,6 +75,8 @@ const (
 	TokenKeywordIn
 	// TokenKeywordMacro represents the "macro" keyword.
 	TokenKeywordMacro
+	// TokenKeywordPackage represents the "package" keyword.
+	TokenKeywordPackage
 	// TokenKeywordPublic represents the "public" keyword.
 	TokenKeywordPublic
 	// TokenKeywordQuote represents the "quote" keyword.
@@ -206,7 +216,11 @@ func (token Token) IsTrivia() bool {
 
 // IsTrivia reports whether kind is a whitespace, newline, or comment token.
 func (kind TokenKind) IsTrivia() bool {
-	return kind == TokenWhitespace || kind == TokenNewline || kind == TokenLineComment
+	return kind == TokenWhitespace ||
+		kind == TokenNewline ||
+		kind == TokenLineComment ||
+		kind == TokenBlockComment ||
+		kind == TokenShebang
 }
 
 // IsKeyword reports whether kind is a reserved language keyword.
@@ -273,16 +287,18 @@ func LookupKeyword(text string) TokenKind {
 
 func basicTokenName(kind TokenKind) string {
 	names := [...]string{
-		TokenInvalid:     "INVALID",
-		TokenEOF:         "EOF",
-		TokenWhitespace:  "WHITESPACE",
-		TokenNewline:     "NEWLINE",
-		TokenLineComment: "LINE_COMMENT",
-		TokenIdent:       "IDENT",
-		TokenInt:         "INT",
-		TokenFloat:       "FLOAT",
-		TokenString:      "STRING",
-		TokenByte:        "BYTE",
+		TokenInvalid:      "INVALID",
+		TokenEOF:          "EOF",
+		TokenWhitespace:   "WHITESPACE",
+		TokenNewline:      "NEWLINE",
+		TokenLineComment:  "LINE_COMMENT",
+		TokenBlockComment: "BLOCK_COMMENT",
+		TokenShebang:      "SHEBANG",
+		TokenIdent:        "IDENT",
+		TokenInt:          "INT",
+		TokenFloat:        "FLOAT",
+		TokenString:       "STRING",
+		TokenByte:         "BYTE",
 	}
 
 	return names[kind]
@@ -297,9 +313,11 @@ func keywordTokenName(kind TokenKind) string {
 		TokenKeywordContinue - TokenKeywordAs:  "continue",
 		TokenKeywordDefault - TokenKeywordAs:   "default",
 		TokenKeywordDefer - TokenKeywordAs:     "defer",
+		TokenKeywordDyn - TokenKeywordAs:       "dyn",
 		TokenKeywordElse - TokenKeywordAs:      "else",
 		TokenKeywordEnum - TokenKeywordAs:      "enum",
 		TokenKeywordErrdefer - TokenKeywordAs:  "errdefer",
+		TokenKeywordExtern - TokenKeywordAs:    "extern",
 		TokenKeywordFalse - TokenKeywordAs:     "false",
 		TokenKeywordFor - TokenKeywordAs:       "for",
 		TokenKeywordFunction - TokenKeywordAs:  "function",
@@ -308,6 +326,7 @@ func keywordTokenName(kind TokenKind) string {
 		TokenKeywordImport - TokenKeywordAs:    "import",
 		TokenKeywordIn - TokenKeywordAs:        "in",
 		TokenKeywordMacro - TokenKeywordAs:     "macro",
+		TokenKeywordPackage - TokenKeywordAs:   "package",
 		TokenKeywordPublic - TokenKeywordAs:    "public",
 		TokenKeywordQuote - TokenKeywordAs:     "quote",
 		TokenKeywordReturn - TokenKeywordAs:    "return",
@@ -410,12 +429,16 @@ func lookupKeywordDtoE(text string) TokenKind {
 		return TokenKeywordDefault
 	case "defer":
 		return TokenKeywordDefer
+	case "dyn":
+		return TokenKeywordDyn
 	case "else":
 		return TokenKeywordElse
 	case "enum":
 		return TokenKeywordEnum
 	case "errdefer":
 		return TokenKeywordErrdefer
+	case "extern":
+		return TokenKeywordExtern
 	default:
 		return TokenIdent
 	}
@@ -446,6 +469,8 @@ func lookupKeywordFtoM(text string) TokenKind {
 
 func lookupKeywordPtoS(text string) TokenKind {
 	switch text {
+	case "package":
+		return TokenKeywordPackage
 	case "public":
 		return TokenKeywordPublic
 	case "quote":

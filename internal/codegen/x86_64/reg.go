@@ -45,42 +45,128 @@ const (
 	// R15 is general-purpose register 15 (callee-saved).
 	R15 PhysReg = 15
 
+	// XMM0 is SSE2 vector/floating-point register 0.
+	XMM0 PhysReg = 16
+	// XMM1 is SSE2 vector/floating-point register 1.
+	XMM1 PhysReg = 17
+	// XMM2 is SSE2 vector/floating-point register 2.
+	XMM2 PhysReg = 18
+	// XMM3 is SSE2 vector/floating-point register 3.
+	XMM3 PhysReg = 19
+	// XMM4 is SSE2 vector/floating-point register 4.
+	XMM4 PhysReg = 20
+	// XMM5 is SSE2 vector/floating-point register 5.
+	XMM5 PhysReg = 21
+	// XMM6 is SSE2 vector/floating-point register 6.
+	XMM6 PhysReg = 22
+	// XMM7 is SSE2 vector/floating-point register 7.
+	XMM7 PhysReg = 23
+	// XMM8 is SSE2 vector/floating-point register 8.
+	XMM8 PhysReg = 24
+	// XMM9 is SSE2 vector/floating-point register 9.
+	XMM9 PhysReg = 25
+	// XMM10 is SSE2 vector/floating-point register 10.
+	XMM10 PhysReg = 26
+	// XMM11 is SSE2 vector/floating-point register 11.
+	XMM11 PhysReg = 27
+	// XMM12 is SSE2 vector/floating-point register 12.
+	XMM12 PhysReg = 28
+	// XMM13 is SSE2 vector/floating-point register 13.
+	XMM13 PhysReg = 29
+	// XMM14 is SSE2 vector/floating-point register 14 (scratch 0).
+	XMM14 PhysReg = 30
+	// XMM15 is SSE2 vector/floating-point register 15 (scratch 1).
+	XMM15 PhysReg = 31
+
 	// NoPhysReg represents an unassigned or invalid physical register.
 	NoPhysReg PhysReg = 0xFF
 )
 
-// ScratchRegA and ScratchRegB are reserved for spill reloads and Windmill cycle breaking.
+// RegBank distinguishes general-purpose integer registers from SSE2 XMM registers.
+type RegBank uint8
+
+const (
+	// BankGPR selects 64-bit general-purpose integer registers (RAX..R15).
+	BankGPR RegBank = iota
+	// BankXMM selects 128-bit SSE2 XMM registers (XMM0..XMM15).
+	BankXMM
+)
+
+// Scratch registers reserved for spill reloads and Windmill cycle breaking.
 const (
 	ScratchRegA = R11
 	ScratchRegB = R10
+	ScratchXMM0 = XMM14
+	ScratchXMM1 = XMM15
+	numPhysRegs = 32
 )
 
-// System V AMD64 ABI register classifications.
-func abiArgRegs() []PhysReg {
-	return []PhysReg{RDI, RSI, RDX, RCX, RegR8, RegR9}
+// IsXMM reports whether reg is an SSE2 XMM register (XMM0..XMM15).
+func (reg PhysReg) IsXMM() bool {
+	return reg >= XMM0 && reg <= XMM15
 }
 
-func abiRetRegs() []PhysReg {
-	return []PhysReg{RAX, RDX}
+// XMMIdx returns the 0..15 hardware encoding index for an XMM register.
+func (reg PhysReg) XMMIdx() byte {
+	return byte(reg - XMM0)
 }
 
-func callerSavedRegs() []PhysReg {
-	return []PhysReg{RAX, RCX, RDX, RSI, RDI, RegR8, RegR9, R10, R11}
+// NameXMM returns the Intel syntax name for an XMM register (e.g. "xmm0").
+func (reg PhysReg) NameXMM() string {
+	names := [...]string{
+		"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+		"xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+	}
+
+	if reg.IsXMM() {
+		return names[reg-XMM0]
+	}
+
+	return "xmm?"
+}
+
+// System V AMD64 ABI register classifications (returned as fixed-size arrays to avoid heap allocations).
+func abiArgRegsArray() [6]PhysReg {
+	return [6]PhysReg{RDI, RSI, RDX, RCX, RegR8, RegR9}
+}
+
+func abiRetRegsArray() [2]PhysReg {
+	return [2]PhysReg{RAX, RDX}
+}
+
+func callerSavedRegsArray() [25]PhysReg {
+	return [25]PhysReg{
+		RAX, RCX, RDX, RSI, RDI, RegR8, RegR9, R10, R11,
+		XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+		XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14, XMM15,
+	}
+}
+
+func allocatableRegsArray() [12]PhysReg {
+	return [12]PhysReg{RAX, RCX, RDX, RSI, RDI, RegR8, RegR9, RBX, R12, R13, R14, R15}
+}
+
+func allocatableXMMRegsArray() [14]PhysReg {
+	return [14]PhysReg{
+		XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+		XMM8, XMM9, XMM10, XMM11, XMM12, XMM13,
+	}
 }
 
 func allocatableRegs() []PhysReg {
-	return []PhysReg{RAX, RCX, RDX, RSI, RDI, RegR8, RegR9, RBX, R12, R13, R14, R15}
+	regs := allocatableRegsArray()
+
+	return regs[:]
+}
+
+func allocatableXMMRegs() []PhysReg {
+	regs := allocatableXMMRegsArray()
+
+	return regs[:]
 }
 
 func isCalleeSaved(reg PhysReg) bool {
-	switch reg {
-	case RBX, RBP, R12, R13, R14, R15:
-		return true
-	case RAX, RCX, RDX, RSP, RSI, RDI, RegR8, RegR9, R10, R11, NoPhysReg:
-		return false
-	default:
-		return false
-	}
+	return reg == RBX || reg == RBP || reg == R12 || reg == R13 || reg == R14 || reg == R15
 }
 
 // Name64 returns the 64-bit Intel syntax name for reg (e.g. "rax").
@@ -184,6 +270,10 @@ func (reg Reg) String() string {
 	}
 
 	if reg.IsPhys {
+		if reg.Phys.IsXMM() {
+			return reg.Phys.NameXMM()
+		}
+
 		return reg.Phys.Name64()
 	}
 
