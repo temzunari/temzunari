@@ -1,0 +1,574 @@
+import builtin;
+import std.collections;
+import std.io;
+import std.mem;
+import std.os;
+import std.result;
+
+// OS Layer file system operations gated by `io.Io` capability.
+// Supports permissions (`chmod`/`fchmod`/`create_with_mode`), metadata (`stat`/`fstat`),
+// directory traversal (`read_dir`/`create_dir_all`/`remove_dir_all`), atomic `rename`,
+// symlinks (`read_link`), cwd (`getcwd`/`chdir`), `seek`, and zero-copy `mmap_file`.
+
+const MAX_PATH_BUF: USize = 4096usize;
+const S_IFMT: UInt32 = 0o170000u32;
+const S_IFDIR: UInt32 = 0o040000u32;
+const S_IFREG: UInt32 = 0o100000u32;
+const S_IFLNK: UInt32 = 0o120000u32;
+
+public const DT_UNKNOWN: UInt8 = 0u8;
+public const DT_DIR: UInt8 = 4u8;
+public const DT_REG: UInt8 = 8u8;
+public const DT_LNK: UInt8 = 10u8;
+
+const O_DIRECTORY: USize = 0x10000usize;
+const F_OK: USize = 0usize;
+
+function os_error_to_io_error(err: os.OsError): io.IoError {
+    switch (err) {
+        case os.OsError.Perm: { return io.IoError.PermissionDenied; }
+        case os.OsError.Acces: { return io.IoError.PermissionDenied; }
+        case os.OsError.NoEnt: { return io.IoError.NotFound; }
+        case os.OsError.Intr: { return io.IoError.Interrupted; }
+        case os.OsError.Again: { return io.IoError.WouldBlock; }
+        case os.OsError.Exist: { return io.IoError.AlreadyExists; }
+        case os.OsError.Inval: { return io.IoError.InvalidInput; }
+        case os.OsError.Pipe: { return io.IoError.BrokenPipe; }
+        case os.OsError.Io: { return io.IoError.Other(code: 5i32); }
+        case os.OsError.NoMem: { return io.IoError.Other(code: 12i32); }
+        case os.OsError.Fault: { return io.IoError.Other(code: 14i32); }
+        case os.OsError.NotDir: { return io.IoError.Other(code: 20i32); }
+        case os.OsError.IsDir: { return io.IoError.Other(code: 21i32); }
+        case os.OsError.AddrInUse: { return io.IoError.Other(code: 98i32); }
+        case os.OsError.ConnRefused: { return io.IoError.Other(code: 111i32); }
+        case os.OsError.Unknown(code: code): { return io.error_from_errno(errno: Int32.truncate(value: code)); }
+    }
+}
+
+function copy_cpath(path: []const Byte, dst: []Byte): result.Result<USize, os.OsError> {
+    const n = len(value: path);
+    if (n == 0usize || n >= MAX_PATH_BUF) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Inval);
+    }
+    var i = 0usize;
+    for (i < n) {
+        if (path[i] == 0u8) {
+            return result.Result<USize, os.OsError>.Err(error: os.OsError.Inval);
+        }
+        dst[i] = path[i];
+        i++;
+    }
+    dst[n] = 0u8;
+    return result.Result<USize, os.OsError>.Ok(value: builtin.slice_ptr<Byte>(slice: dst));
+}
+
+public type FileMeta struct {
+    public size: UInt64
+    public mode: UInt32
+    public mtime_sec: Int64
+    public mtime_nsec: Int64
+}
+
+implement FileMeta {
+    public function is_file(self: *const Self): Bool {
+        return (self.mode & S_IFMT) == S_IFREG;
+    }
+
+    public function is_dir(self: *const Self): Bool {
+        return (self.mode & S_IFMT) == S_IFDIR;
+    }
+
+    public function is_symlink(self: *const Self): Bool {
+        return (self.mode & S_IFMT) == S_IFLNK;
+    }
+
+    public function permissions(self: *const Self): UInt32 {
+        return self.mode & 0o7777u32;
+    }
+}
+
+function read_le_u16(buf: []const Byte, off: USize): UInt16 {
+    return UInt16(value: buf[off]) | (UInt16(value: buf[off + 1usize]) << 8u16);
+}
+
+function read_le_u32(buf: []const Byte, off: USize): UInt32 {
+    return UInt32(value: buf[off])
+        | (UInt32(value: buf[off + 1usize]) << 8u32)
+        | (UInt32(value: buf[off + 2usize]) << 16u32)
+        | (UInt32(value: buf[off + 3usize]) << 24u32);
+}
+
+function read_le_u64(buf: []const Byte, off: USize): UInt64 {
+    return UInt64(value: read_le_u32(buf: buf, off: off))
+        | (UInt64(value: read_le_u32(buf: buf, off: off + 4usize)) << 32u64);
+}
+
+function meta_from_linux_stat(buf: []const Byte): FileMeta {
+    // Linux x86-64 `struct stat`: st_mode @ 24 (u32), st_size @ 48 (i64), st_mtime @ 88 (i64), st_mtime_nsec @ 96 (i64).
+    const mode = read_le_u32(buf: buf, off: 24usize);
+    const sz_i = Int64.bit_cast(value: read_le_u64(buf: buf, off: 48usize));
+    var sz = 0u64;
+    if (sz_i > 0i64) {
+        sz = UInt64.bit_cast(value: sz_i);
+    }
+    const mtime = Int64.bit_cast(value: read_le_u64(buf: buf, off: 88usize));
+    const mtime_nsec = Int64.bit_cast(value: read_le_u64(buf: buf, off: 96usize));
+    return FileMeta(size: sz, mode: mode, mtime_sec: mtime, mtime_nsec: mtime_nsec);
+}
+
+function meta_from_linux_statx(buf: []const Byte): FileMeta {
+    // Linux `struct statx`: stx_mode @ 28 (u16), stx_size @ 40 (u64), stx_mtime.tv_sec @ 96 (i64), tv_nsec @ 104 (u32).
+    const mode = UInt32(value: read_le_u16(buf: buf, off: 28usize));
+    const sz = read_le_u64(buf: buf, off: 40usize);
+    const mtime = Int64.bit_cast(value: read_le_u64(buf: buf, off: 96usize));
+    const mtime_nsec = Int64(value: read_le_u32(buf: buf, off: 104usize));
+    return FileMeta(size: sz, mode: mode, mtime_sec: mtime, mtime_nsec: mtime_nsec);
+}
+
+public type File struct {
+    public fd: UInt32
+}
+
+implement io.RawWriter for File {
+    function write_once(self: *Self, data: []const Byte): result.Result<USize, io.IoError> {
+        const res = os.write(fd: self.fd, data: data);
+        switch (res) {
+            case result.Result.Ok(value: n): { return result.Result<USize, io.IoError>.Ok(value: n); }
+            case result.Result.Err(error: e): {
+                return result.Result<USize, io.IoError>.Err(error: os_error_to_io_error(err: e));
+            }
+        }
+    }
+
+    function flush(self: *Self): result.Result<USize, io.IoError> {
+        _ = self;
+        return result.Result<USize, io.IoError>.Ok(value: 0usize);
+    }
+}
+
+implement io.RawReader for File {
+    function read_once(self: *Self, buf: []Byte): result.Result<USize, io.IoError> {
+        const res = os.read(fd: self.fd, buf: buf);
+        switch (res) {
+            case result.Result.Ok(value: n): { return result.Result<USize, io.IoError>.Ok(value: n); }
+            case result.Result.Err(error: e): {
+                return result.Result<USize, io.IoError>.Err(error: os_error_to_io_error(err: e));
+            }
+        }
+    }
+}
+
+implement File {
+    public function open_read(ctx: io.Io, path: []const Byte): result.Result<File, os.OsError> {
+        if (ctx.is_mock) {
+            return result.Result<File, os.OsError>.Err(error: os.OsError.NoEnt);
+        }
+        var cbuf: [4096usize]Byte;
+        const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+        const fd = os.openat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, flags: os.O_RDONLY | os.O_CLOEXEC, mode: 0usize)?;
+        return result.Result<File, os.OsError>.Ok(value: File(fd: fd));
+    }
+
+    public function create_with_mode(ctx: io.Io, path: []const Byte, mode: USize): result.Result<File, os.OsError> {
+        if (ctx.is_mock) {
+            return result.Result<File, os.OsError>.Err(error: os.OsError.Perm);
+        }
+        var cbuf: [4096usize]Byte;
+        const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+        const flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC;
+        const fd = os.openat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, flags: flags, mode: mode)?;
+        return result.Result<File, os.OsError>.Ok(value: File(fd: fd));
+    }
+
+    public function create(ctx: io.Io, path: []const Byte): result.Result<File, os.OsError> {
+        return File.create_with_mode(ctx: ctx, path: path, mode: 420usize); // 0644
+    }
+
+    public function read(self: *Self, buf: []Byte): result.Result<USize, os.OsError> {
+        return os.read(fd: self.fd, buf: buf);
+    }
+
+    public function write_all(self: *Self, data: []const Byte): result.Result<USize, os.OsError> {
+        const total = len(value: data);
+        var off = 0usize;
+        for (off < total) {
+            const n = os.write(fd: self.fd, data: data[off:total])?;
+            if (n == 0usize) {
+                return result.Result<USize, os.OsError>.Err(error: os.OsError.Io);
+            }
+            off += n;
+        }
+        return result.Result<USize, os.OsError>.Ok(value: off);
+    }
+
+    public function seek(self: *Self, offset: Int64, whence: USize): result.Result<USize, os.OsError> {
+        return os.lseek(fd: self.fd, offset: offset, whence: whence);
+    }
+
+    public function metadata(self: *const Self): result.Result<FileMeta, os.OsError> {
+        var st_buf: [144usize]Byte;
+        _ = os.fstat_raw(fd: self.fd, statbuf_addr: builtin.slice_ptr<Byte>(slice: st_buf[0usize:144usize]))?;
+        return result.Result<FileMeta, os.OsError>.Ok(value: meta_from_linux_stat(buf: st_buf[0usize:144usize]));
+    }
+
+    public function set_permissions(self: *Self, mode: USize): result.Result<USize, os.OsError> {
+        return os.fchmod(fd: self.fd, mode: mode);
+    }
+
+    public function close(self: *Self) {
+        _ = os.close(fd: self.fd);
+    }
+}
+
+public function write_file_with_mode(ctx: io.Io, path: []const Byte, data: []const Byte, mode: USize): result.Result<USize, os.OsError> {
+    var f = File.create_with_mode(ctx: ctx, path: path, mode: mode)?;
+    defer f.close();
+    const written = f.write_all(data: data)?;
+    _ = f.set_permissions(mode: mode)?;
+    return result.Result<USize, os.OsError>.Ok(value: written);
+}
+
+public function write_file(ctx: io.Io, path: []const Byte, data: []const Byte): result.Result<USize, os.OsError> {
+    var f = File.create(ctx: ctx, path: path)?;
+    defer f.close();
+    return f.write_all(data: data);
+}
+
+// Fast file read: pre-allocates via `fstat` and reads in 64 KiB bulk chunks using `extend_from_slice`.
+public function read_file(ctx: io.Io, alloc: mem.Allocator, path: []const Byte): result.Result<collections.Vec<Byte>, os.OsError> {
+    var f = File.open_read(ctx: ctx, path: path)?;
+    defer f.close();
+
+    var out = collections.vec_empty<Byte>();
+    const meta_res = f.metadata();
+    switch (meta_res) {
+        case result.Result.Ok(value: meta): {
+            if (meta.size > 0u64) {
+                const pre = USize.truncate(value: meta.size);
+                if (out.reserve(alloc: alloc, additional: pre).is_err()) {
+                    out.deinit(alloc: alloc);
+                    return result.Result<collections.Vec<Byte>, os.OsError>.Err(error: os.OsError.NoMem);
+                }
+            }
+        }
+        case result.Result.Err(error: _): {}
+    }
+
+    var chunk: [65536usize]Byte;
+    for (true) {
+        const read_res = f.read(buf: chunk[0usize:65536usize]);
+        switch (read_res) {
+            case result.Result.Err(error: e): {
+                out.deinit(alloc: alloc);
+                return result.Result<collections.Vec<Byte>, os.OsError>.Err(error: e);
+            }
+            case result.Result.Ok(value: n): {
+                if (n == 0usize) {
+                    return result.Result<collections.Vec<Byte>, os.OsError>.Ok(value: out);
+                }
+                const ext = out.extend_from_slice(alloc: alloc, slice: chunk[0usize:n]);
+                if (ext.is_err()) {
+                    out.deinit(alloc: alloc);
+                    return result.Result<collections.Vec<Byte>, os.OsError>.Err(error: os.OsError.NoMem);
+                }
+            }
+        }
+    }
+    return result.Result<collections.Vec<Byte>, os.OsError>.Ok(value: out);
+}
+
+public function chmod(ctx: io.Io, path: []const Byte, mode: USize): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    return os.chmod_cstr(path_addr: paddr, mode: mode);
+}
+
+public function stat(ctx: io.Io, path: []const Byte): result.Result<FileMeta, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<FileMeta, os.OsError>.Err(error: os.OsError.NoEnt);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    var stx_buf: [256usize]Byte;
+    _ = os.statx_cstr(
+        dirfd: os.AT_FDCWD,
+        path_addr: paddr,
+        flags: 0usize,
+        mask: os.STATX_BASIC_STATS,
+        statx_addr: builtin.slice_ptr<Byte>(slice: stx_buf[0usize:256usize]),
+    )?;
+    return result.Result<FileMeta, os.OsError>.Ok(value: meta_from_linux_statx(buf: stx_buf[0usize:256usize]));
+}
+
+public function remove_file(ctx: io.Io, path: []const Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    return os.unlinkat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, flags: 0usize);
+}
+
+public function remove_dir(ctx: io.Io, path: []const Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    return os.unlinkat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, flags: os.AT_REMOVEDIR);
+}
+
+public function create_dir(ctx: io.Io, path: []const Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    return os.mkdirat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, mode: 493usize); // 0755
+}
+
+public function create_dir_all(ctx: io.Io, path: []const Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    const n = len(value: path);
+    if (n == 0usize || n >= MAX_PATH_BUF) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Inval);
+    }
+    var i = 0usize;
+    for (i < n) {
+        if (i > 0usize && path[i] == '/') {
+            const sub = path[0usize:i];
+            const res = create_dir(ctx: ctx, path: sub);
+            switch (res) {
+                case result.Result.Ok(value: _): {}
+                case result.Result.Err(error: os.OsError.Exist): {}
+                case result.Result.Err(error: e): {
+                    return result.Result<USize, os.OsError>.Err(error: e);
+                }
+            }
+        }
+        i++;
+    }
+    const last = create_dir(ctx: ctx, path: path);
+    switch (last) {
+        case result.Result.Ok(value: v): { return result.Result<USize, os.OsError>.Ok(value: v); }
+        case result.Result.Err(error: os.OsError.Exist): { return result.Result<USize, os.OsError>.Ok(value: 0usize); }
+        case result.Result.Err(error: e): { return result.Result<USize, os.OsError>.Err(error: e); }
+    }
+}
+
+public function rename(ctx: io.Io, old_path: []const Byte, new_path: []const Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    var obuf: [4096usize]Byte;
+    var nbuf: [4096usize]Byte;
+    const oaddr = copy_cpath(path: old_path, dst: obuf[0usize:4096usize])?;
+    const naddr = copy_cpath(path: new_path, dst: nbuf[0usize:4096usize])?;
+    return os.renameat_cstr(olddirfd: os.AT_FDCWD, old_addr: oaddr, newdirfd: os.AT_FDCWD, new_addr: naddr);
+}
+
+public function read_link(ctx: io.Io, path: []const Byte, dst: []Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.NoEnt);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    return os.readlinkat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, buf: dst);
+}
+
+public function getcwd(ctx: io.Io, dst: []Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    return os.getcwd_into(buf: dst);
+}
+
+public function chdir(ctx: io.Io, path: []const Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    return os.chdir_cstr(path_addr: paddr);
+}
+
+// Uses `faccessat(AT_FDCWD, path, F_OK)` so directories and write-only files are reported accurately.
+public function exists(ctx: io.Io, path: []const Byte): Bool {
+    if (ctx.is_mock) {
+        return false;
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr_res = copy_cpath(path: path, dst: cbuf[0usize:4096usize]);
+    switch (paddr_res) {
+        case result.Result.Err(error: _): { return false; }
+        case result.Result.Ok(value: paddr): {
+            const res = os.faccessat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, mode: F_OK);
+            return res.is_ok();
+        }
+    }
+}
+
+public type DirEntry struct {
+    public name: collections.String
+    public d_type: UInt8
+}
+
+implement DirEntry {
+    public function is_dir(self: *const Self): Bool { return self.d_type == DT_DIR; }
+    public function is_file(self: *const Self): Bool { return self.d_type == DT_REG; }
+    public function deinit(self: *Self, alloc: mem.Allocator) { self.name.deinit(alloc: alloc); }
+}
+
+// Reads directory entries (excluding `.` and `..`) via Linux `getdents64(2)`.
+public function read_dir(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    path: []const Byte,
+): result.Result<collections.Vec<DirEntry>, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<collections.Vec<DirEntry>, os.OsError>.Err(error: os.OsError.NoEnt);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    const fd = os.openat_cstr(
+        dirfd: os.AT_FDCWD,
+        path_addr: paddr,
+        flags: os.O_RDONLY | O_DIRECTORY | os.O_CLOEXEC,
+        mode: 0usize,
+    )?;
+    defer _ = os.close(fd: fd);
+
+    var entries = collections.vec_empty<DirEntry>();
+    var raw_buf: [8192usize]Byte;
+    for (true) {
+        const n_res = os.getdents64(fd: fd, buf: raw_buf[0usize:8192usize]);
+        switch (n_res) {
+            case result.Result.Err(error: e): {
+                var k = 0usize;
+                for (k < entries.len()) {
+                    const sl = entries.as_mut_slice();
+                    sl[k].deinit(alloc: alloc);
+                    k++;
+                }
+                entries.deinit(alloc: alloc);
+                return result.Result<collections.Vec<DirEntry>, os.OsError>.Err(error: e);
+            }
+            case result.Result.Ok(value: n): {
+                if (n == 0usize) {
+                    return result.Result<collections.Vec<DirEntry>, os.OsError>.Ok(value: entries);
+                }
+                // linux_dirent64 layout: d_ino(8), d_off(8), d_reclen(2), d_type(1), d_name(NUL-terminated)
+                var off = 0usize;
+                for (off + 19usize <= n) {
+                    const reclen = USize(value: raw_buf[off + 16usize])
+                        | (USize(value: raw_buf[off + 17usize]) << 8usize);
+                    if (reclen < 19usize || off + reclen > n) {
+                        break;
+                    }
+                    const dtype = raw_buf[off + 18usize];
+                    const name_start = off + 19usize;
+                    var name_end = name_start;
+                    for (name_end < off + reclen && raw_buf[name_end] != 0u8) {
+                        name_end++;
+                    }
+                    const name_slice: []const Byte = raw_buf[name_start:name_end];
+                    if (name_slice != "." && name_slice != "..") {
+                        const s_res = collections.String.from_bytes(alloc: alloc, bytes: name_slice);
+                        switch (s_res) {
+                            case result.Result.Ok(value: s): {
+                                const p = entries.push(alloc: alloc, value: DirEntry(name: s, d_type: dtype));
+                                if (p.is_err()) {
+                                    var s_mut = s;
+                                    s_mut.deinit(alloc: alloc);
+                                }
+                            }
+                            case result.Result.Err(error: _): {}
+                        }
+                    }
+                    off += reclen;
+                }
+            }
+        }
+    }
+    return result.Result<collections.Vec<DirEntry>, os.OsError>.Ok(value: entries);
+}
+
+public function remove_dir_all(ctx: io.Io, alloc: mem.Allocator, path: []const Byte): result.Result<USize, os.OsError> {
+    var entries = read_dir(ctx: ctx, alloc: alloc, path: path)?;
+    var i = 0usize;
+    for (i < entries.len()) {
+        const ent_sl = entries.as_slice();
+        var child = collections.String.from_bytes(alloc: alloc, bytes: path)
+            .expect(message: "remove_dir_all path");
+        if (len(value: path) > 0usize && path[len(value: path) - 1usize] != '/') {
+            _ = child.push_byte(alloc: alloc, b: '/');
+        }
+        _ = child.push_str(alloc: alloc, text: ent_sl[i].name.as_bytes());
+        if (ent_sl[i].is_dir()) {
+            _ = remove_dir_all(ctx: ctx, alloc: alloc, path: child.as_bytes())?;
+        } else {
+            _ = remove_file(ctx: ctx, path: child.as_bytes())?;
+        }
+        child.deinit(alloc: alloc);
+        i++;
+    }
+    var j = 0usize;
+    for (j < entries.len()) {
+        const sl = entries.as_mut_slice();
+        sl[j].deinit(alloc: alloc);
+        j++;
+    }
+    entries.deinit(alloc: alloc);
+    return remove_dir(ctx: ctx, path: path);
+}
+
+// Zero-copy read-only memory-mapped file region (`mmap_file`).
+public type MmapRegion struct {
+    addr: USize
+    size: USize
+}
+
+implement MmapRegion {
+    public function as_bytes(self: *const Self): []const Byte {
+        if (self.size == 0usize || self.addr == 0usize) {
+            return "";
+        }
+        return builtin.slice_from_raw<Byte>(ptr: self.addr, len: self.size);
+    }
+
+    public function len(self: *const Self): USize {
+        return self.size;
+    }
+
+    public function unmap(self: *Self) {
+        if (self.addr != 0usize && self.size > 0usize) {
+            _ = os.munmap_raw(addr: self.addr, length: self.size);
+            self.addr = 0usize;
+            self.size = 0usize;
+        }
+    }
+}
+
+public function mmap_file(ctx: io.Io, path: []const Byte): result.Result<MmapRegion, os.OsError> {
+    var f = File.open_read(ctx: ctx, path: path)?;
+    defer f.close();
+    const meta = f.metadata()?;
+    if (meta.size == 0u64) {
+        return result.Result<MmapRegion, os.OsError>.Ok(value: MmapRegion(addr: 0usize, size: 0usize));
+    }
+    const sz = USize.truncate(value: meta.size);
+    const addr = os.mmap_raw(
+        addr: 0usize,
+        length: sz,
+        prot: os.PROT_READ,
+        flags: os.MAP_PRIVATE,
+        fd: Int32.bit_cast(value: f.fd),
+        offset: 0usize,
+    )?;
+    return result.Result<MmapRegion, os.OsError>.Ok(value: MmapRegion(addr: addr, size: sz));
+}

@@ -1,0 +1,369 @@
+import builtin;
+import std.os;
+import std.time;
+import std.option;
+
+// OS Layer Linux futex-based synchronization primitives backed by UnsafeCell for sound `*const Self` interior mutability:
+// Mutex, RwLock (waiter-aware conditional wake), Condvar (with timeout), Once (with Callable), WaitGroup, Channel.
+
+public type Mutex<T> struct {
+    state: UnsafeCell<UInt32>
+    value: UnsafeCell<T>
+}
+
+implement<T> Send for Mutex<T> where T: Send {}
+implement<T> Sync for Mutex<T> where T: Send {}
+
+public function mutex_init<T>(value: T): Mutex<T> {
+    return Mutex<T>(state: UnsafeCell.new(value: 0u32), value: UnsafeCell.new(value: value));
+}
+
+implement<T> Mutex<T> {
+    public function lock(self: *const Self): *T {
+        const state_ptr = self.state.get();
+        const prev = builtin.atomic_cmpxchg<UInt32>(
+            ptr: state_ptr,
+            expected: 0u32,
+            desired: 1u32,
+            success_order: builtin.AtomicOrder.Acquire,
+            failure_order: builtin.AtomicOrder.Monotonic,
+        );
+        if (prev != 0u32) {
+            self.lock_contended();
+        }
+        return self.value.get();
+    }
+
+    function lock_contended(self: *const Self) {
+        const state_ptr = self.state.get();
+        for (builtin.atomic_xchg<UInt32>(
+            ptr: state_ptr,
+            value: 2u32,
+            order: builtin.AtomicOrder.Acquire,
+        ) != 0u32) {
+            os.futex_wait(addr: state_ptr, expected: 2u32);
+        }
+    }
+
+    public function unlock(self: *const Self) {
+        const state_ptr = self.state.get();
+        const prev = builtin.atomic_xchg<UInt32>(
+            ptr: state_ptr,
+            value: 0u32,
+            order: builtin.AtomicOrder.Release,
+        );
+        if (prev == 2u32) {
+            _ = os.futex_wake(addr: state_ptr, count: 1u32);
+        }
+    }
+}
+
+public type RwLock<T> struct {
+    state: UnsafeCell<UInt32>
+    waiters: UnsafeCell<UInt32>
+    value: UnsafeCell<T>
+}
+
+implement<T> Send for RwLock<T> where T: Send {}
+implement<T> Sync for RwLock<T> where T: Send, T: Sync {}
+
+const RW_WRITER: UInt32 = 0xffffffffu32;
+
+public function rwlock_init<T>(value: T): RwLock<T> {
+    return RwLock<T>(
+        state: UnsafeCell.new(value: 0u32),
+        waiters: UnsafeCell.new(value: 0u32),
+        value: UnsafeCell.new(value: value),
+    );
+}
+
+implement<T> RwLock<T> {
+    public function read_lock(self: *const Self): *const T {
+        const state_ptr = self.state.get();
+        const waiters_ptr = self.waiters.get();
+        for (true) {
+            const s = builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.Acquire);
+            if (s != RW_WRITER) {
+                const prev = builtin.atomic_cmpxchg<UInt32>(
+                    ptr: state_ptr,
+                    expected: s,
+                    desired: s + 1u32,
+                    success_order: builtin.AtomicOrder.Acquire,
+                    failure_order: builtin.AtomicOrder.Monotonic,
+                );
+                if (prev == s) {
+                    return self.value.get();
+                }
+            } else {
+                _ = builtin.atomic_rmw_add<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+                os.futex_wait(addr: state_ptr, expected: RW_WRITER);
+                _ = builtin.atomic_rmw_sub<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+            }
+        }
+        return self.value.get();
+    }
+
+    public function read_unlock(self: *const Self) {
+        const state_ptr = self.state.get();
+        const waiters_ptr = self.waiters.get();
+        const prev = builtin.atomic_rmw_sub<UInt32>(
+            ptr: state_ptr,
+            value: 1u32,
+            order: builtin.AtomicOrder.Release,
+        );
+        if (prev == 1u32) {
+            // Only invoke futex_wake when a writer/reader is actually waiting (avoids uncontended syscall).
+            if (builtin.atomic_load<UInt32>(ptr: waiters_ptr, order: builtin.AtomicOrder.Acquire) > 0u32) {
+                _ = os.futex_wake(addr: state_ptr, count: 1u32);
+            }
+        }
+    }
+
+    public function write_lock(self: *const Self): *T {
+        const state_ptr = self.state.get();
+        const waiters_ptr = self.waiters.get();
+        for (true) {
+            const s = builtin.atomic_cmpxchg<UInt32>(
+                ptr: state_ptr,
+                expected: 0u32,
+                desired: RW_WRITER,
+                success_order: builtin.AtomicOrder.Acquire,
+                failure_order: builtin.AtomicOrder.Monotonic,
+            );
+            if (s == 0u32) {
+                return self.value.get();
+            }
+            _ = builtin.atomic_rmw_add<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+            os.futex_wait(addr: state_ptr, expected: s);
+            _ = builtin.atomic_rmw_sub<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+        }
+        return self.value.get();
+    }
+
+    public function write_unlock(self: *const Self) {
+        const state_ptr = self.state.get();
+        const waiters_ptr = self.waiters.get();
+        builtin.atomic_store<UInt32>(ptr: state_ptr, value: 0u32, order: builtin.AtomicOrder.Release);
+        if (builtin.atomic_load<UInt32>(ptr: waiters_ptr, order: builtin.AtomicOrder.Acquire) > 0u32) {
+            _ = os.futex_wake(addr: state_ptr, count: 0x7fffffffu32);
+        }
+    }
+}
+
+public type Condvar struct {
+    seq: UnsafeCell<UInt32>
+}
+
+implement Send for Condvar {}
+implement Sync for Condvar {}
+
+implement Condvar {
+    public function init(): Condvar {
+        return Condvar(seq: UnsafeCell.new(value: 0u32));
+    }
+
+    public function notify_one(self: *const Self) {
+        const seq_ptr = self.seq.get();
+        _ = builtin.atomic_rmw_add<UInt32>(ptr: seq_ptr, value: 1u32, order: builtin.AtomicOrder.Release);
+        _ = os.futex_wake(addr: seq_ptr, count: 1u32);
+    }
+
+    public function notify_all(self: *const Self) {
+        const seq_ptr = self.seq.get();
+        _ = builtin.atomic_rmw_add<UInt32>(ptr: seq_ptr, value: 1u32, order: builtin.AtomicOrder.Release);
+        _ = os.futex_wake(addr: seq_ptr, count: 0x7fffffffu32);
+    }
+
+    public function wait<T>(self: *const Self, mutex: *const Mutex<T>): *T {
+        const seq_ptr = self.seq.get();
+        const s = builtin.atomic_load<UInt32>(ptr: seq_ptr, order: builtin.AtomicOrder.Acquire);
+        mutex.unlock();
+        os.futex_wait(addr: seq_ptr, expected: s);
+        return mutex.lock();
+    }
+
+    // Waits up to `timeout`; returns true if woken before timeout, false if timed out.
+    public function wait_timeout<T>(self: *const Self, mutex: *const Mutex<T>, timeout: time.Duration): Bool {
+        const seq_ptr = self.seq.get();
+        const s = builtin.atomic_load<UInt32>(ptr: seq_ptr, order: builtin.AtomicOrder.Acquire);
+        const norm = timeout.normalized();
+        var ts = os.Timespec(tv_sec: Int64.bit_cast(value: norm.secs), tv_nsec: Int64(value: norm.nanos));
+        mutex.unlock();
+        const woken = os.futex_wait_timeout_addr(raw_addr: os.addr_of<UInt32>(ptr: seq_ptr), expected: s, timeout: &ts);
+        _ = mutex.lock();
+        return woken;
+    }
+}
+
+public type Once struct {
+    state: UnsafeCell<UInt32>
+}
+
+implement Send for Once {}
+implement Sync for Once {}
+
+implement Once {
+    public function init(): Once {
+        return Once(state: UnsafeCell.new(value: 0u32));
+    }
+
+    public function call_once(self: *const Self, init_fn: function()) {
+        const state_ptr = self.state.get();
+        if (builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.Acquire) == 2u32) {
+            return;
+        }
+        const prev = builtin.atomic_cmpxchg<UInt32>(
+            ptr: state_ptr,
+            expected: 0u32,
+            desired: 1u32,
+            success_order: builtin.AtomicOrder.Acquire,
+            failure_order: builtin.AtomicOrder.Acquire,
+        );
+        if (prev == 0u32) {
+            init_fn();
+            builtin.atomic_store<UInt32>(ptr: state_ptr, value: 2u32, order: builtin.AtomicOrder.Release);
+            _ = os.futex_wake(addr: state_ptr, count: 0x7fffffffu32);
+            return;
+        }
+        for (builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.Acquire) != 2u32) {
+            os.futex_wait(addr: state_ptr, expected: 1u32);
+        }
+    }
+
+    public function call_once_with<F, A>(self: *const Self, cb: *F, arg: A) where F: Callable<A, Output = Void> {
+        const state_ptr = self.state.get();
+        if (builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.Acquire) == 2u32) {
+            return;
+        }
+        const prev = builtin.atomic_cmpxchg<UInt32>(
+            ptr: state_ptr,
+            expected: 0u32,
+            desired: 1u32,
+            success_order: builtin.AtomicOrder.Acquire,
+            failure_order: builtin.AtomicOrder.Acquire,
+        );
+        if (prev == 0u32) {
+            cb.call(args: arg);
+            builtin.atomic_store<UInt32>(ptr: state_ptr, value: 2u32, order: builtin.AtomicOrder.Release);
+            _ = os.futex_wake(addr: state_ptr, count: 0x7fffffffu32);
+            return;
+        }
+        for (builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.Acquire) != 2u32) {
+            os.futex_wait(addr: state_ptr, expected: 1u32);
+        }
+    }
+}
+
+public type WaitGroup struct {
+    count: UnsafeCell<UInt32>
+}
+
+implement Send for WaitGroup {}
+implement Sync for WaitGroup {}
+
+implement WaitGroup {
+    public function init(): WaitGroup {
+        return WaitGroup(count: UnsafeCell.new(value: 0u32));
+    }
+
+    public function add(self: *const Self, delta: UInt32) {
+        _ = builtin.atomic_rmw_add<UInt32>(ptr: self.count.get(), value: delta, order: builtin.AtomicOrder.AcqRel);
+    }
+
+    public function done(self: *const Self) {
+        const ptr = self.count.get();
+        const prev = builtin.atomic_rmw_sub<UInt32>(ptr: ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+        if (prev == 1u32) {
+            _ = os.futex_wake(addr: ptr, count: 0x7fffffffu32);
+        }
+    }
+
+    public function wait(self: *const Self) {
+        const ptr = self.count.get();
+        for (true) {
+            const cur = builtin.atomic_load<UInt32>(ptr: ptr, order: builtin.AtomicOrder.Acquire);
+            if (cur == 0u32) {
+                return;
+            }
+            os.futex_wait(addr: ptr, expected: cur);
+        }
+    }
+}
+
+// Bounded MPMC Channel backed by a caller-provided ring slice + Mutex + Condvars (zero allocation).
+type ChannelState<T> struct {
+    buf: []T
+    head: USize
+    tail: USize
+    count: USize
+    closed: Bool
+}
+
+public type Channel<T> struct {
+    mu: Mutex<ChannelState<T>>
+    not_empty: Condvar
+    not_full: Condvar
+}
+
+implement<T> Send for Channel<T> where T: Send {}
+implement<T> Sync for Channel<T> where T: Send {}
+
+public function channel_init<T>(storage: []T): Channel<T> {
+    return Channel<T>(
+        mu: mutex_init<ChannelState<T>>(value: ChannelState<T>(
+            buf: storage,
+            head: 0usize,
+            tail: 0usize,
+            count: 0usize,
+            closed: false,
+        )),
+        not_empty: Condvar.init(),
+        not_full: Condvar.init(),
+    );
+}
+
+implement<T> Channel<T> {
+    public function send(self: *const Self, value: T): Bool {
+        var st = self.mu.lock();
+        const cap = len(value: st.buf);
+        for (st.count >= cap && !st.closed) {
+            st = self.not_full.wait<ChannelState<T>>(mutex: &self.mu);
+        }
+        if (st.closed || cap == 0usize) {
+            self.mu.unlock();
+            return false;
+        }
+        st.buf[st.tail] = value;
+        st.tail = (st.tail + 1usize) % cap;
+        st.count++;
+        self.mu.unlock();
+        self.not_empty.notify_one();
+        return true;
+    }
+
+    public function recv(self: *const Self): option.Option<T> {
+        var st = self.mu.lock();
+        const cap = len(value: st.buf);
+        for (st.count == 0usize && !st.closed) {
+            st = self.not_empty.wait<ChannelState<T>>(mutex: &self.mu);
+        }
+        if (st.count == 0usize || cap == 0usize) {
+            self.mu.unlock();
+            return option.Option<T>.None;
+        }
+        const val = st.buf[st.head];
+        st.head = (st.head + 1usize) % cap;
+        st.count--;
+        self.mu.unlock();
+        self.not_full.notify_one();
+        return option.Option<T>.Some(value: val);
+    }
+
+    public function close(self: *const Self) {
+        const st = self.mu.lock();
+        st.closed = true;
+        self.mu.unlock();
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}

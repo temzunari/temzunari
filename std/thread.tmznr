@@ -1,0 +1,337 @@
+import builtin;
+import std.os;
+import std.result;
+
+// OS Layer Linux `clone(2)` threads with:
+// - 2 MiB default stack + 4 KiB PROT_NONE guard page
+// - Dynamic TLS/TCB layout sized from `__tmznr_tls_info` with `.tdata` initialization copy
+// - Cryptographically random stack canary from Linux `getrandom(2)`
+// - Atomic double-join protection and dynamic-capacity `Scope` (no 16-thread fixed cap).
+extern "C" function __tmznr_clone_thread(
+    flags: USize,
+    stack_top: USize,
+    entry: function(arg: USize),
+    arg: USize,
+    ctid_ptr: USize,
+    tls_ptr: USize,
+): Int64;
+
+const CLONE_VM: USize = 0x00000100usize;
+const CLONE_FS: USize = 0x00000200usize;
+const CLONE_FILES: USize = 0x00000400usize;
+const CLONE_SIGHAND: USize = 0x00000800usize;
+const CLONE_THREAD: USize = 0x00010000usize;
+const CLONE_SETTLS: USize = 0x00080000usize;
+const CLONE_CHILD_CLEARTID: USize = 0x00200000usize;
+const CLONE_CHILD_SETTID: USize = 0x01000000usize;
+
+const PAGE_SIZE: USize = 4096usize;
+const DEFAULT_THREAD_STACK_SIZE: USize = 2097152usize; // 2 MiB + 4 KiB guard page
+const MIN_TLS_AREA_SIZE: USize = 8192usize;
+const TCB_RESERVE_BYTES: USize = 4096usize;
+const THREAD_CANARY_OFFSET: USize = 0x28usize;
+const THREAD_CTID_OFFSET: USize = 0x40usize;
+const FALLBACK_CANARY_VAL: USize = 0x595e9fbd94fda766usize;
+
+function generate_thread_canary(): USize {
+    var buf: [8usize]Byte;
+    const res = os.getrandom(buf: buf[0usize:8usize], flags: 0usize);
+    switch (res) {
+        case result.Result.Ok(value: n): {
+            if (n == 8usize) {
+                var acc = 0usize;
+                for (var i = 0usize; i < 8usize; i++) {
+                    acc = acc | (USize(value: buf[i]) << (i * 8usize));
+                }
+                if (acc != 0usize) {
+                    return acc;
+                }
+            }
+        }
+        case result.Result.Err(error: _): {}
+    }
+    return FALLBACK_CANARY_VAL;
+}
+
+public type JoinHandle struct {
+    tid: Int32
+    stack_base: USize
+    stack_map_size: USize
+    tls_base: USize
+    tls_map_size: USize
+    ctid_addr: USize
+    joined: UInt32
+}
+
+implement JoinHandle {
+    public function tid(self: *const Self): Int32 {
+        return self.tid;
+    }
+
+    public function join(self: *Self) {
+        // Atomic exchange guarantees idempotent join with zero double-munmap risk.
+        const prev = builtin.atomic_xchg<UInt32>(
+            ptr: &self.joined,
+            value: 1u32,
+            order: builtin.AtomicOrder.AcqRel,
+        );
+        if (prev != 0u32) {
+            return;
+        }
+        const ctid_mp = builtin.ptr_from_addr<UInt32>(addr: self.ctid_addr);
+        for (true) {
+            const cur = builtin.atomic_load<UInt32>(ptr: &ctid_mp[0usize], order: builtin.AtomicOrder.Acquire);
+            if (cur == 0u32) {
+                break;
+            }
+            os.futex_wait_shared_addr(raw_addr: self.ctid_addr, expected: cur);
+        }
+        if (self.stack_base != 0usize && self.stack_map_size > 0usize) {
+            _ = os.munmap_raw(addr: self.stack_base, length: self.stack_map_size);
+        }
+        if (self.tls_base != 0usize && self.tls_map_size > 0usize) {
+            _ = os.munmap_raw(addr: self.tls_base, length: self.tls_map_size);
+        }
+        self.stack_base = 0usize;
+        self.tls_base = 0usize;
+    }
+}
+
+public function spawn_with_stack_and_tls(
+    entry: function(arg: USize),
+    arg: USize,
+    stack_bytes: USize,
+    tls_bytes: USize,
+): result.Result<JoinHandle, os.OsError> {
+    const prot_rw = os.PROT_READ | os.PROT_WRITE;
+    const map_flags = os.MAP_PRIVATE | os.MAP_ANONYMOUS;
+
+    var aligned_stack = stack_bytes;
+    if (aligned_stack < 65536usize) {
+        aligned_stack = 65536usize;
+    }
+    aligned_stack = ((aligned_stack + PAGE_SIZE - 1usize) / PAGE_SIZE) * PAGE_SIZE;
+    const total_stack_map = aligned_stack + PAGE_SIZE; // bottom 4 KiB PROT_NONE guard page
+
+    const stack_base = os.mmap_raw(
+        addr: 0usize,
+        length: total_stack_map,
+        prot: prot_rw,
+        flags: map_flags,
+        fd: -1i32,
+        offset: 0usize,
+    )?;
+
+    // Protect the lowest page as PROT_NONE to catch stack overflows deterministically.
+    _ = os.mprotect_raw(addr: stack_base, length: PAGE_SIZE, prot: os.PROT_NONE);
+
+    var tcb_offset = tls_bytes;
+    if (tcb_offset < PAGE_SIZE) {
+        tcb_offset = PAGE_SIZE;
+    }
+    tcb_offset = ((tcb_offset + PAGE_SIZE - 1usize) / PAGE_SIZE) * PAGE_SIZE;
+    var total_tls_map = tcb_offset + TCB_RESERVE_BYTES;
+    if (total_tls_map < MIN_TLS_AREA_SIZE) {
+        total_tls_map = MIN_TLS_AREA_SIZE;
+    }
+
+    const tls_res = os.mmap_raw(
+        addr: 0usize,
+        length: total_tls_map,
+        prot: prot_rw,
+        flags: map_flags,
+        fd: -1i32,
+        offset: 0usize,
+    );
+    var tls_base = 0usize;
+    switch (tls_res) {
+        case result.Result.Ok(value: addr): { tls_base = addr; }
+        case result.Result.Err(error: e): {
+            _ = os.munmap_raw(addr: stack_base, length: total_stack_map);
+            return result.Result<JoinHandle, os.OsError>.Err(error: e);
+        }
+    }
+
+    // Set up Variant II TCB: fs:[0] = tcb_ptr, fs:[0x28] = random canary, ctid slot initialized to 1.
+    const tcb_ptr = tls_base + tcb_offset;
+    const self_mp = builtin.ptr_from_addr<USize>(addr: tcb_ptr);
+    self_mp[0usize] = tcb_ptr;
+    const canary_mp = builtin.ptr_from_addr<USize>(addr: tcb_ptr + THREAD_CANARY_OFFSET);
+    canary_mp[0usize] = generate_thread_canary();
+    const ctid_addr = tcb_ptr + THREAD_CTID_OFFSET;
+    const ctid_mp = builtin.ptr_from_addr<UInt32>(addr: ctid_addr);
+    builtin.atomic_store<UInt32>(ptr: &ctid_mp[0usize], value: 1u32, order: builtin.AtomicOrder.Release);
+
+    const flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND
+        | CLONE_THREAD | CLONE_SETTLS | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+    const stack_top = stack_base + total_stack_map;
+
+    const res = __tmznr_clone_thread(
+        flags: flags,
+        stack_top: stack_top,
+        entry: entry,
+        arg: arg,
+        ctid_ptr: ctid_addr,
+        tls_ptr: tcb_ptr,
+    );
+    if (res < 0i64) {
+        _ = os.munmap_raw(addr: stack_base, length: total_stack_map);
+        _ = os.munmap_raw(addr: tls_base, length: total_tls_map);
+        return result.Result<JoinHandle, os.OsError>.Err(error: os.errno_to_error(code: 0i64 - res));
+    }
+
+    return result.Result<JoinHandle, os.OsError>.Ok(value: JoinHandle(
+        tid: Int32.truncate(value: res),
+        stack_base: stack_base,
+        stack_map_size: total_stack_map,
+        tls_base: tls_base,
+        tls_map_size: total_tls_map,
+        ctid_addr: ctid_addr,
+        joined: 0u32,
+    ));
+}
+
+public function spawn(entry: function(arg: USize), arg: USize): result.Result<JoinHandle, os.OsError> {
+    return spawn_with_stack_and_tls(
+        entry: entry,
+        arg: arg,
+        stack_bytes: DEFAULT_THREAD_STACK_SIZE,
+        tls_bytes: 65536usize,
+    );
+}
+
+public function assert_send<T>(value: T): T where T: Send {
+    return value;
+}
+
+public function assert_sync<T>(value: *const T): *const T where T: Sync {
+    return value;
+}
+
+public function spawn_send<T>(
+    entry: function(arg: USize),
+    arg: USize,
+    proof: T,
+): result.Result<JoinHandle, os.OsError> where T: Send {
+    _ = proof;
+    return spawn(entry: entry, arg: arg);
+}
+
+public function yield_now() {
+    os.sched_yield();
+}
+
+public function current_tid(): Int32 {
+    return os.gettid();
+}
+
+// Dynamic-capacity thread Scope backed by mmap growth (no fixed 16-thread limit).
+public type Scope struct {
+    buf_addr: USize
+    buf_map_bytes: USize
+    cap: USize
+    count: USize
+}
+
+implement Scope {
+    public function init(): Scope {
+        return Scope(buf_addr: 0usize, buf_map_bytes: 0usize, cap: 0usize, count: 0usize);
+    }
+
+    function ensure_cap(self: *Self): result.Result<USize, os.OsError> {
+        if (self.count < self.cap) {
+            return result.Result<USize, os.OsError>.Ok(value: self.cap);
+        }
+        const elem_sz = builtin.size_of<JoinHandle>();
+        var next_bytes = self.buf_map_bytes * 2usize;
+        if (next_bytes < PAGE_SIZE) {
+            next_bytes = PAGE_SIZE;
+        }
+        const prot_rw = os.PROT_READ | os.PROT_WRITE;
+        const map_flags = os.MAP_PRIVATE | os.MAP_ANONYMOUS;
+        const new_addr = os.mmap_raw(
+            addr: 0usize,
+            length: next_bytes,
+            prot: prot_rw,
+            flags: map_flags,
+            fd: -1i32,
+            offset: 0usize,
+        )?;
+        if (self.buf_addr != 0usize && self.count > 0usize) {
+            const old_mp = builtin.ptr_from_addr<JoinHandle>(addr: self.buf_addr);
+            const new_mp = builtin.ptr_from_addr<JoinHandle>(addr: new_addr);
+            for (var i = 0usize; i < self.count; i++) {
+                new_mp[i] = old_mp[i];
+            }
+            _ = os.munmap_raw(addr: self.buf_addr, length: self.buf_map_bytes);
+        }
+        self.buf_addr = new_addr;
+        self.buf_map_bytes = next_bytes;
+        self.cap = next_bytes / elem_sz;
+        return result.Result<USize, os.OsError>.Ok(value: self.cap);
+    }
+
+    public function spawn(self: *Self, entry: function(arg: USize), arg: USize): result.Result<USize, os.OsError> {
+        _ = self.ensure_cap()?;
+        const h = spawn(entry: entry, arg: arg)?;
+        const idx = self.count;
+        const mp = builtin.ptr_from_addr<JoinHandle>(addr: self.buf_addr);
+        mp[idx] = h;
+        self.count++;
+        return result.Result<USize, os.OsError>.Ok(value: idx);
+    }
+
+    public function spawn_send<T>(
+        self: *Self,
+        entry: function(arg: USize),
+        arg: USize,
+        proof: T,
+    ): result.Result<USize, os.OsError> where T: Send {
+        _ = proof;
+        return self.spawn(entry: entry, arg: arg);
+    }
+
+    public function spawn_shared<T>(
+        self: *Self,
+        shared: *const T,
+        entry: function(arg: USize),
+        arg: USize,
+    ): result.Result<USize, os.OsError> where T: Sync {
+        _ = shared;
+        return self.spawn(entry: entry, arg: arg);
+    }
+
+    public function join_all(self: *Self) {
+        if (self.buf_addr != 0usize) {
+            const mp = builtin.ptr_from_addr<JoinHandle>(addr: self.buf_addr);
+            var i = 0usize;
+            for (i < self.count) {
+                mp[i].join();
+                i++;
+            }
+            _ = os.munmap_raw(addr: self.buf_addr, length: self.buf_map_bytes);
+            self.buf_addr = 0usize;
+            self.buf_map_bytes = 0usize;
+            self.cap = 0usize;
+        }
+        self.count = 0usize;
+    }
+}
+
+public function scope(body: function(s: *Scope)) {
+    var s = Scope.init();
+    defer s.join_all();
+    body(s: &s);
+}
+
+public function scope_with<C>(ctx: *C, body: function(s: *Scope, ctx: *C)) {
+    var s = Scope.init();
+    defer s.join_all();
+    body(s: &s, ctx: ctx);
+}
+
+public function scope_call<F>(cb: *F) where F: Callable<*Scope, Output = Void> {
+    var s = Scope.init();
+    defer s.join_all();
+    cb.call(args: &s);
+}

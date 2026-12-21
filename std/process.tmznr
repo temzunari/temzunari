@@ -1,0 +1,350 @@
+import builtin;
+import std.io;
+import std.os;
+import std.mem;
+import std.result;
+import std.option;
+
+// OS Layer child process management with ExitStatus signal decoding and full Command builder (args, env, cwd, pipes).
+public type ExitStatus struct {
+    public raw: Int32
+}
+
+implement ExitStatus {
+    public function signaled(self: *const Self): Bool {
+        const sig = self.raw & 0x7fi32;
+        return sig != 0i32 && sig != 0x7fi32;
+    }
+
+    public function signal(self: *const Self): option.Option<Int32> {
+        if (!self.signaled()) {
+            return option.Option<Int32>.None;
+        }
+        return option.Option<Int32>.Some(value: self.raw & 0x7fi32);
+    }
+
+    public function success(self: *const Self): Bool {
+        return !self.signaled() && ((self.raw >> 8i32) & 0xffi32) == 0i32;
+    }
+
+    // Returns exit code for normal exit, or -(signal) when terminated by a signal (POSIX/waitpid safe).
+    public function code(self: *const Self): Int32 {
+        if (self.signaled()) {
+            return 0i32 - (self.raw & 0x7fi32);
+        }
+        return (self.raw >> 8i32) & 0xffi32;
+    }
+}
+
+public function pid(): Int32 {
+    return os.getpid();
+}
+
+public function exit(code: Int32) {
+    os.exit_group(status: code);
+}
+
+function has_nul(s: []const Byte): Bool {
+    const n = len(value: s);
+    for (var i = 0usize; i < n; i++) {
+        if (s[i] == 0u8) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function copy_cstr_checked(src: []const Byte, dst: []Byte): result.Result<USize, os.OsError> {
+    const n = len(value: src);
+    if (n == 0usize || n >= len(value: dst) || has_nul(s: src)) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Inval);
+    }
+    for (var i = 0usize; i < n; i++) {
+        dst[i] = src[i];
+    }
+    dst[n] = 0u8;
+    return result.Result<USize, os.OsError>.Ok(value: builtin.slice_ptr<Byte>(slice: dst));
+}
+
+// Runs a zero-argument executable at `program_path` using fork + execve + wait4.
+public function run_simple(ctx: io.Io, program_path: []const Byte): result.Result<ExitStatus, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<ExitStatus, os.OsError>.Err(error: os.OsError.Perm);
+    }
+
+    var pbuf: [4096usize]Byte;
+    const paddr = copy_cstr_checked(src: program_path, dst: pbuf[0usize:4096usize])?;
+
+    const child_pid = os.fork()?;
+    if (child_pid == 0i32) {
+        var argv: [2usize]USize = [2usize]USize{paddr, 0usize};
+        var envp: [1usize]USize = [1usize]USize{0usize};
+        const argv_addr = builtin.slice_ptr<USize>(slice: argv[0usize:2usize]);
+        const envp_addr = builtin.slice_ptr<USize>(slice: envp[0usize:1usize]);
+        _ = builtin.syscall3(num: os.SYS_EXECVE, a1: paddr, a2: argv_addr, a3: envp_addr);
+        os.exit_group(status: 127i32);
+    }
+
+    var status = 0i32;
+    const status_addr = os.addr_of<Int32>(ptr: &status);
+    _ = os.wait4(pid: child_pid, status_ptr: status_addr, options: 0usize)?;
+    return result.Result<ExitStatus, os.OsError>.Ok(value: ExitStatus(raw: status));
+}
+
+public type CommandOutput struct {
+    public status: ExitStatus
+    public stdout: []Byte
+    public stderr: []Byte
+}
+
+implement CommandOutput {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        if (len(value: self.stdout) > 0usize) {
+            alloc.free<Byte>(slice: self.stdout);
+        }
+        if (len(value: self.stderr) > 0usize) {
+            alloc.free<Byte>(slice: self.stderr);
+        }
+    }
+}
+
+public type Command struct {
+    program: []const Byte
+    args: [64usize][]const Byte
+    arg_count: USize
+    envs: [64usize][]const Byte
+    env_count: USize
+    cwd: []const Byte
+}
+
+function read_fd_all(alloc: mem.Allocator, fd: UInt32): result.Result<[]Byte, os.OsError> {
+    var cap = 4096usize;
+    var buf_res = alloc.alloc_uninit<Byte>(count: cap);
+    var buf: []Byte = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+    switch (buf_res) {
+        case result.Result.Ok(value: b): { buf = b; }
+        case result.Result.Err(error: _): { return result.Result<[]Byte, os.OsError>.Err(error: os.OsError.NoMem); }
+    }
+    var used = 0usize;
+    for (true) {
+        if (used >= cap) {
+            const new_cap = cap * 2usize;
+            const grown = alloc.realloc<Byte>(slice: buf, new_count: new_cap);
+            switch (grown) {
+                case result.Result.Ok(value: b): {
+                    buf = b;
+                    cap = new_cap;
+                }
+                case result.Result.Err(error: _): {
+                    alloc.free<Byte>(slice: buf);
+                    return result.Result<[]Byte, os.OsError>.Err(error: os.OsError.NoMem);
+                }
+            }
+        }
+        const read_res = os.read(fd: fd, buf: buf[used:cap]);
+        switch (read_res) {
+            case result.Result.Ok(value: n): {
+                if (n == 0usize) {
+                    if (used == 0usize) {
+                        alloc.free<Byte>(slice: buf);
+                        return result.Result<[]Byte, os.OsError>.Ok(
+                            value: builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize),
+                        );
+                    }
+                    const exact = alloc.realloc<Byte>(slice: buf, new_count: used);
+                    switch (exact) {
+                        case result.Result.Ok(value: b): { return result.Result<[]Byte, os.OsError>.Ok(value: b); }
+                        case result.Result.Err(error: _): {
+                            alloc.free<Byte>(slice: buf);
+                            return result.Result<[]Byte, os.OsError>.Err(error: os.OsError.NoMem);
+                        }
+                    }
+                }
+                used += n;
+            }
+            case result.Result.Err(error: e): {
+                alloc.free<Byte>(slice: buf);
+                return result.Result<[]Byte, os.OsError>.Err(error: e);
+            }
+        }
+    }
+    return result.Result<[]Byte, os.OsError>.Ok(value: buf);
+}
+
+implement Command {
+    public function new(program: []const Byte): Command {
+        var empty_args: [64usize][]const Byte;
+        var empty_envs: [64usize][]const Byte;
+        return Command(
+            program: program,
+            args: empty_args,
+            arg_count: 0usize,
+            envs: empty_envs,
+            env_count: 0usize,
+            cwd: "",
+        );
+    }
+
+    public function arg(self: *Self, value: []const Byte) {
+        if (self.arg_count < 64usize) {
+            self.args[self.arg_count] = value;
+            self.arg_count++;
+        }
+    }
+
+    public function env_entry(self: *Self, kv: []const Byte) {
+        if (self.env_count < 64usize) {
+            self.envs[self.env_count] = kv;
+            self.env_count++;
+        }
+    }
+
+    public function current_dir(self: *Self, dir: []const Byte) {
+        self.cwd = dir;
+    }
+
+    // Spawns command with stdout/stderr captured via `pipe2` + `dup2` and waits for completion.
+    public function output(self: *const Self, ctx: io.Io, alloc: mem.Allocator): result.Result<CommandOutput, os.OsError> {
+        if (ctx.is_mock) {
+            return result.Result<CommandOutput, os.OsError>.Err(error: os.OsError.Perm);
+        }
+
+        // Pack all NUL-terminated strings (program, args, envs, optional cwd) into a contiguous arena buffer.
+        var total_str = len(value: self.program) + 1usize;
+        if (has_nul(s: self.program) || len(value: self.program) == 0usize) {
+            return result.Result<CommandOutput, os.OsError>.Err(error: os.OsError.Inval);
+        }
+        for (var i = 0usize; i < self.arg_count; i++) {
+            if (has_nul(s: self.args[i])) {
+                return result.Result<CommandOutput, os.OsError>.Err(error: os.OsError.Inval);
+            }
+            total_str += len(value: self.args[i]) + 1usize;
+        }
+        for (var i = 0usize; i < self.env_count; i++) {
+            if (has_nul(s: self.envs[i])) {
+                return result.Result<CommandOutput, os.OsError>.Err(error: os.OsError.Inval);
+            }
+            total_str += len(value: self.envs[i]) + 1usize;
+        }
+        if (len(value: self.cwd) > 0usize) {
+            if (has_nul(s: self.cwd)) {
+                return result.Result<CommandOutput, os.OsError>.Err(error: os.OsError.Inval);
+            }
+            total_str += len(value: self.cwd) + 1usize;
+        }
+
+        const str_buf_res = alloc.alloc_uninit<Byte>(count: total_str);
+        var str_buf: []Byte = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (str_buf_res) {
+            case result.Result.Ok(value: b): { str_buf = b; }
+            case result.Result.Err(error: _): { return result.Result<CommandOutput, os.OsError>.Err(error: os.OsError.NoMem); }
+        }
+        defer alloc.free<Byte>(slice: str_buf);
+
+        const base_addr = builtin.slice_ptr<Byte>(slice: str_buf);
+        var pos = 0usize;
+        var argv: [66usize]USize;
+        var envp: [65usize]USize;
+
+        const prog_addr = base_addr + pos;
+        for (var j = 0usize; j < len(value: self.program); j++) {
+            str_buf[pos] = self.program[j];
+            pos++;
+        }
+        str_buf[pos] = 0u8;
+        pos++;
+        argv[0usize] = prog_addr;
+
+        for (var i = 0usize; i < self.arg_count; i++) {
+            argv[i + 1usize] = base_addr + pos;
+            const a = self.args[i];
+            for (var j = 0usize; j < len(value: a); j++) {
+                str_buf[pos] = a[j];
+                pos++;
+            }
+            str_buf[pos] = 0u8;
+            pos++;
+        }
+        argv[self.arg_count + 1usize] = 0usize;
+
+        for (var i = 0usize; i < self.env_count; i++) {
+            envp[i] = base_addr + pos;
+            const e = self.envs[i];
+            for (var j = 0usize; j < len(value: e); j++) {
+                str_buf[pos] = e[j];
+                pos++;
+            }
+            str_buf[pos] = 0u8;
+            pos++;
+        }
+        envp[self.env_count] = 0usize;
+
+        var cwd_addr = 0usize;
+        if (len(value: self.cwd) > 0usize) {
+            cwd_addr = base_addr + pos;
+            for (var j = 0usize; j < len(value: self.cwd); j++) {
+                str_buf[pos] = self.cwd[j];
+                pos++;
+            }
+            str_buf[pos] = 0u8;
+            pos++;
+        }
+
+        const out_pipe = os.pipe2(flags: os.O_CLOEXEC)?;
+        const err_pipe_res = os.pipe2(flags: os.O_CLOEXEC);
+        var err_pipe = os.PipeFds(read_fd: 0u32, write_fd: 0u32);
+        switch (err_pipe_res) {
+            case result.Result.Ok(value: p): { err_pipe = p; }
+            case result.Result.Err(error: e): {
+                _ = os.close(fd: out_pipe.read_fd);
+                _ = os.close(fd: out_pipe.write_fd);
+                return result.Result<CommandOutput, os.OsError>.Err(error: e);
+            }
+        }
+
+        const child_pid = os.fork()?;
+        if (child_pid == 0i32) {
+            _ = os.close(fd: out_pipe.read_fd);
+            _ = os.close(fd: err_pipe.read_fd);
+            _ = os.dup2(oldfd: out_pipe.write_fd, newfd: 1u32);
+            _ = os.dup2(oldfd: err_pipe.write_fd, newfd: 2u32);
+            _ = os.close(fd: out_pipe.write_fd);
+            _ = os.close(fd: err_pipe.write_fd);
+            if (cwd_addr != 0usize) {
+                const ch = os.chdir_cstr(path_addr: cwd_addr);
+                if (ch.is_err()) {
+                    os.exit_group(status: 126i32);
+                }
+            }
+            const argv_addr = builtin.slice_ptr<USize>(slice: argv[0usize:66usize]);
+            const envp_addr = builtin.slice_ptr<USize>(slice: envp[0usize:65usize]);
+            _ = builtin.syscall3(num: os.SYS_EXECVE, a1: prog_addr, a2: argv_addr, a3: envp_addr);
+            os.exit_group(status: 127i32);
+        }
+
+        _ = os.close(fd: out_pipe.write_fd);
+        _ = os.close(fd: err_pipe.write_fd);
+
+        const out_bytes = read_fd_all(alloc: alloc, fd: out_pipe.read_fd)?;
+        _ = os.close(fd: out_pipe.read_fd);
+        const err_bytes_res = read_fd_all(alloc: alloc, fd: err_pipe.read_fd);
+        _ = os.close(fd: err_pipe.read_fd);
+        var err_bytes: []Byte = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (err_bytes_res) {
+            case result.Result.Ok(value: b): { err_bytes = b; }
+            case result.Result.Err(error: e): {
+                if (len(value: out_bytes) > 0usize) {
+                    alloc.free<Byte>(slice: out_bytes);
+                }
+                return result.Result<CommandOutput, os.OsError>.Err(error: e);
+            }
+        }
+
+        var status = 0i32;
+        const status_addr = os.addr_of<Int32>(ptr: &status);
+        _ = os.wait4(pid: child_pid, status_ptr: status_addr, options: 0usize)?;
+        return result.Result<CommandOutput, os.OsError>.Ok(
+            value: CommandOutput(status: ExitStatus(raw: status), stdout: out_bytes, stderr: err_bytes),
+        );
+    }
+}
