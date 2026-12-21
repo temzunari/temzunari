@@ -10,11 +10,13 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/temzunari/temzunari/internal/sema"
 )
@@ -28,6 +30,8 @@ const (
 	fileURLPrefix       = "file://"
 	shortHashDisplayLen = 12
 	depCandidateCap     = 4
+	depHTTPTimeout      = 60 * time.Second
+	depMaxHTTPRedirects = 10
 )
 
 var (
@@ -43,6 +47,12 @@ var (
 	ErrHTTPStatus = errors.New("remote dependency HTTP error")
 	// ErrUnsafeGitArgument indicates a git URL or revision begins with '-' (option injection guard).
 	ErrUnsafeGitArgument = errors.New("git dependency argument must not begin with '-'")
+	// ErrInvalidDepName indicates a dependency name contains path separators, traversal, or unsafe characters.
+	ErrInvalidDepName = errors.New("invalid dependency name")
+	// ErrUnsafeURLScheme indicates a remote dependency URL or redirect uses a disallowed scheme.
+	ErrUnsafeURLScheme = errors.New("unsupported remote dependency URL scheme")
+	// ErrTooManyRedirects indicates a remote dependency download exceeded the HTTP redirect limit.
+	ErrTooManyRedirects = errors.New("too many HTTP redirects while fetching dependency")
 	// ErrDependencyCycle indicates a circular dependency graph across manifests.
 	ErrDependencyCycle = errors.New("cyclic dependency detected")
 	// ErrDependencyConflict indicates two dependents request incompatible versions/sources of the same package.
@@ -288,6 +298,11 @@ func resolveSingleDep(
 	existingLock *Lockfile,
 	opts ResolveOptions,
 ) (ResolvedDep, error) {
+	nameErr := validateDepName(spec.Name)
+	if nameErr != nil {
+		return ResolvedDep{}, nameErr
+	}
+
 	// Prefer vendored copy when present (offline & deterministic supply-chain mode).
 	vendoredDir := filepath.Join(rootManifest.RootDir, vendorDirName, spec.Name)
 
@@ -296,6 +311,15 @@ func resolveSingleDep(
 		return finalizeResolvedDep(spec, vendoredDir, "vendor", existingLock)
 	}
 
+	return resolveDepSource(ownerManifest, spec, existingLock, opts)
+}
+
+func resolveDepSource(
+	ownerManifest *Manifest,
+	spec DependencySpec,
+	existingLock *Lockfile,
+	opts ResolveOptions,
+) (ResolvedDep, error) {
 	switch {
 	case spec.Path != "":
 		localDir := spec.Path
@@ -468,13 +492,77 @@ func fetchFileURLDep(spec DependencySpec, localPath, destDir string) (string, er
 	})
 }
 
+func validateDepName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "..") {
+		return fmt.Errorf("%w: %q", ErrInvalidDepName, name)
+	}
+
+	first := name[0]
+	if !isDepNameLeadByte(first) {
+		return fmt.Errorf("%w: %q must start with an ASCII letter, digit, or '_'", ErrInvalidDepName, name)
+	}
+
+	for idx := range len(name) {
+		ch := name[idx]
+		if !isDepNameByte(ch) {
+			return fmt.Errorf("%w: %q contains disallowed character %q", ErrInvalidDepName, name, ch)
+		}
+	}
+
+	return nil
+}
+
+func isDepNameLeadByte(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+func isDepNameByte(ch byte) bool {
+	return isDepNameLeadByte(ch) || ch == '-' || ch == '.'
+}
+
+func validateRemoteHTTPURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("%w: parse %q: %w", ErrUnsafeURLScheme, rawURL, err)
+	}
+
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return fmt.Errorf("%w: %q (only http and https are allowed)", ErrUnsafeURLScheme, parsed.Scheme)
+	}
+
+	return nil
+}
+
+func newDepHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: nil,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= depMaxHTTPRedirects {
+				return fmt.Errorf("%w (max %d)", ErrTooManyRedirects, depMaxHTTPRedirects)
+			}
+
+			return validateRemoteHTTPURL(req.URL.String())
+		},
+		Jar:     nil,
+		Timeout: depHTTPTimeout,
+	}
+}
+
 func downloadURLDep(spec DependencySpec, destDir string) (string, error) {
+	schemeErr := validateRemoteHTTPURL(spec.URL)
+	if schemeErr != nil {
+		return "", fmt.Errorf("fetch url dep %q: %w", spec.Name, schemeErr)
+	}
+
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, spec.URL, http.NoBody)
 	if err != nil {
 		return "", fmt.Errorf("build url dep request %q: %w", spec.Name, err)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	client := newDepHTTPClient()
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch url dep %q: %w", spec.Name, err)
 	}

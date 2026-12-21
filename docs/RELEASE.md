@@ -65,8 +65,10 @@ GitHub Actions (`.github/workflows/release.yml` -> `_build-release.yml`) automat
 Once the workflow succeeds and the Draft Release is ready:
 
 ```bash
-# Downloads SHA256SUMS from the draft, signs via 1Password CLI (`op run` + system auth),
-# self-verifies against keys/minisign/keyring.json, and uploads SHA256SUMS.minisig to the draft.
+# Downloads SHA256SUMS from the draft, verifies its CI SLSA provenance via
+# `gh attestation verify --signer-workflow ...` (anti-blind-signing gate),
+# signs via 1Password CLI (`op run` + system auth), self-verifies against
+# keys/minisign/keyring.json, and uploads SHA256SUMS.minisig to the draft.
 ./scripts/key-ops.sh sign-release v0.1.0
 ```
 

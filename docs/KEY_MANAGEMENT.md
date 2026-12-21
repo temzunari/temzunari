@@ -38,7 +38,8 @@ flowchart LR
 3. **Forced Secret Masking**: `scripts/key-ops.sh` wraps secret-using subcommands in `op run` (and strictly forbids `--no-masking` / `OP_RUN_NO_MASKING`). Even if a subprocess crashes or prints an unexpected error, 1Password replaces secret values with `<concealed by 1Password>` before anything reaches stdout/stderr.
 4. **RAM-only temporary key files**: Secret key material is materialized exclusively inside `/dev/shm` (tmpfs, never persisted to disk) with `umask 077`, and wiped on every exit path via `trap` (`shred -u` + `rm -rf`).
 5. **No secrets in `argv` or shell trace**: `set +x` is enforced in every secret-handling path. Passphrases are sent only through pipes/file descriptors on `stdin` (never command-line arguments visible via `ps`).
-6. **Repository stores zero secrets and zero personal vault names**: [`.env.op.example`](../.env.op.example) documents placeholder environment variables only. Local overrides in `.env.op` (gitignored) are parsed with a strict key-value parser (never shell-`source`d). `keys/minisign/keyring.json` stores only public verification metadata—no vault or item names.
+6. **Anti-blind-signing gate**: `scripts/key-ops.sh sign-release <tag>` runs `gh attestation verify --signer-workflow <repo>/.github/workflows/_build-release.yml` on the downloaded `SHA256SUMS` before invoking offline Minisign signing, preventing accidental signing of a tampered Draft Release.
+7. **Repository stores zero secrets and zero personal vault names**: [`.env.op.example`](../.env.op.example) documents placeholder environment variables only. Local overrides in `.env.op` (gitignored) are parsed with a strict key-value parser (never shell-`source`d). `keys/minisign/keyring.json` stores only public verification metadata—no vault or item names.
 
 ### One-Time Local Setup
 

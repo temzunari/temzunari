@@ -225,7 +225,7 @@ cat > "${SBOM_FILE}" <<EOF
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
-      "copyrightText": "Copyright (c) drumato",
+      "copyrightText": "Copyright (c) 2026 Temzunari",
       "checksums": [
         {
           "algorithm": "SHA256",
@@ -242,7 +242,7 @@ cat > "${SBOM_FILE}" <<EOF
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
-      "copyrightText": "Copyright (c) drumato",
+      "copyrightText": "Copyright (c) 2026 Temzunari",
       "checksums": [
         {
           "algorithm": "SHA256",

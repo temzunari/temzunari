@@ -252,7 +252,69 @@ if "${KEYOPS}" verify "${TMP_ROOT}/SHA256SUMS.v2" "${TMP_ROOT}/SHA256SUMS.v2.min
 	exit 1
 fi
 
-# 5. Assert ZERO leftover files in SHM root
+# 5. Anti-blind-signing test for sign-release (mock `gh`)
+cat > "${MOCK_BIN}/gh" <<'PY'
+#!/usr/bin/env python3
+import os, shutil, sys
+
+args = sys.argv[1:]
+if args[:2] == ["release", "download"]:
+    dir_idx = args.index("--dir") + 1
+    out_dir = args[dir_idx]
+    shutil.copyfile(os.environ["MOCK_RELEASE_SUMS"], os.path.join(out_dir, "SHA256SUMS"))
+    sys.exit(0)
+if args[:2] == ["attestation", "verify"]:
+    if "--signer-workflow" not in args:
+        sys.exit("mock gh: expected --signer-workflow pinning")
+    if os.environ.get("MOCK_ATTEST_OK", "1") != "1":
+        sys.exit("mock gh: attestation verification failed (tampered draft!)")
+    sys.exit(0)
+if args[:2] == ["release", "upload"]:
+    with open(os.environ["MOCK_UPLOAD_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\n")
+    sys.exit(0)
+sys.exit(f"mock gh: unsupported args {args}")
+PY
+chmod +x "${MOCK_BIN}/gh"
+
+export MOCK_RELEASE_SUMS="${TMP_ROOT}/SHA256SUMS.v2"
+export MOCK_UPLOAD_LOG="${TMP_ROOT}/gh-upload.log"
+
+# Must REFUSE to sign/upload if SLSA attestation verification fails (blocks blind signing).
+if MOCK_ATTEST_OK=0 "${KEYOPS}" sign-release v0.2.1 >/dev/null 2>&1; then
+	printf 'FAIL: sign-release proceeded despite failed SLSA attestation verify!\n' >&2
+	exit 1
+fi
+if [ -e "${MOCK_UPLOAD_LOG}" ]; then
+	printf 'FAIL: signature was uploaded despite failed SLSA attestation verify!\n' >&2
+	exit 1
+fi
+
+# Must SUCCEED when SLSA attestation verification passes.
+MOCK_ATTEST_OK=1 "${KEYOPS}" sign-release v0.2.1 >>"${LOG_OUT}" 2>&1
+if [ ! -s "${MOCK_UPLOAD_LOG}" ]; then
+	printf 'FAIL: expected sign-release to upload SHA256SUMS.minisig after attestation pass\n' >&2
+	exit 1
+fi
+
+# 6. Path traversal guard in keyring.json `pub_path`
+TAMPERED_KR="${TMP_ROOT}/tampered-keyring.json"
+python3 - "${MOCK_REPO}/keys/minisign/keyring.json" "${TAMPERED_KR}" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+for k in data["keys"]:
+    if k["status"] == "active":
+        k["pub_path"] = "../../etc/passwd"
+json.dump(data, open(sys.argv[2], "w", encoding="utf-8"))
+PY
+printf 'dummy\n' > "${TMP_ROOT}/dummy.txt"
+"${KEYOPS}" sign "${TMP_ROOT}/dummy.txt" >>"${LOG_OUT}" 2>&1
+if TEMZUNARI_KEYRING_PATH="${TAMPERED_KR}" "${KEYOPS}" verify "${TMP_ROOT}/dummy.txt" "${TMP_ROOT}/dummy.txt.minisig" >/dev/null 2>&1; then
+	printf 'FAIL: expected tampered pub_path traversal to be rejected\n' >&2
+	exit 1
+fi
+
+# 7. Assert ZERO leftover files in SHM root
 LEFTOVER="$(find "${MOCK_SHM}" -mindepth 1)"
 if [ -n "${LEFTOVER}" ]; then
 	printf 'FAIL: leftover files in SHM:\n%s\n' "${LEFTOVER}" >&2
