@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"debug/elf"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,6 +25,9 @@ const (
 	compileErrorHeader = "// CompileError:"
 	trapHeader         = "// Trap:"
 	commentPrefix      = "//"
+	flagModeDebug      = "--mode=" + modeDebug
+	flagModeSafe       = "--mode=" + modeReleaseSafe
+	flagModeFast       = "--mode=" + modeReleaseFast
 )
 
 type e2eExpectationKind uint8
@@ -166,17 +171,17 @@ func TestCompileReleaseModesBehavior(t *testing.T) {
 
 	var debugIR, safeIR, fastIR, stderr bytes.Buffer
 
-	debugErr := run([]string{compileSubcommand, sumOddPath, "--mode=debug", emitIRFlag}, &debugIR, &stderr)
+	debugErr := run([]string{compileSubcommand, sumOddPath, flagModeDebug, emitIRFlag}, &debugIR, &stderr)
 	if debugErr != nil {
 		t.Fatalf("emit debug ir failed: %v\n%s", debugErr, stderr.String())
 	}
 
-	safeErr := run([]string{compileSubcommand, sumOddPath, "--mode=release-safe", emitIRFlag}, &safeIR, &stderr)
+	safeErr := run([]string{compileSubcommand, sumOddPath, flagModeSafe, emitIRFlag}, &safeIR, &stderr)
 	if safeErr != nil {
 		t.Fatalf("emit release-safe ir failed: %v\n%s", safeErr, stderr.String())
 	}
 
-	fastErr := run([]string{compileSubcommand, sumOddPath, "--mode=" + modeReleaseFast, emitIRFlag}, &fastIR, &stderr)
+	fastErr := run([]string{compileSubcommand, sumOddPath, flagModeFast, emitIRFlag}, &fastIR, &stderr)
 	if fastErr != nil {
 		t.Fatalf("emit release-fast ir failed: %v\n%s", fastErr, stderr.String())
 	}
@@ -200,20 +205,46 @@ func TestCompileReleaseModesBehavior(t *testing.T) {
 func verifyStaticNoLibcBinary(t *testing.T, binPath string) {
 	t.Helper()
 
-	readelfPath, err := exec.LookPath("readelf")
+	elfFile, err := elf.Open(binPath)
 	if err != nil {
-		return
+		t.Fatalf("debug/elf.Open(%s) failed: %v", binPath, err)
 	}
 
-	// #nosec G204 -- readelfPath is resolved via LookPath("readelf") and binPath is in t.TempDir().
-	output, runErr := exec.CommandContext(t.Context(), readelfPath, "-l", binPath).CombinedOutput()
-	if runErr != nil {
-		t.Fatalf("readelf -l %s failed: %v\n%s", binPath, runErr, string(output))
+	defer func() {
+		closeErr := elfFile.Close()
+		if closeErr != nil {
+			t.Errorf("close ELF %s: %v", binPath, closeErr)
+		}
+	}()
+
+	if elfFile.Class != elf.ELFCLASS64 || elfFile.Machine != elf.EM_X86_64 {
+		t.Fatalf("expected ELF64 x86-64 for %s, got class=%v machine=%v", binPath, elfFile.Class, elfFile.Machine)
 	}
 
-	text := string(output)
-	if strings.Contains(text, "INTERP") || strings.Contains(text, "DYNAMIC") {
-		t.Fatalf("expected statically linked no-libc binary, found dynamic headers:\n%s", text)
+	verifyStaticNoLibcProgs(t, binPath, elfFile.Progs)
+}
+
+func verifyStaticNoLibcProgs(t *testing.T, binPath string, progs []*elf.Prog) {
+	t.Helper()
+
+	hasLoad := false
+
+	for _, prog := range progs {
+		if prog.Type == elf.PT_INTERP || prog.Type == elf.PT_DYNAMIC {
+			t.Fatalf("expected statically linked no-libc binary %s, found %v", binPath, prog.Type)
+		}
+
+		if prog.Type == elf.PT_LOAD {
+			hasLoad = true
+		}
+
+		if prog.Type == elf.PT_GNU_STACK && prog.Flags&elf.PF_X != 0 {
+			t.Fatalf("binary %s has executable PT_GNU_STACK", binPath)
+		}
+	}
+
+	if !hasLoad {
+		t.Fatalf("binary %s missing PT_LOAD program header", binPath)
 	}
 }
 
@@ -239,6 +270,8 @@ func runCompiledE2ESample(t *testing.T, sample e2eSample, mode string) {
 	if stderr.Len() != 0 {
 		t.Fatalf("unexpected compile stderr (%s) for %s:\n%s", mode, sample.fullPath, stderr.String())
 	}
+
+	verifyStaticNoLibcBinary(t, outBin)
 
 	var runOut, runErr bytes.Buffer
 
@@ -306,20 +339,32 @@ func verifyCompiledTrapSample(
 func runCompiledBinary(tb testing.TB, binPath string, stdout, stderr *bytes.Buffer) error {
 	tb.Helper()
 
-	const maxRetries = 5
+	const (
+		maxRetries        = 5
+		binaryExecTimeout = 15 * time.Second
+	)
 
 	for attempt := range maxRetries {
 		stdout.Reset()
 		stderr.Reset()
 
+		ctx, cancel := context.WithTimeout(tb.Context(), binaryExecTimeout)
 		// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
-		cmd := exec.CommandContext(tb.Context(), binPath)
+		cmd := exec.CommandContext(ctx, binPath)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
 
 		err := cmd.Run()
+		ctxErr := ctx.Err()
+
+		cancel()
+
 		if err == nil {
 			return nil
+		}
+
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return fmt.Errorf("execute %q timed out after %s: %w", binPath, binaryExecTimeout, ctxErr)
 		}
 
 		if !errors.Is(err, syscall.ETXTBSY) || attempt == maxRetries-1 {

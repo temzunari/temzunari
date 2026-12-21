@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,6 +24,27 @@ function main() {
     }
     const out = io.stdout();
     fmt.write(to: out, format: "{}\n", value: acc);
+}
+`
+
+const perfPureComputeProgram = `import std.fmt;
+import std.io;
+import std.time;
+
+function step(acc: Int64, idx: Int64, factor: Int64): Int64 {
+    const inv = (factor * factor) + 1i64;
+    return acc + ((idx * 3i64) ^ inv);
+}
+
+function main() {
+    const t0 = time.Instant.now();
+    var acc = 0i64;
+    for (var idx = 0i64; idx < 2000000i64; idx++) {
+        acc = step(acc: acc, idx: idx, factor: 7i64);
+    }
+    const elapsed_ns = t0.elapsed().as_nanos();
+    const out = io.stdout();
+    fmt.write!(to: out, format: "{ns} {acc}\n", ns: elapsed_ns, acc: acc);
 }
 `
 
@@ -98,9 +120,9 @@ func TestReleaseFastMatchesOutputAndShrinksAssembly(t *testing.T) {
 }
 
 func BenchmarkGeneratedBinary(b *testing.B) {
-	srcPath := filepath.Join(b.TempDir(), "perf_loop.tmznr")
+	srcPath := filepath.Join(b.TempDir(), "perf_compute.tmznr")
 
-	writeErr := os.WriteFile(srcPath, []byte(perfLoopProgram), testFilePerm)
+	writeErr := os.WriteFile(srcPath, []byte(perfPureComputeProgram), testFilePerm)
 	if writeErr != nil {
 		b.Fatalf("write perf source: %v", writeErr)
 	}
@@ -111,13 +133,32 @@ func BenchmarkGeneratedBinary(b *testing.B) {
 		binPath := compilePerfSample(b, srcPath, mode)
 
 		b.Run(mode, func(b *testing.B) {
-			var runOut, runErr bytes.Buffer
+			b.ReportAllocs()
+
+			var (
+				runOut, runErr bytes.Buffer
+				totalComputeNs float64
+				runs           int
+			)
 
 			for b.Loop() {
 				execErr := runCompiledBinary(b, binPath, &runOut, &runErr)
 				if execErr != nil {
 					b.Fatalf("run (%s) failed: %v", mode, execErr)
 				}
+
+				fields := strings.Fields(runOut.String())
+				if len(fields) >= 1 {
+					nsVal, convErr := strconv.ParseFloat(fields[0], 64)
+					if convErr == nil {
+						totalComputeNs += nsVal
+						runs++
+					}
+				}
+			}
+
+			if runs > 0 {
+				b.ReportMetric(totalComputeNs/float64(runs), "compute-ns/op")
 			}
 		})
 	}
