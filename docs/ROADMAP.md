@@ -1,6 +1,6 @@
 # Temzunari Self-Hosting Roadmap (Zero-Go Migration)
 
-> **Goal**: Transition Temzunari from its Pure Go bootstrap compiler to a **100% self-hosted, zero-Go** native toolchain while avoiding premature self-hosting traps via quantitative Go/No-Go gates, reproducible builds, SLSA v1.2 Build Level 3 attestations, and Diverse Double-Compiling (DDC) verification.
+> **Goal**: Transition Temzunari from its Pure Go bootstrap compiler to a **100% self-hosted, zero-Go** native toolchain while avoiding premature self-hosting traps via quantitative Go/No-Go gates, reproducible builds, SLSA Build Level 2 attestations (L3-ready reusable builder architecture), and Diverse Double-Compiling (DDC) verification.
 
 ---
 
@@ -32,7 +32,7 @@ Historical lessons from bootstrapped compilers identify five traps that stall or
 4. **Feedback Loop Collapse**: Slow builds kill iteration velocity.
    - *Countermeasure*: Validate Go toolchain speed on real projects first, and design the self-hosted compiler from day one around Data-Oriented Design (`InternPool`, index handles, phase arenas, deterministic hash seeds).
 5. **Trusting Trust & Seed Fragility** (Ken Thompson, 1984; David A. Wheeler, 2005/2009): Removing the bootstrap compiler without a verified trust chain leaves binary seeds vulnerable to supply-chain attacks.
-   - *Countermeasure*: Operate SLSA v1.2 Build L3 + Minisign offline signing + GitHub Immutable Releases from `v0.1.0`, preserve the final Go compiler (`v0.3.0` / `archive/go-v0.3-final`), and run continuous **Diverse Double-Compiling (DDC)** bit-exact audits.
+   - *Countermeasure*: Operate SLSA Build Level 2 (`actions/attest` + reusable workflow, L3-ready via external builder separation) + Minisign offline signing + GitHub Immutable Releases from `v0.1.0`, preserve the final Go compiler (`v0.3.0` / `archive/go-v0.3-final`), and run continuous **Diverse Double-Compiling (DDC)** bit-exact audits.
 
 ---
 
@@ -42,7 +42,7 @@ Historical lessons from bootstrapped compilers identify five traps that stall or
 
 | Gate | Domain | Quantitative Exit Criteria | Target Unit |
 |---|---|---|---|
-| **Gate 1** | **Release Pipeline Proven** | `v0.1.0` shipped via reproducible 2x-build check, SLSA v1.2 Build L3 (`actions/attest`), Minisign offline signing, GitHub Immutable Release, verified in a clean Linux environment without Go. | Unit 1 (`v0.1.0`) |
+| **Gate 1** | **Release Pipeline Proven** | `v0.1.0` shipped via reproducible 2x-build check, SLSA Build Level 2 (`actions/attest` + `--signer-workflow` verification), Minisign offline signing, GitHub Immutable Release, verified in a clean Linux environment without Go. | Unit 1 (`v0.1.0`) |
 | **Gate 2** | **Non-Compiler Real App** | `examples/tmz-kvs` (3k–5k LOC) built solely in Temzunari; 3-perspective review complete (Ergonomics, Production Quality, Bug Audit); 0 P0/P1 compiler or `std` bugs remaining. | Unit 2 (`v0.2.0`) |
 | **Gate 3** | **Spec & `std` Freeze** | v1 specification, ABI/CLI contracts, and `Bootstrap Subset` documented and frozen; implementation-independent black-box **Conformance Test Suite** passes 100%. | Unit 3 (`v0.3.0`) |
 | **Gate 4** | **Correctness & Debugging** | 3-mode (`debug`/`release-safe`/`release-fast`) exact output equivalence; extended fuzzing finds 0 crashes/miscompilations; GDB/LLDB stepping, `.eh_frame` backtraces, and `DebugAllocator` 0 leaks verified on real apps. | Unit 3 (`v0.3.0`) |
@@ -76,7 +76,7 @@ flowchart TD
 
 | Unit | Release Tag | Implementation | Scope & Deliverable | Approximate Size | Exit Gate |
 |---|---|---|---|---|---|
-| **Unit 1** | **`v0.1.0`** | Go | Logical commit hygiene, baseline metrics, `docs/ROADMAP.md`, `docs/KEY_MANAGEMENT.md`, zero-exposure `op` CLI signing (`scripts/key-ops.sh`), `internal/buildinfo`, reproducible build & 2x-verify scripts, SLSA v1.2 Build L3 (`actions/attest`) + Draft-First Immutable Release CI, OpenSSF Scorecard. | Hygiene + ~2k LOC | **Gate 1** |
+| **Unit 1** | **`v0.1.0`** | Go | Logical commit hygiene, baseline metrics, `docs/ROADMAP.md`, `docs/KEY_MANAGEMENT.md`, zero-exposure `op` CLI signing (`scripts/key-ops.sh`), `internal/buildinfo`, reproducible build & 2x-verify scripts, SLSA Build L2 (`actions/attest` + reusable workflow) + Draft-First Immutable Release CI, Zizmor, OpenSSF Scorecard. | Hygiene + ~2k LOC | **Gate 1** |
 | **Unit 2** | **`v0.2.0`** | Go | Temzunari-only `examples/tmz-kvs` (WAL storage + concurrent HTTP/1.1 & RESP KVS + bench CLI, 3k–5k LOC), Go reference benchmark comparison, P0/P1 compiler/`std` bug fixes with regression tests, and 3-perspective review report (Ergonomics, Production Quality, Bug Audit). | ~4k–6k LOC | **Gate 2** |
 | **Unit 3** | **`v0.3.0`** | Go (**Final Anchor**) | Author-approved minimal spec/`std` refinements, frozen v1 specification & `Bootstrap Subset`, black-box Conformance Test Suite, 50k LOC synthetic stress test, extended fuzzing, freeze `archive/go-v0.3-final`. | ~3k–5k LOC | **Gates 3–5** |
 | **Unit 4** | **`v0.9.0-alpha.1`** | Temzunari + Go | `compiler/` workspace skeleton, DOD infrastructure (`InternPool`, arenas, deterministic `HashMap`), Lockstep Oracle harness, vertical slice S1 (`hello.tmznr` -> native ELF execution, 0 leaks). | ~6k–10k LOC | S1 Oracle PASS |

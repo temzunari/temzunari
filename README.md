@@ -29,7 +29,7 @@ go test -run=^$ -bench=. -benchmem ./...
 ## Documentation & Security
 
 - [Self-Hosting Roadmap](./docs/ROADMAP.md) — Release Train (`v0.1.0` -> `v1.0.0`) and Go/No-Go gates
-- [Release Runbook](./docs/RELEASE.md) — Reproducible builds, SLSA v1.2 Build L3, and Immutable Releases
+- [Release Runbook](./docs/RELEASE.md) — Reproducible builds, SLSA Build provenance, and Immutable Releases
 - [Key Management & Rotation](./docs/KEY_MANAGEMENT.md) — Minisign keyring, rotation/revocation, and zero-exposure 1Password CLI signing
 - [Artifact Verification Guide](./VERIFY.md) & [Security Policy](./SECURITY.md)
 

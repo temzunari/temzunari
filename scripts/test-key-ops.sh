@@ -4,8 +4,11 @@
 #   1. Zero secret leakage in stdout/stderr across init, sign, scheduled rotate, emergency rotate.
 #   2. Zero secret material passed via argv to `op` or `minisign`.
 #   3. Zero leftover secret files in SHM root after every operation.
-#   4. Scheduled rotation produces dual cross-signatures and preserves retired key verification.
-#   5. Emergency rotation revokes outgoing key immediately and `verify` rejects revoked signatures.
+#   4. `.env.op` is parsed safely without shell execution (blocks command injection).
+#   5. Unset/placeholder vault is rejected cleanly; keyring.json contains no vault/op_item metadata.
+#   6. Minisign 2.0 auto-passes `-E` for Ed25519 compatibility, while 0.12 omits `-E`.
+#   7. Scheduled rotation produces dual cross-signatures and preserves retired key verification.
+#   8. Emergency rotation revokes outgoing key immediately and `verify` rejects revoked signatures.
 set -eu
 
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
@@ -92,7 +95,7 @@ sys.exit(f"mock op: unsupported args {args}")
 PY
 chmod +x "${MOCK_BIN}/op"
 
-# Mock `minisign` CLI with real base64 Key ID header format and HMAC-SHA256 verification.
+# Mock `minisign` CLI supporting both 2.0 (-E flag) and 0.12 (no -E flag) via MOCK_MINISIGN_V2.
 cat > "${MOCK_BIN}/minisign" <<'PY'
 #!/usr/bin/env python3
 import base64, hashlib, hmac, os, secrets, sys
@@ -101,13 +104,26 @@ argv_log = os.environ["MOCK_ARGV_LOG"]
 with open(argv_log, "a", encoding="utf-8") as fh:
     fh.write("minisign " + " ".join(sys.argv[1:]) + "\n")
 
+is_v2 = os.environ.get("MOCK_MINISIGN_V2", "0") == "1"
 args = sys.argv[1:]
+
+if "-h" in args:
+    if is_v2:
+        print("Usage: minisign -G [-E] (use Ed25519 instead of SLH-DSA)")
+    else:
+        print("Usage: minisign -G [-f] [-p pubkey] [-s seckey]")
+    sys.exit(0)
+
 def opt(flag):
     if flag in args:
         return args[args.index(flag) + 1]
     return None
 
 if "-G" in args:
+    if "-E" in args and not is_v2:
+        sys.exit("mock minisign 0.12: unknown option -E")
+    if is_v2 and "-E" not in args:
+        sys.exit("mock minisign 2.0: expected default Ed25519 to pass -E")
     lines = sys.stdin.read().splitlines()
     if len(lines) < 2 or lines[0] != lines[1] or not lines[0]:
         sys.exit("mock minisign -G: expected matching passphrase lines on stdin")
@@ -172,22 +188,47 @@ export MOCK_OP_VAULT_DIR="${MOCK_VAULT}"
 export MOCK_ARGV_LOG="${TMP_ROOT}/argv.log"
 export TEMZUNARI_SHM_ROOT="${MOCK_SHM}"
 export TEMZUNARI_KEYRING_PATH="${MOCK_REPO}/keys/minisign/keyring.json"
-export TEMZUNARI_OP_VAULT="Mock Vault"
 
 KEYOPS="${MOCK_REPO}/scripts/key-ops.sh"
 LOG_OUT="${TMP_ROOT}/all.log"
 
+# 0A. Verify `.env.op` is NOT shell-sourced (command injection payload must NOT execute).
+PWN_MARKER="${TMP_ROOT}/must-not-exist"
+cat > "${MOCK_REPO}/.env.op" <<EOF
+TEMZUNARI_OP_VAULT="\$(touch ${PWN_MARKER})"
+EOF
+"${KEYOPS}" doctor >/dev/null 2>&1 || true
+if [ -e "${PWN_MARKER}" ]; then
+	printf 'FAIL: .env.op executed shell command substitution!\n' >&2
+	exit 1
+fi
+
+# 0B. Verify placeholder vault is rejected safely.
+cat > "${MOCK_REPO}/.env.op" <<'EOF'
+TEMZUNARI_OP_VAULT="YOUR_RELEASE_VAULT"
+EOF
+if "${KEYOPS}" init --generation 1 >/dev/null 2>&1; then
+	printf 'FAIL: expected placeholder vault YOUR_RELEASE_VAULT to be rejected\n' >&2
+	exit 1
+fi
+
+# Configure valid local `.env.op` for the remaining tests.
+cat > "${MOCK_REPO}/.env.op" <<'EOF'
+TEMZUNARI_OP_VAULT="Mock Vault"
+TEMZUNARI_OP_KEY_PREFIX="minisign-gen"
+EOF
+
 printf 'artifact-v0.1.0\n' > "${TMP_ROOT}/SHA256SUMS"
 
-# 1. Init Gen 1
-"${KEYOPS}" init --generation 1 --valid-from-tag v0.1.0 >"${LOG_OUT}" 2>&1
+# 1. Init Gen 1 under Minisign 0.12 mode (must NOT pass -E)
+MOCK_MINISIGN_V2=0 "${KEYOPS}" init --generation 1 --valid-from-tag v0.1.0 >"${LOG_OUT}" 2>&1
 
 # 2. Sign & verify with Gen 1
 "${KEYOPS}" sign "${TMP_ROOT}/SHA256SUMS" >>"${LOG_OUT}" 2>&1
 "${KEYOPS}" verify "${TMP_ROOT}/SHA256SUMS" "${TMP_ROOT}/SHA256SUMS.minisig" >>"${LOG_OUT}" 2>&1
 
-# 3. Scheduled rotation Gen 1 -> Gen 2 (cross-signed + Gen 1 retired remains verifiable)
-"${KEYOPS}" rotate --mode scheduled --valid-from-tag v0.2.0 >>"${LOG_OUT}" 2>&1
+# 3. Scheduled rotation Gen 1 -> Gen 2 under Minisign 2.0 mode (must auto-pass -E for Ed25519)
+MOCK_MINISIGN_V2=1 "${KEYOPS}" rotate --mode scheduled --valid-from-tag v0.2.0 >>"${LOG_OUT}" 2>&1
 "${KEYOPS}" verify "${TMP_ROOT}/SHA256SUMS" "${TMP_ROOT}/SHA256SUMS.minisig" >>"${LOG_OUT}" 2>&1
 if "${KEYOPS}" verify "${TMP_ROOT}/SHA256SUMS" "${TMP_ROOT}/SHA256SUMS.minisig" --require-active >/dev/null 2>&1; then
 	printf 'FAIL: expected --require-active to reject retired Gen 1 signature\n' >&2
@@ -205,7 +246,7 @@ printf 'artifact-v0.2.0\n' > "${TMP_ROOT}/SHA256SUMS.v2"
 "${KEYOPS}" verify "${TMP_ROOT}/SHA256SUMS.v2" "${TMP_ROOT}/SHA256SUMS.v2.minisig" --require-active >>"${LOG_OUT}" 2>&1
 
 # 4. Emergency rotation Gen 2 -> Gen 3 (Gen 2 immediately revoked, old sig rejected)
-"${KEYOPS}" rotate --mode emergency --cutoff-tag v0.2.0 --valid-from-tag v0.2.1 --reason "mock drill" >>"${LOG_OUT}" 2>&1
+MOCK_MINISIGN_V2=0 "${KEYOPS}" rotate --mode emergency --cutoff-tag v0.2.0 --valid-from-tag v0.2.1 --reason "mock drill" >>"${LOG_OUT}" 2>&1
 if "${KEYOPS}" verify "${TMP_ROOT}/SHA256SUMS.v2" "${TMP_ROOT}/SHA256SUMS.v2.minisig" >/dev/null 2>&1; then
 	printf 'FAIL: expected verify to REJECT revoked Gen 2 signature\n' >&2
 	exit 1
@@ -218,13 +259,18 @@ if [ -n "${LEFTOVER}" ]; then
 	exit 1
 fi
 
-# 6. Assert ZERO secret keys or passphrases ever appeared in stdout/stderr OR argv log
-python3 - "${MOCK_VAULT}" "${LOG_OUT}" "${MOCK_ARGV_LOG}" <<'PY'
+# 6. Assert ZERO secrets leaked AND ZERO internal op_item/vault names written into public keyring.json
+python3 - "${MOCK_VAULT}" "${LOG_OUT}" "${MOCK_ARGV_LOG}" "${MOCK_REPO}/keys/minisign/keyring.json" <<'PY'
 import glob, json, sys
 
-vault_dir, log_path, argv_path = sys.argv[1:4]
+vault_dir, log_path, argv_path, keyring_path = sys.argv[1:5]
 log_text = open(log_path, "r", encoding="utf-8").read()
 argv_text = open(argv_path, "r", encoding="utf-8").read()
+keyring_text = open(keyring_path, "r", encoding="utf-8").read()
+
+assert "op_item" not in keyring_text, "keyring.json must not expose internal op_item names"
+assert "Mock Vault" not in keyring_text, "keyring.json must not expose vault names"
+assert "Mock Vault" not in log_text, "stdout/stderr log should not unnecessarily leak vault names"
 
 vault_files = sorted(glob.glob(f"{vault_dir}/*.json"))
 assert len(vault_files) == 3, f"expected 3 keys in mock vault, got {len(vault_files)}"
@@ -243,4 +289,4 @@ for vf in vault_files:
                     assert line not in argv_text, f"SECKEY LINE LEAKED TO ARGV from {vf}!"
 PY
 
-printf '==> PASS: key-ops.sh zero-exposure, scheduled rotation, emergency revocation, and SHM cleanup verified!\n'
+printf '==> PASS: key-ops.sh zero-exposure, non-sourcing .env.op, Minisign 0.12/2.0 Ed25519, rotation, revocation, and OpSec verified!\n'

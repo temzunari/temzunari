@@ -1,6 +1,6 @@
 # Temzunari Release Runbook
 
-This runbook documents the end-to-end process for cutting a reproducible, SLSA v1.2 Build Level 3 attested, offline-signed **GitHub Immutable Release**.
+This runbook documents the end-to-end process for cutting a reproducible, **SLSA Build Level 2** attested (reusable workflow architecture, L3-ready via external builder separation), offline-signed **GitHub Immutable Release**.
 
 ---
 
@@ -10,8 +10,9 @@ Before cutting `v0.1.0`, verify these settings in GitHub Repository Settings:
 
 - [ ] **Immutable Releases**: Settings → General → Releases → Enable **Immutable releases**.
 - [ ] **Actions Default Permissions**: Settings → Actions → General → Workflow permissions → **Read repository contents and packages permissions**.
-- [ ] **Branch Protection (`main`)**: Require status checks (`CI / check`), disallow force-push, disallow branch deletion, recommend signed commits.
-- [ ] **Minisign Key Initialization**: Run `./scripts/key-ops.sh doctor` and `./scripts/key-ops.sh init --generation 1 --valid-from-tag v0.1.0` (see [`docs/KEY_MANAGEMENT.md`](./KEY_MANAGEMENT.md)).
+- [ ] **Branch Protection (`main`)**: Require status checks (`CI / check`, `Zizmor`), disallow force-push, disallow branch deletion, recommend signed commits.
+- [ ] **Public Repository Note for Scorecard**: `.github/workflows/scorecard.yml` uses `publish_results: true`, which requires the repository to be **public** (with Code Scanning enabled). Disable `publish_results` if testing in a private fork.
+- [ ] **Minisign Key Initialization**: Copy `.env.op.example` to `.env.op`, set `TEMZUNARI_OP_VAULT`, and run `./scripts/key-ops.sh doctor` then `./scripts/key-ops.sh init --generation 1 --valid-from-tag v0.1.0` (see [`docs/KEY_MANAGEMENT.md`](./KEY_MANAGEMENT.md)).
 
 ---
 
@@ -27,7 +28,7 @@ Go-phase releases (`v0.1.0`–`v0.3.x`) and self-hosted releases (`v0.9.0-rc.N`�
 | `SHA256SUMS` | Sorted SHA-256 checksums for all archives and SBOM |
 | `SHA256SUMS.minisig` | Offline Minisign signature (attached before Immutable Publish) |
 | `SHA256SUMS.prev.minisig` | *(Optional, only during 1-release scheduled rotation overlap window)* |
-| GitHub Attestation Bundle | Sigstore OIDC SLSA v1.2 Build Level 3 provenance via `actions/attest` |
+| GitHub Attestation Bundle | Sigstore OIDC SLSA Build Level 2 provenance via `actions/attest` (reusable workflow `_build-release.yml`) |
 
 ---
 
@@ -56,8 +57,8 @@ GitHub Actions (`.github/workflows/release.yml` -> `_build-release.yml`) automat
 2. Runs `go test -race ./...` and `golangci-lint run ./...`.
 3. Runs `scripts/verify-repro.sh` across two independent directories and **aborts if any SHA-256 differs**.
 4. Builds final release artifacts via `scripts/build-release.sh`.
-5. Generates SLSA v1.2 Build Level 3 provenance via `actions/attest`.
-6. Creates a **Draft Release** with all assets attached (leaving it unpublished so the offline Minisign signature can be attached before immutability locks).
+5. Generates SLSA Build Level 2 provenance via `actions/attest` and exports `SHA256SUMS` digest to `draft-release` to guard against artifact tampering.
+6. Verifies the downloaded `SHA256SUMS` digest against the build output and creates a **Draft Release** with explicit asset paths attached (leaving it unpublished so the offline Minisign signature can be attached before immutability locks).
 
 ### Step 3: Offline Minisign Signature (Zero-Secret-Exposure)
 
@@ -88,7 +89,9 @@ Verify the published release on a clean Linux container without Go installed:
 ```bash
 gh release download v0.1.0 -R temzunari/temzunari --dir /tmp/tmz-verify
 cd /tmp/tmz-verify
-gh attestation verify temzunari-0.1.0-linux-x86_64.tar.zst -R temzunari/temzunari
+gh attestation verify temzunari-0.1.0-linux-x86_64.tar.zst \
+  -R temzunari/temzunari \
+  --signer-workflow temzunari/temzunari/.github/workflows/_build-release.yml
 sha256sum -c SHA256SUMS
 minisign -Vm SHA256SUMS -p /path/to/keys/minisign/gen1-<key_id>.pub
 tar --zstd -xf temzunari-0.1.0-linux-x86_64.tar.zst

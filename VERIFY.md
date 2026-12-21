@@ -1,18 +1,19 @@
 # Verifying Temzunari Release Artifacts
 
-Every official Temzunari release is protected by **SLSA v1.2 Build Level 3 provenance**, **offline Minisign signatures**, **GitHub Immutable Releases**, and **bit-for-bit reproducible builds**.
+Every official Temzunari release is protected by **SLSA Build Level 2 provenance** (reusable workflow `_build-release.yml`, L3-ready via external builder separation), **offline Minisign signatures**, **GitHub Immutable Releases**, and **bit-for-bit reproducible builds**.
 
 ## 1. Verify SLSA Build Provenance (Sigstore / OIDC)
 
-Using the GitHub CLI (`gh`):
+Pin `--signer-workflow` to ensure the attestation came specifically from the official reusable release builder workflow:
 
 ```bash
 gh attestation verify temzunari-<version>-linux-x86_64.tar.zst \
-  --owner temzunari \
-  --repo temzunari/temzunari
+  -R temzunari/temzunari \
+  --signer-workflow temzunari/temzunari/.github/workflows/_build-release.yml
+
 gh attestation verify SHA256SUMS \
-  --owner temzunari \
-  --repo temzunari/temzunari
+  -R temzunari/temzunari \
+  --signer-workflow temzunari/temzunari/.github/workflows/_build-release.yml
 ```
 
 ## 2. Verify Offline Minisign Signature

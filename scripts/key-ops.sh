@@ -3,11 +3,14 @@
 #
 # Security invariants:
 # - Never prints secret key material or passphrases to stdout/stderr (`set +x` enforced).
+# - Never shells out / `source`s `.env.op` (strict allowlisted KEY=VALUE parsing only).
 # - All secret access runs inside `op run` (1Password CLI automatic secret masking enabled;
 #   `--no-masking` and `OP_RUN_NO_MASKING` are strictly forbidden).
 # - Secret keys are materialized ONLY on RAM tmpfs (`/dev/shm`) with `umask 077` and
 #   shredded on every exit path via `trap`.
-# - Passphrases are passed ONLY via stdin pipes (never command-line arguments).
+# - Passphrases and secret keys are passed ONLY via stdin pipes (never command-line argv).
+# - Public keyring (`keys/minisign/keyring.json`) stores public verification data only
+#   (no personal 1Password vault or item names).
 set -eu
 set +x
 
@@ -18,15 +21,48 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd)"
 SELF_PATH="${SCRIPT_DIR}/$(basename -- "$0")"
 
-# Load optional non-secret pointer overrides from `.env.op` if present.
-if [ -f "${REPO_ROOT}/.env.op" ]; then
-	# shellcheck disable=SC1091
-	. "${REPO_ROOT}/.env.op"
-fi
+# Safely read allowlisted non-secret keys from `.env.op` without shell evaluation (`source`).
+load_env_op_value() {
+	env_file="$1"
+	want_key="$2"
+	if [ ! -f "${env_file}" ]; then
+		return 0
+	fi
+	python3 - "${env_file}" "${want_key}" <<'PY'
+import sys
 
-OP_VAULT="${TEMZUNARI_OP_VAULT:-Temzunari Release}"
-OP_KEY_PREFIX="${TEMZUNARI_OP_KEY_PREFIX:-minisign-gen}"
-GH_REPO="${TEMZUNARI_GH_REPO:-temzunari/temzunari}"
+path, want = sys.argv[1], sys.argv[2]
+allow = {"TEMZUNARI_OP_VAULT", "TEMZUNARI_OP_KEY_PREFIX", "TEMZUNARI_GH_REPO"}
+if want not in allow:
+    sys.exit(0)
+
+found = ""
+with open(path, "r", encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k != want:
+            continue
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            v = v[1:-1]
+        found = v
+
+if found:
+    sys.stdout.write(found)
+PY
+}
+
+ENV_OP_FILE="${TEMZUNARI_ENV_OP_FILE:-${REPO_ROOT}/.env.op}"
+
+OP_VAULT="${TEMZUNARI_OP_VAULT:-$(load_env_op_value "${ENV_OP_FILE}" TEMZUNARI_OP_VAULT)}"
+OP_KEY_PREFIX="${TEMZUNARI_OP_KEY_PREFIX:-$(load_env_op_value "${ENV_OP_FILE}" TEMZUNARI_OP_KEY_PREFIX)}"
+OP_KEY_PREFIX="${OP_KEY_PREFIX:-minisign-gen}"
+GH_REPO="${TEMZUNARI_GH_REPO:-$(load_env_op_value "${ENV_OP_FILE}" TEMZUNARI_GH_REPO)}"
+GH_REPO="${GH_REPO:-temzunari/temzunari}"
 KEYRING_PATH="${TEMZUNARI_KEYRING_PATH:-${REPO_ROOT}/keys/minisign/keyring.json}"
 KEYS_DIR="$(dirname -- "${KEYRING_PATH}")"
 ROTATIONS_DIR="${KEYS_DIR}/rotations"
@@ -43,10 +79,11 @@ Commands:
       Check local readiness (`op`, `minisign`, `gh`, `shred`, `python3`, `/dev/shm`).
       Never reads any secret.
 
-  init --generation <N> [--valid-from-tag <vX.Y.Z>] [--vault <name>] [--legacy-ed25519]
-      Generate a new Minisign key pair on RAM tmpfs, store secret key & passphrase
-      directly into 1Password, shred RAM files, and register ONLY the public key in
-      keys/minisign/keyring.json.
+  init --generation <N> [--valid-from-tag <vX.Y.Z>] [--vault <name>] [--pqc-slh-dsa]
+      Generate a new Minisign key pair (Ed25519 by default for broad verifier compatibility;
+      use --pqc-slh-dsa on Minisign 2.0+ to opt into SLH-DSA) on RAM tmpfs, store secret
+      key & passphrase directly into 1Password via stdin JSON, shred RAM files, and
+      register ONLY the public key in keys/minisign/keyring.json.
 
   sign <file> [--generation <N>] [--out <file.minisig>] [--vault <name>]
       Sign <file> via `op run` (masked, human-approved) and self-verify the signature
@@ -58,7 +95,7 @@ Commands:
       SHA256SUMS.minisig to the draft. Only publishes when --publish is passed.
 
   rotate --mode <scheduled|emergency> --valid-from-tag <vX.Y.Z>
-         [--cutoff-tag <vA.B.C>] [--reason <text>] [--vault <name>] [--legacy-ed25519]
+         [--cutoff-tag <vA.B.C>] [--reason <text>] [--vault <name>] [--pqc-slh-dsa]
       scheduled: generate Gen N+1, cross-sign rotation statement with Gen N & Gen N+1,
                  mark Gen N retired (for overlap & historical verification), Gen N+1 active.
       emergency: immediately mark Gen N revoked (requires --cutoff-tag & --reason),
@@ -73,6 +110,13 @@ EOF
 require_cmd() {
 	if ! command -v "$1" >/dev/null 2>&1; then
 		printf 'error: required command %q not found on PATH (%s)\n' "$1" "$2" >&2
+		exit 1
+	fi
+}
+
+require_vault() {
+	if [ -z "${OP_VAULT}" ] || [ "${OP_VAULT}" = "YOUR_RELEASE_VAULT" ]; then
+		printf 'error: 1Password vault not configured; set TEMZUNARI_OP_VAULT in .env.op or pass --vault <name>\n' >&2
 		exit 1
 	fi
 }
@@ -94,7 +138,16 @@ wipe_dir() {
 	fi
 }
 
-# Read structured fields from keyring.json via python3 (stdlib only).
+# Detect whether the installed minisign supports the Minisign 2.0 `-E` (Ed25519) switch.
+minisign_supports_ed25519_flag() {
+	help_out="$(minisign -h 2>&1 || true)"
+	case "${help_out}" in
+		*"-E"*|*"Ed25519"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# Read structured public fields from keyring.json via python3 (stdlib only).
 keyring_query() {
 	python3 - "${KEYRING_PATH}" "$@" <<'PY'
 import json, sys
@@ -112,14 +165,14 @@ if mode == "active":
     if len(active) != 1:
         sys.exit(f"expected exactly 1 active key in {path}, found {len(active)}")
     k = active[0]
-    print(f"{k['generation']}\t{k['key_id']}\t{k['pub_path']}\t{k['op_item']}\t{k['public_key']}")
+    print(f"{k['generation']}\t{k['key_id']}\t{k['pub_path']}\t{k['public_key']}")
 elif mode == "by_gen":
     gen = int(sys.argv[3])
     matches = [k for k in keys if int(k.get("generation", -1)) == gen]
     if not matches:
         sys.exit(f"generation {gen} not found in {path}")
     k = matches[0]
-    print(f"{k['generation']}\t{k['key_id']}\t{k['pub_path']}\t{k['op_item']}\t{k['status']}\t{k['public_key']}")
+    print(f"{k['generation']}\t{k['key_id']}\t{k['pub_path']}\t{k['status']}\t{k['public_key']}")
 elif mode == "prev_retired":
     active = [k for k in keys if k.get("status") == "active"]
     if len(active) != 1:
@@ -129,7 +182,7 @@ elif mode == "prev_retired":
     if not prev:
         sys.exit(f"no retired predecessor generation {cur_gen - 1} found in {path}")
     k = prev[0]
-    print(f"{k['generation']}\t{k['key_id']}\t{k['pub_path']}\t{k['op_item']}\t{k['public_key']}")
+    print(f"{k['generation']}\t{k['key_id']}\t{k['pub_path']}\t{k['public_key']}")
 elif mode == "by_key_id":
     target_id = sys.argv[3].upper()
     matches = [k for k in keys if str(k.get("key_id", "")).upper() == target_id]
@@ -165,7 +218,6 @@ if len(raw) < 10:
     sys.exit(f"invalid minisign public key payload length: {len(raw)}")
 
 sig_alg = raw[:2].decode("ascii", errors="replace")
-# Minisign stores key_id in bytes 2..10 (little-endian display order matches minisign hex).
 key_id_hex = raw[2:10][::-1].hex().upper()
 print(f"{key_id_hex}\t{sig_alg}\t{pub_b64}")
 PY
@@ -192,7 +244,11 @@ PY
 
 cmd_doctor() {
 	printf '==> Temzunari Key Ops Doctor (zero-secret readiness check)\n'
-	printf '    vault:   %s\n' "${OP_VAULT}"
+	if [ -n "${OP_VAULT}" ] && [ "${OP_VAULT}" != "YOUR_RELEASE_VAULT" ]; then
+		printf '    vault:   configured (via .env.op / env)\n'
+	else
+		printf '    vault:   [UNSET] copy .env.op.example to .env.op and set TEMZUNARI_OP_VAULT\n'
+	fi
 	printf '    keyring: %s\n' "${KEYRING_PATH}"
 	printf '    shm:     %s\n' "${SHM_ROOT}"
 
@@ -260,14 +316,14 @@ cmd_init() {
 	set +x
 	gen=""
 	valid_from="v0.1.0"
-	legacy_ed25519="0"
+	pqc_slh_dsa="0"
 
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
 			--generation) gen="${2:-}"; shift 2 ;;
 			--valid-from-tag) valid_from="${2:-}"; shift 2 ;;
 			--vault) OP_VAULT="${2:-}"; shift 2 ;;
-			--legacy-ed25519) legacy_ed25519="1"; shift ;;
+			--pqc-slh-dsa) pqc_slh_dsa="1"; shift ;;
 			*) printf 'error: unknown init option: %s\n' "$1" >&2; exit 2 ;;
 		esac
 	done
@@ -276,6 +332,7 @@ cmd_init() {
 		gen="$(keyring_query next_gen)"
 	fi
 
+	require_vault
 	require_cmd op "install 1Password CLI"
 	require_cmd minisign "install minisign"
 	require_cmd python3 "python3 is required"
@@ -300,8 +357,17 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 PY
 	chmod 0600 "${pass_file}"
 
-	# Generate key pair non-interactively via stdin (password + confirmation line).
-	if [ "${legacy_ed25519}" = "1" ]; then
+	# Default to broadly verifiable Ed25519 (auto-passing -E on Minisign 2.0+).
+	# Opt into SLH-DSA only when --pqc-slh-dsa is explicitly requested on Minisign 2.0+.
+	if [ "${pqc_slh_dsa}" = "1" ]; then
+		if ! minisign_supports_ed25519_flag; then
+			printf 'error: --pqc-slh-dsa requires Minisign 2.0+\n' >&2
+			exit 1
+		fi
+		{ cat "${pass_file}"; printf '\n'; cat "${pass_file}"; printf '\n'; } \
+			| minisign -G -f -s "${sec_file}" -p "${pub_tmp}" \
+				-c "Temzunari Release Signing Key Gen ${gen}" >/dev/null
+	elif minisign_supports_ed25519_flag; then
 		{ cat "${pass_file}"; printf '\n'; cat "${pass_file}"; printf '\n'; } \
 			| minisign -G -E -f -s "${sec_file}" -p "${pub_tmp}" \
 				-c "Temzunari Release Signing Key Gen ${gen}" >/dev/null
@@ -362,10 +428,11 @@ PY
 	trap - EXIT INT TERM
 
 	created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	python3 - "${KEYRING_PATH}" "${gen}" "${key_id}" "${sig_alg}" "${pub_b64}" "${pub_rel}" "${item_title}" "${valid_from}" "${created_at}" <<'PY'
+	# Record ONLY public verification metadata in keyring.json (no vault or item names).
+	python3 - "${KEYRING_PATH}" "${gen}" "${key_id}" "${sig_alg}" "${pub_b64}" "${pub_rel}" "${valid_from}" "${created_at}" <<'PY'
 import json, sys
 
-path, gen, key_id, sig_alg, pub_b64, pub_rel, item_title, valid_from, created_at = sys.argv[1:10]
+path, gen, key_id, sig_alg, pub_b64, pub_rel, valid_from, created_at = sys.argv[1:9]
 gen_int = int(gen)
 
 with open(path, "r", encoding="utf-8") as fh:
@@ -392,7 +459,6 @@ keys.append({
     "revocation_reason": None,
     "compromise_cutoff_tag": None,
     "successor_key_id": None,
-    "op_item": item_title,
 })
 
 with open(path, "w", encoding="utf-8") as fh:
@@ -402,9 +468,9 @@ PY
 
 	printf '==> Initialized Minisign key Generation %s (zero-secret-exposure)\n' "${gen}"
 	printf '    key_id:     %s\n' "${key_id}"
+	printf '    algorithm:  %s\n' "${sig_alg}"
 	printf '    public_key: %s\n' "${pub_b64}"
 	printf '    pub_file:   %s\n' "${pub_rel}"
-	printf '    op_item:    %s (vault: %s)\n' "${item_title}" "${OP_VAULT}"
 }
 
 cmd_sign() {
@@ -430,6 +496,7 @@ cmd_sign() {
 		esac
 	done
 
+	require_vault
 	require_cmd op "install 1Password CLI"
 	require_cmd minisign "install minisign"
 	require_cmd python3 "python3 is required"
@@ -444,21 +511,21 @@ cmd_sign() {
 		gen="$(printf '%s' "${row}" | cut -f1)"
 		key_id="$(printf '%s' "${row}" | cut -f2)"
 		pub_rel="$(printf '%s' "${row}" | cut -f3)"
-		op_item="$(printf '%s' "${row}" | cut -f4)"
 		status="active"
 	else
 		row="$(keyring_query by_gen "${gen}")"
 		gen="$(printf '%s' "${row}" | cut -f1)"
 		key_id="$(printf '%s' "${row}" | cut -f2)"
 		pub_rel="$(printf '%s' "${row}" | cut -f3)"
-		op_item="$(printf '%s' "${row}" | cut -f4)"
-		status="$(printf '%s' "${row}" | cut -f5)"
+		status="$(printf '%s' "${row}" | cut -f4)"
 	fi
 
 	if [ "${status}" = "revoked" ]; then
 		printf 'error: refusing to sign with REVOKED key Generation %s (%s)\n' "${gen}" "${key_id}" >&2
 		exit 1
 	fi
+
+	op_item="${OP_KEY_PREFIX}${gen}"
 
 	if [ -z "${trusted_comment}" ]; then
 		trusted_comment="temzunari gen=${gen} key_id=${key_id} file=$(basename -- "${target_file}")"
@@ -496,6 +563,7 @@ cmd_sign_release() {
 		esac
 	done
 
+	require_vault
 	require_cmd gh "install GitHub CLI"
 	require_cmd op "install 1Password CLI"
 	require_cmd minisign "install minisign"
@@ -539,7 +607,7 @@ cmd_rotate() {
 	valid_from=""
 	cutoff_tag=""
 	reason=""
-	legacy_flag=""
+	pqc_flag=""
 
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
@@ -548,7 +616,7 @@ cmd_rotate() {
 			--cutoff-tag) cutoff_tag="${2:-}"; shift 2 ;;
 			--reason) reason="${2:-}"; shift 2 ;;
 			--vault) OP_VAULT="${2:-}"; shift 2 ;;
-			--legacy-ed25519) legacy_flag="--legacy-ed25519"; shift ;;
+			--pqc-slh-dsa) pqc_flag="--pqc-slh-dsa"; shift ;;
 			*) printf 'error: unknown rotate option: %s\n' "$1" >&2; exit 2 ;;
 		esac
 	done
@@ -568,22 +636,24 @@ cmd_rotate() {
 		exit 2
 	fi
 
+	require_vault
+
 	old_row="$(keyring_query active)"
 	old_gen="$(printf '%s' "${old_row}" | cut -f1)"
 	old_id="$(printf '%s' "${old_row}" | cut -f2)"
-	old_pub="$(printf '%s' "${old_row}" | cut -f5)"
+	old_pub="$(printf '%s' "${old_row}" | cut -f4)"
 	new_gen="$((old_gen + 1))"
 
 	# Generate new generation key (status starts as pending until transition finishes).
-	if [ -n "${legacy_flag}" ]; then
-		cmd_init --generation "${new_gen}" --valid-from-tag "${valid_from}" --vault "${OP_VAULT}" "${legacy_flag}"
+	if [ -n "${pqc_flag}" ]; then
+		cmd_init --generation "${new_gen}" --valid-from-tag "${valid_from}" --vault "${OP_VAULT}" "${pqc_flag}"
 	else
 		cmd_init --generation "${new_gen}" --valid-from-tag "${valid_from}" --vault "${OP_VAULT}"
 	fi
 
 	new_row="$(keyring_query by_gen "${new_gen}")"
 	new_id="$(printf '%s' "${new_row}" | cut -f2)"
-	new_pub="$(printf '%s' "${new_row}" | cut -f6)"
+	new_pub="$(printf '%s' "${new_row}" | cut -f5)"
 
 	mkdir -p "${ROTATIONS_DIR}"
 	today="$(date -u +%Y-%m-%d)"
@@ -619,7 +689,7 @@ Reason:                ${reason}
 Replacement Key:       Gen ${new_gen} (key_id=${new_id})
 Replacement PubKey:    ${new_pub}
 Valid From Tag:        ${valid_from}
-Trust Re-Anchor:       Independent GitHub OIDC SLSA v1.2 Build L3 provenance + separate Signed Git Tag.
+Trust Re-Anchor:       Independent GitHub OIDC SLSA Build provenance + separate Signed Git Tag.
 EOF
 		# NEVER sign with the compromised key; sign only with the replacement key.
 		cmd_sign "${stmt}" --generation "${new_gen}" --out "${stmt}.new.minisig" --vault "${OP_VAULT}" \

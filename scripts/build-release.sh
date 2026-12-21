@@ -64,6 +64,43 @@ if [ -z "${VERSION}" ]; then
 	exit 2
 fi
 
+# Reject newlines or unsafe characters before interpolating into ldflags, filenames, or SPDX JSON.
+case "${VERSION}" in
+	*[!0-9A-Za-z.-]*)
+		printf 'error: invalid version %q (expected SemVer characters only)\n' "${VERSION}" >&2
+		exit 2
+		;;
+esac
+if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+	printf 'error: version %q does not match SemVer (X.Y.Z or X.Y.Z-prerelease)\n' "${VERSION}" >&2
+	exit 2
+fi
+
+case "${BUILD_STAGE}" in
+	""|*[!0-9A-Za-z._-]*)
+		printf 'error: invalid --stage %q\n' "${BUILD_STAGE}" >&2
+		exit 2
+		;;
+esac
+
+if [ -n "${COMMIT}" ]; then
+	case "${COMMIT}" in
+		*[!0-9a-fA-F]*)
+			printf 'error: invalid --commit %q (expected hex SHA)\n' "${COMMIT}" >&2
+			exit 2
+			;;
+	esac
+fi
+
+if [ -n "${SOURCE_DATE_EPOCH_ARG}" ]; then
+	case "${SOURCE_DATE_EPOCH_ARG}" in
+		*[!0-9]*)
+			printf 'error: invalid --source-date-epoch %q (expected Unix epoch seconds)\n' "${SOURCE_DATE_EPOCH_ARG}" >&2
+			exit 2
+			;;
+	esac
+fi
+
 require_cmd() {
 	if ! command -v "$1" >/dev/null 2>&1; then
 		printf 'error: required command %q not found on PATH (%s)\n' "$1" "$2" >&2

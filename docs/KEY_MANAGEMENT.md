@@ -8,10 +8,10 @@ This document defines how Temzunari manages offline **Minisign** release signing
 
 Every official Temzunari release carries two independent cryptographic trust layers:
 
-1. **Online Build Provenance (Keyless / OIDC)**: GitHub Actions Reusable Workflow (`_build-release.yml`) emits **SLSA v1.2 Build Level 3** attestations via `actions/attest` (Sigstore / OIDC), verifiable with `gh attestation verify`.
-2. **Offline Release Authenticity (Hardware / Vault Key)**: The repository maintainer signs `SHA256SUMS` offline using **Minisign** before publishing the GitHub Draft Release as an **Immutable Release**.
+1. **Online Build Provenance (Keyless / OIDC)**: GitHub Actions Reusable Workflow (`_build-release.yml`) emits **SLSA Build Level 2** attestations via `actions/attest` (Sigstore / OIDC), verifiable with `gh attestation verify --signer-workflow ...`. *(Moving `_build-release.yml` into a separate isolated builder repository upgrades the same structure to SLSA Build Level 3.)*
+2. **Offline Release Authenticity (Hardware / Vault Key)**: The repository maintainer signs `SHA256SUMS` offline using **Minisign** (Ed25519 default for broad verifier compatibility; opt-in SLH-DSA on Minisign 2.0+) before publishing the GitHub Draft Release as an **Immutable Release**.
 
-Compromising CI alone cannot forge the offline Minisign signature; compromising the offline Minisign key alone cannot forge SLSA Build Level 3 provenance from the isolated GitHub workflow.
+Compromising CI alone cannot forge the offline Minisign signature; compromising the offline Minisign key alone cannot forge SLSA Build provenance from the GitHub Actions OIDC workflow.
 
 ---
 
@@ -38,18 +38,18 @@ flowchart LR
 3. **Forced Secret Masking**: `scripts/key-ops.sh` wraps secret-using subcommands in `op run` (and strictly forbids `--no-masking` / `OP_RUN_NO_MASKING`). Even if a subprocess crashes or prints an unexpected error, 1Password replaces secret values with `<concealed by 1Password>` before anything reaches stdout/stderr.
 4. **RAM-only temporary key files**: Secret key material is materialized exclusively inside `/dev/shm` (tmpfs, never persisted to disk) with `umask 077`, and wiped on every exit path via `trap` (`shred -u` + `rm -rf`).
 5. **No secrets in `argv` or shell trace**: `set +x` is enforced in every secret-handling path. Passphrases are sent only through pipes/file descriptors on `stdin` (never command-line arguments visible via `ps`).
-6. **Repository stores pointers only**: [`.env.op.example`](../.env.op.example) documents vault/item naming conventions (`TEMZUNARI_OP_VAULT`, `minisign-gen<N>`) without containing any secret material.
+6. **Repository stores zero secrets and zero personal vault names**: [`.env.op.example`](../.env.op.example) documents placeholder environment variables only. Local overrides in `.env.op` (gitignored) are parsed with a strict key-value parser (never shell-`source`d). `keys/minisign/keyring.json` stores only public verification metadata—no vault or item names.
 
 ### One-Time Local Setup
 
 1. Install `op` (1Password CLI), `minisign`, and `gh` (GitHub CLI).
 2. In 1Password Desktop, enable **Settings → Developer → Integrate with 1Password CLI**.
-3. Create a dedicated vault (default name: `Temzunari Release`, overridable via `TEMZUNARI_OP_VAULT`).
+3. Create a dedicated vault in 1Password and copy `.env.op.example` to `.env.op` (gitignored) with your chosen `TEMZUNARI_OP_VAULT`.
 4. Run readiness check (reads no secrets):
    ```bash
    ./scripts/key-ops.sh doctor
    ```
-5. Generate Generation 1 key pair (secret key and passphrase go directly from `/dev/shm` into 1Password and are immediately shredded; only the public key and Key ID are written to `keys/minisign/`):
+5. Generate Generation 1 key pair (Ed25519 by default for maximum verifier compatibility; secret key and passphrase go directly from `/dev/shm` into 1Password via `op item create -` stdin JSON and are immediately shredded; only the public key and Key ID are written to `keys/minisign/`):
    ```bash
    ./scripts/key-ops.sh init --generation 1 --valid-from-tag v0.1.0
    ```
@@ -125,7 +125,7 @@ Use immediately if secret key exposure, device theft, or vault compromise is sus
    - Commit the revocation and new public key with a **separate Git commit/tag signing key** (SSH/GPG hardware key independent from Minisign).
    - Update [`SECURITY.md`](../SECURITY.md) and [`VERIFY.md`](../VERIFY.md) with the revocation notice and `compromise_cutoff_tag`.
 4. **Publish emergency patch release (`vX.Y.(Z+1)`)**:
-   - Trigger the isolated SLSA v1.2 Build L3 workflow (`_build-release.yml`) so the new release is independently anchored by **GitHub Actions OIDC (`actions/attest`)** and **GitHub Immutable Releases**.
+   - Trigger the reusable SLSA provenance workflow (`_build-release.yml`) so the new release is independently anchored by **GitHub Actions OIDC (`actions/attest`)** and **GitHub Immutable Releases**.
    - Sign the Draft Release with Gen `N+1` only (never `--overlap-prev`) and publish.
    - Update `bootstrap.lock` (once in self-hosted phases) to require Gen `N+1`.
 5. **Audit historical releases**:
