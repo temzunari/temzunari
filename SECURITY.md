@@ -36,7 +36,15 @@ sha256sum -c SHA256SUMS
 
 Public release keys and historical/revoked key statuses are authoritatively tracked in [`keys/minisign/keyring.json`](./keys/minisign/keyring.json).
 
-- **Current status**: Pre-`v0.1.0` initialization pending (run `./scripts/key-ops.sh init --generation 1 --valid-from-tag v0.1.0` prior to publishing `v0.1.0`).
+- **Generation**: `1` (active since `v0.1.0`)
+- **Key ID**: `31625A40C7DDE146`
+- **Algorithm**: `Ed25519` (BLAKE2b-512 prehashed; verify with `-H`)
+- **Public Key**: `RWRG4d3HQFpiMWKrM1AFhZ114xdGVKMG8GFCyXb44dge+kwHEAivV/PF`
+- **Public Key File**: [`keys/minisign/gen1-31625A40C7DDE146.pub`](./keys/minisign/gen1-31625A40C7DDE146.pub)
+
+```bash
+minisign -Vm SHA256SUMS -H -P RWRG4d3HQFpiMWKrM1AFhZ114xdGVKMG8GFCyXb44dge+kwHEAivV/PF
+```
 
 For full key lifecycle, scheduled overlap rotation, emergency revocation, and zero-exposure 1Password CLI (`op`) signing procedures, see [`docs/KEY_MANAGEMENT.md`](./docs/KEY_MANAGEMENT.md).
 

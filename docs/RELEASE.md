@@ -14,7 +14,7 @@ Before cutting `v0.1.0`, verify these settings in GitHub Repository Settings:
 - [x] **Branch & Tag Rulesets (`protect-main`, `protect-tags`)**: `main` enforces deletion/force-push protection and linear history (`bypass_actors: []`); all tags (`~ALL`) enforce deletion/update/force-push protection (`bypass_actors: []`).
 - [x] **Secret Scanning & Private Vulnerability Reporting**: Enable Secret Scanning, Push Protection, Dependabot Security Updates, and Private Vulnerability Reporting *(non-provider patterns & validity checks require GitHub Secret Protection if enabled later)*.
 - [ ] **Public Repository Note for Scorecard**: `.github/workflows/scorecard.yml` uses `publish_results: true`, which requires the repository to be **public** (with Code Scanning enabled). Disable `publish_results` if testing in a private fork.
-- [ ] **Minisign Key Initialization**: Copy `.env.op.example` to `.env.op`, set `TEMZUNARI_OP_VAULT`, and run `./scripts/key-ops.sh doctor` then `./scripts/key-ops.sh init --generation 1 --valid-from-tag v0.1.0` (see [`docs/KEY_MANAGEMENT.md`](./KEY_MANAGEMENT.md)).
+- [x] **Minisign Key Initialization**: Gen 1 public key (`31625A40C7DDE146`) initialized via zero-exposure `op` flow and registered in `keys/minisign/keyring.json` & `SECURITY.md`.
 
 ---
 
@@ -101,7 +101,7 @@ gh attestation verify temzunari-0.1.0-linux-x86_64.tar.zst \
   -R temzunari/temzunari \
   --signer-workflow temzunari/temzunari/.github/workflows/_build-release.yml
 sha256sum -c SHA256SUMS
-minisign -Vm SHA256SUMS -p /path/to/keys/minisign/gen1-<key_id>.pub
+minisign -Vm SHA256SUMS -H -P RWRG4d3HQFpiMWKrM1AFhZ114xdGVKMG8GFCyXb44dge+kwHEAivV/PF
 tar --zstd -xf temzunari-0.1.0-linux-x86_64.tar.zst
 ./temzunari-0.1.0-linux-x86_64/bin/temzunari version --verbose
 ./temzunari-0.1.0-linux-x86_64/bin/temzunari version --json

@@ -18,11 +18,11 @@ gh attestation verify SHA256SUMS \
 
 ## 2. Verify Offline Minisign Signature
 
-Download the public keyring from the repository (`keys/minisign/keyring.json` and the active `.pub` file) or use the active public key listed in `SECURITY.md`:
+Download the public keyring from the repository (`keys/minisign/keyring.json` and the active `.pub` file) or use the active Gen 1 public key (`31625A40C7DDE146`):
 
 ```bash
-# Direct verification with minisign:
-minisign -Vm SHA256SUMS -p keys/minisign/<active-key>.pub
+# Direct verification with minisign (requires prehashed signature via -H):
+minisign -Vm SHA256SUMS -H -P RWRG4d3HQFpiMWKrM1AFhZ114xdGVKMG8GFCyXb44dge+kwHEAivV/PF
 
 # Or keyring-aware verification (automatically rejects revoked keys):
 ./scripts/key-ops.sh verify SHA256SUMS SHA256SUMS.minisig
