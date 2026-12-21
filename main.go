@@ -2,21 +2,20 @@
 package main
 
 import (
-	"errors"
 	"log"
 	"os"
 
-	"github.com/temzunari/temzunari/internal/driver"
+	"github.com/temzunari/temzunari/internal/cli"
 )
 
 func main() {
-	err := run(os.Args[1:], os.Stdout, os.Stderr)
+	err := cli.Run(os.Args[1:], os.Stdout, os.Stderr)
 	if err != nil {
-		if !errors.Is(err, driver.ErrDiagnostics) {
+		if cli.ShouldPrintError(err) {
 			log.SetFlags(0)
 			log.Print(err)
 		}
 
-		os.Exit(1)
+		os.Exit(cli.ExitCode(err))
 	}
 }

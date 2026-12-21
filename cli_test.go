@@ -28,7 +28,7 @@ func TestCLIUsageError(t *testing.T) {
 	cases := [][]string{
 		nil,
 		{"i", testSampleInput},
-		{"build", "foo.tmznr"},
+		{"unknown-cmd", "foo.tmznr"},
 		{compileSubcommand},
 		{compileSubcommand, ""},
 		{compileSubcommand, "-o"},
