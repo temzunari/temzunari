@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/temzunari/temzunari/internal/driver"
+	"github.com/temzunari/temzunari/internal/executil"
 	"github.com/temzunari/temzunari/internal/mir"
 	"github.com/temzunari/temzunari/internal/target"
 )
@@ -97,8 +98,11 @@ func FuzzThreeModeDifferential(f *testing.F) {
 			}
 
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
-			outBytes, runErr := exec.CommandContext(ctx, binPath).CombinedOutput()
+
+			outBytes, runErr := executil.CombinedOutput(ctx, func() *exec.Cmd {
+				// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
+				return exec.CommandContext(ctx, binPath)
+			})
 
 			cancel()
 

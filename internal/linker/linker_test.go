@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/temzunari/temzunari/internal/executil"
 	"github.com/temzunari/temzunari/internal/linker"
 	"github.com/temzunari/temzunari/internal/obj/elf64"
 )
@@ -97,8 +98,10 @@ func minimalTestLinkOptions(objPaths []string, binPath string) linker.Options {
 func runLinkedTestBinary(t *testing.T, binPath string) error {
 	t.Helper()
 
-	// #nosec G204 -- binPath is the freshly linked executable inside t.TempDir().
-	err := exec.CommandContext(t.Context(), binPath).Run()
+	err := executil.Run(t.Context(), func() *exec.Cmd {
+		// #nosec G204 -- binPath is the freshly linked executable inside t.TempDir().
+		return exec.CommandContext(t.Context(), binPath)
+	})
 	if err != nil {
 		return fmt.Errorf("run %s: %w", binPath, err)
 	}
@@ -158,14 +161,17 @@ func TestLinkMultiObjectCrossCallRodataAndBss(t *testing.T) {
 		t.Fatalf("multi-object Link failed: %v", linkErr)
 	}
 
-	// #nosec G204 -- binPath is inside t.TempDir().
-	cmd := exec.CommandContext(t.Context(), binPath)
-
 	var stdout bytes.Buffer
 
-	cmd.Stdout = &stdout
+	runErr := executil.Run(t.Context(), func() *exec.Cmd {
+		stdout.Reset()
 
-	runErr := cmd.Run()
+		// #nosec G204 -- binPath is inside t.TempDir().
+		cmd := exec.CommandContext(t.Context(), binPath)
+		cmd.Stdout = &stdout
+
+		return cmd
+	})
 
 	var exitErr *exec.ExitError
 	if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 7 {

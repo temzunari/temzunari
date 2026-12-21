@@ -11,11 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/temzunari/temzunari/internal/driver"
+	"github.com/temzunari/temzunari/internal/executil"
 )
 
 const (
@@ -339,42 +339,32 @@ func verifyCompiledTrapSample(
 func runCompiledBinary(tb testing.TB, binPath string, stdout, stderr *bytes.Buffer) error {
 	tb.Helper()
 
-	const (
-		maxRetries        = 5
-		binaryExecTimeout = 15 * time.Second
-	)
+	const binaryExecTimeout = 15 * time.Second
 
-	for attempt := range maxRetries {
+	ctx, cancel := context.WithTimeout(tb.Context(), binaryExecTimeout)
+	defer cancel()
+
+	err := executil.Run(ctx, func() *exec.Cmd {
 		stdout.Reset()
 		stderr.Reset()
 
-		ctx, cancel := context.WithTimeout(tb.Context(), binaryExecTimeout)
 		// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
 		cmd := exec.CommandContext(ctx, binPath)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
 
-		err := cmd.Run()
-		ctxErr := ctx.Err()
-
-		cancel()
-
-		if err == nil {
-			return nil
-		}
-
-		if errors.Is(ctxErr, context.DeadlineExceeded) {
-			return fmt.Errorf("execute %q timed out after %s: %w", binPath, binaryExecTimeout, ctxErr)
-		}
-
-		if !errors.Is(err, syscall.ETXTBSY) || attempt == maxRetries-1 {
-			return fmt.Errorf("execute %q: %w", binPath, err)
-		}
-
-		time.Sleep(time.Millisecond)
+		return cmd
+	})
+	if err == nil {
+		return nil
 	}
 
-	return nil
+	ctxErr := ctx.Err()
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return fmt.Errorf("execute %q timed out after %s: %w", binPath, binaryExecTimeout, ctxErr)
+	}
+
+	return fmt.Errorf("execute %q: %w", binPath, err)
 }
 
 func verifyCompileErrorSample(t *testing.T, sample e2eSample, runErr error, stdoutText, stderrText string) {

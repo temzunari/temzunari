@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/temzunari/temzunari/internal/executil"
 	"github.com/temzunari/temzunari/internal/linker"
 	"github.com/temzunari/temzunari/internal/obj/elf64"
 )
@@ -202,8 +203,10 @@ func linkAndRunGCBinary(t *testing.T, segObj []byte, binPath string) {
 		t.Fatalf("LinkContext(GC) failed: %v", linkErr)
 	}
 
-	// #nosec G204 -- binPath is inside t.TempDir().
-	out, runErr := exec.CommandContext(t.Context(), binPath).Output()
+	out, runErr := executil.Output(t.Context(), func() *exec.Cmd {
+		// #nosec G204 -- binPath is inside t.TempDir().
+		return exec.CommandContext(t.Context(), binPath)
+	})
 	if runErr != nil {
 		t.Fatalf("run GC binary failed: %v", runErr)
 	}

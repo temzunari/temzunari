@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/temzunari/temzunari/internal/asm"
+	"github.com/temzunari/temzunari/internal/executil"
 	"github.com/temzunari/temzunari/internal/linker"
 	"github.com/temzunari/temzunari/internal/obj/elf64"
 )
@@ -336,14 +337,17 @@ func assembleLinkAndRun(t *testing.T, name, src string) (string, int) {
 		t.Fatalf("linker.LinkContext failed: %v", linkErr)
 	}
 
-	// #nosec G204 -- binPath is a freshly linked test binary inside t.TempDir().
-	cmd := exec.CommandContext(t.Context(), binPath)
-
 	var stdout bytes.Buffer
 
-	cmd.Stdout = &stdout
+	runErr := executil.Run(t.Context(), func() *exec.Cmd {
+		stdout.Reset()
 
-	runErr := cmd.Run()
+		// #nosec G204 -- binPath is a freshly linked test binary inside t.TempDir().
+		cmd := exec.CommandContext(t.Context(), binPath)
+		cmd.Stdout = &stdout
+
+		return cmd
+	})
 	if runErr == nil {
 		return stdout.String(), 0
 	}

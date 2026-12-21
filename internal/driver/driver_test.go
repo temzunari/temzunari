@@ -13,6 +13,7 @@ import (
 	"github.com/temzunari/temzunari/internal/codegen/aarch64"
 	"github.com/temzunari/temzunari/internal/codegen/wasm"
 	"github.com/temzunari/temzunari/internal/driver"
+	"github.com/temzunari/temzunari/internal/executil"
 	"github.com/temzunari/temzunari/internal/mir"
 	"github.com/temzunari/temzunari/internal/target"
 )
@@ -232,8 +233,10 @@ func TestCompileSourceAllModesAndRun(t *testing.T) {
 				t.Fatalf("CompileSource(%s) failed: %v\nstderr:\n%s", mode.String(), err, stderr.String())
 			}
 
-			// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
-			out, runErr := exec.CommandContext(t.Context(), binPath).CombinedOutput()
+			out, runErr := executil.CombinedOutput(t.Context(), func() *exec.Cmd {
+				// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
+				return exec.CommandContext(t.Context(), binPath)
+			})
 			if runErr != nil {
 				t.Fatalf("execute compiled binary (%s): %v\noutput:\n%s", mode.String(), runErr, string(out))
 			}
@@ -326,8 +329,10 @@ func TestCompileImportAsmWithoutExternalToolchain(t *testing.T) {
 		t.Fatalf("CompileFile with empty PATH failed: %v\nstderr:\n%s", compErr, stderr.String())
 	}
 
-	// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
-	out, runErr := exec.CommandContext(t.Context(), binPath).CombinedOutput()
+	out, runErr := executil.CombinedOutput(t.Context(), func() *exec.Cmd {
+		// #nosec G204 -- binPath is a freshly compiled executable inside t.TempDir().
+		return exec.CommandContext(t.Context(), binPath)
+	})
 	if runErr != nil {
 		t.Fatalf("execute compiled binary: %v\noutput:\n%s", runErr, string(out))
 	}

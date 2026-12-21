@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/temzunari/temzunari/internal/driver"
+	"github.com/temzunari/temzunari/internal/executil"
 	"github.com/temzunari/temzunari/internal/mir"
 	"github.com/temzunari/temzunari/internal/sema"
 )
@@ -270,18 +271,23 @@ func readRunnerFile(filePath string) ([]byte, error) {
 
 func runHarnessBinary(ctx context.Context, binPath string, stdin io.Reader) ([]byte, []byte, error) {
 	var (
-		cmd    exec.Cmd
 		stdout bytes.Buffer
 		stderr bytes.Buffer
 	)
 
-	cmd.Path = binPath
-	cmd.Args = []string{binPath}
-	cmd.Stdin = stdin
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd, startErr := executil.Start(ctx, func() *exec.Cmd {
+		stdout.Reset()
+		stderr.Reset()
 
-	startErr := cmd.Start()
+		next := new(exec.Cmd)
+		next.Path = binPath
+		next.Args = []string{binPath}
+		next.Stdin = stdin
+		next.Stdout = &stdout
+		next.Stderr = &stderr
+
+		return next
+	})
 	if startErr != nil {
 		return nil, nil, fmt.Errorf("start %q: %w", binPath, startErr)
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/temzunari/temzunari/internal/diag"
 	"github.com/temzunari/temzunari/internal/driver"
+	"github.com/temzunari/temzunari/internal/executil"
 	"github.com/temzunari/temzunari/internal/linker"
 	"github.com/temzunari/temzunari/internal/mir"
 	"github.com/temzunari/temzunari/internal/obj/dwarf5"
@@ -289,18 +290,20 @@ func compileRunArtifactToCache(
 }
 
 func execRunBinary(binPath, entryPath string, passArgs []string, stdout, stderr io.Writer) error {
-	var cmd exec.Cmd
-
-	cmd.Path = binPath
 	cmdArgs := make([]string, 0, 1+len(passArgs))
 	cmdArgs = append(cmdArgs, binPath)
 	cmdArgs = append(cmdArgs, passArgs...)
-	cmd.Args = cmdArgs
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
 
-	runErr := cmd.Run()
+	runErr := executil.Run(context.Background(), func() *exec.Cmd {
+		cmd := new(exec.Cmd)
+		cmd.Path = binPath
+		cmd.Args = cmdArgs
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+
+		return cmd
+	})
 	if runErr != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			return &ExitCodeError{
