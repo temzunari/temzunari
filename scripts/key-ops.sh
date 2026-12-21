@@ -376,11 +376,11 @@ cmd_init() {
 	pub_tmp="${shm_dir}/minisign.pub"
 	pass_file="${shm_dir}/passphrase"
 
-	# Generate high-entropy passphrase directly into RAM tmpfs without stdout exposure.
+	# Generate 512-bit high-entropy CSPRNG passphrase directly into RAM tmpfs without stdout exposure.
 	python3 - "${pass_file}" <<'PY'
 import secrets, sys
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
-    fh.write(secrets.token_urlsafe(48))
+    fh.write(secrets.token_urlsafe(64))
 PY
 	chmod 0600 "${pass_file}"
 
@@ -392,16 +392,13 @@ PY
 			exit 1
 		fi
 		{ cat "${pass_file}"; printf '\n'; cat "${pass_file}"; printf '\n'; } \
-			| minisign -G -f -s "${sec_file}" -p "${pub_tmp}" \
-				-c "Temzunari Release Signing Key Gen ${gen}" >/dev/null
+			| minisign -G -f -s "${sec_file}" -p "${pub_tmp}" >/dev/null
 	elif minisign_supports_ed25519_flag; then
 		{ cat "${pass_file}"; printf '\n'; cat "${pass_file}"; printf '\n'; } \
-			| minisign -G -E -f -s "${sec_file}" -p "${pub_tmp}" \
-				-c "Temzunari Release Signing Key Gen ${gen}" >/dev/null
+			| minisign -G -E -f -s "${sec_file}" -p "${pub_tmp}" >/dev/null
 	else
 		{ cat "${pass_file}"; printf '\n'; cat "${pass_file}"; printf '\n'; } \
-			| minisign -G -f -s "${sec_file}" -p "${pub_tmp}" \
-				-c "Temzunari Release Signing Key Gen ${gen}" >/dev/null
+			| minisign -G -f -s "${sec_file}" -p "${pub_tmp}" >/dev/null
 	fi
 
 	parsed_pub="$(parse_pub_file "${pub_tmp}")"
@@ -575,9 +572,9 @@ cmd_sign() {
 	TEMZUNARI_MINISIGN_PASSPHRASE="op://${OP_VAULT}/${op_item}/passphrase" \
 		op run -- "${SELF_PATH}" __internal_sign "${target_file}" "${out_sig}" "${trusted_comment}"
 
-	# Self-verify generated signature against the validated in-repo public key.
+	# Self-verify generated signature (require modern prehashed format via -H) against the validated public key.
 	pub_abs="$(resolve_safe_pub_path "${pub_rel}")"
-	minisign -Vm "${target_file}" -x "${out_sig}" -p "${pub_abs}" >/dev/null
+	minisign -Vm "${target_file}" -H -x "${out_sig}" -p "${pub_abs}" >/dev/null
 	printf '==> Signed & verified %s -> %s (gen=%s, key_id=%s)\n' "${target_file}" "${out_sig}" "${gen}" "${key_id}"
 }
 
@@ -834,7 +831,7 @@ cmd_verify() {
 	fi
 
 	pub_abs="$(resolve_safe_pub_path "${pub_rel}")"
-	minisign -Vm "${target_file}" -x "${sig_file}" -p "${pub_abs}"
+	minisign -Vm "${target_file}" -H -x "${sig_file}" -p "${pub_abs}"
 	printf '==> Verified %s with Gen %s (%s, status=%s)\n' "${target_file}" "${gen}" "${key_id}" "${status}"
 }
 
