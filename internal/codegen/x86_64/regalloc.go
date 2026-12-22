@@ -247,12 +247,15 @@ func AllocateRegisters(machFunc *MachFunc) error {
 		return nil
 	}
 
+	eliminateDeadVirtualInsts(machFunc)
+
 	_, err := allocateAndRewriteFunc(machFunc)
 	if err != nil {
 		return err
 	}
 
 	insertPrologueEpilogue(machFunc)
+	RunPeephole(machFunc)
 
 	return nil
 }
@@ -265,7 +268,9 @@ func allocateAndRewriteFunc(machFunc *MachFunc) ([][]instRewriteSpan, error) {
 	usedCallee := collectUsedCalleeSaved(intervals)
 	machFunc.CalleeSaved = usedCallee
 
-	err := layoutStackFrame(machFunc, intervals, usedCallee, spillBytes)
+	needsCopyScratch := funcNeedsParallelCopyScratch(machFunc)
+
+	copyScratchOff, err := layoutStackFrame(machFunc, intervals, usedCallee, spillBytes, needsCopyScratch)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +278,7 @@ func allocateAndRewriteFunc(machFunc *MachFunc) ([][]instRewriteSpan, error) {
 	locOf := buildVRegLocationMap(intervals)
 	rematOf := buildVRegRematMap(intervals)
 
-	return rewriteFunctionWithSpans(machFunc, locOf, rematOf), nil
+	return rewriteFunctionWithSpans(machFunc, locOf, rematOf, copyScratchOff), nil
 }
 
 func layoutStackFrame(
@@ -281,24 +286,27 @@ func layoutStackFrame(
 	intervals []*liveInterval,
 	usedCallee []PhysReg,
 	spillBytes int32,
-) error {
+	needsCopyScratch bool,
+) (int32, error) {
 	if machFunc.OmitFramePointer {
-		return layoutRSPStackFrame(machFunc, intervals, usedCallee, spillBytes)
+		return layoutRSPStackFrame(machFunc, intervals, usedCallee, spillBytes, needsCopyScratch)
 	}
 
 	calleeSaveBytes, err := checkedMulInt32(int64(len(usedCallee)), slotSizeBytes)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	alignedTotal, err := placeFrameLocalsAndSpills(machFunc, intervals, calleeSaveBytes, spillBytes)
+	alignedTotal, copyScratchOff, err := placeFrameLocalsAndSpills(
+		machFunc, intervals, calleeSaveBytes, spillBytes, needsCopyScratch,
+	)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	machFunc.FrameSize = alignedTotal - calleeSaveBytes
 
-	return nil
+	return copyScratchOff, nil
 }
 
 func layoutRSPStackFrame(
@@ -306,59 +314,122 @@ func layoutRSPStackFrame(
 	intervals []*liveInterval,
 	usedCallee []PhysReg,
 	spillBytes int32,
-) error {
+	needsCopyScratch bool,
+) (int32, error) {
 	// Pure leaf functions with no stack slots, spills, callee-saved regs, or calls need no frame.
-	if isFramelessLeaf(machFunc, usedCallee, spillBytes) {
+	if isFramelessLeaf(machFunc, usedCallee, spillBytes, needsCopyScratch) {
 		machFunc.SlotOffsets = nil
 		machFunc.FrameSize = 0
 
-		return nil
+		return 0, nil
 	}
 
 	calleeSaveBytes, err := checkedMulInt32(int64(len(usedCallee)), slotSizeBytes)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// Anchor frame offsets at CFA (entry RSP + 8, always 16-byte aligned):
 	// [CFA - 8] holds return address; [CFA - 8 - 8*K] holds callee-saved regs.
 	slotStart, err := checkedAddInt32(slotSizeBytes, calleeSaveBytes)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	alignedFromCFA, err := placeFrameLocalsAndSpills(machFunc, intervals, slotStart, spillBytes)
+	alignedFromCFA, copyScratchOff, err := placeFrameLocalsAndSpills(
+		machFunc, intervals, slotStart, spillBytes, needsCopyScratch,
+	)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// alignedFromCFA = 8 (retaddr) + calleeSaveBytes + FrameSize, keeping RSP 16B-aligned.
 	machFunc.FrameSize = alignedFromCFA - slotSizeBytes - calleeSaveBytes
 
-	return nil
+	return copyScratchOff, nil
 }
 
-func isFramelessLeaf(machFunc *MachFunc, usedCallee []PhysReg, spillBytes int32) bool {
+func isFramelessLeaf(machFunc *MachFunc, usedCallee []PhysReg, spillBytes int32, needsCopyScratch bool) bool {
 	return len(usedCallee) == 0 && len(machFunc.StackSlots) == 0 && spillBytes == 0 &&
-		!machFunc.UseStackProtector && !funcHasCall(machFunc)
+		!machFunc.UseStackProtector && !needsCopyScratch && !funcHasCall(machFunc)
 }
+
+func funcNeedsParallelCopyScratch(machFunc *MachFunc) bool {
+	for blkIdx := range machFunc.Blocks {
+		for instIdx := range machFunc.Blocks[blkIdx].Insts {
+			inst := &machFunc.Blocks[blkIdx].Insts[instIdx]
+			if inst.Op != MOpParallelCopy {
+				continue
+			}
+
+			for _, cp := range inst.Copies {
+				if isScratchPhysOperand(cp.Dst) || isScratchPhysOperand(cp.Src) {
+					return true
+				}
+			}
+		}
+	}
+
+	return false
+}
+
+func isScratchPhysOperand(reg Reg) bool {
+	return reg.IsPhys && (reg.Phys == ScratchRegA || reg.Phys == ScratchRegB)
+}
+
+const parallelCopyScratchSlots = 3
 
 func placeFrameLocalsAndSpills(
 	machFunc *MachFunc,
 	intervals []*liveInterval,
 	slotStart, spillBytes int32,
-) (int32, error) {
-	if machFunc.UseStackProtector && len(machFunc.StackSlots) > 0 {
-		nextCur, canaryErr := checkedAddInt32(slotStart, slotSizeBytes)
-		if canaryErr != nil {
-			return 0, canaryErr
-		}
-
-		machFunc.HasCanary = true
-		machFunc.CanaryOffset = -nextCur
-		slotStart = nextCur
+	needsCopyScratch bool,
+) (int32, int32, error) {
+	slotStart, err := reserveCanarySlot(machFunc, slotStart)
+	if err != nil {
+		return 0, 0, err
 	}
 
+	slotCursor, err := placeUserSlotsAndSpills(machFunc, intervals, slotStart)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	totalLocal, err := checkedAddInt32(slotCursor, spillBytes)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	totalLocal, copyScratchOff, err := reserveParallelCopyScratch(totalLocal, needsCopyScratch)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	aligned, err := checkedAlignUpInt32(totalLocal, stackAlign16)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	return aligned, copyScratchOff, nil
+}
+
+func reserveCanarySlot(machFunc *MachFunc, slotStart int32) (int32, error) {
+	if !machFunc.UseStackProtector || len(machFunc.StackSlots) == 0 {
+		return slotStart, nil
+	}
+
+	nextCur, err := checkedAddInt32(slotStart, slotSizeBytes)
+	if err != nil {
+		return 0, err
+	}
+
+	machFunc.HasCanary = true
+	machFunc.CanaryOffset = -nextCur
+
+	return nextCur, nil
+}
+
+func placeUserSlotsAndSpills(machFunc *MachFunc, intervals []*liveInterval, slotStart int32) (int32, error) {
 	slotCursor, slotOffsets, err := layoutStackSlots(machFunc.StackSlots, slotStart)
 	if err != nil {
 		return 0, err
@@ -378,12 +449,20 @@ func placeFrameLocalsAndSpills(
 		return 0, err
 	}
 
-	totalLocal, err := checkedAddInt32(slotCursor, spillBytes)
-	if err != nil {
-		return 0, err
+	return slotCursor, nil
+}
+
+func reserveParallelCopyScratch(totalLocal int32, needsCopyScratch bool) (int32, int32, error) {
+	if !needsCopyScratch {
+		return totalLocal, 0, nil
 	}
 
-	return checkedAlignUpInt32(totalLocal, stackAlign16)
+	nextLocal, err := checkedAddInt32(totalLocal, parallelCopyScratchSlots*slotSizeBytes)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	return nextLocal, -nextLocal, nil
 }
 
 func hasSpilledXMM(intervals []*liveInterval) bool {
@@ -650,12 +729,34 @@ func recordBlockIntervals(
 	}
 
 	if isEntry {
-		for phys := range numPhysRegs {
-			if hasPhysUse[phys] && fixed[phys] != nil {
-				fixed[phys].addRange(bFrom, physLastUse[phys]+1)
-			}
+		addEntryPhysRanges(bFrom, &physLastUse, &hasPhysUse, fixed)
+	}
+}
+
+func addEntryPhysRanges(
+	bFrom int,
+	physLastUse *[numPhysRegs]int,
+	hasPhysUse *[numPhysRegs]bool,
+	fixed *[numPhysRegs]*liveInterval,
+) {
+	for phys := range numPhysRegs {
+		if hasPhysUse[phys] && fixed[phys] != nil && physLastUse[phys] > bFrom {
+			fixed[phys].addRange(bFrom, physLastUse[phys])
 		}
 	}
+}
+
+func isEarlyClobberOp(machOp MachOp) bool {
+	ops := [...]bool{
+		MOpAtomicRmwBit:  true,
+		MOpAtomicCmpXchg: true,
+		MOpDivR:          true,
+		MOpIDivR:         true,
+		MOpFloatBin:      true,
+		MOpFloatCmp:      true,
+	}
+
+	return int(machOp) < len(ops) && ops[machOp]
 }
 
 func recordInstIntervals(
@@ -674,8 +775,8 @@ func recordInstIntervals(
 	for _, phys := range eff.clobbers[:eff.numClobbers] {
 		if int(phys) < numPhysRegs && fixed[phys] != nil {
 			endPos := instPos + 1
-			if hasPhysUse[phys] && physLastUse[phys]+1 > endPos {
-				endPos = physLastUse[phys] + 1
+			if hasPhysUse[phys] && physLastUse[phys] > endPos {
+				endPos = physLastUse[phys]
 			}
 
 			fixed[phys].addRange(instPos, endPos)
@@ -684,7 +785,12 @@ func recordInstIntervals(
 		}
 	}
 
-	recordUseIntervals(eff.usesSlice(), instPos, blockFrom, intervals, fixed, physLastUse, hasPhysUse)
+	useEnd := instPos
+	if isEarlyClobberOp(inst.Op) {
+		useEnd = instPos + 1
+	}
+
+	recordUseIntervals(eff.usesSlice(), instPos, useEnd, blockFrom, intervals, fixed, physLastUse, hasPhysUse)
 }
 
 func recordDefIntervals(
@@ -700,8 +806,8 @@ func recordDefIntervals(
 		if reg.IsPhys {
 			if int(reg.Phys) < numPhysRegs && fixed[reg.Phys] != nil {
 				endPos := instPos + 1
-				if hasPhysUse[reg.Phys] && physLastUse[reg.Phys]+1 > endPos {
-					endPos = physLastUse[reg.Phys] + 1
+				if hasPhysUse[reg.Phys] && physLastUse[reg.Phys] > endPos {
+					endPos = physLastUse[reg.Phys]
 				}
 
 				fixed[reg.Phys].addRange(instPos, endPos)
@@ -721,6 +827,7 @@ func recordDefIntervals(
 func recordUseIntervals(
 	uses []Reg,
 	instPos int,
+	useEnd int,
 	blockFrom int,
 	intervals []*liveInterval,
 	fixed *[numPhysRegs]*liveInterval,
@@ -730,10 +837,10 @@ func recordUseIntervals(
 	for _, reg := range uses {
 		if reg.IsPhys {
 			if int(reg.Phys) < numPhysRegs && fixed[reg.Phys] != nil {
-				fixed[reg.Phys].addRange(instPos, instPos+1)
+				fixed[reg.Phys].addRange(instPos-1, useEnd)
 
-				if !hasPhysUse[reg.Phys] || instPos > physLastUse[reg.Phys] {
-					physLastUse[reg.Phys] = instPos
+				if !hasPhysUse[reg.Phys] || useEnd > physLastUse[reg.Phys] {
+					physLastUse[reg.Phys] = useEnd
 					hasPhysUse[reg.Phys] = true
 				}
 			}
@@ -742,7 +849,7 @@ func recordUseIntervals(
 		}
 
 		interval := intervals[reg.Virt]
-		interval.addRange(blockFrom, instPos+1)
+		interval.addRange(blockFrom, useEnd)
 		interval.uses = append(interval.uses, instPos)
 	}
 }
@@ -818,12 +925,25 @@ func recordCopyHint(dst, src Reg, intervals []*liveInterval) {
 		return
 	}
 
-	if !dst.IsPhys && dst.Virt != src.Virt {
-		dstIv := intervals[dst.Virt]
-		if !dstIv.hasHintVReg && dstIv.bank == intervals[src.Virt].bank {
-			dstIv.hintVReg = src.Virt
-			dstIv.hasHintVReg = true
-		}
+	if dst.IsPhys || dst.Virt == src.Virt {
+		return
+	}
+
+	dstIv := intervals[dst.Virt]
+	srcIv := intervals[src.Virt]
+
+	if dstIv.bank != srcIv.bank {
+		return
+	}
+
+	if !dstIv.hasHintVReg {
+		dstIv.hintVReg = src.Virt
+		dstIv.hasHintVReg = true
+	}
+
+	if !srcIv.hasHintVReg {
+		srcIv.hintVReg = dst.Virt
+		srcIv.hasHintVReg = true
 	}
 }
 
@@ -1723,7 +1843,12 @@ type instRewriteSpan struct {
 	end   int
 }
 
-func rewriteFunctionWithSpans(machFunc *MachFunc, locOf []CopyLoc, rematOf []rematInfo) [][]instRewriteSpan {
+func rewriteFunctionWithSpans(
+	machFunc *MachFunc,
+	locOf []CopyLoc,
+	rematOf []rematInfo,
+	copyScratchOff int32,
+) [][]instRewriteSpan {
 	spans := make([][]instRewriteSpan, len(machFunc.Blocks))
 
 	for blockIdx := range machFunc.Blocks {
@@ -1734,7 +1859,7 @@ func rewriteFunctionWithSpans(machFunc *MachFunc, locOf []CopyLoc, rematOf []rem
 		for instIdx := range block.Insts {
 			start := len(rewritten)
 			inst := block.Insts[instIdx]
-			rewritten = append(rewritten, rewriteBlockInst(machFunc, inst, locOf, rematOf)...)
+			rewritten = append(rewritten, rewriteBlockInst(machFunc, inst, locOf, rematOf, copyScratchOff)...)
 			blockSpans[instIdx] = instRewriteSpan{start: start, end: len(rewritten)}
 		}
 
@@ -1745,7 +1870,13 @@ func rewriteFunctionWithSpans(machFunc *MachFunc, locOf []CopyLoc, rematOf []rem
 	return spans
 }
 
-func rewriteBlockInst(machFunc *MachFunc, inst MachInst, locOf []CopyLoc, rematOf []rematInfo) []MachInst {
+func rewriteBlockInst(
+	machFunc *MachFunc,
+	inst MachInst,
+	locOf []CopyLoc,
+	rematOf []rematInfo,
+	copyScratchOff int32,
+) []MachInst {
 	if inst.Op == MOpMovRI {
 		if _, remat := isRematReg(inst.Dst, rematOf); remat {
 			return nil
@@ -1753,7 +1884,7 @@ func rewriteBlockInst(machFunc *MachFunc, inst MachInst, locOf []CopyLoc, rematO
 	}
 
 	if inst.Op == MOpParallelCopy {
-		return rewriteParallelCopyInst(inst.Copies, locOf, rematOf)
+		return rewriteParallelCopyInst(inst.Copies, locOf, rematOf, copyScratchOff)
 	}
 
 	if inst.Op == MOpLeaStackSlot {
@@ -1763,7 +1894,12 @@ func rewriteBlockInst(machFunc *MachFunc, inst MachInst, locOf []CopyLoc, rematO
 	return rewriteSingleInst(inst, locOf, rematOf)
 }
 
-func rewriteParallelCopyInst(copies []RegCopy, locOf []CopyLoc, rematOf []rematInfo) []MachInst {
+func rewriteParallelCopyInst(
+	copies []RegCopy,
+	locOf []CopyLoc,
+	rematOf []rematInfo,
+	copyScratchOff int32,
+) []MachInst {
 	var (
 		gprPairs   []CopyPair
 		xmmPairs   []CopyPair
@@ -1790,8 +1926,7 @@ func rewriteParallelCopyInst(copies []RegCopy, locOf []CopyLoc, rematOf []rematI
 	var out []MachInst
 
 	if len(gprPairs) > 0 {
-		cycleScratch, memScratch := pickParallelCopyScratches(gprPairs)
-		moves := ResolveParallelCopies(gprPairs, cycleScratch, memScratch)
+		moves := resolveSafeGPRParallelCopies(gprPairs, copyScratchOff)
 		out = append(out, emitCopyMoveInsts(moves)...)
 	}
 
@@ -1885,19 +2020,65 @@ func pairsReferencePhys(pairs []CopyPair, reg PhysReg) bool {
 	return false
 }
 
-func pickParallelCopyScratches(pairs []CopyPair) (PhysReg, PhysReg) {
+func resolveSafeGPRParallelCopies(pairs []CopyPair, copyScratchOff int32) []CopyPair {
 	usesR10 := pairsReferencePhys(pairs, ScratchRegB)
 	usesR11 := pairsReferencePhys(pairs, ScratchRegA)
 
-	if usesR10 && !usesR11 {
-		return ScratchRegA, ScratchRegA
+	if !usesR10 && !usesR11 {
+		return ResolveParallelCopies(pairs, ScratchRegA, ScratchRegB)
 	}
 
-	if usesR11 && !usesR10 {
-		return ScratchRegB, ScratchRegB
+	cycleSlot := StackLoc(copyScratchOff)
+	if !usesR11 {
+		return ResolveParallelCopiesWithLocs(pairs, cycleSlot, RegLoc(ScratchRegA))
 	}
 
-	return ScratchRegA, ScratchRegB
+	if !usesR10 {
+		return ResolveParallelCopiesWithLocs(pairs, cycleSlot, RegLoc(ScratchRegB))
+	}
+
+	return resolveBothScratchBusyCopies(pairs, copyScratchOff)
+}
+
+func resolveBothScratchBusyCopies(pairs []CopyPair, copyScratchOff int32) []CopyPair {
+	cycleSlot := StackLoc(copyScratchOff)
+	saveSlot := StackLoc(copyScratchOff + slotSizeBytes)
+	postSlot := StackLoc(copyScratchOff + 2*slotSizeBytes)
+	r11Loc := RegLoc(ScratchRegA)
+
+	rewritten, hasR11Dst := redirectR11InPairs(pairs, r11Loc, saveSlot, postSlot)
+	moves := make([]CopyPair, 0, len(pairs)+parallelCopyScratchSlots)
+	moves = append(moves, CopyPair{Dst: saveSlot, Src: r11Loc})
+	moves = append(moves, ResolveParallelCopiesWithLocs(rewritten, cycleSlot, r11Loc)...)
+
+	if hasR11Dst {
+		moves = append(moves, CopyPair{Dst: r11Loc, Src: postSlot})
+	} else {
+		moves = append(moves, CopyPair{Dst: r11Loc, Src: saveSlot})
+	}
+
+	return moves
+}
+
+func redirectR11InPairs(pairs []CopyPair, r11Loc, saveSlot, postSlot CopyLoc) ([]CopyPair, bool) {
+	rewritten := make([]CopyPair, len(pairs))
+	hasR11Dst := false
+
+	for idx, pair := range pairs {
+		next := pair
+		if next.Src == r11Loc {
+			next.Src = saveSlot
+		}
+
+		if next.Dst == r11Loc {
+			next.Dst = postSlot
+			hasR11Dst = true
+		}
+
+		rewritten[idx] = next
+	}
+
+	return rewritten, hasR11Dst
 }
 
 func rewriteSingleInst(inst MachInst, locOf []CopyLoc, rematOf []rematInfo) []MachInst {

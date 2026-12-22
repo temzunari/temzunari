@@ -1,0 +1,347 @@
+//! Multi-threaded TCP listener, bounded `Channel<UInt32>` worker pool, per-connection
+//! `ArenaAllocator`, socket timeouts, and graceful shutdown.
+
+import builtin;
+import std.atomic;
+import std.collections;
+import std.fmt;
+import std.heap;
+import std.io;
+import std.mem;
+import std.net;
+import std.os;
+import std.result;
+import std.slices;
+import std.sync;
+import std.thread;
+import proto;
+import storage;
+import config;
+import metrics;
+import handler;
+
+const READ_CHUNK_BYTES: USize = 8192usize;
+const WRITE_BUF_BYTES: USize = 8192usize;
+
+type SharedRuntime struct {
+    eng: *const storage.Engine
+    met: *const metrics.Metrics
+    queue: *const sync.Channel<UInt32>
+    shutdown: *const atomic.Value<UInt32>
+    read_timeout_ms: UInt64
+    write_timeout_ms: UInt64
+    max_request_bytes: USize
+}
+
+function serve_connection(rt: *const SharedRuntime, client_fd: UInt32) {
+    var stream = net.TcpStream(fd: client_fd);
+    defer stream.close();
+    rt.met.on_conn_open();
+    defer rt.met.on_conn_close();
+
+    _ = stream.set_nodelay(enabled: true);
+    if (rt.read_timeout_ms > 0u64) {
+        _ = stream.set_read_timeout(timeout_ms: rt.read_timeout_ms);
+    }
+    if (rt.write_timeout_ms > 0u64) {
+        _ = stream.set_write_timeout(timeout_ms: rt.write_timeout_ms);
+    }
+
+    var pa = heap.PageAllocator.init();
+    var conn_gpa = heap.GeneralPurposeAllocator.init();
+    defer conn_gpa.deinit();
+    const conn_alloc = conn_gpa.allocator();
+    var req_arena = mem.ArenaAllocator.init(backing: pa.allocator());
+    defer req_arena.deinit();
+
+    var in_buf = collections.vec_empty<Byte>();
+    defer in_buf.deinit(alloc: conn_alloc);
+    _ = in_buf.reserve(alloc: conn_alloc, additional: READ_CHUNK_BYTES);
+    var in_pos = 0usize;
+
+    var chunk: [8192usize]Byte;
+    var out_storage: [8192usize]Byte;
+    var bw = io.BufferedWriter.init(raw: &stream, buf: out_storage[0usize:WRITE_BUF_BYTES]);
+
+    for (rt.shutdown.load(order: builtin.AtomicOrder.Acquire) == 0u32) {
+        // Drain as many complete pipelined/keep-alive frames as are already buffered.
+        var made_progress = true;
+        var should_close = false;
+
+        for (made_progress && !should_close && in_pos < in_buf.len()) {
+            made_progress = false;
+            const full_in = in_buf.as_slice();
+            const cur = full_in[in_pos:in_buf.len()];
+            const kind = proto.detect_protocol(buf: cur);
+
+            if (kind is .Unknown) {
+                break;
+            }
+
+            req_arena.reset();
+            const r_alloc = req_arena.allocator();
+
+            if (kind is .Http) {
+                const req_res = proto.http.parse_request(buf: cur, max_body_bytes: rt.max_request_bytes);
+                switch (req_res) {
+                    case .Ok(req): {
+                        const out_res = handler.handle_http_request(
+                            eng: rt.eng,
+                            met: rt.met,
+                            shutdown_flag: rt.shutdown,
+                            req_alloc: r_alloc,
+                            buf: cur,
+                            req: req,
+                            w: bw.writer(),
+                        );
+                        switch (out_res) {
+                            case .Ok(outcome): {
+                                if (outcome.should_close) {
+                                    should_close = true;
+                                }
+                            }
+                            case .Err(_): {
+                                should_close = true;
+                            }
+                        }
+                        in_pos += req.consumed;
+                        made_progress = true;
+                    }
+                    case .Err(pe): {
+                        if (pe.is_incomplete()) {
+                            break;
+                        }
+                        rt.met.inc_error();
+                        _ = proto.http.write_response(
+                            w: bw.writer(),
+                            status: pe.http_status(),
+                            content_type: "application/json",
+                            body: "{\"error\":\"ERR_BAD_REQUEST\"}",
+                            keep_alive: false,
+                            include_etag: false,
+                        );
+                        should_close = true;
+                    }
+                }
+            } else {
+                const frame_res = proto.resp.parse_frame(buf: cur, max_payload: rt.max_request_bytes);
+                switch (frame_res) {
+                    case .Ok(frame): {
+                        const dec_res = proto.decode_resp_command(buf: cur, frame: frame);
+                        switch (dec_res) {
+                            case .Ok(cmd): {
+                                const out_res = handler.handle_resp_command(
+                                    eng: rt.eng,
+                                    met: rt.met,
+                                    shutdown_flag: rt.shutdown,
+                                    req_alloc: r_alloc,
+                                    buf: cur,
+                                    cmd: cmd,
+                                    w: bw.writer(),
+                                );
+                                switch (out_res) {
+                                    case .Ok(outcome): {
+                                        if (outcome.should_close) {
+                                            should_close = true;
+                                        }
+                                    }
+                                    case .Err(_): {
+                                        should_close = true;
+                                    }
+                                }
+                            }
+                            case .Err(de): {
+                                rt.met.inc_error();
+                                _ = proto.resp.write_error(w: bw.writer(), code: de.code(), msg: "command error");
+                            }
+                        }
+                        in_pos += frame.consumed;
+                        made_progress = true;
+                    }
+                    case .Err(pe): {
+                        if (pe.is_incomplete()) {
+                            break;
+                        }
+                        rt.met.inc_error();
+                        _ = proto.resp.write_error(w: bw.writer(), code: pe.code(), msg: "protocol error");
+                        should_close = true;
+                    }
+                }
+            }
+        }
+
+        if (in_pos == in_buf.len()) {
+            in_buf.clear();
+            in_pos = 0usize;
+        } else if (in_pos >= 4096usize) {
+            consume_prefix(buf: &in_buf, count: in_pos);
+            in_pos = 0usize;
+        }
+
+        if (bw.buffered_len() > 0usize) {
+            if (bw.flush().is_err()) {
+                break;
+            }
+        }
+
+        if (should_close) {
+            break;
+        }
+
+        if (in_buf.len() - in_pos > rt.max_request_bytes + 16384usize) {
+            break;
+        }
+
+        const r_res = stream.read(buf: chunk[0usize:READ_CHUNK_BYTES]);
+        switch (r_res) {
+            case .Ok(n): {
+                if (n == 0usize) {
+                    break;
+                }
+                if (in_buf.extend_from_slice(alloc: conn_alloc, slice: chunk[0usize:n]).is_err()) {
+                    break;
+                }
+            }
+            case .Err(_): {
+                break;
+            }
+        }
+    }
+}
+
+function consume_prefix(buf: *collections.Vec<Byte>, count: USize) {
+    const cur_len = buf.len();
+    if (count == 0usize) {
+        return;
+    }
+    if (count >= cur_len) {
+        buf.clear();
+        return;
+    }
+    const rem = cur_len - count;
+    const raw = buf.as_mut_slice();
+    _ = slices.move<Byte>(dst: raw[0usize:rem], src: raw[count:cur_len]);
+    buf.truncate(new_len: rem);
+}
+
+function worker_loop(arg: USize) {
+    const rt_slice = builtin.slice_from_raw<SharedRuntime>(ptr: arg, len: 1usize);
+    const rt = &rt_slice[0usize];
+    for (true) {
+        const fd_opt = rt.queue.recv();
+        switch (fd_opt) {
+            case .Some(fd): {
+                serve_connection(rt: rt, client_fd: fd);
+            }
+            case .None: {
+                return;
+            }
+        }
+    }
+}
+
+public function run_server(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    cfg: *const config.ServerConfig,
+): result.Result<Void, storage.error.StorageError> {
+    const ip = cfg.parse_ipv4().expect(message: "validated ipv4");
+    const eng_cfg = storage.EngineConfig(
+        wal_path: cfg.wal_path.as_bytes(),
+        sync_on_write: cfg.sync_on_write,
+        max_key_bytes: cfg.max_key_bytes,
+        max_value_bytes: cfg.max_value_bytes,
+        compact_threshold_bytes: cfg.compact_threshold_bytes,
+    );
+    var eng = storage.Engine.open(ctx: ctx, alloc: alloc, cfg: eng_cfg)?;
+    defer eng.close();
+
+    var listener = net.TcpListener.bind(ctx: ctx, addr: net.SocketAddrV4.new(ip: ip, port: cfg.port))?;
+    defer listener.close();
+    const bound_port = listener.local_port()?;
+
+    const met = metrics.Metrics.init();
+    const shutdown = atomic.init<UInt32>(value: 0u32);
+
+    var queue_backing = collections.vec_empty<UInt32>();
+    defer queue_backing.deinit(alloc: alloc);
+    _ = queue_backing.resize(alloc: alloc, new_len: cfg.queue_capacity, fill: 0u32)?;
+    const queue = sync.channel_init<UInt32>(storage: queue_backing.as_mut_slice());
+
+    var shared = SharedRuntime(
+        eng: &eng,
+        met: &met,
+        queue: &queue,
+        shutdown: &shutdown,
+        read_timeout_ms: cfg.read_timeout_ms,
+        write_timeout_ms: cfg.write_timeout_ms,
+        max_request_bytes: cfg.max_request_bytes,
+    );
+
+    var handles = collections.vec_empty<thread.JoinHandle>();
+    defer {
+        queue.close();
+        var ji = 0usize;
+        for (ji < handles.len()) {
+            if let .Some(hp) = handles.get_mut_ptr(index: ji) {
+                hp.join();
+            }
+            ji++;
+        }
+        handles.deinit(alloc: alloc);
+    }
+    _ = handles.reserve(alloc: alloc, additional: cfg.workers)?;
+
+    const shared_addr = os.addr_of<SharedRuntime>(ptr: &shared);
+    var wi = 0usize;
+    for (wi < cfg.workers) {
+        const h = thread.spawn(entry: worker_loop, arg: shared_addr)?;
+        _ = handles.push(alloc: alloc, value: h)?;
+        wi++;
+    }
+
+    // Announce readiness cleanly to stdout so orchestration & integration tests can synchronize.
+    var msg_buf: [256usize]Byte;
+    const ready_line = fmt.buf_print!(
+        buf: msg_buf[0usize:256usize],
+        format: "tmz-kvs listening on {host}:{port} (workers={w}, wal={wal})\n",
+        host: cfg.host.as_bytes(),
+        port: bound_port,
+        w: cfg.workers,
+        wal: cfg.wal_path.as_bytes(),
+    );
+    _ = io.write_all_checked(to: io.stdout(), data: ready_line);
+
+    // Poll-driven accept loop allows prompt graceful shutdown without blocking forever on accept4.
+    var poll_fds = [1usize]os.PollFd{
+        os.PollFd(fd: Int32.bit_cast(value: listener.fd), events: os.POLLIN, revents: 0i16),
+    };
+
+    for (shutdown.load(order: builtin.AtomicOrder.Acquire) == 0u32) {
+        poll_fds[0usize].revents = 0i16;
+        const p_res = os.poll(fds: poll_fds[0usize:1usize], timeout_ms: 100i32);
+        switch (p_res) {
+            case .Ok(ready): {
+                if (ready == 0usize) {
+                    continue;
+                }
+                if ((poll_fds[0usize].revents & os.POLLIN) != 0i16) {
+                    switch (listener.accept()) {
+                        case .Ok(client): {
+                            if (!queue.send(value: client.fd)) {
+                                _ = os.close(fd: client.fd);
+                            }
+                        }
+                        case .Err(_): {}
+                    }
+                }
+            }
+            case .Err(_): {
+                continue;
+            }
+        }
+    }
+
+    // Graceful shutdown: `defer` closes work queue and joins all workers before closing WAL/engine.
+    return .Ok();
+}

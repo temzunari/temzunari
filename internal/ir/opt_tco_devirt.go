@@ -32,6 +32,7 @@ type stackSlotOffset struct {
 
 type devirtState struct {
 	mod         *Module
+	irFunc      *Func
 	vtableFuncs map[vtableSlotKey]FuncID
 	funcAddrOf  map[ValueID]FuncID
 	dataPtrOf   map[ValueID]dataPtrOffset
@@ -85,6 +86,7 @@ func devirtualizeFunc(mod *Module, irFunc *Func, vtableFuncs map[vtableSlotKey]F
 	rpo := computeRPO(irFunc)
 	state := &devirtState{
 		mod:         mod,
+		irFunc:      irFunc,
 		vtableFuncs: vtableFuncs,
 		funcAddrOf:  make(map[ValueID]FuncID),
 		dataPtrOf:   make(map[ValueID]dataPtrOffset),
@@ -181,8 +183,16 @@ func (st *devirtState) visitValueProducer(inst *Inst) bool {
 }
 
 func isDevirtMemoryBarrier(irOp Op) bool {
-	return irOp == OpCall || irOp == OpCallIndirect || irOp == OpMemCopy || irOp == OpMemZero ||
-		irOp == OpAtomicStore || irOp == OpAtomicXchg || irOp == OpAtomicCmpXchg
+	return isCallOrMemBarrier(irOp) || isAtomicBarrier(irOp)
+}
+
+func isCallOrMemBarrier(irOp Op) bool {
+	return irOp == OpCall || irOp == OpCallIndirect || irOp == OpCallRuntime || irOp == OpSyscall ||
+		irOp == OpMemCopy || irOp == OpMemZero || irOp == OpVolatileStore || irOp == OpVStore128
+}
+
+func isAtomicBarrier(irOp Op) bool {
+	return irOp >= OpAtomicStore && irOp <= OpAtomicFence
 }
 
 func (st *devirtState) propagateCopy(inst *Inst) {
@@ -237,6 +247,51 @@ func (st *devirtState) propagatePtrAdd(inst *Inst) {
 	}
 }
 
+func devirtByteSize(typ Type) uint64 {
+	const (
+		bytes1  = 1
+		bytes2  = 2
+		bytes4  = 4
+		bytes8  = 8
+		bytes16 = 16
+	)
+
+	switch typ {
+	case TypeI8:
+		return bytes1
+	case TypeI16:
+		return bytes2
+	case TypeI32, TypeF32:
+		return bytes4
+	case TypeV128:
+		return bytes16
+	case TypeVoid, TypeI64, TypeF64, TypePtr:
+		return bytes8
+	default:
+		return bytes8
+	}
+}
+
+func devirtRangesOverlap(startA, sizeA, startB, sizeB uint64) bool {
+	return startA < startB+sizeB && startB < startA+sizeA
+}
+
+func (st *devirtState) invalidateSlotRange(slotID StackSlotID, offset, size uint64) {
+	const trackedPtrWidth = 8
+
+	for key := range st.slotDataPtr {
+		if key.slotID == slotID && devirtRangesOverlap(offset, size, key.offset, trackedPtrWidth) {
+			delete(st.slotDataPtr, key)
+		}
+	}
+
+	for key := range st.slotFuncID {
+		if key.slotID == slotID && devirtRangesOverlap(offset, size, key.offset, trackedPtrWidth) {
+			delete(st.slotFuncID, key)
+		}
+	}
+}
+
 func (st *devirtState) trackStore(inst *Inst) {
 	if len(inst.Args) < binaryOpArity {
 		return
@@ -250,11 +305,19 @@ func (st *devirtState) trackStore(inst *Inst) {
 		return
 	}
 
-	key := stackSlotOffset{slotID: sptr.slotID, offset: sptr.offset + inst.ImmInt}
-	delete(st.slotDataPtr, key)
-	delete(st.slotFuncID, key)
-
+	storeOff := sptr.offset + inst.ImmInt
 	val := inst.Args[1]
+	valType := devirtValueType(st.irFunc, val, inst.Type)
+	storeSize := devirtByteSize(valType)
+	st.invalidateSlotRange(sptr.slotID, storeOff, storeSize)
+
+	const pointerStoreWidth = 8
+	if storeSize != pointerStoreWidth {
+		return
+	}
+
+	key := stackSlotOffset{slotID: sptr.slotID, offset: storeOff}
+
 	if dptr, okData := st.dataPtrOf[val]; okData {
 		st.slotDataPtr[key] = dptr
 	}
@@ -298,13 +361,39 @@ func (st *devirtState) tryDevirtualizeCall(inst *Inst) {
 
 	callee, ok := st.funcAddrOf[inst.Args[0]]
 	if ok && int(callee) < len(st.mod.Funcs) {
-		rewriteIndirectToDirect(st.mod.Funcs[callee], inst, callee)
+		rewriteIndirectToDirect(st.irFunc, st.mod.Funcs[callee], inst, callee)
 	}
 }
 
-func rewriteIndirectToDirect(callee *Func, inst *Inst, calleeID FuncID) {
+func devirtValueType(fn *Func, val ValueID, fallback Type) Type {
+	if fn != nil && int(val) < len(fn.Values) {
+		return fn.Values[val].Type
+	}
+
+	return fallback
+}
+
+func devirtCallTypesMatch(caller, callee *Func, inst *Inst, callArgs []ValueID) bool {
+	for idx, argID := range callArgs {
+		if int(argID) >= len(caller.Values) || caller.Values[argID].Type != callee.ParamTypes[idx] {
+			return false
+		}
+	}
+
+	if inst.Result == NoValueID {
+		return len(callee.ReturnTypes) == 0
+	}
+
+	return len(callee.ReturnTypes) == 1 && callee.ReturnTypes[0] == inst.Type
+}
+
+func rewriteIndirectToDirect(caller, callee *Func, inst *Inst, calleeID FuncID) {
 	callArgs := inst.Args[1:]
-	if callee == nil || len(callArgs) != len(callee.ParamTypes) {
+	if caller == nil || callee == nil || len(callArgs) != len(callee.ParamTypes) {
+		return
+	}
+
+	if !devirtCallTypesMatch(caller, callee, inst, callArgs) {
 		return
 	}
 

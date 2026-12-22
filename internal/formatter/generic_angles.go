@@ -126,6 +126,9 @@ func isGenericArgToken(kind lexer.TokenKind) bool {
 		lexer.TokenDot,
 		lexer.TokenQuestion,
 		lexer.TokenPlus,
+		lexer.TokenCaret,
+		lexer.TokenLBrace,
+		lexer.TokenRBrace,
 	}, kind)
 }
 

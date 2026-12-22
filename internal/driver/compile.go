@@ -115,6 +115,7 @@ type CompileOptions struct {
 	RemapPrefixes  []PathRemap
 	AllowUnused    bool
 	TestMode       bool
+	NoRequireMain  bool
 	CheckOnly      bool
 	LinkReport     *linker.LinkReport
 	Timings        *CompileTimings
@@ -148,6 +149,7 @@ func DefaultCompileOptions(stdout, stderr io.Writer) CompileOptions {
 		RemapPrefixes:  nil,
 		AllowUnused:    false,
 		TestMode:       false,
+		NoRequireMain:  false,
 		CheckOnly:      false,
 		LinkReport:     nil,
 		Timings:        nil,
@@ -578,7 +580,16 @@ func buildAndVerifyMIR(
 ) (*mir.Program, error) {
 	monoEnd := opts.Timings.startPhase("monomorphize")
 
-	unit, err := mono.Collect(semaProg)
+	var (
+		unit *mono.Unit
+		err  error
+	)
+
+	if opts.NoRequireMain {
+		unit, err = mono.CollectLibrary(semaProg)
+	} else {
+		unit, err = mono.Collect(semaProg)
+	}
 
 	monoEnd()
 
@@ -713,7 +724,7 @@ func (compiler *Compiler) analyzeFrontend(
 	semaProg, err := sema.AnalyzeFileWithCache(fileSet, astFile, bag, sema.Options{
 		Loader:          loader,
 		EntryModulePath: "main",
-		RequireMain:     !opts.TestMode,
+		RequireMain:     !opts.TestMode && !opts.NoRequireMain,
 		Target:          targetSpec,
 		AllowUnused:     opts.AllowUnused,
 		TestMode:        opts.TestMode,
@@ -982,6 +993,29 @@ func appendSegmentedSFrameSection(
 	sections []elf64.OutputSection,
 	compiled *x86_64.CompiledObject,
 ) []elf64.OutputSection {
+	if len(compiled.PerFuncSFrames) > 0 {
+		for _, frag := range compiled.PerFuncSFrames {
+			sections = append(sections, elf64.OutputSection{
+				Name:    ".sframe." + frag.Symbol,
+				Kind:    elf64.SectionSFrame,
+				Data:    frag.Bytes,
+				Size:    uint64(len(frag.Bytes)),
+				Align:   metadataSectionAlign,
+				Symbols: nil,
+				Relocs: []elf64.Reloc{
+					{
+						Offset: frag.Reloc.Offset,
+						Symbol: frag.Reloc.Symbol,
+						Type:   elf64.RelocTypePC64,
+						Addend: frag.Reloc.Addend,
+					},
+				},
+			})
+		}
+
+		return sections
+	}
+
 	if len(compiled.SFrame) == 0 {
 		return sections
 	}

@@ -218,14 +218,16 @@ func populateGOTEntries(
 		var (
 			addr        uint64
 			isUndefWeak bool
+			isAbs       bool
 			err         error
 		)
 
 		if key.isLocal {
 			obj := objects[key.objIdx]
-			addr, isUndefWeak, err = resolveRelocTarget(obj, globals, obj.symbols[key.symIdx])
+			addr, isUndefWeak, isAbs, err = resolveRelocTarget(obj, globals, obj.symbols[key.symIdx])
 		} else if resolved, ok := globals[key.name]; ok {
 			addr = resolved.vaddr
+			isAbs = resolved.isAbs
 		} else if got.weakKeys[key] {
 			addr = 0
 			isUndefWeak = true
@@ -239,7 +241,7 @@ func populateGOTEntries(
 
 		binary.LittleEndian.PutUint64(lay.data[off:off+relocWidth64], addr)
 
-		if lay.pie && !isUndefWeak {
+		if lay.pie && !isUndefWeak && !isAbs {
 			pieRelocs = append(pieRelocs, relativeReloc{
 				offset: lay.dataVAddr + off,
 				addend: addr,
@@ -253,7 +255,7 @@ func populateGOTEntries(
 func registerLinkerDefinedSymbols(lay *linkLayout, globals map[string]resolvedSym) {
 	defineIfMissing := func(name string, vaddr uint64) {
 		if _, exists := globals[name]; !exists {
-			globals[name] = resolvedSym{vaddr: vaddr, weak: true}
+			globals[name] = resolvedSym{vaddr: vaddr, weak: true, isAbs: false}
 		}
 	}
 

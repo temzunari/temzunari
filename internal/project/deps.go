@@ -462,6 +462,10 @@ func fetchURLDep(spec DependencySpec, opts ResolveOptions) (string, error) {
 	}
 
 	if rest, isFile := strings.CutPrefix(spec.URL, fileURLPrefix); isFile {
+		if opts.Offline {
+			return "", fmt.Errorf("%w: %s (%s)", ErrOfflineFetchRequired, spec.Name, spec.URL)
+		}
+
 		return fetchFileURLDep(spec, rest, destDir)
 	}
 
@@ -607,6 +611,23 @@ func materializeURLPayload(spec DependencySpec, body []byte, stageDir string) er
 	return nil
 }
 
+func validateGitRemoteURL(rawURL string) error {
+	if strings.HasPrefix(rawURL, "-") {
+		return fmt.Errorf("%w: %q", ErrUnsafeGitArgument, rawURL)
+	}
+
+	lower := strings.ToLower(rawURL)
+	allowedPrefixes := []string{"https://", "http://", "ssh://", "git://"}
+
+	for _, prefix := range allowedPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("%w: disallowed git URL scheme in %q (allowed: https, http, ssh, git)", ErrUnsafeURLScheme, rawURL)
+}
+
 func runGitCommand(workDir string, args ...string) ([]byte, error) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
@@ -617,8 +638,14 @@ func runGitCommand(workDir string, args ...string) ([]byte, error) {
 
 	cmd.Path = gitBin
 	cmd.Dir = workDir
-	cmdArgs := make([]string, 0, 1+len(args))
-	cmdArgs = append(cmdArgs, "git")
+
+	baseEnv := os.Environ()
+	baseEnv = append(baseEnv, "GIT_ALLOW_PROTOCOL=https:http:ssh:git", "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = baseEnv
+
+	prefixArgs := []string{"git", "-c", "protocol.ext.allow=never"}
+	cmdArgs := make([]string, 0, len(prefixArgs)+len(args))
+	cmdArgs = append(cmdArgs, prefixArgs...)
 	cmdArgs = append(cmdArgs, args...)
 	cmd.Args = cmdArgs
 
@@ -631,8 +658,13 @@ func runGitCommand(workDir string, args ...string) ([]byte, error) {
 }
 
 func fetchGitDep(spec DependencySpec, opts ResolveOptions) (string, error) {
-	if strings.HasPrefix(spec.Git, "-") || strings.HasPrefix(spec.Rev, "-") {
+	if strings.HasPrefix(spec.Rev, "-") {
 		return "", fmt.Errorf("%w: %q", ErrUnsafeGitArgument, spec.Name)
+	}
+
+	urlErr := validateGitRemoteURL(spec.Git)
+	if urlErr != nil {
+		return "", fmt.Errorf("git dep %q: %w", spec.Name, urlErr)
 	}
 
 	destDir := gitDepCacheDir(spec, opts.CacheDir)
@@ -665,9 +697,9 @@ func cloneGitDep(spec DependencySpec, destDir string) (string, error) {
 		}
 
 		if spec.Rev != "" {
-			checkoutOut, checkoutErr := runGitCommand(stageDir, "checkout", spec.Rev)
+			checkoutErr := checkoutGitRev(stageDir, spec.Rev)
 			if checkoutErr != nil {
-				return fmt.Errorf("git checkout %q failed: %w\n%s", spec.Rev, checkoutErr, string(checkoutOut))
+				return checkoutErr
 			}
 		}
 
@@ -679,6 +711,26 @@ func cloneGitDep(spec DependencySpec, destDir string) (string, error) {
 
 		return nil
 	})
+}
+
+func checkoutGitRev(stageDir, rev string) error {
+	_, checkoutErr := runGitCommand(stageDir, "checkout", rev)
+	if checkoutErr == nil {
+		return nil
+	}
+
+	// Shallow clone may not contain non-HEAD commits or branches; fetch the requested rev directly.
+	_, fetchErr := runGitCommand(stageDir, "fetch", "--depth=1", "origin", rev)
+	if fetchErr != nil {
+		_, _ = runGitCommand(stageDir, "fetch", "--unshallow")
+	}
+
+	retryOut, retryErr := runGitCommand(stageDir, "checkout", rev)
+	if retryErr != nil {
+		return fmt.Errorf("git checkout %q failed: %w\n%s", rev, retryErr, string(retryOut))
+	}
+
+	return nil
 }
 
 func verifyLockMatches(existing, computed *Lockfile) error {
@@ -709,7 +761,7 @@ func ComputeDirSHA256(dir string) (string, error) {
 		}
 
 		if entry.IsDir() {
-			if entry.Name() == ".git" || entry.Name() == vendorDirName {
+			if entry.Name() == ".git" || entry.Name() == vendorDirName || entry.Name() == "target" {
 				return filepath.SkipDir
 			}
 
@@ -987,7 +1039,13 @@ func WriteVerifyReport(writer io.Writer, manifest *Manifest, deps []ResolvedDep,
 // NewProjectModuleLoader creates a sema.ModuleSourceFunc resolving modules from project src/,
 // rootDir, and all resolved dependencies (`import depname;` or `import depname.sub;`).
 func NewProjectModuleLoader(rootDir string, deps []ResolvedDep) sema.ModuleSourceFunc {
-	depDirs := make(map[string]string, len(deps))
+	depDirs := make(map[string]string, len(deps)+1)
+
+	selfManifest, selfErr := LoadManifest(rootDir)
+	if selfErr == nil && selfManifest.Package.Name != "" {
+		depDirs[selfManifest.Package.Name] = rootDir
+	}
+
 	for _, dep := range deps {
 		depDirs[dep.Spec.Name] = dep.LocalDir
 	}
@@ -1036,13 +1094,23 @@ func loadDepModule(depDir, depName, rest string, hasDot bool) (string, string, b
 	return "", "", false, nil
 }
 
+func isSkippedCopyDir(entry fs.DirEntry) bool {
+	if !entry.IsDir() {
+		return false
+	}
+
+	name := entry.Name()
+
+	return name == ".git" || name == vendorDirName || name == "target"
+}
+
 func copyDirRecursive(srcDir, dstDir string) error {
 	err := filepath.WalkDir(srcDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 
-		if entry.IsDir() && (entry.Name() == ".git" || entry.Name() == vendorDirName) {
+		if isSkippedCopyDir(entry) {
 			return filepath.SkipDir
 		}
 

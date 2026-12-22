@@ -61,6 +61,7 @@ type Options struct {
 type resolvedSym struct {
 	vaddr uint64
 	weak  bool
+	isAbs bool
 }
 
 type linkLayout struct {
@@ -84,6 +85,7 @@ type linkLayout struct {
 	tlsMemSz      uint64
 	tlsAlign      uint64
 	hasTLS        bool
+	tlsInRelro    bool
 	cetNoteOff    uint64
 	hasCETNote    bool
 	buildIDOff    uint64
@@ -304,6 +306,22 @@ func linkParsedObjects(objects []*parsedObject, entrySym string, opts Options) (
 	return finalizeExecutableWithMetadata(&lay, entry.vaddr, objects, globals, opts)
 }
 
+func (lay *linkLayout) tlsImageVAddr() uint64 {
+	if lay.tlsInRelro {
+		return lay.dataVAddr + lay.tlsImageOff
+	}
+
+	return lay.rodataVAddr + lay.tlsImageOff
+}
+
+func (lay *linkLayout) tlsImageFileOff() uint64 {
+	if lay.tlsInRelro {
+		return lay.dataFileOff + lay.tlsImageOff
+	}
+
+	return lay.rodataFileOff + lay.tlsImageOff
+}
+
 func layoutSections(objects []*parsedObject, pie, noRelro bool, extraSecs []ExtraSection) (linkLayout, error) {
 	lay, err := mergeInputSections(objects, pie, noRelro, extraSecs)
 	if err != nil {
@@ -315,10 +333,10 @@ func layoutSections(objects []*parsedObject, pie, noRelro bool, extraSecs []Extr
 		return linkLayout{}, err
 	}
 
-	// Patch `__tmznr_tls_info` now that rodataVAddr is final.
+	// Patch `__tmznr_tls_info` now that rodataVAddr/dataVAddr are final.
 	tlsImageRel := uint64(0)
 	if lay.hasTLS && lay.tlsFileSz > 0 {
-		tlsImageRel = (lay.rodataVAddr + lay.tlsImageOff) - lay.baseAddr
+		tlsImageRel = lay.tlsImageVAddr() - lay.baseAddr
 	}
 
 	binary.LittleEndian.PutUint64(lay.rodata[lay.tlsInfoOff:lay.tlsInfoOff+8], tlsImageRel)
@@ -420,11 +438,71 @@ func mergeRelroSections(objects []*parsedObject, lay *linkLayout, noRelro bool) 
 
 	lay.got = buildGOTLayout(objects, lay)
 
+	if lay.pie && tdataHas64BitReloc(objects) {
+		lay.tlsInRelro = true
+		mergeTdataIntoBuffer(objects, lay, &lay.data, &lay.dataAlign)
+	}
+
 	if !noRelro && len(lay.data) > 0 {
 		lay.hasRelro = true
 		lay.data = padToAlign(lay.data, pageSize)
 		lay.relroSize = uint64(len(lay.data))
 	}
+}
+
+func tdataHas64BitReloc(objects []*parsedObject) bool {
+	for _, obj := range objects {
+		for _, rel := range obj.relocs {
+			if rel.relType != reloc64 {
+				continue
+			}
+
+			if rel.targetSec >= 0 && rel.targetSec < len(obj.sections) &&
+				obj.sections[rel.targetSec].class == secClassTdata {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func mergeTdataIntoBuffer(objects []*parsedObject, lay *linkLayout, buf *[]byte, segAlign *uint64) {
+	maxAlign := relocWidth64
+
+	for _, obj := range objects {
+		for secIdx := range obj.sections {
+			sec := &obj.sections[secIdx]
+			if sec.class == secClassTdata || sec.class == secClassTbss {
+				maxAlign = max(maxAlign, sec.align)
+			}
+		}
+	}
+
+	if segAlign != nil {
+		*segAlign = max(*segAlign, maxAlign)
+	}
+
+	*buf = padToAlign(*buf, maxAlign)
+	lay.tlsImageOff = uint64(len(*buf))
+
+	for _, obj := range objects {
+		for secIdx := range obj.sections {
+			sec := &obj.sections[secIdx]
+			if sec.class != secClassTdata {
+				continue
+			}
+
+			lay.hasTLS = true
+			lay.tlsAlign = max(lay.tlsAlign, sec.align)
+			*buf = padToAlign(*buf, sec.align)
+			sec.outOff = uint64(len(*buf)) - lay.tlsImageOff
+			*buf = append(*buf, sec.data...)
+		}
+	}
+
+	lay.tlsFileSz = uint64(len(*buf)) - lay.tlsImageOff
+	lay.tlsMemSz = lay.tlsFileSz
 }
 
 func mergeStandardSections(objects []*parsedObject, lay *linkLayout) error {
@@ -630,6 +708,10 @@ func mergeSFrameSections(objects []*parsedObject, lay *linkLayout, extraSecs []E
 
 	if hasObjSFrame {
 		lay.sframeAlign = sframeMaxAlign
+		if mergeObjectSFrameV3(objects, lay) {
+			return
+		}
+
 		lay.rodata = padToAlign(lay.rodata, sframeMaxAlign)
 		lay.sframeOff = uint64(len(lay.rodata))
 		appendClassToBuffer(objects, &lay.rodata, &lay.sframeAlign, secClassSFrame)
@@ -657,38 +739,10 @@ func mergeSFrameSections(objects []*parsedObject, lay *linkLayout, extraSecs []E
 }
 
 func mergeTLSSections(objects []*parsedObject, lay *linkLayout) error {
-	lay.tlsAlign = 1
-	maxAlign := relocWidth64
-
-	for _, obj := range objects {
-		for secIdx := range obj.sections {
-			sec := &obj.sections[secIdx]
-			if sec.class == secClassTdata || sec.class == secClassTbss {
-				maxAlign = max(maxAlign, sec.align)
-			}
-		}
+	if !lay.tlsInRelro {
+		lay.tlsAlign = 1
+		mergeTdataIntoBuffer(objects, lay, &lay.rodata, nil)
 	}
-
-	lay.rodata = padToAlign(lay.rodata, maxAlign)
-	lay.tlsImageOff = uint64(len(lay.rodata))
-
-	for _, obj := range objects {
-		for secIdx := range obj.sections {
-			sec := &obj.sections[secIdx]
-			if sec.class != secClassTdata {
-				continue
-			}
-
-			lay.hasTLS = true
-			lay.tlsAlign = max(lay.tlsAlign, sec.align)
-			lay.rodata = padToAlign(lay.rodata, sec.align)
-			sec.outOff = uint64(len(lay.rodata)) - lay.tlsImageOff
-			lay.rodata = append(lay.rodata, sec.data...)
-		}
-	}
-
-	lay.tlsFileSz = uint64(len(lay.rodata)) - lay.tlsImageOff
-	lay.tlsMemSz = lay.tlsFileSz
 
 	return mergeTbssSections(objects, lay)
 }
@@ -987,7 +1041,7 @@ func resolveGlobalSymbols(objects []*parsedObject, lay *linkLayout) (map[string]
 
 	for name, bssOff := range lay.commonOffs {
 		if _, exists := globals[name]; !exists {
-			globals[name] = resolvedSym{vaddr: lay.dataVAddr + lay.bssStartOff + bssOff, weak: false}
+			globals[name] = resolvedSym{vaddr: lay.dataVAddr + lay.bssStartOff + bssOff, weak: false, isAbs: false}
 		}
 	}
 
@@ -1014,10 +1068,10 @@ func recordGlobalSymbol(globals map[string]resolvedSym, obj *parsedObject, sym i
 		return nil
 	}
 
-	return mergeGlobalSymbol(globals, sym.name, vaddr, sym.bind == elfStbWeak)
+	return mergeGlobalSymbol(globals, sym.name, vaddr, sym.bind == elfStbWeak, sym.isAbs)
 }
 
-func mergeGlobalSymbol(globals map[string]resolvedSym, name string, vaddr uint64, isWeak bool) error {
+func mergeGlobalSymbol(globals map[string]resolvedSym, name string, vaddr uint64, isWeak, isAbs bool) error {
 	if prev, exists := globals[name]; exists {
 		if !prev.weak && !isWeak {
 			return fmt.Errorf("%w: %q", ErrDuplicateSymbol, name)
@@ -1029,7 +1083,7 @@ func mergeGlobalSymbol(globals map[string]resolvedSym, name string, vaddr uint64
 		}
 	}
 
-	globals[name] = resolvedSym{vaddr: vaddr, weak: isWeak}
+	globals[name] = resolvedSym{vaddr: vaddr, weak: isWeak, isAbs: isAbs}
 
 	return nil
 }
@@ -1111,7 +1165,7 @@ func applySingleReloc(
 		return noRel, false, applyGOTReloc(objIdx, obj, lay, buf, patchOff, placeVAddr, rel)
 	}
 
-	symAddr, isUndefWeak, err := resolveRelocTarget(obj, globals, obj.symbols[rel.symIdx])
+	symAddr, isUndefWeak, isAbs, err := resolveRelocTarget(obj, globals, obj.symbols[rel.symIdx])
 	if err != nil {
 		return noRel, false, err
 	}
@@ -1120,7 +1174,35 @@ func applySingleReloc(
 		return noRel, false, applyTPOFF32Reloc(obj.name, lay, buf, patchOff, symAddr, rel.addend)
 	}
 
-	return applyNonTLSReloc(obj.name, lay, targetSec, buf, patchOff, placeVAddr, symAddr, isUndefWeak, rel)
+	return applyNonTLSReloc(obj.name, lay, targetSec, buf, patchOff, placeVAddr, symAddr, isUndefWeak, isAbs, rel)
+}
+
+func validatePIENonTLSReloc(
+	objName string,
+	lay *linkLayout,
+	targetSec *inputSection,
+	isUndefWeak, isAbs bool,
+	rel inputReloc,
+) error {
+	if !lay.pie || isAbs || isUndefWeak {
+		return nil
+	}
+
+	if rel.relType == reloc32 || rel.relType == reloc32S {
+		return fmt.Errorf(
+			"%w: %s relocation R_X86_64_32(S) in section %q is not allowed in PIE executable",
+			ErrInvalidObject, objName, targetSec.name,
+		)
+	}
+
+	if rel.relType == reloc64 && !isWritableAtStartup(lay, targetSec.class) {
+		return fmt.Errorf(
+			"%w: %s relocation R_X86_64_64 in read-only section %q is not allowed in PIE executable",
+			ErrInvalidObject, objName, targetSec.name,
+		)
+	}
+
+	return nil
 }
 
 func applyNonTLSReloc(
@@ -1129,24 +1211,22 @@ func applyNonTLSReloc(
 	targetSec *inputSection,
 	buf []byte,
 	patchOff, placeVAddr, symAddr uint64,
-	isUndefWeak bool,
+	isUndefWeak, isAbs bool,
 	rel inputReloc,
 ) (relativeReloc, bool, error) {
 	noRel := relativeReloc{offset: 0, addend: 0}
 
-	if lay.pie && rel.relType == reloc64 && !isWritableAtStartup(targetSec.class) {
-		return noRel, false, fmt.Errorf(
-			"%w: %s relocation R_X86_64_64 in read-only section %q is not allowed in PIE executable",
-			ErrInvalidObject, objName, targetSec.name,
-		)
-	}
-
-	err := writeRelocationValue(objName, buf, patchOff, placeVAddr, symAddr, rel)
+	err := validatePIENonTLSReloc(objName, lay, targetSec, isUndefWeak, isAbs, rel)
 	if err != nil {
 		return noRel, false, err
 	}
 
-	if lay.pie && rel.relType == reloc64 && !isUndefWeak {
+	err = writeRelocationValue(objName, buf, patchOff, placeVAddr, symAddr, rel)
+	if err != nil {
+		return noRel, false, err
+	}
+
+	if lay.pie && rel.relType == reloc64 && !isUndefWeak && !isAbs {
 		target := addSignedOffset(symAddr, rel.addend)
 
 		return relativeReloc{offset: placeVAddr, addend: target}, true, nil
@@ -1155,7 +1235,11 @@ func applyNonTLSReloc(
 	return noRel, false, nil
 }
 
-func isWritableAtStartup(class sectionClass) bool {
+func isWritableAtStartup(lay *linkLayout, class sectionClass) bool {
+	if class == secClassTdata {
+		return lay.tlsInRelro
+	}
+
 	return class == secClassData || class == secClassRelro ||
 		class == secClassInitArray || class == secClassFiniArray
 }
@@ -1207,7 +1291,7 @@ func computeRelocPlace(lay *linkLayout, targetSec *inputSection, relOffset uint6
 			return 0, 0, err
 		}
 
-		baseVAddr, err = checkedAddU64(lay.rodataVAddr, baseOff)
+		baseVAddr, err = checkedAddU64(lay.tlsImageVAddr(), targetSec.outOff)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -1282,7 +1366,13 @@ func sectionOutputBuffer(lay *linkLayout, class sectionClass) []byte {
 	switch class {
 	case secClassText:
 		return lay.text
-	case secClassRodata, secClassEhFrame, secClassSFrame, secClassTdata:
+	case secClassRodata, secClassEhFrame, secClassSFrame:
+		return lay.rodata
+	case secClassTdata:
+		if lay.tlsInRelro {
+			return lay.data
+		}
+
 		return lay.rodata
 	case secClassRelro, secClassData, secClassInitArray, secClassFiniArray:
 		return lay.data
@@ -1293,30 +1383,37 @@ func sectionOutputBuffer(lay *linkLayout, class sectionClass) []byte {
 	}
 }
 
-func resolveRelocTarget(obj *parsedObject, globals map[string]resolvedSym, sym inputSymbol) (uint64, bool, error) {
+func resolveRelocTarget(
+	obj *parsedObject,
+	globals map[string]resolvedSym,
+	sym inputSymbol,
+) (uint64, bool, bool, error) {
 	if sym.bind == elfStbLocal {
 		vaddr, ok, err := symbolVirtualAddr(obj, sym)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 
 		if !ok {
-			return 0, false, fmt.Errorf("%w: %s local symbol %q in ignored section", ErrUndefinedSymbol, obj.name, sym.name)
+			return 0, false, false, fmt.Errorf(
+				"%w: %s local symbol %q in ignored section",
+				ErrUndefinedSymbol, obj.name, sym.name,
+			)
 		}
 
-		return vaddr, false, nil
+		return vaddr, false, sym.isAbs, nil
 	}
 
 	resolved, ok := globals[sym.name]
 	if !ok {
 		if sym.bind == elfStbWeak {
-			return 0, true, nil
+			return 0, true, false, nil
 		}
 
-		return 0, false, fmt.Errorf("%w: %q referenced from %s", ErrUndefinedSymbol, sym.name, obj.name)
+		return 0, false, false, fmt.Errorf("%w: %q referenced from %s", ErrUndefinedSymbol, sym.name, obj.name)
 	}
 
-	return resolved.vaddr, false, nil
+	return resolved.vaddr, false, resolved.isAbs, nil
 }
 
 func writeRelocationValue(
@@ -1505,7 +1602,7 @@ func writeLoadProgramHeaders(lay *linkLayout, emitPhdr func(uint32, uint32, uint
 func writeAuxProgramHeaders(lay *linkLayout, emitPhdr func(uint32, uint32, uint64, uint64, uint64, uint64, uint64)) {
 	if lay.hasTLS {
 		emitPhdr(
-			elfPtTLS, elfPfR, lay.rodataFileOff+lay.tlsImageOff, lay.rodataVAddr+lay.tlsImageOff,
+			elfPtTLS, elfPfR, lay.tlsImageFileOff(), lay.tlsImageVAddr(),
 			lay.tlsFileSz, lay.tlsMemSz, max(lay.tlsAlign, 1),
 		)
 	}

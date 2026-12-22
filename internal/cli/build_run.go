@@ -27,6 +27,7 @@ import (
 
 const (
 	tmznrExt       = ".tmznr"
+	packageKindLib = "lib"
 	signalExitBase = 128
 )
 
@@ -106,39 +107,7 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	compiler := driver.NewCompiler()
 
 	checkOnce := func() error {
-		inputs, prepErr := resolveEntryAndDeps(parsed, false)
-		if prepErr != nil {
-			return prepErr
-		}
-
-		effective := applyManifestTargetFallback(parsed, inputs.manifest)
-
-		opts, optErr := buildDriverOptions(effective, inputs.entryPath, stdout, stderr)
-		if optErr != nil {
-			return optErr
-		}
-
-		opts.CheckOnly = true
-		opts.OutputPath = ""
-
-		if effective.verbose && !effective.quiet {
-			logErr := writeVerboseLine(stderr, "check target=%s entry=%s", opts.Target.Name, inputs.entryPath)
-			if logErr != nil {
-				return logErr
-			}
-		}
-
-		raw, readErr := readCLIFile(inputs.entryPath)
-		if readErr != nil {
-			return readErr
-		}
-
-		compErr := compiler.CompileSource(inputs.entryPath, string(raw), inputs.loader, opts)
-		if compErr != nil {
-			return fmt.Errorf("check %q: %w", inputs.entryPath, compErr)
-		}
-
-		return nil
+		return executeCheck(compiler, parsed, stdout, stderr)
 	}
 
 	if parsed.watchMode {
@@ -146,6 +115,67 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	}
 
 	return checkOnce()
+}
+
+func executeCheck(
+	compiler *driver.Compiler,
+	parsed buildFlags,
+	stdout, stderr io.Writer,
+) error {
+	workspace, isWS, err := tryLoadVirtualWorkspace(parsed.inputPath)
+	if err != nil {
+		return err
+	}
+
+	if isWS {
+		return executeWorkspaceCheck(compiler, workspace, parsed, stdout, stderr)
+	}
+
+	return executeSingleCheck(compiler, parsed, stdout, stderr)
+}
+
+func executeSingleCheck(
+	compiler *driver.Compiler,
+	parsed buildFlags,
+	stdout, stderr io.Writer,
+) error {
+	inputs, prepErr := resolveEntryAndDeps(parsed, false)
+	if prepErr != nil {
+		return prepErr
+	}
+
+	effective := applyManifestTargetFallback(parsed, inputs.manifest)
+
+	opts, optErr := buildDriverOptions(effective, inputs.entryPath, stdout, stderr)
+	if optErr != nil {
+		return optErr
+	}
+
+	opts.CheckOnly = true
+	opts.OutputPath = ""
+
+	if inputs.manifest != nil && inputs.manifest.Package.Kind == packageKindLib {
+		opts.NoRequireMain = true
+	}
+
+	if effective.verbose && !effective.quiet {
+		logErr := writeVerboseLine(stderr, "check target=%s entry=%s", opts.Target.Name, inputs.entryPath)
+		if logErr != nil {
+			return logErr
+		}
+	}
+
+	raw, readErr := readCLIFile(inputs.entryPath)
+	if readErr != nil {
+		return readErr
+	}
+
+	compErr := compiler.CompileSource(inputs.entryPath, string(raw), inputs.loader, opts)
+	if compErr != nil {
+		return fmt.Errorf("check %q: %w", inputs.entryPath, compErr)
+	}
+
+	return nil
 }
 
 func runRun(args []string, stdout, stderr io.Writer) error {
@@ -360,6 +390,24 @@ func executeProjectBuild(
 	parsed buildFlags,
 	stdout, stderr io.Writer,
 ) error {
+	workspace, isWS, err := tryLoadVirtualWorkspace(parsed.inputPath)
+	if err != nil {
+		return err
+	}
+
+	if isWS {
+		return executeWorkspaceBuild(compiler, cache, workspace, parsed, stdout, stderr)
+	}
+
+	return executeSingleProjectBuild(compiler, cache, parsed, stdout, stderr)
+}
+
+func executeSingleProjectBuild(
+	compiler *driver.Compiler,
+	cache *project.BuildCache,
+	parsed buildFlags,
+	stdout, stderr io.Writer,
+) error {
 	inputs, err := resolveEntryAndDeps(parsed, false)
 	if err != nil {
 		return err
@@ -374,6 +422,21 @@ func executeProjectBuild(
 		return err
 	}
 
+	if inputs.manifest != nil && inputs.manifest.Package.Kind == packageKindLib {
+		opts.NoRequireMain = true
+	}
+
+	return executeSingleBuildWithCache(compiler, cache, inputs, effective, opts, stdout, stderr)
+}
+
+func executeSingleBuildWithCache(
+	compiler *driver.Compiler,
+	cache *project.BuildCache,
+	inputs resolvedBuildInputs,
+	effective buildFlags,
+	opts driver.CompileOptions,
+	stdout, stderr io.Writer,
+) error {
 	canUseCache := isBuildCacheEligible(cache, effective, opts)
 	if !canUseCache {
 		if effective.verbose && !effective.quiet {

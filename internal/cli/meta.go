@@ -100,7 +100,7 @@ func runInit(args []string, stdout io.Writer) error {
 	entryContent := renderInitBinSource(targetSpec)
 
 	if parsed.isLib {
-		kind = "lib"
+		kind = packageKindLib
 		entryRel = "src/lib.tmznr"
 		entryContent = renderInitLibSource(pkgName)
 	}

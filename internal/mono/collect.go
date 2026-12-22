@@ -19,6 +19,33 @@ type collector struct {
 	worklist     []InstanceID
 }
 
+func newCollector(prog *sema.Program) *collector {
+	return &collector{
+		prog: prog,
+		unit: &Unit{
+			Program:             prog,
+			Entry:               NoInstanceID,
+			Instances:           nil,
+			VTables:             nil,
+			Globals:             nil,
+			AsmImports:          nil,
+			GlobalCalls:         make(map[*ast.CallExpr]ResolvedCall),
+			GlobalFuncValues:    make(map[ast.Expr]InstanceID),
+			GlobalForInNext:     make(map[*ast.ForInStmt]InstanceID),
+			GlobalTraitOps:      make(map[*ast.BinaryExpr]ResolvedCall),
+			GlobalTryFromCalls:  make(map[*ast.TryExpr]ResolvedCall),
+			GlobalIndexCalls:    make(map[*ast.IndexExpr]ResolvedCall),
+			GlobalIndexMutCalls: make(map[*ast.IndexExpr]ResolvedCall),
+			GlobalDynCoercions:  make(map[ast.Expr]string),
+		},
+		funcInfoByID: make(map[sema.SymbolID]*sema.FuncInfo),
+		instanceMap:  make(map[string]InstanceID),
+		vtableMap:    make(map[string]*VTableInfo),
+		usedLinkName: make(map[string]int),
+		worklist:     nil,
+	}
+}
+
 // Collect traverses prog starting from the entry module's `main` function and produces
 // a Unit containing all reachable monomorphized function instances and module globals.
 func Collect(prog *sema.Program) (*Unit, error) {
@@ -36,27 +63,7 @@ func Collect(prog *sema.Program) (*Unit, error) {
 		return nil, ErrMissingMain
 	}
 
-	col := &collector{
-		prog: prog,
-		unit: &Unit{
-			Program:            prog,
-			Entry:              NoInstanceID,
-			Instances:          nil,
-			VTables:            nil,
-			Globals:            nil,
-			AsmImports:         nil,
-			GlobalCalls:        make(map[*ast.CallExpr]ResolvedCall),
-			GlobalFuncValues:   make(map[ast.Expr]InstanceID),
-			GlobalTraitOps:     make(map[*ast.BinaryExpr]ResolvedCall),
-			GlobalDynCoercions: make(map[ast.Expr]string),
-		},
-		funcInfoByID: make(map[sema.SymbolID]*sema.FuncInfo),
-		instanceMap:  make(map[string]InstanceID),
-		vtableMap:    make(map[string]*VTableInfo),
-		usedLinkName: make(map[string]int),
-		worklist:     nil,
-	}
-
+	col := newCollector(prog)
 	col.indexModules()
 
 	entryID, err := col.ensureInstance(mainSym, nil, nil)
@@ -66,7 +73,85 @@ func Collect(prog *sema.Program) (*Unit, error) {
 
 	col.unit.Entry = entryID
 
-	err = col.collectExportedCFuncs()
+	return col.finishCollection()
+}
+
+// CollectLibrary traverses prog without requiring a `main` entry point, collecting all concrete
+// (non-generic) functions, inherent/trait methods in the entry module, globals, and exported C
+// functions so library crates undergo full monomorphization, MIR lowering, and escape analysis.
+func CollectLibrary(prog *sema.Program) (*Unit, error) {
+	if prog == nil {
+		return nil, ErrNilProgram
+	}
+
+	entryMod := prog.EntryModule()
+	if entryMod == nil {
+		return nil, ErrMissingMain
+	}
+
+	col := newCollector(prog)
+	col.indexModules()
+
+	err := col.collectConcreteModuleFuncs(entryMod)
+	if err != nil {
+		return nil, err
+	}
+
+	return col.finishCollection()
+}
+
+func (col *collector) collectConcreteModuleFuncs(mod *sema.Module) error {
+	for _, fnInfo := range mod.Funcs {
+		if !isConcreteRootFunc(fnInfo) {
+			continue
+		}
+
+		_, err := col.ensureInstance(fnInfo.Symbol, nil, nil)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, impl := range mod.Impls {
+		if impl == nil || len(impl.TypeParams) > 0 {
+			continue
+		}
+
+		err := col.collectConcreteImplMethods(impl)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (col *collector) collectConcreteImplMethods(impl *sema.ImplInfo) error {
+	for _, sym := range impl.MethodList {
+		fnInfo := col.funcInfoByID[sym.ID]
+		if !isConcreteRootFunc(fnInfo) {
+			continue
+		}
+
+		_, err := col.ensureInstance(sym, nil, nil)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func isConcreteRootFunc(fnInfo *sema.FuncInfo) bool {
+	if fnInfo == nil || fnInfo.Symbol == nil || fnInfo.Decl == nil || fnInfo.Decl.Body == nil {
+		return false
+	}
+
+	return len(fnInfo.Decl.TypeParams) == 0
+}
+
+func (col *collector) finishCollection() (*Unit, error) {
+	err := col.collectExportedCFuncs()
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +184,89 @@ func (col *collector) indexModules() {
 	}
 }
 
-const maxMonoInstances = 16384
+const (
+	maxMonoInstances = 262144
+	maxMonoTypeDepth = 32
+)
+
+func typeNestingDepth(typ *sema.Type, depth int) int {
+	if typ == nil || depth > maxMonoTypeDepth {
+		return depth
+	}
+
+	if elem := containerElemType(typ); elem != nil {
+		return typeNestingDepth(elem, depth+1)
+	}
+
+	if args := namedTypeArgs(typ); len(args) > 0 {
+		return maxArgDepth(args, depth)
+	}
+
+	return depth
+}
+
+func containerElemType(typ *sema.Type) *sema.Type {
+	switch typ.Kind {
+	case sema.TypeSlice:
+		return typ.SliceElem
+	case sema.TypeArray:
+		return typ.ArrayElem
+	case sema.TypePointer:
+		return typ.PtrElem
+	case sema.TypeInvalid, sema.TypeVoid, sema.TypeNever, sema.TypeBool, sema.TypeInt,
+		sema.TypeFloat, sema.TypeStruct, sema.TypeEnum, sema.TypeDistinct, sema.TypeFunc,
+		sema.TypeTypeParam, sema.TypeTrait, sema.TypeDynTrait, sema.TypeConstVal,
+		sema.TypeModule, sema.TypeMeta:
+		return nil
+	default:
+		return nil
+	}
+}
+
+func namedTypeArgs(typ *sema.Type) []*sema.Type {
+	switch typ.Kind {
+	case sema.TypeStruct:
+		return typ.Struct.TypeArgs
+	case sema.TypeEnum:
+		return typ.Enum.TypeArgs
+	case sema.TypeDynTrait:
+		return typ.DynTrait.TypeArgs
+	case sema.TypeInvalid, sema.TypeVoid, sema.TypeNever, sema.TypeBool, sema.TypeInt,
+		sema.TypeFloat, sema.TypeSlice, sema.TypeArray, sema.TypePointer, sema.TypeDistinct,
+		sema.TypeFunc, sema.TypeTypeParam, sema.TypeTrait, sema.TypeConstVal,
+		sema.TypeModule, sema.TypeMeta:
+		return nil
+	default:
+		return nil
+	}
+}
+
+func maxArgDepth(args []*sema.Type, depth int) int {
+	best := depth
+	for _, arg := range args {
+		if d := typeNestingDepth(arg, depth+1); d > best {
+			best = d
+		}
+	}
+
+	return best
+}
+
+func exceedsTypeDepthLimit(typeArgs []*sema.Type, extraBindings map[*sema.Type]*sema.Type) bool {
+	for _, arg := range typeArgs {
+		if typeNestingDepth(arg, 0) > maxMonoTypeDepth {
+			return true
+		}
+	}
+
+	for _, bound := range extraBindings {
+		if typeNestingDepth(bound, 0) > maxMonoTypeDepth {
+			return true
+		}
+	}
+
+	return false
+}
 
 func (col *collector) ensureInstance(
 	fnSym *sema.Symbol,
@@ -113,6 +280,13 @@ func (col *collector) ensureInstance(
 	key := buildInstanceKey(fnSym.ID, typeArgs, extraBindings)
 	if existing, found := col.instanceMap[key]; found {
 		return existing, nil
+	}
+
+	if exceedsTypeDepthLimit(typeArgs, extraBindings) {
+		return NoInstanceID, fmt.Errorf(
+			"%w: monomorphization type nesting depth (%d) exceeded for `%s` (possible polymorphic recursion)",
+			ErrInvariant, maxMonoTypeDepth, fnSym.Name,
+		)
 	}
 
 	if len(col.unit.Instances) >= maxMonoInstances {
@@ -293,11 +467,11 @@ func (col *collector) collectGlobalInits() error {
 			ReturnType:   nil,
 			Calls:         col.unit.GlobalCalls,
 			FuncValues:    col.unit.GlobalFuncValues,
-			ForInNext:     make(map[*ast.ForInStmt]InstanceID),
+			ForInNext:     col.unit.GlobalForInNext,
 			TraitOps:      col.unit.GlobalTraitOps,
-			TryFromCalls:  make(map[*ast.TryExpr]ResolvedCall),
-			IndexCalls:    make(map[*ast.IndexExpr]ResolvedCall),
-			IndexMutCalls: make(map[*ast.IndexExpr]ResolvedCall),
+			TryFromCalls:  col.unit.GlobalTryFromCalls,
+			IndexCalls:    col.unit.GlobalIndexCalls,
+			IndexMutCalls: col.unit.GlobalIndexMutCalls,
 			DynCoercions:  col.unit.GlobalDynCoercions,
 		}
 
@@ -729,11 +903,12 @@ func (col *collector) lookupTraitImplForMethodWithArgs(
 	// Fallback: search supertrait chain when calling a supertrait method through a subtrait bound.
 	visited := make(map[*sema.TraitInfo]bool)
 
-	return col.lookupSuperTraitImpl(traitInfo, selfType, methodName, visited)
+	return col.lookupSuperTraitImpl(traitInfo, traitArgs, selfType, methodName, visited)
 }
 
 func (col *collector) lookupSuperTraitImpl(
 	traitInfo *sema.TraitInfo,
+	traitArgs []*sema.Type,
 	selfType *sema.Type,
 	methodName string,
 	visited map[*sema.TraitInfo]bool,
@@ -743,24 +918,66 @@ func (col *collector) lookupSuperTraitImpl(
 	}
 
 	visited[traitInfo] = true
+	traitBindings := bindTraitTypeParams(traitInfo, traitArgs)
 
 	for _, superBound := range traitInfo.SuperTraits {
-		if superBound == nil || superBound.Trait == nil {
-			continue
-		}
-
-		if impl, bindings := col.prog.LookupTraitImpl(superBound.Trait, selfType); impl != nil {
-			if impl.Methods[methodName] != nil {
-				return impl, bindings
-			}
-		}
-
-		if impl, bindings := col.lookupSuperTraitImpl(superBound.Trait, selfType, methodName, visited); impl != nil {
+		impl, bindings := col.lookupSingleSuperBound(superBound, traitBindings, selfType, methodName, visited)
+		if impl != nil {
 			return impl, bindings
 		}
 	}
 
 	return nil, nil
+}
+
+func bindTraitTypeParams(traitInfo *sema.TraitInfo, traitArgs []*sema.Type) map[*sema.Type]*sema.Type {
+	if len(traitInfo.TypeParams) == 0 || len(traitArgs) == 0 {
+		return nil
+	}
+
+	bindings := make(map[*sema.Type]*sema.Type, len(traitInfo.TypeParams))
+
+	for idx, tp := range traitInfo.TypeParams {
+		if idx < len(traitArgs) && traitArgs[idx] != nil {
+			bindings[tp] = traitArgs[idx]
+		}
+	}
+
+	return bindings
+}
+
+func (col *collector) lookupSingleSuperBound(
+	superBound *sema.TraitBoundInfo,
+	traitBindings map[*sema.Type]*sema.Type,
+	selfType *sema.Type,
+	methodName string,
+	visited map[*sema.TraitInfo]bool,
+) (*sema.ImplInfo, map[*sema.Type]*sema.Type) {
+	if superBound == nil || superBound.Trait == nil {
+		return nil, nil
+	}
+
+	superArgs := substituteTypeSlice(col.prog.Types, superBound.TypeArgs, traitBindings)
+
+	impl, bindings := col.prog.LookupTraitImplWithArgs(superBound.Trait, superArgs, selfType)
+	if impl != nil && impl.Methods[methodName] != nil {
+		return impl, bindings
+	}
+
+	return col.lookupSuperTraitImpl(superBound.Trait, superArgs, selfType, methodName, visited)
+}
+
+func substituteTypeSlice(types *sema.TypeTable, args []*sema.Type, bindings map[*sema.Type]*sema.Type) []*sema.Type {
+	if len(args) == 0 || len(bindings) == 0 {
+		return args
+	}
+
+	out := make([]*sema.Type, len(args))
+	for idx, arg := range args {
+		out[idx] = types.Substitute(arg, bindings)
+	}
+
+	return out
 }
 
 func isPrimitiveTraitSelfType(builtins *sema.BuiltinTraits, selfType *sema.Type) bool {

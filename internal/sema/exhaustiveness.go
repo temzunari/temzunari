@@ -27,6 +27,7 @@ const (
 	ctorIntRange
 	ctorString
 	ctorFloat
+	ctorOpaque
 )
 
 type intInterval struct {
@@ -63,6 +64,21 @@ func wildPat() mPat {
 		ctor: newBaseCtor(ctorWild, 0),
 		args: nil,
 	}
+}
+
+func opaquePat() mPat {
+	return mPat{
+		ctor: newBaseCtor(ctorOpaque, 0),
+		args: nil,
+	}
+}
+
+func unwrapDistinctType(typ *Type) *Type {
+	for typ != nil && typ.Kind == TypeDistinct && typ.Distinct != nil && typ.Distinct.Underlying != nil {
+		typ = typ.Distinct.Underlying
+	}
+
+	return typ
 }
 
 func newBaseCtor(kind mCtorKind, arity int) mCtor {
@@ -113,11 +129,12 @@ func (state *analyzer) checkSwitchExhaustiveness(targetType *Type, cases []*ast.
 		return
 	}
 
+	resolvedTarget := unwrapDistinctType(targetType)
 	matrix := make([][]mPat, 0, len(cases))
-	colTypes := []*Type{targetType}
+	colTypes := []*Type{resolvedTarget}
 
 	for _, arm := range cases {
-		matrix = state.processSwitchArmExhaustiveness(arm, targetType, colTypes, matrix)
+		matrix = state.processSwitchArmExhaustiveness(arm, resolvedTarget, colTypes, matrix)
 	}
 
 	witness, missing := findUsefulWitness(matrix, []mPat{wildPat()}, colTypes)
@@ -197,6 +214,7 @@ func (state *analyzer) processSwitchArmExhaustiveness(
 }
 
 func (state *analyzer) lowerExhaustPattern(pat *ast.Pattern, targetType *Type) mPat {
+	targetType = unwrapDistinctType(targetType)
 	if pat == nil || targetType == nil || targetType.IsInvalid() {
 		return wildPat()
 	}
@@ -250,12 +268,13 @@ func (state *analyzer) lowerLiteralExhaustPat(lit ast.Expr, targetType *Type) mP
 		}
 	}
 
-	return wildPat()
+	return opaquePat()
 }
 
 func (state *analyzer) lowerRangeExhaustPat(pat *ast.Pattern, targetType *Type) mPat {
+	targetType = unwrapDistinctType(targetType)
 	if !targetType.IsInt() {
-		return wildPat()
+		return opaquePat()
 	}
 
 	kind := targetType.IntKind
@@ -263,7 +282,7 @@ func (state *analyzer) lowerRangeExhaustPat(pat *ast.Pattern, targetType *Type) 
 	highBound, okHi := state.extractIntLiteralInterval(pat.RangeEnd, kind)
 
 	if !okLo || !okHi {
-		return wildPat()
+		return opaquePat()
 	}
 
 	interval, nonEmpty := buildIntRangeInterval(lowBound, highBound, pat.RangeExclusive)
@@ -885,7 +904,7 @@ func ctorsEqual(left, right mCtor) bool {
 		return left.strVal == right.strVal
 	case ctorFloat:
 		return left.floatVal == right.floatVal
-	case ctorWild, ctorEmpty, ctorSliceRest, ctorIntRange:
+	case ctorWild, ctorEmpty, ctorSliceRest, ctorIntRange, ctorOpaque:
 		return false
 	}
 
@@ -972,7 +991,7 @@ func ctorArgTypes(ctor mCtor, colType *Type) []*Type {
 		return repeatType(colType.ArrayElem, ctor.arity)
 	case ctorSliceExact, ctorSliceRest:
 		return repeatType(colType.SliceElem, ctor.arity)
-	case ctorWild, ctorEmpty, ctorBool, ctorIntRange, ctorString, ctorFloat:
+	case ctorWild, ctorEmpty, ctorBool, ctorIntRange, ctorString, ctorFloat, ctorOpaque:
 		return nil
 	}
 
@@ -1172,7 +1191,7 @@ func splitUnsignedInterval(target intInterval, matrix [][]mPat) []intInterval {
 
 func formatWitnessPat(pat mPat, typ *Type) string {
 	switch pat.ctor.kind {
-	case ctorWild, ctorEmpty:
+	case ctorWild, ctorEmpty, ctorOpaque:
 		return "_"
 	case ctorBool:
 		return strconv.FormatBool(pat.ctor.boolVal)

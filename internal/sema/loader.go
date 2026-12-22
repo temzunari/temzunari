@@ -245,7 +245,7 @@ func (loader *moduleLoader) loadImports(mod *Module) error {
 
 		targetPath := imp.Path.String()
 
-		targetID, err := loader.resolveModule(targetPath, imp.Path.Span)
+		targetID, err := loader.resolveModuleFrom(mod, targetPath, imp.Path.Span)
 		if err != nil {
 			return err
 		}
@@ -256,6 +256,54 @@ func (loader *moduleLoader) loadImports(mod *Module) error {
 	}
 
 	return nil
+}
+
+func (loader *moduleLoader) resolveModuleFrom(
+	caller *Module,
+	targetPath string,
+	importSpan source.Span,
+) (ModuleID, error) {
+	resolvedPath := loader.qualifyCrateScopedImport(caller, targetPath)
+
+	return loader.resolveModule(resolvedPath, importSpan)
+}
+
+const stdModuleRoot = "std"
+
+func isGlobalModulePath(targetPath string) bool {
+	return targetPath == "" || targetPath == builtinModulePath ||
+		targetPath == stdModuleRoot || strings.HasPrefix(targetPath, stdModuleRoot+".")
+}
+
+func isCrateRootEligible(crate string) bool {
+	return crate != "" && crate != mainModStr && crate != stdModuleRoot && crate != builtinModulePath
+}
+
+func (loader *moduleLoader) qualifyCrateScopedImport(caller *Module, targetPath string) string {
+	if caller == nil || isGlobalModulePath(targetPath) {
+		return targetPath
+	}
+
+	callerCrate, ok := packageRoot(caller.Path)
+	if !ok || !isCrateRootEligible(callerCrate) {
+		return targetPath
+	}
+
+	if targetPath == callerCrate || strings.HasPrefix(targetPath, callerCrate+".") {
+		return targetPath
+	}
+
+	scoped := callerCrate + "." + targetPath
+	if loader.states[scoped] != loadUnvisited {
+		return scoped
+	}
+
+	_, _, found, err := loader.sourceFunc(scoped)
+	if err == nil && found {
+		return scoped
+	}
+
+	return targetPath
 }
 
 func (loader *moduleLoader) resolveModule(targetPath string, importSpan source.Span) (ModuleID, error) {
@@ -319,7 +367,7 @@ func (loader *moduleLoader) reportModuleNotFound(targetPath string, span source.
 
 func (loader *moduleLoader) isSamePackageCycle(targetPath string) bool {
 	targetPkg, hasTargetPkg := packageRoot(targetPath)
-	if !hasTargetPkg || targetPkg == "std" || targetPkg == builtinModulePath {
+	if !hasTargetPkg || targetPkg == stdModuleRoot || targetPkg == builtinModulePath {
 		return false
 	}
 

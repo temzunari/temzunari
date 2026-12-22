@@ -69,12 +69,14 @@ func CompileWithOptions(irMod *ir.Module, opts CompileOptions) (*CompiledObject,
 	perFuncEhFrames := BuildPerFuncEhFrame(machMod, symbols)
 
 	var (
-		sframe       []byte
-		sframeRelocs []DataReloc
+		sframe         []byte
+		sframeRelocs   []DataReloc
+		perFuncSFrames []FuncEhFrame
 	)
 
 	if opts.EmitSFrame {
 		sframe, sframeRelocs = BuildSFrameV3WithRelocs(machMod, symbols)
+		perFuncSFrames = BuildPerFuncSFrameV3(machMod, symbols)
 	}
 
 	return &CompiledObject{
@@ -90,6 +92,7 @@ func CompileWithOptions(irMod *ir.Module, opts CompileOptions) (*CompiledObject,
 		PerFuncEhFrames: perFuncEhFrames,
 		SFrame:          sframe,
 		SFrameRelocs:    sframeRelocs,
+		PerFuncSFrames:  perFuncSFrames,
 		AsmText:         asmText,
 	}, nil
 }

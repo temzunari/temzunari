@@ -10,10 +10,14 @@ func Verify(mod *Module) error {
 	}
 
 	if len(mod.Funcs) == 0 {
+		if mod.EntryFunc == NoFuncID {
+			return nil
+		}
+
 		return fmt.Errorf("%w: module contains no functions", ErrVerify)
 	}
 
-	if int(mod.EntryFunc) >= len(mod.Funcs) {
+	if mod.EntryFunc != NoFuncID && int(mod.EntryFunc) >= len(mod.Funcs) {
 		return fmt.Errorf("%w: invalid entry function id %d", ErrVerify, mod.EntryFunc)
 	}
 

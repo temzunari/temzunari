@@ -61,9 +61,7 @@ func (state *analyzer) checkAutoMarkerByKind(
 		// Raw pointers (`*T`, `*const T`, `[*]T`, `*dyn Trait`) are neither Send nor Sync by default.
 		return false
 	case TypeSlice:
-		elemWantSend := wantSend && !typ.SliceConst
-
-		return state.checkAutoMarkerTrait(typ.SliceElem, elemWantSend, visited)
+		return state.checkAutoMarkerSlice(typ, visited)
 	case TypeArray:
 		return state.checkAutoMarkerTrait(typ.ArrayElem, wantSend, visited)
 	case TypeFunc, TypeDistinct, TypeStruct, TypeEnum:
@@ -73,6 +71,18 @@ func (state *analyzer) checkAutoMarkerByKind(
 	}
 
 	return false
+}
+
+func (state *analyzer) checkAutoMarkerSlice(typ *Type, visited map[markerVisitKey]bool) bool {
+	// Immutable slices (`[]const T`) are shared views and require `T: Sync`.
+	// Mutable slices (`[]T`) are copyable/aliasable without borrow exclusivity,
+	// so transferring or sharing them across threads requires `T: Send && T: Sync`.
+	if typ.SliceConst {
+		return state.checkAutoMarkerTrait(typ.SliceElem, false, visited)
+	}
+
+	return state.checkAutoMarkerTrait(typ.SliceElem, true, visited) &&
+		state.checkAutoMarkerTrait(typ.SliceElem, false, visited)
 }
 
 func (state *analyzer) checkAutoMarkerComposite(typ *Type, wantSend bool, visited map[markerVisitKey]bool) bool {

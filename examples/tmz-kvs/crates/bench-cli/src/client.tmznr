@@ -1,0 +1,398 @@
+//! Persistent TCP client speaking both RESP2 and HTTP/1.1 against `tmz-kvs-server`.
+
+import std.collections;
+import std.io;
+import std.mem;
+import std.net;
+import std.option;
+import std.os;
+import std.parse;
+import std.result;
+import std.slices;
+import std.testing;
+import proto;
+
+public type ClientError enum {
+    Os(err: os.OsError)
+    Proto(err: proto.error.ProtoError)
+    OutOfMemory
+    UnexpectedEof
+    BadResponse
+}
+
+implement From<os.OsError> for ClientError {
+    public function from(value: os.OsError): ClientError {
+        return ClientError.Os(err: value);
+    }
+}
+
+implement From<proto.error.ProtoError> for ClientError {
+    public function from(value: proto.error.ProtoError): ClientError {
+        return ClientError.Proto(err: value);
+    }
+}
+
+implement From<mem.AllocError> for ClientError {
+    public function from(value: mem.AllocError): ClientError {
+        _ = value;
+        return ClientError.OutOfMemory;
+    }
+}
+
+public type RespReplyKind enum {
+    Simple
+    Error
+    Integer
+    Bulk
+    Null
+}
+
+public type RespReply struct {
+    public kind: RespReplyKind
+    public int_val: Int64
+    public data: collections.Vec<Byte>
+}
+
+implement RespReply {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.data.deinit(alloc: alloc);
+    }
+}
+
+public type HttpReply struct {
+    public status: UInt16
+    public body: collections.Vec<Byte>
+}
+
+implement HttpReply {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.body.deinit(alloc: alloc);
+    }
+}
+
+public type KvsClient struct {
+    stream: net.TcpStream
+    read_buf: collections.Vec<Byte>
+    write_buf: collections.Vec<Byte>
+}
+
+function find_crlf_pos(buf: []const Byte, from: USize): option.Option<USize> {
+    const n = len(value: buf);
+    var i = from;
+    for (i + 1usize < n) {
+        if (buf[i] == '\r' && buf[i + 1usize] == '\n') {
+            return .Some(i);
+        }
+        i++;
+    }
+    return .None;
+}
+
+function find_http_sep(buf: []const Byte): option.Option<USize> {
+    const n = len(value: buf);
+    var i = 0usize;
+    for (i + 3usize < n) {
+        if (buf[i] == '\r' && buf[i + 1usize] == '\n' && buf[i + 2usize] == '\r' && buf[i + 3usize] == '\n') {
+            return .Some(i);
+        }
+        i++;
+    }
+    return .None;
+}
+
+function consume_vec_prefix(buf: *collections.Vec<Byte>, count: USize) {
+    const cur = buf.len();
+    if (count == 0usize) {
+        return;
+    }
+    if (count >= cur) {
+        buf.clear();
+        return;
+    }
+    const rem = cur - count;
+    const raw = buf.as_mut_slice();
+    _ = slices.move<Byte>(dst: raw[0usize:rem], src: raw[count:cur]);
+    buf.truncate(new_len: rem);
+}
+
+/// Parses one complete RESP2 reply from `buf`, returning `(RespReply, bytes_consumed)` or `None` if incomplete.
+public function try_parse_resp_reply(
+    alloc: mem.Allocator,
+    buf: []const Byte,
+): result.Result<option.Option<(RespReply, USize)>, ClientError> {
+    const total = len(value: buf);
+    if (total == 0usize) {
+        return .Ok(.None);
+    }
+
+    const prefix = buf[0usize];
+    const line_end = switch (find_crlf_pos(buf: buf, from: 1usize)) {
+        case .Some(p): p
+        case .None: { return .Ok(.None); }
+    };
+
+    if (prefix == '+' || prefix == '-') {
+        var v = collections.vec_empty<Byte>();
+        errdefer v.deinit(alloc: alloc);
+        _ = v.extend_from_slice(alloc: alloc, slice: buf[1usize:line_end])?;
+        const kind = if (prefix == '+') { RespReplyKind.Simple } else { RespReplyKind.Error };
+        return .Ok(.Some((RespReply(kind: kind, int_val: 0i64, data: v), line_end + 2usize)));
+    }
+
+    if (prefix == ':') {
+        const iv = switch (parse.parse_int64(text: buf[1usize:line_end])) {
+            case .Ok(x): x
+            case .Err(_): { return .Err(ClientError.BadResponse); }
+        };
+        return .Ok(.Some((
+            RespReply(kind: .Integer, int_val: iv, data: collections.vec_empty<Byte>()),
+            line_end + 2usize,
+        )));
+    }
+
+    if (prefix == '$') {
+        const blen = switch (parse.parse_int64(text: buf[1usize:line_end])) {
+            case .Ok(x): x
+            case .Err(_): { return .Err(ClientError.BadResponse); }
+        };
+        if (blen < 0i64) {
+            return .Ok(.Some((
+                RespReply(kind: .Null, int_val: 0i64, data: collections.vec_empty<Byte>()),
+                line_end + 2usize,
+            )));
+        }
+        const payload_len = USize.bit_cast(value: blen);
+        const start = line_end + 2usize;
+        if (total < start || total - start < payload_len + 2usize) {
+            return .Ok(.None);
+        }
+        var v = collections.vec_empty<Byte>();
+        errdefer v.deinit(alloc: alloc);
+        if (payload_len > 0usize) {
+            _ = v.extend_from_slice(alloc: alloc, slice: buf[start:start + payload_len])?;
+        }
+        return .Ok(.Some((
+            RespReply(kind: .Bulk, int_val: 0i64, data: v),
+            start + payload_len + 2usize,
+        )));
+    }
+
+    return .Err(ClientError.BadResponse);
+}
+
+/// Parses one complete HTTP/1.1 response from `buf`, returning `(HttpReply, bytes_consumed)` or `None` if incomplete.
+public function try_parse_http_reply(
+    alloc: mem.Allocator,
+    buf: []const Byte,
+): result.Result<option.Option<(HttpReply, USize)>, ClientError> {
+    const total = len(value: buf);
+    const hdr_end = switch (find_http_sep(buf: buf)) {
+        case .Some(p): p
+        case .None: { return .Ok(.None); }
+    };
+
+    // Parse status line: HTTP/1.1 CODE REASON
+    const line_end = switch (find_crlf_pos(buf: buf, from: 0usize)) {
+        case .Some(p): p
+        case .None: hdr_end
+    };
+    if (line_end < 12usize) {
+        return .Err(ClientError.BadResponse);
+    }
+    const status_raw = switch (parse.parse_uint64(text: buf[9usize:12usize])) {
+        case .Ok(v): v
+        case .Err(_): { return .Err(ClientError.BadResponse); }
+    };
+    const status = UInt16.truncate(value: status_raw);
+
+    var content_len = 0usize;
+    var cursor = line_end + 2usize;
+    for (cursor < hdr_end) {
+        const next_eol = switch (find_crlf_pos(buf: buf, from: cursor)) {
+            case .Some(p): p
+            case .None: hdr_end
+        };
+        const line = buf[cursor:next_eol];
+        if let .Some(colon) = slices.index_of(haystack: line, needle: ":") {
+            const hname = slices.trim(s: line[0usize:colon]);
+            const hval = slices.trim(s: line[colon + 1usize:len(value: line)]);
+            if (proto.resp.eq_ascii_ci(a: hname, b: "Content-Length")) {
+                content_len = switch (parse.parse_usize(text: hval)) {
+                    case .Ok(n): n
+                    case .Err(_): { return .Err(ClientError.BadResponse); }
+                };
+            }
+        }
+        if (next_eol + 2usize >= hdr_end) {
+            break;
+        }
+        cursor = next_eol + 2usize;
+    }
+
+    const body_start = hdr_end + 4usize;
+    if (total < body_start || total - body_start < content_len) {
+        return .Ok(.None);
+    }
+
+    var body = collections.vec_empty<Byte>();
+    errdefer body.deinit(alloc: alloc);
+    if (content_len > 0usize) {
+        _ = body.extend_from_slice(alloc: alloc, slice: buf[body_start:body_start + content_len])?;
+    }
+    return .Ok(.Some((HttpReply(status: status, body: body), body_start + content_len)));
+}
+
+function cli_append_bytes(dst: []Byte, pos: USize, src: []const Byte): USize {
+    const n = len(value: src);
+    const cap = len(value: dst);
+    if (pos >= cap || n == 0usize) {
+        return pos;
+    }
+    const avail = cap - pos;
+    const take = if (n < avail) { n } else { avail };
+    _ = slices.copy<Byte>(dst: dst[pos:pos + take], src: src[0usize:take]);
+    return pos + take;
+}
+
+function cli_append_usize(dst: []Byte, pos: USize, val: USize): USize {
+    var digits: [20usize]Byte;
+    var n = 0usize;
+    var cur = UInt64(value: val);
+    if (cur == 0u64) {
+        digits[0usize] = '0';
+        n = 1usize;
+    } else {
+        for (cur > 0u64) {
+            const rem = cur % 10u64;
+            digits[n] = '0' + Byte.truncate(value: rem);
+            cur = cur / 10u64;
+            n++;
+        }
+    }
+    var p = pos;
+    const cap = len(value: dst);
+    var i = n;
+    for (i > 0usize && p < cap) {
+        i--;
+        dst[p] = digits[i];
+        p++;
+    }
+    return p;
+}
+
+implement KvsClient {
+    public function connect(
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        ip: net.Ipv4Addr,
+        port: UInt16,
+    ): result.Result<KvsClient, ClientError> {
+        var stream = net.TcpStream.connect(ctx: ctx, addr: net.SocketAddrV4.new(ip: ip, port: port))?;
+        _ = stream.set_nodelay(enabled: true);
+        _ = stream.set_read_timeout(timeout_ms: 5000u64);
+        _ = stream.set_write_timeout(timeout_ms: 5000u64);
+        var rb = collections.vec_empty<Byte>();
+        errdefer rb.deinit(alloc: alloc);
+        _ = rb.reserve(alloc: alloc, additional: 4096usize)?;
+        var wb = collections.vec_empty<Byte>();
+        errdefer wb.deinit(alloc: alloc);
+        _ = wb.reserve(alloc: alloc, additional: 1024usize)?;
+        return .Ok(KvsClient(stream: stream, read_buf: rb, write_buf: wb));
+    }
+
+    public function close(self: *Self, alloc: mem.Allocator) {
+        self.read_buf.deinit(alloc: alloc);
+        self.write_buf.deinit(alloc: alloc);
+        self.stream.close();
+    }
+
+    function read_more(self: *Self, alloc: mem.Allocator): result.Result<Void, ClientError> {
+        var tmp: [4096usize]Byte;
+        const n = self.stream.read(buf: tmp[0usize:4096usize])?;
+        if (n == 0usize) {
+            return .Err(ClientError.UnexpectedEof);
+        }
+        _ = self.read_buf.extend_from_slice(alloc: alloc, slice: tmp[0usize:n])?;
+        return .Ok();
+    }
+
+    public function resp_cmd(
+        self: *Self,
+        alloc: mem.Allocator,
+        args: []const []const Byte,
+    ): result.Result<RespReply, ClientError> {
+        self.write_buf.clear();
+        proto.resp.encode_command_args(alloc: alloc, out: &self.write_buf, args: args)?;
+        _ = self.stream.write_all(data: self.write_buf.as_slice())?;
+
+        for (true) {
+            const parsed_opt = try_parse_resp_reply(alloc: alloc, buf: self.read_buf.as_slice())?;
+            if let .Some(pair) = parsed_opt {
+                const (reply, consumed) = pair;
+                consume_vec_prefix(buf: &self.read_buf, count: consumed);
+                return .Ok(reply);
+            }
+            self.read_more(alloc: alloc)?;
+        }
+        return .Err(ClientError.UnexpectedEof);
+    }
+
+    public function http_request(
+        self: *Self,
+        alloc: mem.Allocator,
+        method: []const Byte,
+        path: []const Byte,
+        body: []const Byte,
+    ): result.Result<HttpReply, ClientError> {
+        self.write_buf.clear();
+        var hdr: [256usize]Byte;
+        const dst = hdr[0usize:256usize];
+        var p = 0usize;
+        p = cli_append_bytes(dst: dst, pos: p, src: method);
+        p = cli_append_bytes(dst: dst, pos: p, src: " ");
+        p = cli_append_bytes(dst: dst, pos: p, src: path);
+        p = cli_append_bytes(dst: dst, pos: p, src: " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ");
+        p = cli_append_usize(dst: dst, pos: p, val: len(value: body));
+        p = cli_append_bytes(dst: dst, pos: p, src: "\r\nConnection: keep-alive\r\n\r\n");
+        _ = self.write_buf.extend_from_slice(alloc: alloc, slice: dst[0usize:p])?;
+        if (len(value: body) > 0usize) {
+            _ = self.write_buf.extend_from_slice(alloc: alloc, slice: body)?;
+        }
+        _ = self.stream.write_all(data: self.write_buf.as_slice())?;
+
+        for (true) {
+            const parsed_opt = try_parse_http_reply(alloc: alloc, buf: self.read_buf.as_slice())?;
+            if let .Some(pair) = parsed_opt {
+                const (reply, consumed) = pair;
+                consume_vec_prefix(buf: &self.read_buf, count: consumed);
+                return .Ok(reply);
+            }
+            self.read_more(alloc: alloc)?;
+        }
+        return .Err(ClientError.UnexpectedEof);
+    }
+}
+
+@test
+function test_client_reply_parsers(t: *testing.TestContext) {
+    const alloc = t.allocator();
+
+    // RESP bulk reply
+    const raw_r = "$5\r\nhello\r\n+OK\r\n";
+    const r_opt = try_parse_resp_reply(alloc: alloc, buf: raw_r).expect(message: "resp reply");
+    const (rep, used) = r_opt.expect(message: "some resp");
+    var owned_rep = rep;
+    defer owned_rep.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: used, expected: 11usize, message: "consumed 11");
+    testing.expect_bytes_eq(actual: owned_rep.data.as_slice(), expected: "hello", message: "hello bulk");
+
+    // HTTP reply
+    const raw_h = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}";
+    const h_opt = try_parse_http_reply(alloc: alloc, buf: raw_h).expect(message: "http reply");
+    const (hrep, hused) = h_opt.expect(message: "some http");
+    var owned_h = hrep;
+    defer owned_h.deinit(alloc: alloc);
+    testing.expect_eq_u64(actual: UInt64(value: owned_h.status), expected: 200u64, message: "200 OK");
+    testing.expect_eq_usize(actual: hused, expected: len(value: raw_h), message: "full http");
+    testing.expect_bytes_eq(actual: owned_h.body.as_slice(), expected: "{\"status\":\"ok\"}", message: "json body");
+}

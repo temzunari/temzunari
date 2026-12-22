@@ -19,7 +19,6 @@ import (
 	"github.com/temzunari/temzunari/internal/parser"
 	"github.com/temzunari/temzunari/internal/sema"
 	"github.com/temzunari/temzunari/internal/source"
-	"github.com/temzunari/temzunari/internal/target"
 )
 
 // DocSnapshot holds the immutable cached incremental analysis state for one open workspace document.
@@ -44,23 +43,25 @@ type DocSnapshot struct {
 // When a file's public signature hash (`PublicSigHash`) does not change (e.g., edits inside
 // function bodies), dependent modules experience Early Cutoff and skip re-analysis.
 type Database struct {
-	mu           sync.RWMutex
-	rootDir      string
-	docs         map[string]*DocSnapshot
-	globalSigRev uint64
-	sigHashes    map[string]string
-	parsedCache  *sema.ParsedModuleCache
+	mu               sync.RWMutex
+	rootDir          string
+	docs             map[string]*DocSnapshot
+	globalSigRev     uint64
+	sigHashes        map[string]string
+	parsedCache      *sema.ParsedModuleCache
+	workspaceIndexed bool
 }
 
 // NewDatabase creates an empty Red-Green incremental database with a shared std module cache.
 func NewDatabase() *Database {
 	return &Database{
-		mu:           sync.RWMutex{},
-		rootDir:      "",
-		docs:         make(map[string]*DocSnapshot),
-		globalSigRev: 1,
-		sigHashes:    make(map[string]string),
-		parsedCache:  sema.NewParsedModuleCache(),
+		mu:               sync.RWMutex{},
+		rootDir:          "",
+		docs:             make(map[string]*DocSnapshot),
+		globalSigRev:     1,
+		sigHashes:        make(map[string]string),
+		parsedCache:      sema.NewParsedModuleCache(),
+		workspaceIndexed: false,
 	}
 }
 
@@ -68,6 +69,7 @@ func NewDatabase() *Database {
 func (db *Database) SetRootDir(dir string) {
 	db.mu.Lock()
 	db.rootDir = dir
+	db.workspaceIndexed = false
 	db.mu.Unlock()
 }
 
@@ -268,14 +270,16 @@ func (db *Database) analyzeSnapshotLocked(snap *DocSnapshot, bag *diag.Bag) {
 		return
 	}
 
-	loader := db.makeOverlayLoaderLocked(filepath.Dir(snap.Path))
+	entryDir := filepath.Dir(snap.Path)
+	manifest := discoverEnclosingManifest(entryDir)
+	loader := db.makeOverlayLoaderLocked(entryDir, manifest)
 	modName := strings.TrimSuffix(filepath.Base(snap.Path), ".tmznr")
 
 	prog, _ := sema.AnalyzeFileWithCache(snap.FileSet, snap.AST, bag, sema.Options{
 		Loader:          loader,
 		EntryModulePath: modName,
 		RequireMain:     false,
-		Target:          target.LinuxAMD64(),
+		Target:          resolveManifestTarget(manifest),
 		AllowUnused:     false,
 		TestMode:        true,
 	}, db.parsedCache)
@@ -308,41 +312,13 @@ func (db *Database) computeDepSigHashLocked(excludeURI string) string {
 	return hex.EncodeToString(hasher.Sum(nil))
 }
 
-func (db *Database) makeOverlayLoaderLocked(entryDir string) sema.ModuleSourceFunc {
+func (db *Database) makeOverlayLoaderLocked(entryDir string, manifest *lspManifestInfo) sema.ModuleSourceFunc {
 	overlayByPath := make(map[string]string, len(db.docs))
 	for _, doc := range db.docs {
 		overlayByPath[filepath.Clean(doc.Path)] = doc.Content
 	}
 
-	fsLoader := sema.NewFSLoader(entryDir)
-	rootLoader := sema.NewFSLoader(db.rootDir)
-
-	return func(modPath string) (string, string, bool, error) {
-		rel := filepath.Join(strings.Split(modPath, ".")...) + ".tmznr"
-		bases := []string{entryDir, db.rootDir, filepath.Join(db.rootDir, "src")}
-
-		for _, base := range bases {
-			if base == "" {
-				continue
-			}
-
-			cand := filepath.Clean(filepath.Join(base, rel))
-			if text, ok := overlayByPath[cand]; ok {
-				return cand, text, true, nil
-			}
-		}
-
-		foundPath, src, ok, fsErr := fsLoader(modPath)
-		if ok || fsErr != nil {
-			return foundPath, src, ok, fsErr
-		}
-
-		if db.rootDir != "" {
-			return rootLoader(modPath)
-		}
-
-		return "", "", false, nil
-	}
+	return buildProjectAwareOverlayLoader(entryDir, db.rootDir, manifest, overlayByPath)
 }
 
 // URIToPath converts a `file://` URI to a local filesystem path.

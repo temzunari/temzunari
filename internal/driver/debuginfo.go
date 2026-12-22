@@ -397,8 +397,9 @@ func collectDWARFFuncs(
 	slices.Sort(sortedSyms)
 
 	var (
-		funcs []dwarf5.FuncInfo
-		seen  = make(map[string]bool, len(sortedSyms))
+		funcs    []dwarf5.FuncInfo
+		seen     = make(map[string]bool, len(sortedSyms))
+		symIndex = buildMonomorphizedSymIndex(sortedSyms)
 	)
 
 	for _, mod := range semaProg.Modules {
@@ -415,12 +416,34 @@ func collectDWARFFuncs(
 			}
 
 			funcs = appendMatchedDWARFFuncs(
-				funcs, seen, mod, fnInfo, ownerPrefix, fileIdx, sortedSyms, symVAddrs, symSizeByName, typeBuilder,
+				funcs, seen, mod, fnInfo, ownerPrefix, fileIdx, symIndex, symVAddrs, symSizeByName, typeBuilder,
 			)
 		}
 	}
 
 	return funcs
+}
+
+func buildMonomorphizedSymIndex(sortedSyms []string) map[string][]string {
+	index := make(map[string][]string, len(sortedSyms))
+
+	for _, symName := range sortedSyms {
+		if !strings.HasPrefix(symName, "tmznr__") {
+			continue
+		}
+
+		rest := strings.TrimPrefix(symName, "tmznr__")
+
+		modPart, _, found := strings.Cut(rest, "__")
+		if !found {
+			continue
+		}
+
+		prefix := "tmznr__" + modPart + "__"
+		index[prefix] = append(index[prefix], symName)
+	}
+
+	return index
 }
 
 func implOwnerMangleHint(implInfo *sema.ImplInfo) string {
@@ -446,7 +469,7 @@ func appendMatchedDWARFFuncs(
 	fnInfo *sema.FuncInfo,
 	ownerHint string,
 	fileIdx uint64,
-	sortedSyms []string,
+	symIndex map[string][]string,
 	symVAddrs map[string]uint64,
 	symSizeByName map[string]uint64,
 	typeBuilder *dwarfTypeBuilder,
@@ -455,7 +478,7 @@ func appendMatchedDWARFFuncs(
 		return funcs
 	}
 
-	matched := findLinkedFuncSymbols(mod.Path, fnInfo, ownerHint, sortedSyms, symVAddrs)
+	matched := findLinkedFuncSymbols(mod.Path, fnInfo, ownerHint, symIndex, symVAddrs)
 	for _, linkName := range matched {
 		if seen[linkName] {
 			continue
@@ -475,7 +498,7 @@ func findLinkedFuncSymbols(
 	modPath string,
 	fnInfo *sema.FuncInfo,
 	ownerHint string,
-	sortedSyms []string,
+	symIndex map[string][]string,
 	symVAddrs map[string]uint64,
 ) []string {
 	mangledMod := strings.ReplaceAll(modPath, ".", "_")
@@ -489,7 +512,7 @@ func findLinkedFuncSymbols(
 		return exact
 	}
 
-	return matchMonomorphizedSymbols(mangledMod, mangledModDouble, fnName, ownerHint, sortedSyms)
+	return matchMonomorphizedSymbols(mangledMod, mangledModDouble, fnName, ownerHint, symIndex)
 }
 
 func matchExactLinkedSymbols(
@@ -527,16 +550,24 @@ func matchExactLinkedSymbols(
 
 func matchMonomorphizedSymbols(
 	mangledMod, mangledModDouble, fnName, ownerHint string,
-	sortedSyms []string,
+	symIndex map[string][]string,
 ) []string {
 	modPrefixSingle := "tmznr__" + mangledMod + "__"
 	modPrefixDouble := "tmznr__" + mangledModDouble + "__"
 	suffixExact := "__" + fnName
 	infixMarker := "__" + fnName + "__"
 
+	firstModSeg, _, _ := strings.Cut(mangledModDouble, "__")
+	bucketKeyDouble := "tmznr__" + firstModSeg + "__"
+
+	candidates := symIndex[modPrefixSingle]
+	if bucketKeyDouble != modPrefixSingle {
+		candidates = append(slices.Clone(candidates), symIndex[bucketKeyDouble]...)
+	}
+
 	var out []string
 
-	for _, symName := range sortedSyms {
+	for _, symName := range candidates {
 		if !strings.HasPrefix(symName, modPrefixSingle) && !strings.HasPrefix(symName, modPrefixDouble) {
 			continue
 		}

@@ -84,6 +84,7 @@ type TestResult struct {
 type RunOptions struct {
 	TargetPath string
 	Filter     string
+	Mode       mir.BuildMode
 	Timeout    time.Duration
 	Seed       uint64
 	Format     OutputFormat
@@ -490,7 +491,7 @@ func compileTestHarnessBinary(
 
 	compOpts := driver.DefaultCompileOptions(nil, opts.Stderr)
 	compOpts.OutputPath = binPath
-	compOpts.Mode = mir.ModeDebug
+	compOpts.Mode = opts.Mode
 	compOpts.AllowUnused = true
 	compOpts.TestMode = true
 

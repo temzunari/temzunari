@@ -178,6 +178,7 @@ type breakTarget struct {
 	label      string
 	isBlock    bool
 	isValue    bool
+	deferDepth int
 	expected   *Type
 	resultType *Type
 	hasBreak   bool
@@ -363,7 +364,7 @@ func (state *analyzer) analyzeUserModulePhases(userMods []*Module) {
 }
 
 func (state *analyzer) maybeCheckUnusedImports(mod *Module) {
-	if !state.strictUnused || strings.HasPrefix(mod.Path, "std.") || mod.Path == "std" {
+	if !state.strictUnused || strings.HasPrefix(mod.Path, stdModuleRoot+".") || mod.Path == stdModuleRoot {
 		return
 	}
 

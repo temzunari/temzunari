@@ -1,0 +1,528 @@
+//! Dual-protocol (RESP2 + HTTP/1.1) request dispatcher with per-request `ArenaAllocator`.
+
+import builtin;
+import std.atomic;
+import std.collections;
+import std.io;
+import std.json;
+import std.mem;
+import std.result;
+import std.slices;
+import std.testing;
+import proto;
+import storage;
+import metrics;
+
+public type DispatchOutcome struct {
+    public should_close: Bool
+    public request_shutdown: Bool
+}
+
+/// Dispatches a single decoded RESP2 command, writing the wire response to `w`.
+/// All temporary response buffers are allocated from `req_alloc` (per-request ArenaAllocator).
+public function handle_resp_command(
+    eng: *const storage.Engine,
+    met: *const metrics.Metrics,
+    shutdown_flag: *const atomic.Value<UInt32>,
+    req_alloc: mem.Allocator,
+    buf: []const Byte,
+    cmd: proto.DecodedCommand,
+    w: io.Writer,
+): result.Result<DispatchOutcome, proto.error.ProtoError> {
+    met.inc_request(is_http: false);
+    var outcome = DispatchOutcome(should_close: false, request_shutdown: false);
+
+    switch (cmd.kind) {
+        case .Ping: {
+            if (cmd.val.len() > 0usize) {
+                proto.resp.write_bulk_string(w: w, data: proto.resp.span_view(buf: buf, span: cmd.val))?;
+            } else {
+                proto.resp.write_simple_string(w: w, msg: "PONG")?;
+            }
+            return .Ok(outcome);
+        }
+        case .Get: {
+            const key = proto.resp.span_view(buf: buf, span: cmd.key);
+            switch (eng.get(out_alloc: req_alloc, key: key)) {
+                case .Ok(opt_val): {
+                    switch (opt_val) {
+                        case .Some(v): {
+                            met.inc_hit();
+                            proto.resp.write_bulk_string(w: w, data: v.as_slice())?;
+                        }
+                        case .None: {
+                            met.inc_miss();
+                            proto.resp.write_null_bulk(w: w)?;
+                        }
+                    }
+                }
+                case .Err(se): {
+                    met.inc_error();
+                    proto.resp.write_error(w: w, code: se.code(), msg: "storage read failed")?;
+                }
+            }
+            return .Ok(outcome);
+        }
+        case .Set: {
+            const key = proto.resp.span_view(buf: buf, span: cmd.key);
+            const val = proto.resp.span_view(buf: buf, span: cmd.val);
+            switch (eng.set(key: key, val: val, ttl_secs: cmd.ttl_secs)) {
+                case .Ok(): {
+                    met.inc_set();
+                    proto.resp.write_simple_string(w: w, msg: "OK")?;
+                }
+                case .Err(se): {
+                    met.inc_error();
+                    proto.resp.write_error(w: w, code: se.code(), msg: "storage write failed")?;
+                }
+            }
+            return .Ok(outcome);
+        }
+        case .Del: {
+            const key = proto.resp.span_view(buf: buf, span: cmd.key);
+            switch (eng.delete(key: key)) {
+                case .Ok(removed): {
+                    met.inc_del();
+                    const n = if (removed) { 1i64 } else { 0i64 };
+                    proto.resp.write_integer(w: w, val: n)?;
+                }
+                case .Err(se): {
+                    met.inc_error();
+                    proto.resp.write_error(w: w, code: se.code(), msg: "storage delete failed")?;
+                }
+            }
+            return .Ok(outcome);
+        }
+        case .Exists: {
+            const key = proto.resp.span_view(buf: buf, span: cmd.key);
+            const n = if (eng.exists(key: key)) { 1i64 } else { 0i64 };
+            proto.resp.write_integer(w: w, val: n)?;
+            return .Ok(outcome);
+        }
+        case .IncrBy: {
+            const key = proto.resp.span_view(buf: buf, span: cmd.key);
+            switch (eng.incr_by(key: key, delta: cmd.delta)) {
+                case .Ok(next_val): {
+                    met.inc_incr();
+                    proto.resp.write_integer(w: w, val: next_val)?;
+                }
+                case .Err(se): {
+                    met.inc_error();
+                    proto.resp.write_error(w: w, code: se.code(), msg: "incr failed")?;
+                }
+            }
+            return .Ok(outcome);
+        }
+        case .Keys: {
+            const prefix = proto.resp.span_view(buf: buf, span: cmd.key);
+            var matched = collections.vec_empty<collections.String>();
+            switch (eng.keys(out_alloc: req_alloc, prefix: prefix, limit: 1024usize, out: &matched)) {
+                case .Ok(cnt): {
+                    proto.resp.write_array_header(w: w, count: cnt)?;
+                    var idx = 0usize;
+                    for (idx < matched.len()) {
+                        if let .Some(sp) = matched.get_mut_ptr(index: idx) {
+                            proto.resp.write_bulk_string(w: w, data: sp.as_bytes())?;
+                        }
+                        idx++;
+                    }
+                }
+                case .Err(se): {
+                    met.inc_error();
+                    proto.resp.write_error(w: w, code: se.code(), msg: "keys scan failed")?;
+                }
+            }
+            return .Ok(outcome);
+        }
+        case .Stats: {
+            var jbuf = collections.vec_empty<Byte>();
+            var jvw = io.VecByteWriter.init(target: &jbuf, alloc: req_alloc);
+            met.write_json(w: jvw.writer(), eng_stats: eng.stats());
+            proto.resp.write_bulk_string(w: w, data: jbuf.as_slice())?;
+            return .Ok(outcome);
+        }
+        case .Compact: {
+            switch (eng.compact()) {
+                case .Ok(bytes): {
+                    proto.resp.write_integer(w: w, val: Int64.bit_cast(value: bytes))?;
+                }
+                case .Err(se): {
+                    met.inc_error();
+                    proto.resp.write_error(w: w, code: se.code(), msg: "compact failed")?;
+                }
+            }
+            return .Ok(outcome);
+        }
+        case .Quit: {
+            _ = shutdown_flag;
+            proto.resp.write_simple_string(w: w, msg: "OK")?;
+            outcome.should_close = true;
+            return .Ok(outcome);
+        }
+    }
+    return .Ok(outcome);
+}
+
+/// Dispatches a single HTTP/1.1 request, writing the complete HTTP response to `w`.
+public function handle_http_request(
+    eng: *const storage.Engine,
+    met: *const metrics.Metrics,
+    shutdown_flag: *const atomic.Value<UInt32>,
+    req_alloc: mem.Allocator,
+    buf: []const Byte,
+    req: proto.http.HttpRequestMeta,
+    w: io.Writer,
+): result.Result<DispatchOutcome, proto.error.ProtoError> {
+    met.inc_request(is_http: true);
+    var outcome = DispatchOutcome(should_close: !req.keep_alive, request_shutdown: false);
+    const path = proto.http.path_view(buf: buf, req: req);
+    const body = proto.http.body_view(buf: buf, req: req);
+
+    // Health probe
+    if (slices.equal<Byte>(a: path, b: "/health")) {
+        proto.http.write_response(
+            w: w,
+            status: 200u16,
+            content_type: "application/json",
+            body: "{\"status\":\"ok\"}",
+            keep_alive: req.keep_alive,
+            include_etag: false,
+        )?;
+        return .Ok(outcome);
+    }
+
+    // Metrics JSON endpoint
+    if (slices.equal<Byte>(a: path, b: "/metrics")) {
+        var jbuf = collections.vec_empty<Byte>();
+        var jvw = io.VecByteWriter.init(target: &jbuf, alloc: req_alloc);
+        met.write_json(w: jvw.writer(), eng_stats: eng.stats());
+        proto.http.write_response(
+            w: w,
+            status: 200u16,
+            content_type: "application/json",
+            body: jbuf.as_slice(),
+            keep_alive: req.keep_alive,
+            include_etag: false,
+        )?;
+        return .Ok(outcome);
+    }
+
+    // Admin WAL compaction
+    if (slices.equal<Byte>(a: path, b: "/admin/compact") && req.method is .Post) {
+        switch (eng.compact()) {
+            case .Ok(bytes): {
+                var jbuf = collections.vec_empty<Byte>();
+                var jvw = io.VecByteWriter.init(target: &jbuf, alloc: req_alloc);
+                var jw = json.JsonWriter.init(to: jvw.writer());
+                jw.begin_object();
+                jw.write_key(key: "compacted_bytes");
+                jw.write_u64(v: bytes);
+                jw.end_object();
+                proto.http.write_response(
+                    w: w,
+                    status: 200u16,
+                    content_type: "application/json",
+                    body: jbuf.as_slice(),
+                    keep_alive: req.keep_alive,
+                    include_etag: false,
+                )?;
+            }
+            case .Err(se): {
+                met.inc_error();
+                var ebuf = collections.vec_empty<Byte>();
+                var evw = io.VecByteWriter.init(target: &ebuf, alloc: req_alloc);
+                proto.http.write_json_error_body(w: evw.writer(), code: se.code(), message: "compact failed");
+                proto.http.write_response(
+                    w: w,
+                    status: 500u16,
+                    content_type: "application/json",
+                    body: ebuf.as_slice(),
+                    keep_alive: req.keep_alive,
+                    include_etag: false,
+                )?;
+            }
+        }
+        return .Ok(outcome);
+    }
+
+    // Admin graceful shutdown
+    if (slices.equal<Byte>(a: path, b: "/admin/shutdown") && req.method is .Post) {
+        shutdown_flag.store(value: 1u32, order: builtin.AtomicOrder.Release);
+        outcome.should_close = true;
+        outcome.request_shutdown = true;
+        proto.http.write_response(
+            w: w,
+            status: 200u16,
+            content_type: "application/json",
+            body: "{\"status\":\"shutting_down\"}",
+            keep_alive: false,
+            include_etag: false,
+        )?;
+        return .Ok(outcome);
+    }
+
+    // Keys prefix listing: GET /keys?prefix=...
+    if (slices.equal<Byte>(a: path, b: "/keys") && req.method is .Get) {
+        const prefix = proto.http.prefix_view(buf: buf, req: req);
+        var matched = collections.vec_empty<collections.String>();
+        switch (eng.keys(out_alloc: req_alloc, prefix: prefix, limit: 1024usize, out: &matched)) {
+            case .Ok(_): {
+                var jbuf = collections.vec_empty<Byte>();
+                var jvw = io.VecByteWriter.init(target: &jbuf, alloc: req_alloc);
+                var jw = json.JsonWriter.init(to: jvw.writer());
+                jw.begin_object();
+                jw.write_key(key: "keys");
+                jw.begin_array();
+                var idx = 0usize;
+                for (idx < matched.len()) {
+                    if let .Some(sp) = matched.get_mut_ptr(index: idx) {
+                        jw.write_string(s: sp.as_bytes());
+                    }
+                    idx++;
+                }
+                jw.end_array();
+                jw.end_object();
+                proto.http.write_response(
+                    w: w,
+                    status: 200u16,
+                    content_type: "application/json",
+                    body: jbuf.as_slice(),
+                    keep_alive: req.keep_alive,
+                    include_etag: false,
+                )?;
+            }
+            case .Err(se): {
+                met.inc_error();
+                var ebuf = collections.vec_empty<Byte>();
+                var evw = io.VecByteWriter.init(target: &ebuf, alloc: req_alloc);
+                proto.http.write_json_error_body(w: evw.writer(), code: se.code(), message: "keys failed");
+                proto.http.write_response(
+                    w: w,
+                    status: 500u16,
+                    content_type: "application/json",
+                    body: ebuf.as_slice(),
+                    keep_alive: req.keep_alive,
+                    include_etag: false,
+                )?;
+            }
+        }
+        return .Ok(outcome);
+    }
+
+    // KV CRUD endpoints: /kv/<key>
+    if (slices.starts_with(haystack: path, prefix: "/kv/") && len(value: path) > 4usize) {
+        const key = path[4usize:len(value: path)];
+        switch (req.method) {
+            case .Get: {
+                switch (eng.get_with_version(out_alloc: req_alloc, key: key)) {
+                    case .Ok(opt_val): {
+                        switch (opt_val) {
+                            case .Some(pair): {
+                                const v = pair.0;
+                                const ver = pair.1;
+                                met.inc_hit();
+                                proto.http.write_response_versioned(
+                                    w: w,
+                                    status: 200u16,
+                                    content_type: "application/octet-stream",
+                                    body: v.as_slice(),
+                                    keep_alive: req.keep_alive,
+                                    version: ver,
+                                )?;
+                            }
+                            case .None: {
+                                met.inc_miss();
+                                proto.http.write_response(
+                                    w: w,
+                                    status: 404u16,
+                                    content_type: "application/json",
+                                    body: "{\"error\":\"ERR_NOT_FOUND\"}",
+                                    keep_alive: req.keep_alive,
+                                    include_etag: false,
+                                )?;
+                            }
+                        }
+                    }
+                    case .Err(se): {
+                        met.inc_error();
+                        var ebuf = collections.vec_empty<Byte>();
+                        var evw = io.VecByteWriter.init(target: &ebuf, alloc: req_alloc);
+                        proto.http.write_json_error_body(w: evw.writer(), code: se.code(), message: "get failed");
+                        proto.http.write_response(
+                            w: w,
+                            status: 500u16,
+                            content_type: "application/json",
+                            body: ebuf.as_slice(),
+                            keep_alive: req.keep_alive,
+                            include_etag: false,
+                        )?;
+                    }
+                }
+                return .Ok(outcome);
+            }
+            case .Put: {
+                switch (eng.set(key: key, val: body, ttl_secs: req.ttl_secs)) {
+                    case .Ok(): {
+                        met.inc_set();
+                        proto.http.write_response(
+                            w: w,
+                            status: 201u16,
+                            content_type: "application/json",
+                            body: "{\"status\":\"stored\"}",
+                            keep_alive: req.keep_alive,
+                            include_etag: false,
+                        )?;
+                    }
+                    case .Err(se): {
+                        met.inc_error();
+                        var ebuf = collections.vec_empty<Byte>();
+                        var evw = io.VecByteWriter.init(target: &ebuf, alloc: req_alloc);
+                        proto.http.write_json_error_body(w: evw.writer(), code: se.code(), message: "put failed");
+                        proto.http.write_response(
+                            w: w,
+                            status: 400u16,
+                            content_type: "application/json",
+                            body: ebuf.as_slice(),
+                            keep_alive: req.keep_alive,
+                            include_etag: false,
+                        )?;
+                    }
+                }
+                return .Ok(outcome);
+            }
+            case .Delete: {
+                switch (eng.delete(key: key)) {
+                    case .Ok(removed): {
+                        met.inc_del();
+                        const status = if (removed) { 200u16 } else { 404u16 };
+                        const resp_body = if (removed) { "{\"deleted\":true}" } else { "{\"deleted\":false}" };
+                        proto.http.write_response(
+                            w: w,
+                            status: status,
+                            content_type: "application/json",
+                            body: resp_body,
+                            keep_alive: req.keep_alive,
+                            include_etag: false,
+                        )?;
+                    }
+                    case .Err(se): {
+                        met.inc_error();
+                        var ebuf = collections.vec_empty<Byte>();
+                        var evw = io.VecByteWriter.init(target: &ebuf, alloc: req_alloc);
+                        proto.http.write_json_error_body(w: evw.writer(), code: se.code(), message: "delete failed");
+                        proto.http.write_response(
+                            w: w,
+                            status: 500u16,
+                            content_type: "application/json",
+                            body: ebuf.as_slice(),
+                            keep_alive: req.keep_alive,
+                            include_etag: false,
+                        )?;
+                    }
+                }
+                return .Ok(outcome);
+            }
+            default: {
+                met.inc_error();
+                proto.http.write_response(
+                    w: w,
+                    status: 405u16,
+                    content_type: "application/json",
+                    body: "{\"error\":\"ERR_METHOD_NOT_ALLOWED\"}",
+                    keep_alive: req.keep_alive,
+                    include_etag: false,
+                )?;
+                return .Ok(outcome);
+            }
+        }
+    }
+
+    met.inc_error();
+    proto.http.write_response(
+        w: w,
+        status: 404u16,
+        content_type: "application/json",
+        body: "{\"error\":\"ERR_ROUTE_NOT_FOUND\"}",
+        keep_alive: req.keep_alive,
+        include_etag: false,
+    )?;
+    return .Ok(outcome);
+}
+
+@test
+function test_dual_protocol_dispatch_with_arena(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    const cfg = storage.EngineConfig.default_for(wal_path: "");
+    var eng = storage.Engine.open(ctx: t.io(), alloc: alloc, cfg: cfg).expect(message: "open eng");
+    defer eng.close();
+
+    const met = metrics.Metrics.init();
+    const stop = atomic.init<UInt32>(value: 0u32);
+
+    var arena = mem.ArenaAllocator.init(backing: alloc);
+    defer arena.deinit();
+
+    // 1. RESP SET + GET
+    const set_raw = "*3\r\n$3\r\nSET\r\n$4\r\nlang\r\n$9\r\ntemzunari\r\n";
+    const set_f = proto.resp.parse_frame(buf: set_raw, max_payload: 4096usize).expect(message: "parse set");
+    const set_cmd = proto.decode_resp_command(buf: set_raw, frame: set_f).expect(message: "decode set");
+    var out1 = collections.vec_empty<Byte>();
+    defer out1.deinit(alloc: alloc);
+    var vw1 = io.VecByteWriter.init(target: &out1, alloc: alloc);
+    _ = handle_resp_command(
+        eng: &eng,
+        met: &met,
+        shutdown_flag: &stop,
+        req_alloc: arena.allocator(),
+        buf: set_raw,
+        cmd: set_cmd,
+        w: vw1.writer(),
+    ).expect(message: "handle set");
+    testing.expect_bytes_eq(actual: out1.as_slice(), expected: "+OK\r\n", message: "resp set OK");
+    arena.reset();
+
+    // 2. HTTP GET on the same key stored via RESP!
+    const get_http = "GET /kv/lang HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const hreq = proto.http.parse_request(buf: get_http, max_body_bytes: 4096usize).expect(message: "parse http");
+    var out2 = collections.vec_empty<Byte>();
+    defer out2.deinit(alloc: alloc);
+    var vw2 = io.VecByteWriter.init(target: &out2, alloc: alloc);
+    _ = handle_http_request(
+        eng: &eng,
+        met: &met,
+        shutdown_flag: &stop,
+        req_alloc: arena.allocator(),
+        buf: get_http,
+        req: hreq,
+        w: vw2.writer(),
+    ).expect(message: "handle http get");
+    testing.expect_true(
+        cond: slices.contains(haystack: out2.as_slice(), needle: "\r\n\r\ntemzunari"),
+        message: "http reads resp key",
+    );
+    arena.reset();
+
+    // 3. HTTP /metrics returns JSON reflecting both RESP and HTTP traffic
+    const met_http = "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const mreq = proto.http.parse_request(buf: met_http, max_body_bytes: 4096usize).expect(message: "parse metrics");
+    var out3 = collections.vec_empty<Byte>();
+    defer out3.deinit(alloc: alloc);
+    var vw3 = io.VecByteWriter.init(target: &out3, alloc: alloc);
+    _ = handle_http_request(
+        eng: &eng,
+        met: &met,
+        shutdown_flag: &stop,
+        req_alloc: arena.allocator(),
+        buf: met_http,
+        req: mreq,
+        w: vw3.writer(),
+    ).expect(message: "handle metrics");
+    testing.expect_true(
+        cond: slices.contains(haystack: out3.as_slice(), needle: "\"resp_requests\":1"),
+        message: "resp 1",
+    );
+    testing.expect_true(
+        cond: slices.contains(haystack: out3.as_slice(), needle: "\"http_requests\":2"),
+        message: "http 2",
+    );
+}

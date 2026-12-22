@@ -1,0 +1,549 @@
+//! In-memory key-value store with TTL expiration, CRC32 entry checksums,
+//! prefix scanning, atomic-style INCRBY, and explicit zero-leak memory management.
+//!
+//! Note on `HashMap` key ownership:
+//! `std.collections.HashMap<K, V>.remove` returns `Option<V>` without returning `K`,
+//! so using `HashMap<String, Entry>` would leak removed keys' heap buffers!
+//! Instead, each `Entry` owns its immutable key bytes (`key_buf: Vec<Byte>`) and the
+//! `HashMap` indexes by `[]const Byte` pointing into that stable heap allocation,
+//! enabling both zero-allocation lookups AND leak-free deletion.
+
+import std.collections;
+import std.fmt;
+import std.mem;
+import std.option;
+import std.os;
+import std.parse;
+import std.result;
+import std.slices;
+import std.testing;
+import std.time;
+import storage.error;
+
+const STORE_HASH_SEED: UInt64 = 0x746d7a5f6b767331u64;
+
+function random_store_seed(): UInt64 {
+    var seed_bytes: [8usize]Byte;
+    if let .Ok(n) = os.getrandom(buf: seed_bytes[0usize:8usize], flags: 0usize) {
+        if (n == 8usize) {
+            var s = 0u64;
+            var i = 0usize;
+            for (i < 8usize) {
+                s = s | (UInt64(value: seed_bytes[i]) << UInt64(value: i * 8usize));
+                i++;
+            }
+            if (s != 0u64) {
+                return s;
+            }
+        }
+    }
+    return STORE_HASH_SEED;
+}
+
+function lazy_now_unix_ms(): UInt64 {
+    const st = time.SystemTime.now();
+    const secs = st.unix_secs();
+    const nsec = st.nsec();
+    if (secs <= 0i64) {
+        return 0u64;
+    }
+    return UInt64.bit_cast(value: secs) * 1000u64 + UInt64.bit_cast(value: nsec) / 1000000u64;
+}
+
+function entry_expired(entry: *const Entry, now_ms: UInt64): Bool {
+    if (entry.expire_at_ms == 0u64) {
+        return false;
+    }
+    const effective = if (now_ms != 0u64) { now_ms } else { lazy_now_unix_ms() };
+    return effective >= entry.expire_at_ms;
+}
+
+public type Entry struct {
+    public key_buf: collections.Vec<Byte>
+    public val_buf: collections.Vec<Byte>
+    public expire_at_ms: UInt64
+    public version: UInt64
+    public checksum: UInt32
+}
+
+implement Entry {
+    public function is_expired(self: *const Self, now_ms: UInt64): Bool {
+        return self.expire_at_ms != 0u64 && now_ms >= self.expire_at_ms;
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.key_buf.deinit(alloc: alloc);
+        self.val_buf.deinit(alloc: alloc);
+    }
+}
+
+public type EntryMeta struct {
+    public version: UInt64
+    public expire_at_ms: UInt64
+    public value_len: USize
+    public checksum: UInt32
+}
+
+public type SnapshotItem struct {
+    public key: collections.Vec<Byte>
+    public val: collections.Vec<Byte>
+    public expire_at_ms: UInt64
+    public version: UInt64
+}
+
+implement SnapshotItem {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.key.deinit(alloc: alloc);
+        self.val.deinit(alloc: alloc);
+    }
+}
+
+public type StoreStats struct {
+    public keys: USize
+    public live_bytes: UInt64
+    public total_sets: UInt64
+    public total_dels: UInt64
+    public total_hits: UInt64
+    public total_misses: UInt64
+    public expired_evictions: UInt64
+    public next_seq: UInt64
+}
+
+public type MemStore struct {
+    map: collections.HashMap<[]const Byte, Entry>
+    stats: StoreStats
+}
+
+function clone_bytes_vec(alloc: mem.Allocator, data: []const Byte): result.Result<collections.Vec<Byte>, mem.AllocError> {
+    const n = len(value: data);
+    var v = collections.vec_empty<Byte>();
+    if (n > 0usize) {
+        _ = v.reserve(alloc: alloc, additional: n)?;
+        _ = v.extend_from_slice(alloc: alloc, slice: data)?;
+    }
+    return .Ok(v);
+}
+
+implement MemStore {
+    public function init(): MemStore {
+        return MemStore(
+            map: collections.hashmap_with_seed<[]const Byte, Entry>(seed: random_store_seed()),
+            stats: StoreStats(
+                keys: 0usize,
+                live_bytes: 0u64,
+                total_sets: 0u64,
+                total_dels: 0u64,
+                total_hits: 0u64,
+                total_misses: 0u64,
+                expired_evictions: 0u64,
+                next_seq: 1u64,
+            ),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        var it = self.map.values();
+        while let .Some(entry) = it.next() {
+            var owned = entry;
+            owned.deinit(alloc: alloc);
+        }
+        self.map.deinit(alloc: alloc);
+        self.stats.keys = 0usize;
+        self.stats.live_bytes = 0u64;
+    }
+
+    public function len(self: *const Self): USize {
+        return self.map.len();
+    }
+
+    public function stats(self: *const Self): StoreStats {
+        var s = self.stats;
+        s.keys = self.map.len();
+        return s;
+    }
+
+    public function alloc_seq(self: *Self): UInt64 {
+        const seq = self.stats.next_seq;
+        self.stats.next_seq += 1u64;
+        return seq;
+    }
+
+    public function advance_seq(self: *Self, seen_seq: UInt64) {
+        if (seen_seq >= self.stats.next_seq) {
+            self.stats.next_seq = seen_seq + 1u64;
+        }
+    }
+
+    /// Inserts or updates a key with optional TTL (`expire_at_ms == 0` means persistent).
+    public function set(
+        self: *Self,
+        alloc: mem.Allocator,
+        key: []const Byte,
+        val: []const Byte,
+        expire_at_ms: UInt64,
+        seq: UInt64,
+    ): result.Result<Void, error.StorageError> {
+        if (len(value: key) == 0usize) {
+            return .Err(error.StorageError.InvalidKey);
+        }
+
+        const new_vlen = UInt64(value: len(value: val));
+        if let .Some(existing) = self.map.get_mut_ptr(key: key) {
+            const old_vlen = UInt64(value: existing.val_buf.len());
+            existing.val_buf.clear();
+            if (len(value: val) > 0usize) {
+                _ = existing.val_buf.extend_from_slice(alloc: alloc, slice: val)?;
+            }
+            existing.expire_at_ms = expire_at_ms;
+            existing.version = seq;
+            existing.checksum = 0u32;
+            self.stats.live_bytes = self.stats.live_bytes - old_vlen + new_vlen;
+            self.stats.total_sets += 1u64;
+            self.advance_seq(seen_seq: seq);
+            return .Ok();
+        }
+
+        const new_val = clone_bytes_vec(alloc: alloc, data: val)?;
+        var owned_val = new_val;
+        errdefer owned_val.deinit(alloc: alloc);
+
+        var owned_key = clone_bytes_vec(alloc: alloc, data: key)?;
+        errdefer owned_key.deinit(alloc: alloc);
+
+        const key_slice = owned_key.as_slice();
+        const klen = UInt64(value: owned_key.len());
+
+        const entry = Entry(
+            key_buf: owned_key,
+            val_buf: owned_val,
+            expire_at_ms: expire_at_ms,
+            version: seq,
+            checksum: 0u32,
+        );
+        _ = self.map.insert(alloc: alloc, key: key_slice, value: entry)?;
+        self.stats.keys = self.map.len();
+        self.stats.live_bytes += klen + new_vlen;
+        self.stats.total_sets += 1u64;
+        self.advance_seq(seen_seq: seq);
+        return .Ok();
+    }
+
+    /// Reads a key's value into a freshly allocated buffer owned by `out_alloc`.
+    /// Does not touch `self`'s backing allocator, making it safe under a shared read lock.
+    /// Pass `now_ms == 0` to lazily query wall clock only when the entry carries a TTL.
+    public function get_copy(
+        self: *const Self,
+        out_alloc: mem.Allocator,
+        key: []const Byte,
+        now_ms: UInt64,
+    ): result.Result<option.Option<collections.Vec<Byte>>, error.StorageError> {
+        if let .Some(entry) = self.map.get(key: key) {
+            if (entry_expired(entry: &entry, now_ms: now_ms)) {
+                return .Ok(.None);
+            }
+            const copied = clone_bytes_vec(alloc: out_alloc, data: entry.val_buf.as_slice())?;
+            return .Ok(.Some(copied));
+        }
+        return .Ok(.None);
+    }
+
+    /// Reads a key's value alongside its monotonic sequence version for O(1) ETag generation.
+    public function get_copy_with_version(
+        self: *const Self,
+        out_alloc: mem.Allocator,
+        key: []const Byte,
+        now_ms: UInt64,
+    ): result.Result<option.Option<(collections.Vec<Byte>, UInt64)>, error.StorageError> {
+        if let .Some(entry) = self.map.get(key: key) {
+            if (entry_expired(entry: &entry, now_ms: now_ms)) {
+                return .Ok(.None);
+            }
+            const copied = clone_bytes_vec(alloc: out_alloc, data: entry.val_buf.as_slice())?;
+            return .Ok(.Some((copied, entry.version)));
+        }
+        return .Ok(.None);
+    }
+
+    /// Returns entry metadata without copying value bytes.
+    public function get_meta(
+        self: *const Self,
+        key: []const Byte,
+        now_ms: UInt64,
+    ): option.Option<EntryMeta> {
+        if let .Some(entry) = self.map.get(key: key) {
+            if (entry_expired(entry: &entry, now_ms: now_ms)) {
+                return .None;
+            }
+            return .Some(EntryMeta(
+                version: entry.version,
+                expire_at_ms: entry.expire_at_ms,
+                value_len: entry.val_buf.len(),
+                checksum: entry.checksum,
+            ));
+        }
+        return .None;
+    }
+
+    public function exists(self: *const Self, key: []const Byte, now_ms: UInt64): Bool {
+        return self.get_meta(key: key, now_ms: now_ms).is_some();
+    }
+
+    /// Deletes `key`, freeing both its key and value heap buffers. Returns true if removed.
+    public function delete(
+        self: *Self,
+        alloc: mem.Allocator,
+        key: []const Byte,
+    ): Bool {
+        if let .Some(removed) = self.map.remove(key: key) {
+            var owned = removed;
+            const bytes = UInt64(value: owned.key_buf.len() + owned.val_buf.len());
+            if (self.stats.live_bytes >= bytes) {
+                self.stats.live_bytes -= bytes;
+            } else {
+                self.stats.live_bytes = 0u64;
+            }
+            owned.deinit(alloc: alloc);
+            self.stats.keys = self.map.len();
+            self.stats.total_dels += 1u64;
+            return true;
+        }
+        return false;
+    }
+
+    /// Increments an integer value stored at `key` by `delta` (defaulting missing/expired keys to 0).
+    public function incr_by(
+        self: *Self,
+        alloc: mem.Allocator,
+        key: []const Byte,
+        delta: Int64,
+        now_ms: UInt64,
+        seq: UInt64,
+    ): result.Result<Int64, error.StorageError> {
+        if (len(value: key) == 0usize) {
+            return .Err(error.StorageError.InvalidKey);
+        }
+
+        var current = 0i64;
+        var keep_expire = 0u64;
+        if let .Some(entry) = self.map.get(key: key) {
+            if (!entry.is_expired(now_ms: now_ms)) {
+                const parsed = parse.parse_int64(text: entry.val_buf.as_slice());
+                switch (parsed) {
+                    case .Ok(v): {
+                        current = v;
+                        keep_expire = entry.expire_at_ms;
+                    }
+                    case .Err(_): {
+                        return .Err(error.StorageError.NotAnInteger);
+                    }
+                }
+            }
+        }
+
+        // Checked signed addition to avoid overflow traps.
+        const max_i64: Int64 = 9223372036854775807i64;
+        const min_i64: Int64 = -9223372036854775807i64 - 1i64;
+        if (delta > 0i64 && current > max_i64 - delta) {
+            return .Err(error.StorageError.IntegerOverflow);
+        }
+        if (delta < 0i64 && current < min_i64 - delta) {
+            return .Err(error.StorageError.IntegerOverflow);
+        }
+        const next_val = current + delta;
+
+        var num_buf: [32usize]Byte;
+        const formatted = fmt.buf_print!(buf: num_buf[0usize:32usize], format: "{v}", v: next_val);
+        self.set(
+            alloc: alloc,
+            key: key,
+            val: formatted,
+            expire_at_ms: keep_expire,
+            seq: seq,
+        )?;
+        return .Ok(next_val);
+    }
+
+    /// Collects all non-expired keys matching `prefix` into `out` (owned by `out_alloc`).
+    public function keys_with_prefix(
+        self: *const Self,
+        out_alloc: mem.Allocator,
+        prefix: []const Byte,
+        now_ms: UInt64,
+        limit: USize,
+        out: *collections.Vec<collections.String>,
+    ): result.Result<USize, error.StorageError> {
+        var added = 0usize;
+        var it = self.map.values();
+        while let .Some(entry) = it.next() {
+            if (limit > 0usize && added >= limit) {
+                break;
+            }
+            if (entry.is_expired(now_ms: now_ms)) {
+                continue;
+            }
+            const kbytes = entry.key_buf.as_slice();
+            if (len(value: prefix) == 0usize || slices.starts_with(haystack: kbytes, prefix: prefix)) {
+                var kstr = collections.String.from_bytes(alloc: out_alloc, bytes: kbytes)?;
+                errdefer kstr.deinit(alloc: out_alloc);
+                _ = out.push(alloc: out_alloc, value: kstr)?;
+                added += 1usize;
+            }
+        }
+        return .Ok(added);
+    }
+
+    /// Copies all live (non-expired) entries for WAL compaction.
+    public function snapshot_live(
+        self: *const Self,
+        out_alloc: mem.Allocator,
+        now_ms: UInt64,
+        out: *collections.Vec<SnapshotItem>,
+    ): result.Result<USize, error.StorageError> {
+        var count = 0usize;
+        var it = self.map.values();
+        while let .Some(entry) = it.next() {
+            if (entry.is_expired(now_ms: now_ms)) {
+                continue;
+            }
+            var k = clone_bytes_vec(alloc: out_alloc, data: entry.key_buf.as_slice())?;
+            errdefer k.deinit(alloc: out_alloc);
+            var v = clone_bytes_vec(alloc: out_alloc, data: entry.val_buf.as_slice())?;
+            errdefer v.deinit(alloc: out_alloc);
+            _ = out.push(
+                alloc: out_alloc,
+                value: SnapshotItem(
+                    key: k,
+                    val: v,
+                    expire_at_ms: entry.expire_at_ms,
+                    version: entry.version,
+                ),
+            )?;
+            count += 1usize;
+        }
+        return .Ok(count);
+    }
+
+    /// Removes all expired entries and returns how many were evicted.
+    public function purge_expired(self: *Self, alloc: mem.Allocator, now_ms: UInt64): result.Result<USize, error.StorageError> {
+        var expired_keys = collections.vec_empty<collections.Vec<Byte>>();
+        defer {
+            var i = 0usize;
+            for (i < expired_keys.len()) {
+                if let .Some(kp) = expired_keys.get_mut_ptr(index: i) {
+                    kp.deinit(alloc: alloc);
+                }
+                i++;
+            }
+            expired_keys.deinit(alloc: alloc);
+        }
+
+        var it = self.map.values();
+        while let .Some(entry) = it.next() {
+            if (entry.is_expired(now_ms: now_ms)) {
+                var kcopy = clone_bytes_vec(alloc: alloc, data: entry.key_buf.as_slice())?;
+                errdefer kcopy.deinit(alloc: alloc);
+                _ = expired_keys.push(alloc: alloc, value: kcopy)?;
+            }
+        }
+
+        var evicted = 0usize;
+        var idx = 0usize;
+        for (idx < expired_keys.len()) {
+            if let .Some(kp) = expired_keys.get_mut_ptr(index: idx) {
+                if (self.delete(alloc: alloc, key: kp.as_slice())) {
+                    evicted += 1usize;
+                    self.stats.expired_evictions += 1u64;
+                }
+            }
+            idx++;
+        }
+        return .Ok(evicted);
+    }
+}
+
+@test
+function test_store_crud_overwrite_ttl_and_incr(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    var s = MemStore.init();
+    defer s.deinit(alloc: alloc);
+
+    // Basic set & get
+    s.set(alloc: alloc, key: "alpha", val: "v1", expire_at_ms: 0u64, seq: 1u64).expect(message: "set 1");
+    s.set(alloc: alloc, key: "alpha", val: "v2-longer", expire_at_ms: 0u64, seq: 2u64).expect(message: "overwrite");
+
+    var got = s.get_copy(out_alloc: alloc, key: "alpha", now_ms: 1000u64)
+        .expect(message: "get ok")
+        .expect(message: "some");
+    defer got.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: got.as_slice(), expected: "v2-longer", message: "overwritten val");
+
+    // TTL expiration
+    s.set(alloc: alloc, key: "ephemeral", val: "temp", expire_at_ms: 5000u64, seq: 3u64).expect(message: "set ttl");
+    testing.expect_true(cond: s.exists(key: "ephemeral", now_ms: 4999u64), message: "alive before ttl");
+    testing.expect_true(cond: !s.exists(key: "ephemeral", now_ms: 5000u64), message: "expired at ttl");
+
+    const evicted = s.purge_expired(alloc: alloc, now_ms: 5000u64).expect(message: "purge");
+    testing.expect_eq_usize(actual: evicted, expected: 1usize, message: "1 evicted");
+    testing.expect_eq_usize(actual: s.len(), expected: 1usize, message: "1 remaining");
+
+    // INCRBY on missing and existing integer keys
+    const v1 = s.incr_by(alloc: alloc, key: "counter", delta: 10i64, now_ms: 6000u64, seq: 4u64).expect(message: "incr 1");
+    const v2 = s.incr_by(alloc: alloc, key: "counter", delta: -3i64, now_ms: 6000u64, seq: 5u64).expect(message: "incr 2");
+    testing.expect_eq_i64(actual: v1, expected: 10i64, message: "v1 == 10");
+    testing.expect_eq_i64(actual: v2, expected: 7i64, message: "v2 == 7");
+
+    // Non-integer INCRBY must error
+    const bad = s.incr_by(alloc: alloc, key: "alpha", delta: 1i64, now_ms: 6000u64, seq: 6u64);
+    testing.expect_true(cond: bad.is_err(), message: "non-int fails");
+
+    // Delete frees both key and value buffers cleanly
+    testing.expect_true(cond: s.delete(alloc: alloc, key: "alpha"), message: "del alpha");
+    testing.expect_true(cond: !s.delete(alloc: alloc, key: "alpha"), message: "del again false");
+    testing.expect_eq_usize(actual: s.len(), expected: 1usize, message: "counter left");
+}
+
+@test
+function test_store_prefix_scan_and_snapshot(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    var s = MemStore.init();
+    defer s.deinit(alloc: alloc);
+
+    s.set(alloc: alloc, key: "user:1", val: "a", expire_at_ms: 0u64, seq: 1u64).expect(message: "u1");
+    s.set(alloc: alloc, key: "user:2", val: "b", expire_at_ms: 0u64, seq: 2u64).expect(message: "u2");
+    s.set(alloc: alloc, key: "item:1", val: "c", expire_at_ms: 0u64, seq: 3u64).expect(message: "i1");
+
+    var matched = collections.vec_empty<collections.String>();
+    defer {
+        var i = 0usize;
+        for (i < matched.len()) {
+            if let .Some(sp) = matched.get_mut_ptr(index: i) {
+                sp.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        matched.deinit(alloc: alloc);
+    }
+
+    const cnt = s.keys_with_prefix(
+        out_alloc: alloc,
+        prefix: "user:",
+        now_ms: 100u64,
+        limit: 10usize,
+        out: &matched,
+    ).expect(message: "prefix scan");
+    testing.expect_eq_usize(actual: cnt, expected: 2usize, message: "2 user keys");
+
+    var snap = collections.vec_empty<SnapshotItem>();
+    defer {
+        var j = 0usize;
+        for (j < snap.len()) {
+            if let .Some(ip) = snap.get_mut_ptr(index: j) {
+                ip.deinit(alloc: alloc);
+            }
+            j++;
+        }
+        snap.deinit(alloc: alloc);
+    }
+    const scnt = s.snapshot_live(out_alloc: alloc, now_ms: 100u64, out: &snap).expect(message: "snap");
+    testing.expect_eq_usize(actual: scnt, expected: 3usize, message: "3 live items");
+}

@@ -177,33 +177,13 @@ type SemanticTokens struct {
 	Data []int `json:"data"`
 }
 
+const maxLSPMessageBytes = 32 * 1024 * 1024
+
 // ReadMessage reads a single Content-Length framed JSON-RPC message from reader.
 func ReadMessage(reader *bufio.Reader) (*RPCMessage, error) {
-	contentLen := -1
-
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			return nil, fmt.Errorf("read lsp header: %w", err)
-		}
-
-		trimmed := strings.TrimRight(line, "\r\n")
-		if trimmed == "" {
-			break
-		}
-
-		if val, ok := strings.CutPrefix(trimmed, "Content-Length:"); ok {
-			parsed, convErr := strconv.Atoi(strings.TrimSpace(val))
-			if convErr != nil || parsed < 0 {
-				return nil, fmt.Errorf("%w: %q", ErrInvalidHeader, trimmed)
-			}
-
-			contentLen = parsed
-		}
-	}
-
-	if contentLen < 0 {
-		return nil, ErrInvalidHeader
+	contentLen, hdrErr := readLSPContentLength(reader)
+	if hdrErr != nil {
+		return nil, hdrErr
 	}
 
 	body := make([]byte, contentLen)
@@ -221,6 +201,51 @@ func ReadMessage(reader *bufio.Reader) (*RPCMessage, error) {
 	}
 
 	return &msg, nil
+}
+
+func readLSPContentLength(reader *bufio.Reader) (int, error) {
+	contentLen := -1
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return 0, fmt.Errorf("read lsp header: %w", err)
+		}
+
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			break
+		}
+
+		parsed, matched, parseErr := parseContentLengthHeader(trimmed)
+		if parseErr != nil {
+			return 0, parseErr
+		}
+
+		if matched {
+			contentLen = parsed
+		}
+	}
+
+	if contentLen < 0 {
+		return 0, ErrInvalidHeader
+	}
+
+	return contentLen, nil
+}
+
+func parseContentLengthHeader(line string) (int, bool, error) {
+	name, val, hasColon := strings.Cut(line, ":")
+	if !hasColon || !strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
+		return 0, false, nil
+	}
+
+	parsed, convErr := strconv.Atoi(strings.TrimSpace(val))
+	if convErr != nil || parsed < 0 || parsed > maxLSPMessageBytes {
+		return 0, false, fmt.Errorf("%w: %q", ErrInvalidHeader, line)
+	}
+
+	return parsed, true, nil
 }
 
 // WriteMessage writes a Content-Length framed JSON-RPC message to writer.

@@ -1,5 +1,5 @@
 // Package fix implements `temzunari fix`: iterative fixed-point application of
-// `MachineApplicable` structured Fix-It diagnostics and Go-1.26-style modernizer rules,
+// `MachineApplicable` structured Fix-It diagnostics and source modernizer rules,
 // with post-fix re-compilation verification, automatic rollback, `--dry-run`, and Git dirty guard.
 package fix
 
@@ -195,14 +195,24 @@ func FileWithoutGitCheck(filePath string, opts Options) (FileResult, error) {
 func commitFixResult(filePath, original string, result FileResult, opts Options) (FileResult, error) {
 	if opts.DryRun {
 		if opts.Stdout != nil && result.UnifiedDiff != "" {
-			_, _ = io.WriteString(opts.Stdout, result.UnifiedDiff)
+			_, writeErr := io.WriteString(opts.Stdout, result.UnifiedDiff)
+			if writeErr != nil {
+				return FileResult{}, fmt.Errorf("write fix diff for %q: %w", filePath, writeErr)
+			}
 		}
 
 		return result, nil
 	}
 
 	if result.FinalText != original && !result.RolledBack {
-		writeErr := os.WriteFile(filePath, []byte(result.FinalText), fixedFilePerm)
+		perm := os.FileMode(fixedFilePerm)
+
+		stat, statErr := os.Stat(filePath)
+		if statErr == nil {
+			perm = stat.Mode().Perm()
+		}
+
+		writeErr := os.WriteFile(filePath, []byte(result.FinalText), perm)
 		if writeErr != nil {
 			return FileResult{}, fmt.Errorf("write fixed %q: %w", filePath, writeErr)
 		}

@@ -2794,7 +2794,7 @@ func (state *analyzer) inferFromAssocConstraints(
 	bindings map[*Type]*Type,
 	span source.Span,
 ) {
-	impl, implBindings := state.program.LookupTraitImpl(bound.Trait, concrete)
+	impl, implBindings := state.program.LookupTraitImplWithArgs(bound.Trait, bound.TypeArgs, concrete)
 	if impl == nil {
 		return
 	}
@@ -2824,9 +2824,17 @@ func (state *analyzer) substituteTraitBound(
 		return bound
 	}
 
+	var typeArgs []*Type
+	if len(bound.TypeArgs) > 0 {
+		typeArgs = make([]*Type, len(bound.TypeArgs))
+		for idx, arg := range bound.TypeArgs {
+			typeArgs[idx] = state.types.Substitute(arg, bindings)
+		}
+	}
+
 	sub := &TraitBoundInfo{
 		Trait:            bound.Trait,
-		TypeArgs:         bound.TypeArgs,
+		TypeArgs:         typeArgs,
 		AssocConstraints: nil,
 		Callable:         nil,
 	}

@@ -147,6 +147,7 @@ func buildVTables(
 
 		vtables = append(vtables, VTable{
 			Symbol:  vtable.Symbol,
+			Trait:   vtable.Trait,
 			Size:    size,
 			Align:   align,
 			Methods: methods,
@@ -185,14 +186,13 @@ func buildGlobals(unit *mono.Unit) ([]Global, map[sema.SymbolID]GlobalID) {
 
 func indexFuncInstances(unit *mono.Unit) (map[mono.InstanceID]FuncID, FuncID) {
 	instToFuncID := make(map[mono.InstanceID]FuncID, len(unit.Instances))
-
-	var entryFunc FuncID
+	entryFunc := NoFuncID
 
 	for idx, inst := range unit.Instances {
 		fnID := FuncID(clampUint32(idx))
 		instToFuncID[inst.ID] = fnID
 
-		if inst.ID == unit.Entry {
+		if unit.Entry != mono.NoInstanceID && inst.ID == unit.Entry {
 			entryFunc = fnID
 		}
 	}
@@ -363,11 +363,11 @@ func newGlobalInitInstance(mod *sema.Module, unit *mono.Unit) *mono.Instance {
 		ReturnType:    nil,
 		Calls:         unit.GlobalCalls,
 		FuncValues:    unit.GlobalFuncValues,
-		ForInNext:     make(map[*ast.ForInStmt]mono.InstanceID),
+		ForInNext:     unit.GlobalForInNext,
 		TraitOps:      unit.GlobalTraitOps,
-		TryFromCalls:  nil,
-		IndexCalls:    nil,
-		IndexMutCalls: nil,
+		TryFromCalls:  unit.GlobalTryFromCalls,
+		IndexCalls:    unit.GlobalIndexCalls,
+		IndexMutCalls: unit.GlobalIndexMutCalls,
 		DynCoercions:  unit.GlobalDynCoercions,
 	}
 }
@@ -550,6 +550,7 @@ func newBaseTerm(kind TermKind, span source.Span) Terminator {
 		CalleeOp:    emptyOperand(),
 		IsClosure:   false,
 		VTableSlot:  0,
+		DynTrait:    nil,
 		DynRetType:  nil,
 		Builtin:     sema.BuiltinNone,
 		TypeArgs:    nil,

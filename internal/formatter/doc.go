@@ -154,57 +154,95 @@ type layoutCmd struct {
 	doc    Doc
 }
 
+type renderState struct {
+	out           strings.Builder
+	col           int
+	pendingIndent int
+}
+
 // Render formats root into a string using the O(N) Wadler–Lindig layout algorithm.
 func Render(root Doc, maxWidth int) string {
 	if maxWidth <= 0 {
 		maxWidth = DefaultLineWidth
 	}
 
-	var out strings.Builder
-
-	col := 0
+	state := renderState{out: strings.Builder{}, col: 0, pendingIndent: 0}
 	stack := []layoutCmd{{indent: 0, mode: modeBreak, doc: root}}
 
 	for len(stack) > 0 {
 		cmd := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		stack, col = renderStep(&out, stack, cmd, col, maxWidth)
+		stack = renderStep(&state, stack, cmd, maxWidth)
 	}
 
-	return normalizeTrailingOutput(out.String())
+	return normalizeTrailingOutput(state.out.String())
 }
 
 func renderStep(
-	out *strings.Builder,
+	state *renderState,
 	stack []layoutCmd,
 	cmd layoutCmd,
-	col int,
 	maxWidth int,
-) ([]layoutCmd, int) {
+) []layoutCmd {
 	switch cmd.doc.kind {
 	case docEmpty:
-		return stack, col
+		return stack
 	case docText:
-		out.WriteString(cmd.doc.text)
+		state.flushIndent()
+		state.out.WriteString(cmd.doc.text)
+		state.col += cmd.doc.flatWidth
 
-		return stack, col + cmd.doc.flatWidth
+		return stack
 	case docLine:
-		return stack, emitLineBreak(out, cmd.mode, cmd.indent, " ", col)
+		state.emitLineBreak(cmd.mode, cmd.indent, " ")
+
+		return stack
 	case docSoftLine:
-		return stack, emitLineBreak(out, cmd.mode, cmd.indent, "", col)
+		state.emitLineBreak(cmd.mode, cmd.indent, "")
+
+		return stack
 	case docHardLine:
-		return stack, emitNewline(out, cmd.indent)
+		state.emitNewline(cmd.indent)
+
+		return stack
 	case docConcat:
-		return pushChildrenBackward(stack, cmd), col
+		return pushChildrenBackward(stack, cmd)
 	case docIndent:
 		next := layoutCmd{indent: cmd.indent + cmd.doc.indent, mode: cmd.mode, doc: cmd.doc.children[0]}
 
-		return append(stack, next), col
+		return append(stack, next)
 	case docGroup:
-		return pushGroupDoc(stack, cmd, col, maxWidth), col
+		return pushGroupDoc(stack, cmd, state.col, maxWidth)
 	}
 
-	return stack, col
+	return stack
+}
+
+func (state *renderState) flushIndent() {
+	if state.pendingIndent > 0 {
+		state.out.WriteString(strings.Repeat(" ", state.pendingIndent))
+		state.pendingIndent = 0
+	}
+}
+
+func (state *renderState) emitLineBreak(mode layoutMode, indent int, flatText string) {
+	if mode == modeFlat {
+		if flatText != "" {
+			state.flushIndent()
+			state.out.WriteString(flatText)
+			state.col += len(flatText)
+		}
+
+		return
+	}
+
+	state.emitNewline(indent)
+}
+
+func (state *renderState) emitNewline(indent int) {
+	state.out.WriteByte('\n')
+	state.pendingIndent = indent
+	state.col = indent
 }
 
 func pushChildrenBackward(stack []layoutCmd, cmd layoutCmd) []layoutCmd {
@@ -224,40 +262,11 @@ func pushGroupDoc(stack []layoutCmd, cmd layoutCmd, col, maxWidth int) []layoutC
 	return append(stack, layoutCmd{indent: cmd.indent, mode: nextMode, doc: cmd.doc.children[0]})
 }
 
-func emitLineBreak(out *strings.Builder, mode layoutMode, indent int, flatText string, col int) int {
-	if mode == modeFlat {
-		out.WriteString(flatText)
-
-		return col + len(flatText)
-	}
-
-	return emitNewline(out, indent)
-}
-
-func emitNewline(out *strings.Builder, indent int) int {
-	out.WriteByte('\n')
-
-	if indent > 0 {
-		out.WriteString(strings.Repeat(" ", indent))
-	}
-
-	return indent
-}
-
 func normalizeTrailingOutput(raw string) string {
-	if raw == "" {
+	trimmed := strings.TrimRight(raw, "\n")
+	if trimmed == "" {
 		return ""
 	}
 
-	lines := strings.Split(raw, "\n")
-	for idx, line := range lines {
-		lines[idx] = strings.TrimRight(line, " \t")
-	}
-
-	joined := strings.TrimRight(strings.Join(lines, "\n"), "\n")
-	if joined == "" {
-		return ""
-	}
-
-	return joined + "\n"
+	return trimmed + "\n"
 }

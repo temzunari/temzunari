@@ -110,7 +110,7 @@ func LowerFromMIR(mirProg *mir.Program, layouts *layout.Engine) (*Module, error)
 
 	mod := NewModule()
 	mod.EntryFunc = FuncID(mirProg.EntryFunc)
-	mod.EntryReturnKind = classifyEntryReturnKind(mirProg)
+	mod.EntryReturnKind, mod.EntryResultSize = classifyEntryReturnKind(mirProg, layouts)
 	mod.HasInitFunc = mirProg.HasInitFunc
 	mod.InitFunc = FuncID(mirProg.InitFunc)
 
@@ -140,23 +140,38 @@ func LowerFromMIR(mirProg *mir.Program, layouts *layout.Engine) (*Module, error)
 	return mod, nil
 }
 
-func classifyEntryReturnKind(mirProg *mir.Program) EntryReturnKind {
+func classifyEntryReturnKind(mirProg *mir.Program, layouts *layout.Engine) (EntryReturnKind, uint64) {
 	if int(mirProg.EntryFunc) >= len(mirProg.Funcs) {
-		return EntryRetVoid
+		return EntryRetVoid, 0
 	}
 
 	retType := mirProg.Funcs[mirProg.EntryFunc].ReturnType
-
-	switch {
-	case retType == nil || retType.IsVoid() || retType.IsNever():
-		return EntryRetVoid
-	case retType.Kind == sema.TypeInt:
-		return EntryRetInt
-	case retType.Kind == sema.TypeEnum:
-		return EntryRetResult
-	default:
-		return EntryRetVoid
+	if retType == nil || retType.IsVoid() || retType.IsNever() {
+		return EntryRetVoid, 0
 	}
+
+	if retType.Kind == sema.TypeInt {
+		return EntryRetInt, 0
+	}
+
+	if retType.Kind == sema.TypeEnum {
+		return classifyEntryEnumReturn(retType, layouts)
+	}
+
+	return EntryRetVoid, 0
+}
+
+func classifyEntryEnumReturn(retType *sema.Type, layouts *layout.Engine) (EntryReturnKind, uint64) {
+	if layouts == nil {
+		return EntryRetResult, 0
+	}
+
+	retPlan, err := planParamABI(retType, layouts)
+	if err == nil && retPlan.byVal {
+		return EntryRetResultSRet, retPlan.abiInfo.Size
+	}
+
+	return EntryRetResult, 0
 }
 
 func lowerGlobals(mod *Module, mirProg *mir.Program, layouts *layout.Engine) error {

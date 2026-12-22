@@ -99,7 +99,13 @@ func SelectModuleWithOptions(irMod *ir.Module, opts CompileOptions) (*MachModule
 	}
 
 	if !opts.Freestanding {
-		startStub := buildStartStub(entryLinkName, irMod.HasInitFunc, initLinkName, irMod.EntryReturnKind)
+		startStub := buildStartStub(
+			entryLinkName,
+			irMod.HasInitFunc,
+			initLinkName,
+			irMod.EntryReturnKind,
+			irMod.EntryResultSize,
+		)
 		machMod.Funcs = append(machMod.Funcs, startStub)
 	} else {
 		machMod.EntrySymbol = entryLinkName
@@ -436,7 +442,7 @@ func paramABIAt(infos []ir.ParamABIInfo, idx int) ir.ParamABIInfo {
 		return infos[idx]
 	}
 
-	return ir.ParamABIInfo{Kind: ir.ParamABIScalar, ByValSize: 0}
+	return ir.ParamABIInfo{Kind: ir.ParamABIScalar, ByValSize: 0, ByValAlign: 0}
 }
 
 func alignUpStackSlot(size uint64) int {
@@ -503,10 +509,10 @@ func (st *entryArgState) assignScalarToStack(
 	valType ir.Type,
 	isAddr bool,
 	byteSize int,
+	alignBytes int,
 ) {
-	isV128 := !isAddr && valType == ir.TypeV128
-	if isV128 {
-		st.stackOff = int(alignUpInt32(clampInt32(st.stackOff), stackAlign16))
+	if alignBytes > slotSizeBytes {
+		st.stackOff = int(alignUpInt32(clampInt32(st.stackOff), clampInt32(alignBytes)))
 	}
 
 	disp := clampInt32(stackArgBaseDisp + st.stackOff)
@@ -550,7 +556,8 @@ func (sel *funcSelector) classifyEntryArgs(
 	for idx := 0; idx < len(params); {
 		abi := paramABIAt(sel.irFn.ParamABI, idx)
 		if abi.Kind == ir.ParamABIByVal {
-			state.assignScalarToStack(params[idx], ir.TypePtr, true, alignUpStackSlot(abi.ByValSize))
+			byValAlign := max(slotSizeBytes, clampInt32ToInt(abi.ByValAlign))
+			state.assignScalarToStack(params[idx], ir.TypePtr, true, alignUpStackSlot(abi.ByValSize), byValAlign)
 
 			idx++
 
@@ -571,9 +578,9 @@ func (sel *funcSelector) classifyEntryArgs(
 		case state.hasRegFor(valType):
 			state.assignScalarToReg(sel, params[idx])
 		case valType == ir.TypeV128:
-			state.assignScalarToStack(params[idx], valType, false, stackAlign16)
+			state.assignScalarToStack(params[idx], valType, false, stackAlign16, stackAlign16)
 		default:
-			state.assignScalarToStack(params[idx], valType, false, slotSizeBytes)
+			state.assignScalarToStack(params[idx], valType, false, slotSizeBytes, slotSizeBytes)
 		}
 
 		idx++
@@ -591,8 +598,8 @@ func (sel *funcSelector) assignEntryGroup2(state *entryArgState, first, second i
 		return
 	}
 
-	state.assignScalarToStack(first, sel.irFn.Values[first].Type, false, slotSizeBytes)
-	state.assignScalarToStack(second, sel.irFn.Values[second].Type, false, slotSizeBytes)
+	state.assignScalarToStack(first, sel.irFn.Values[first].Type, false, slotSizeBytes, slotSizeBytes)
+	state.assignScalarToStack(second, sel.irFn.Values[second].Type, false, slotSizeBytes, slotSizeBytes)
 }
 
 func (sel *funcSelector) selectBlock(irBB ir.BlockID) error {
@@ -1232,28 +1239,26 @@ func (sel *funcSelector) selectCheckedArith(machBB int, inst *ir.Inst) error {
 		return nil
 	}
 
-	if sel.trySelectArithImm(machBB, inst, size) {
-		return nil
+	if !sel.trySelectCheckedArithImm(machBB, inst, size) {
+		sel.appendInst(machBB, makeMovRR64(dst, lhs))
+
+		type checkedEntry struct {
+			op    MachOp
+			valid bool
+		}
+
+		checkedOps := [...]checkedEntry{
+			ir.OpCheckedAdd: {op: MOpAddRR, valid: true},
+			ir.OpCheckedSub: {op: MOpSubRR, valid: true},
+			ir.OpCheckedMul: {op: MOpIMulRR, valid: true},
+		}
+
+		if int(inst.Op) >= len(checkedOps) || !checkedOps[inst.Op].valid {
+			return fmt.Errorf("%w: unexpected checked arith op %s", ErrUnsupportedIR, inst.Op.String())
+		}
+
+		sel.appendInst(machBB, makeOpRR(checkedOps[inst.Op].op, size, dst, rhs))
 	}
-
-	sel.appendInst(machBB, makeMovRR64(dst, lhs))
-
-	type checkedEntry struct {
-		op    MachOp
-		valid bool
-	}
-
-	checkedOps := [...]checkedEntry{
-		ir.OpCheckedAdd: {op: MOpAddRR, valid: true},
-		ir.OpCheckedSub: {op: MOpSubRR, valid: true},
-		ir.OpCheckedMul: {op: MOpIMulRR, valid: true},
-	}
-
-	if int(inst.Op) >= len(checkedOps) || !checkedOps[inst.Op].valid {
-		return fmt.Errorf("%w: unexpected checked arith op %s", ErrUnsupportedIR, inst.Op.String())
-	}
-
-	sel.appendInst(machBB, makeOpRR(checkedOps[inst.Op].op, size, dst, rhs))
 
 	trapCC := CCB
 	if inst.Signed || inst.Op == ir.OpCheckedMul {
@@ -1429,10 +1434,30 @@ func (sel *funcSelector) assignCallScalarToReg(
 	*gprIdx++
 }
 
-func appendCallStackArg(plan *callArgPlan, valID ir.ValueID, valType ir.Type, byValSize uint64, byteWidth int) {
-	isV128 := byValSize == 0 && valType == ir.TypeV128
-	if isV128 {
-		plan.stackBytes = int(alignUpInt32(clampInt32(plan.stackBytes), stackAlign16))
+func clampInt32ToInt(val uint64) int {
+	const maxAlign = 4096
+
+	if val == 0 {
+		return slotSizeBytes
+	}
+
+	if val > maxAlign {
+		return maxAlign
+	}
+
+	return int(val)
+}
+
+func appendCallStackArg(
+	plan *callArgPlan,
+	valID ir.ValueID,
+	valType ir.Type,
+	byValSize uint64,
+	byteWidth int,
+	alignBytes int,
+) {
+	if alignBytes > slotSizeBytes {
+		plan.stackBytes = int(alignUpInt32(clampInt32(plan.stackBytes), clampInt32(alignBytes)))
 	}
 
 	isXMM := byValSize == 0 && isXMMABIType(valType)
@@ -1474,8 +1499,8 @@ func (sel *funcSelector) assignCallGroup2(
 		return
 	}
 
-	appendCallStackArg(plan, first, sel.irFn.Values[first].Type, 0, slotSizeBytes)
-	appendCallStackArg(plan, second, sel.irFn.Values[second].Type, 0, slotSizeBytes)
+	appendCallStackArg(plan, first, sel.irFn.Values[first].Type, 0, slotSizeBytes, slotSizeBytes)
+	appendCallStackArg(plan, second, sel.irFn.Values[second].Type, 0, slotSizeBytes, slotSizeBytes)
 }
 
 func (sel *funcSelector) classifyCallArgs(callArgs []ir.ValueID, argABI []ir.ParamABIInfo) callArgPlan {
@@ -1489,7 +1514,8 @@ func (sel *funcSelector) classifyCallArgs(callArgs []ir.ValueID, argABI []ir.Par
 	for idx := 0; idx < len(callArgs); {
 		abi := paramABIAt(argABI, idx)
 		if abi.Kind == ir.ParamABIByVal {
-			appendCallStackArg(&plan, callArgs[idx], ir.TypePtr, abi.ByValSize, alignUpStackSlot(abi.ByValSize))
+			byValAlign := max(slotSizeBytes, clampInt32ToInt(abi.ByValAlign))
+			appendCallStackArg(&plan, callArgs[idx], ir.TypePtr, abi.ByValSize, alignUpStackSlot(abi.ByValSize), byValAlign)
 
 			idx++
 
@@ -1510,9 +1536,9 @@ func (sel *funcSelector) classifyCallArgs(callArgs []ir.ValueID, argABI []ir.Par
 		case hasCallRegFor(argType, gprIdx, len(intArgRegs), xmmIdx):
 			sel.assignCallScalarToReg(&plan, intArgRegs, &gprIdx, &xmmIdx, callArgs[idx])
 		case argType == ir.TypeV128:
-			appendCallStackArg(&plan, callArgs[idx], argType, 0, stackAlign16)
+			appendCallStackArg(&plan, callArgs[idx], argType, 0, stackAlign16, stackAlign16)
 		default:
-			appendCallStackArg(&plan, callArgs[idx], argType, 0, slotSizeBytes)
+			appendCallStackArg(&plan, callArgs[idx], argType, 0, slotSizeBytes, slotSizeBytes)
 		}
 
 		idx++

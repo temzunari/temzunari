@@ -212,3 +212,96 @@ func TestWadlerLindigUnicodeDisplayWidth(t *testing.T) {
 		t.Fatalf("width=12 render = %q, want wrapped", got)
 	}
 }
+
+func TestFormatCaplessSliceUnaryAndImportBraces(t *testing.T) {
+	t.Parallel()
+
+	src := `import std.io.{stdout,stderr};
+
+function view(buf:[]const Byte):Option<[]const Byte^{buf}>{
+const sub:[]const Byte^{buf}=buf[0usize:2usize];
+const neg=-1i32;
+const paren=(-1i32);
+return Option<[]const Byte^{buf}>.Some(value:sub);
+}
+
+function neg_ret():Int32{
+return -1i32;
+}
+`
+
+	first, err := formatter.Format("capless.tmznr", src)
+	if err != nil {
+		t.Fatalf("Format failed: %v", err)
+	}
+
+	wants := []string{
+		"import std.io.{stdout, stderr};",
+		"Option<[]const Byte^{buf}>",
+		"const sub: []const Byte^{buf} = buf[0usize:2usize];",
+		"const neg = -1i32;",
+		"const paren = (-1i32);",
+		"return -1i32;",
+	}
+
+	for _, want := range wants {
+		if !strings.Contains(first, want) {
+			t.Fatalf("formatted output missing %q:\n%s", want, first)
+		}
+	}
+
+	second, err := formatter.Format("capless.tmznr", first)
+	if err != nil {
+		t.Fatalf("second Format failed: %v", err)
+	}
+
+	if first != second {
+		t.Fatalf("Format not idempotent:\n%s", formatter.UnifiedDiff("capless.tmznr", first, second))
+	}
+}
+
+func TestFormatPreservesMultilineStringTrailingSpaces(t *testing.T) {
+	t.Parallel()
+
+	src := "function main() {\n    const s = \"\"\"line1   \nline2\"\"\";\n}\n"
+
+	got, err := formatter.Format("multi.tmznr", src)
+	if err != nil {
+		t.Fatalf("Format failed: %v", err)
+	}
+
+	if !strings.Contains(got, "\"\"\"line1   \nline2\"\"\"") {
+		t.Fatalf("multiline string trailing spaces were stripped:\n%q", got)
+	}
+}
+
+func TestUnifiedDiffMinimalContextualHunks(t *testing.T) {
+	t.Parallel()
+
+	const lineCount = 30
+
+	beforeLines := make([]string, 0, lineCount)
+	afterLines := make([]string, 0, lineCount)
+
+	for idx := range lineCount {
+		line := strings.Repeat("a", idx+1)
+		beforeLines = append(beforeLines, line)
+		afterLines = append(afterLines, line)
+	}
+
+	afterLines[15] = "CHANGED"
+
+	diff := formatter.UnifiedDiff(
+		"big.tmznr",
+		strings.Join(beforeLines, "\n")+"\n",
+		strings.Join(afterLines, "\n")+"\n",
+	)
+
+	if !strings.Contains(diff, "@@ -13,7 +13,7 @@") {
+		t.Fatalf("expected minimal contextual hunk header @@ -13,7 +13,7 @@, got:\n%s", diff)
+	}
+
+	if strings.Count(diff, "\n") > 12 {
+		t.Fatalf("expected compact diff (<= 12 lines), got %d lines:\n%s", strings.Count(diff, "\n"), diff)
+	}
+}

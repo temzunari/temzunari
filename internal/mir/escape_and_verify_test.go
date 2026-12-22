@@ -189,3 +189,45 @@ func TestMIRVerifyRejectsMalformedProgram(t *testing.T) {
 		t.Fatal("expected mir.Verify error for block with invalid terminator")
 	}
 }
+
+func TestEscapeAnalysisAllowsUnsafeCellGetterWriteWithoutFalsePositive(t *testing.T) {
+	t.Parallel()
+
+	src := `
+type Holder struct {
+	ptr: *Int32
+}
+
+type CellBox struct {
+	cell: UnsafeCell<Holder>
+}
+
+implement CellBox {
+	function get_mut(self: *const Self): *Holder {
+		return self.cell.get();
+	}
+}
+
+function update_via_getter(target: *Int32) {
+	var initial = 1i32;
+	var box = CellBox(cell: UnsafeCell.new(value: Holder(ptr: &initial)));
+	const inner = box.get_mut();
+	inner.ptr = target;
+}
+
+function main() {
+	var local_val = 42i32;
+	update_via_getter(target: &local_val);
+}
+`
+
+	prog, err := buildMIRFromSource(t, src, mir.ModeDebug)
+	if err != nil {
+		t.Fatalf("unexpected escape false positive on UnsafeCell getter write: %v", err)
+	}
+
+	verifyErr := mir.Verify(prog)
+	if verifyErr != nil {
+		t.Fatalf("mir.Verify failed: %v", verifyErr)
+	}
+}

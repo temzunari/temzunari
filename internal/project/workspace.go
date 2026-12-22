@@ -16,6 +16,8 @@ var (
 	ErrWorkspaceMemberNotFound = errors.New("workspace member not found")
 	// ErrWorkspacePathEscape indicates a workspace member path escapes the workspace root directory.
 	ErrWorkspacePathEscape = errors.New("workspace member path escapes workspace root")
+	// ErrWorkspaceCycle indicates a cyclic path dependency between workspace members.
+	ErrWorkspaceCycle = errors.New("cyclic workspace path dependency")
 )
 
 // WorkspaceMember represents a single resolved package inside a `[workspace]`.
@@ -85,11 +87,97 @@ func LoadWorkspace(rootDir string) (*Workspace, error) {
 		return strings.Compare(left.RelPath, right.RelPath)
 	})
 
+	ordered, sortErr := topoSortWorkspaceMembers(members)
+	if sortErr != nil {
+		return nil, sortErr
+	}
+
 	return &Workspace{
 		RootDir:      rootManifest.RootDir,
 		RootManifest: rootManifest,
-		Members:      members,
+		Members:      ordered,
 	}, nil
+}
+
+func topoSortWorkspaceMembers(members []WorkspaceMember) ([]WorkspaceMember, error) {
+	if len(members) <= 1 {
+		return members, nil
+	}
+
+	dirToIdx := make(map[string]int, len(members))
+	for idx, member := range members {
+		dirToIdx[filepath.Clean(member.Dir)] = idx
+	}
+
+	inDegree, dependents := buildWorkspaceDepGraph(members, dirToIdx)
+
+	return runKahnTopoSort(members, inDegree, dependents)
+}
+
+func buildWorkspaceDepGraph(members []WorkspaceMember, dirToIdx map[string]int) ([]int, [][]int) {
+	inDegree := make([]int, len(members))
+	dependents := make([][]int, len(members))
+
+	for idx, member := range members {
+		if member.Manifest == nil {
+			continue
+		}
+
+		seen := make(map[int]bool)
+
+		for _, dep := range member.Manifest.Dependencies {
+			if dep.Path == "" {
+				continue
+			}
+
+			depDir := filepath.Clean(filepath.Join(member.Dir, dep.Path))
+
+			depIdx, ok := dirToIdx[depDir]
+			if !ok || depIdx == idx || seen[depIdx] {
+				continue
+			}
+
+			seen[depIdx] = true
+
+			dependents[depIdx] = append(dependents[depIdx], idx)
+			inDegree[idx]++
+		}
+	}
+
+	return inDegree, dependents
+}
+
+func runKahnTopoSort(members []WorkspaceMember, inDegree []int, dependents [][]int) ([]WorkspaceMember, error) {
+	ready := make([]int, 0, len(members))
+
+	for idx, deg := range inDegree {
+		if deg == 0 {
+			ready = append(ready, idx)
+		}
+	}
+
+	ordered := make([]WorkspaceMember, 0, len(members))
+
+	for len(ready) > 0 {
+		slices.Sort(ready)
+		cur := ready[0]
+		ready = ready[1:]
+
+		ordered = append(ordered, members[cur])
+
+		for _, next := range dependents[cur] {
+			inDegree[next]--
+			if inDegree[next] == 0 {
+				ready = append(ready, next)
+			}
+		}
+	}
+
+	if len(ordered) != len(members) {
+		return nil, ErrWorkspaceCycle
+	}
+
+	return ordered, nil
 }
 
 func collectWorkspaceMembers(rootManifest *Manifest, excluded map[string]bool) ([]WorkspaceMember, error) {
@@ -263,16 +351,45 @@ func ensureInsideRoot(rootDir, candidate string) (string, error) {
 		return "", fmt.Errorf("resolve member %q: %w", candidate, err)
 	}
 
-	rel, err := filepath.Rel(absRoot, absCand)
-	if err != nil {
-		return "", fmt.Errorf("relative path %q: %w", candidate, err)
-	}
-
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if isPathEscape(absRoot, absCand) {
 		return "", fmt.Errorf("%w: %q", ErrWorkspacePathEscape, candidate)
 	}
 
+	symErr := checkSymlinkInsideRoot(absRoot, absCand, candidate)
+	if symErr != nil {
+		return "", symErr
+	}
+
 	return absCand, nil
+}
+
+func isPathEscape(rootDir, target string) bool {
+	rel, err := filepath.Rel(rootDir, target)
+	if err != nil {
+		return true
+	}
+
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func evalSymlinksIfPresent(path string) (string, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+
+	return resolved, true
+}
+
+func checkSymlinkInsideRoot(absRoot, absCand, candidate string) error {
+	realRoot, okRoot := evalSymlinksIfPresent(absRoot)
+	realCand, okCand := evalSymlinksIfPresent(absCand)
+
+	if okRoot && okCand && isPathEscape(realRoot, realCand) {
+		return fmt.Errorf("%w: %q resolves outside workspace root via symlink", ErrWorkspacePathEscape, candidate)
+	}
+
+	return nil
 }
 
 func hasGlobMeta(pattern string) bool {

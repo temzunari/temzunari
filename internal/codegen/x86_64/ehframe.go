@@ -172,7 +172,7 @@ func buildFuncFDEBody(
 	}
 
 	// Standard frame-pointer prologue CFI for non-naked functions:
-	//   [endbr64 (4B if EmitCET)] push rbp (1B); mov rbp, rsp (3B)
+	//   [endbr64 (4B if EmitCET)] push rbp (1B); mov rbp, rsp (3B); push callee...
 	if sym.Size >= dwMinPrologueSize {
 		advPush := byte(dwPushRbpAdvance)
 		if machMod.EmitCET {
@@ -189,9 +189,36 @@ func buildFuncFDEBody(
 		fde = append(fde, dwCFAAdvanceLoc|dwMovRbpRspAdvance)
 		// DW_CFA_def_cfa_register (0x0d), reg6=RBP
 		fde = append(fde, dwCFADefCFAReg, dwRegRBP)
+
+		fde = appendFPCalleeSavedCFI(fde, machFn, uint64(advPush)+dwMovRbpRspAdvance, sym.Size)
 	}
 
 	return fde, pcBeginOff
+}
+
+func appendFPCalleeSavedCFI(fde []byte, machFn *MachFunc, pcOff, symSize uint64) []byte {
+	const firstCalleeSavedFactor uint64 = 3 // CFA - 24 (after return addr at -8 and RBP at -16)
+
+	for idx, reg := range machFn.CalleeSaved {
+		pushLen := uint64(1)
+		if byte(reg) >= extRegSplit {
+			pushLen = 2
+		}
+
+		if pcOff+pushLen > symSize {
+			break
+		}
+
+		pcOff += pushLen
+		fde = appendCFAAdvanceLoc(fde, pushLen)
+
+		if dwReg, ok := dwarfCalleeSavedReg(reg); ok {
+			fde = append(fde, dwCFAOffset|dwReg)
+			fde = appendULEB128(fde, firstCalleeSavedFactor+uint64(idx))
+		}
+	}
+
+	return fde
 }
 
 func appendRSPPrologueCFI(fde []byte, machFn *MachFunc, emitCET bool, symSize uint64) []byte {

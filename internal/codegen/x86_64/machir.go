@@ -395,5 +395,6 @@ type CompiledObject struct {
 	PerFuncEhFrames []FuncEhFrame
 	SFrame          []byte
 	SFrameRelocs    []DataReloc
+	PerFuncSFrames  []FuncEhFrame
 	AsmText         string
 }

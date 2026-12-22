@@ -209,7 +209,7 @@ func buildUnitMetaLayout(secCount, relaCount int, shstrtab *elfStrTab) unitMetaL
 }
 
 func emitELF64Unit(unit *assembledUnit) ([]byte, error) {
-	secs := appendStandardNotes(unit.sections)
+	secs := appendStandardNotes(unit.sections, unit.symbols)
 	shstrtab := newELFStrTab()
 	prepared, relaCount := prepareEmittedSections(secs, shstrtab)
 
@@ -226,7 +226,7 @@ func emitELF64Unit(unit *assembledUnit) ([]byte, error) {
 
 	var shndxBytes []byte
 	if meta.needXIndex {
-		shndxBytes = serializeShndxTable(symShndx)
+		shndxBytes = serializeShndxTable(syms, symShndx)
 	}
 
 	var out bytes.Buffer
@@ -269,7 +269,7 @@ func encodeHeaderMeta(totalCount, shstrtabIdx uint32) (uint16, uint16) {
 	return ehShnum, ehShstrndx
 }
 
-func appendStandardNotes(input []*asmSection) []*asmSection {
+func appendStandardNotes(input []*asmSection, syms []asmUnitSymbol) []*asmSection {
 	hasCET := false
 	hasGnuStack := false
 
@@ -286,7 +286,7 @@ func appendStandardNotes(input []*asmSection) []*asmSection {
 	out := make([]*asmSection, 0, len(input)+opCountTwo)
 	out = append(out, input...)
 
-	if !hasCET {
+	if !hasCET && unitAllExecEntriesHaveEndbr64(input, syms) {
 		cetBytes := elf64.BuildGNUPropertyCETNote(
 			elf64.GNUPropertyX86Feature1IBT | elf64.GNUPropertyX86Feature1SHSTK,
 		)
@@ -708,10 +708,89 @@ func serializeELFRelas(relas []rawELFRela) []byte {
 	return buf
 }
 
-func serializeShndxTable(shndx []uint32) []byte {
+func hasEndbr64At(data []byte, offset uint64) bool {
+	const endbr64Len = 4
+	if offset > uint64(len(data)) || uint64(len(data))-offset < endbr64Len {
+		return false
+	}
+
+	return data[offset] == 0xF3 && data[offset+1] == 0x0F &&
+		data[offset+2] == 0x1E && data[offset+3] == 0xFA
+}
+
+// unitAllExecEntriesHaveEndbr64 verifies that every executable section entry point and
+// defined global/function symbol in executable sections begins with an `endbr64` landing pad,
+// preventing false Intel CET-IBT claims on uninstrumented hand-written assembly.
+func unitAllExecEntriesHaveEndbr64(sections []*asmSection, syms []asmUnitSymbol) bool {
+	execChecked, ok := checkExecSectionStartsEndbr64(sections)
+	if !ok {
+		return false
+	}
+
+	symChecked, symOK := checkExecSymbolsEndbr64(sections, syms)
+	if !symOK {
+		return false
+	}
+
+	return execChecked || symChecked
+}
+
+func checkExecSectionStartsEndbr64(sections []*asmSection) (bool, bool) {
+	checked := false
+
+	for _, sec := range sections {
+		if sec.flags&shfExecInstr == 0 || len(sec.data) == 0 {
+			continue
+		}
+
+		checked = true
+
+		if !hasEndbr64At(sec.data, 0) {
+			return false, false
+		}
+	}
+
+	return checked, true
+}
+
+func checkExecSymbolsEndbr64(sections []*asmSection, syms []asmUnitSymbol) (bool, bool) {
+	checked := false
+
+	for _, sym := range syms {
+		if !sym.global && !sym.isFunc {
+			continue
+		}
+
+		if sym.secIdx < 0 || sym.secIdx >= len(sections) {
+			continue
+		}
+
+		sec := sections[sym.secIdx]
+		if sec == nil || sec.flags&shfExecInstr == 0 {
+			continue
+		}
+
+		checked = true
+
+		if !hasEndbr64At(sec.data, sym.offset) {
+			return false, false
+		}
+	}
+
+	return checked, true
+}
+
+func serializeShndxTable(syms []rawELFSym, shndx []uint32) []byte {
 	buf := make([]byte, len(shndx)*int(shndxEntrySize))
+
 	for idx, secNum := range shndx {
-		binary.LittleEndian.PutUint32(buf[idx*int(shndxEntrySize):], secNum)
+		// Per ELF gABI, SHT_SYMTAB_SHNDX entries must be SHN_UNDEF (0) unless st_shndx == SHN_XINDEX.
+		val := uint32(0)
+		if idx < len(syms) && syms[idx].shndx == elfShnXIndex {
+			val = secNum
+		}
+
+		binary.LittleEndian.PutUint32(buf[idx*int(shndxEntrySize):], val)
 	}
 
 	return buf

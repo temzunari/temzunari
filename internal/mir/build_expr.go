@@ -2035,6 +2035,7 @@ func (builder *funcBuilder) lowerDynMethodCall(
 	term.Target = nextBB
 	term.CalleeOp = recvOp
 	term.VTableSlot = entry.Slot
+	term.DynTrait = resolved.Trait
 	term.DynRetType = retType
 	term.Args = args
 	term.HasDst = hasDst

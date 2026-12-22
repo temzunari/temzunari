@@ -6,6 +6,7 @@ const (
 	entrySymbolName        = "_start"
 	initSPSymbolName       = "__tmznr_init_sp"
 	getInitSPSymbolName    = "__tmznr_get_init_sp"
+	imageBasePtrSymbolName = "__tmznr_image_base_ptr"
 	tlsInfoPtrSymbolName   = "__tmznr_tls_info_ptr"
 	cloneThreadSymbolName  = "__tmznr_clone_thread"
 	stackChkFailSymbolName = "__stack_chk_fail"
@@ -70,12 +71,18 @@ const (
 // self-relocations, enforces RELRO via mprotect, initializes Variant II TLS + FS:[0x28] stack canary
 // from AT_RANDOM via mmap + arch_prctl, runs .init_array / __tmznr_init_globals / main / .fini_array,
 // and exits with main's exit code.
-func buildStartStub(mainSym string, hasInit bool, initSym string, retKind ir.EntryReturnKind) *MachFunc {
+func buildStartStub(
+	mainSym string,
+	hasInit bool,
+	initSym string,
+	retKind ir.EntryReturnKind,
+	entryResultSize uint64,
+) *MachFunc {
 	blocks := make([]MachBlock, 0, startBBTrap+1)
 	blocks = append(blocks, buildStartRelocBlocks()...)
 	blocks = append(blocks, buildStartAuxvBlocks()...)
 	blocks = append(blocks, buildStartTLSBlocks()...)
-	blocks = append(blocks, buildStartMainBlocks(mainSym, hasInit, initSym, retKind)...)
+	blocks = append(blocks, buildStartMainBlocks(mainSym, hasInit, initSym, retKind, entryResultSize)...)
 
 	return newNakedStubFunc(entrySymbolName, blocks)
 }
@@ -238,6 +245,7 @@ func buildStartMainBlocks(
 	hasInit bool,
 	initSym string,
 	retKind ir.EntryReturnKind,
+	entryResultSize uint64,
 ) []MachBlock {
 	initArrayInsts := []MachInst{
 		makeOpRR(MOpCmpRR, Size64, PReg(R13), PReg(R14)),
@@ -248,7 +256,7 @@ func buildStartMainBlocks(
 		makeJmpInst(startBBInitArray),
 	}
 
-	callMainInsts := buildCallMainInsts(mainSym, hasInit, initSym, retKind)
+	callMainInsts := buildCallMainInsts(mainSym, hasInit, initSym, retKind, entryResultSize)
 
 	finiArrayInsts := []MachInst{
 		makeOpRR(MOpCmpRR, Size64, PReg(R14), PReg(R13)),
@@ -287,28 +295,44 @@ func buildCallMainInsts(
 	hasInit bool,
 	initSym string,
 	retKind ir.EntryReturnKind,
+	entryResultSize uint64,
 ) []MachInst {
 	var callMainInsts []MachInst
 	if hasInit && initSym != "" {
 		callMainInsts = append(callMainInsts, makeCallInst(initSym))
 	}
 
-	callMainInsts = append(callMainInsts,
-		makeLeaRip(PReg(RDI), initSPSymbolName),
-		makeMovLoad(Size64, PReg(RDI), PReg(RDI), 0),
-		makeCallInst(mainSym),
-	)
-
-	switch retKind {
-	case ir.EntryRetVoid:
-		callMainInsts = append(callMainInsts, makeXorRR(R12, R12))
-	case ir.EntryRetInt:
-		callMainInsts = append(callMainInsts, makeMovRR64(PReg(R12), PReg(RAX)))
-	case ir.EntryRetResult:
+	if retKind == ir.EntryRetResultSRet {
+		sretBytes := alignEntrySRetSize(entryResultSize)
 		callMainInsts = append(callMainInsts,
+			makeSubRI(RSP, sretBytes),
+			makeMovRR64(PReg(RDI), PReg(RSP)),
+			makeLeaRip(PReg(RSI), initSPSymbolName),
+			makeMovLoad(Size64, PReg(RSI), PReg(RSI), 0),
+			makeCallInst(mainSym),
+			makeMovLoad(Size8, PReg(RAX), PReg(RAX), 0),
 			makeAndRI(RAX, 1),
 			makeMovRR64(PReg(R12), PReg(RAX)),
+			makeAddRI(RSP, sretBytes),
 		)
+	} else {
+		callMainInsts = append(callMainInsts,
+			makeLeaRip(PReg(RDI), initSPSymbolName),
+			makeMovLoad(Size64, PReg(RDI), PReg(RDI), 0),
+			makeCallInst(mainSym),
+		)
+
+		switch retKind {
+		case ir.EntryRetVoid, ir.EntryRetResultSRet:
+			callMainInsts = append(callMainInsts, makeXorRR(R12, R12))
+		case ir.EntryRetInt:
+			callMainInsts = append(callMainInsts, makeMovRR64(PReg(R12), PReg(RAX)))
+		case ir.EntryRetResult:
+			callMainInsts = append(callMainInsts,
+				makeAndRI(RAX, 1),
+				makeMovRR64(PReg(R12), PReg(RAX)),
+			)
+		}
 	}
 
 	callMainInsts = append(callMainInsts,
@@ -317,6 +341,15 @@ func buildCallMainInsts(
 	)
 
 	return callMainInsts
+}
+
+func alignEntrySRetSize(size uint64) int64 {
+	const maxSRetSize = 1 << 20
+
+	clamped := min(size, maxSRetSize)
+	rounded := ((clamped + stackAlign16 - 1) / stackAlign16) * stackAlign16
+
+	return max(int64(stackAlign16), int64(rounded))
 }
 
 func newStubBlock(id int, label string, insts []MachInst) MachBlock {
@@ -365,6 +398,7 @@ func buildRuntimeStubs(rodata *[]DataBlob, freestanding bool) []*MachFunc {
 	if !freestanding {
 		stubs = append(stubs,
 			buildGetInitSPStub(),
+			buildImageBasePtrStub(),
 			buildTLSInfoPtrStub(),
 			buildCloneThreadStub(),
 		)
@@ -434,6 +468,16 @@ func buildGetInitSPStub() *MachFunc {
 		newStubBlock(0, ".L_get_init_sp", []MachInst{
 			makeLeaRip(PReg(RAX), initSPSymbolName),
 			makeMovLoad(Size64, PReg(RAX), PReg(RAX), 0),
+			baseMachInst(MOpRet, Size64),
+		}),
+	})
+}
+
+// buildImageBasePtrStub emits `__tmznr_image_base_ptr() -> USize` returning the runtime ELF base address.
+func buildImageBasePtrStub() *MachFunc {
+	return newNakedStubFunc(imageBasePtrSymbolName, []MachBlock{
+		newStubBlock(0, ".L_image_base_ptr", []MachInst{
+			makeLeaRip(PReg(RAX), "__tmznr_image_base"),
 			baseMachInst(MOpRet, Size64),
 		}),
 	})

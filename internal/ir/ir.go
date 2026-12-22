@@ -96,6 +96,9 @@ type DataID uint32
 // FuncID densely indexes a Func inside a Module.
 type FuncID uint32
 
+// NoFuncID marks the absence of an entry function (e.g. library objects/archives without `main`).
+const NoFuncID FuncID = ^FuncID(0)
+
 const (
 	// NoBlockID represents an unset BlockID.
 	NoBlockID BlockID = ^BlockID(0)
@@ -424,8 +427,9 @@ const (
 
 // ParamABIInfo carries SysV AMD64 ABI metadata for a single lowered parameter or call argument.
 type ParamABIInfo struct {
-	Kind      ParamABIKind
-	ByValSize uint64
+	Kind       ParamABIKind
+	ByValSize  uint64
+	ByValAlign uint64
 }
 
 // SwitchCase pairs a constant scrutinee value with its target BasicBlock in OpSwitch.
@@ -588,14 +592,17 @@ const (
 	EntryRetVoid EntryReturnKind = iota
 	// EntryRetInt indicates `main` returns UInt8/Int32 directly in RAX.
 	EntryRetInt
-	// EntryRetResult indicates `main` returns Result<T, E> (exit 0 on Ok, 1 on Err).
+	// EntryRetResult indicates `main` returns Result<T, E> in registers (exit 0 on Ok, 1 on Err).
 	EntryRetResult
+	// EntryRetResultSRet indicates `main` returns a >16B Result<T, E> via hidden sret pointer in RDI.
+	EntryRetResultSRet
 )
 
 // Module is the complete SSA LIR compilation unit ready for optimization or target codegen.
 type Module struct {
 	EntryFunc       FuncID
 	EntryReturnKind EntryReturnKind
+	EntryResultSize uint64
 	HasInitFunc     bool
 	InitFunc        FuncID
 	Funcs           []*Func
@@ -609,6 +616,7 @@ func NewModule() *Module {
 	return &Module{
 		EntryFunc:       0,
 		EntryReturnKind: EntryRetVoid,
+		EntryResultSize: 0,
 		HasInitFunc:     false,
 		InitFunc:        0,
 		Funcs:           nil,

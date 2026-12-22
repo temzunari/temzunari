@@ -35,10 +35,9 @@ type CopyPair struct {
 	Src CopyLoc
 }
 
-// ResolveParallelCopies compiles simultaneous assignments into an equivalent
-// sequential list of moves in O(P) time without clobbering live sources, using
-// cycleScratch for cycle breaking and memScratch for stack-to-stack transfers.
-func ResolveParallelCopies(pairs []CopyPair, cycleScratch, memScratch PhysReg) []CopyPair {
+// ResolveParallelCopiesWithLocs compiles simultaneous assignments into sequential moves
+// using explicit cycleLoc (may be a register or stack slot) and register memLoc.
+func ResolveParallelCopiesWithLocs(pairs []CopyPair, cycleLoc, memLoc CopyLoc) []CopyPair {
 	pending := make([]CopyPair, 0, len(pairs))
 
 	for _, pair := range pairs {
@@ -53,7 +52,14 @@ func ResolveParallelCopies(pairs []CopyPair, cycleScratch, memScratch PhysReg) [
 		return nil
 	}
 
-	return resolveWindmillLinear(pending, RegLoc(cycleScratch), RegLoc(memScratch))
+	return resolveWindmillLinear(pending, cycleLoc, memLoc)
+}
+
+// ResolveParallelCopies compiles simultaneous assignments into an equivalent
+// sequential list of moves in O(P) time without clobbering live sources, using
+// cycleScratch for cycle breaking and memScratch for stack-to-stack transfers.
+func ResolveParallelCopies(pairs []CopyPair, cycleScratch, memScratch PhysReg) []CopyPair {
+	return ResolveParallelCopiesWithLocs(pairs, RegLoc(cycleScratch), RegLoc(memScratch))
 }
 
 type windmillState struct {
@@ -167,7 +173,7 @@ func resolveWindmillLinear(pending []CopyPair, cycleLoc, memLoc CopyLoc) []CopyP
 			continue
 		}
 
-		result = append(result, state.breakCycle(cycleLoc))
+		result = appendSequentialMove(result, state.breakCycle(cycleLoc), memLoc)
 	}
 
 	return result

@@ -244,7 +244,7 @@ func runSingleFuzzTarget(
 		return FuzzReport{}, compErr
 	}
 
-	corpusDir := filepath.Join(filepath.Dir(filePath), "testdata", "fuzz", item.Name)
+	corpusDir := resolveFuzzCorpusDir(filePath, item.Name)
 	corpus := newFuzzCorpus(corpusDir)
 	dict := extractFuzzDict(filePath, content)
 	rng := &fuzzRNG{state: seed ^ fuzzSeedMix}
@@ -549,12 +549,31 @@ func (worker *fuzzWorker) collectCrashOutput(ioErr error) string {
 	return ioErr.Error()
 }
 
-func (worker *fuzzWorker) killAndDrain(ioCh <-chan fuzzIOResult) {
-	if worker.cmd.Process != nil {
-		killErr := worker.cmd.Process.Kill()
-		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-			worker.stderr.WriteString(killErr.Error())
+func resolveFuzzCorpusDir(filePath, targetName string) string {
+	dir := filepath.Dir(filePath)
+	cur := dir
+
+	for {
+		_, err := os.Stat(filepath.Join(cur, "temzunari.toml"))
+		if err == nil {
+			return filepath.Join(cur, "testdata", "fuzz", targetName)
 		}
+
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+
+		cur = parent
+	}
+
+	return filepath.Join(dir, "testdata", "fuzz", targetName)
+}
+
+func (worker *fuzzWorker) killAndDrain(ioCh <-chan fuzzIOResult) {
+	var killErr error
+	if worker.cmd.Process != nil {
+		killErr = worker.cmd.Process.Kill()
 	}
 
 	closeErr := closePipePair(worker.stdinW, worker.respR)
@@ -562,20 +581,28 @@ func (worker *fuzzWorker) killAndDrain(ioCh <-chan fuzzIOResult) {
 	<-ioCh
 
 	waitErr := <-worker.waitCh
+
+	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		worker.stderr.WriteString(killErr.Error())
+	}
+
 	if closeErr != nil && waitErr == nil {
 		worker.stderr.WriteString(closeErr.Error())
 	}
 }
 
 func (worker *fuzzWorker) closeGraceful() {
+	var stdinCloseErr error
 	if worker.stdinW != nil {
-		closeErr := worker.stdinW.Close()
-		if closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
-			worker.stderr.WriteString(closeErr.Error())
-		}
+		stdinCloseErr = worker.stdinW.Close()
 	}
 
 	waitErr := <-worker.waitCh
+
+	if stdinCloseErr != nil && !errors.Is(stdinCloseErr, os.ErrClosed) {
+		worker.stderr.WriteString(stdinCloseErr.Error())
+	}
+
 	if waitErr != nil {
 		worker.stderr.WriteString(waitErr.Error())
 	}

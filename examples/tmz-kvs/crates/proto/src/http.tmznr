@@ -1,0 +1,482 @@
+//! HTTP/1.1 zero-copy request parser, response encoder (with SHA-256 ETag), and JSON helpers.
+
+import builtin;
+import std.collections;
+import std.hash;
+import std.io;
+import std.json;
+import std.option;
+import std.parse;
+import std.result;
+import std.slices;
+import std.testing;
+import proto.error;
+import proto.resp;
+
+public type HttpMethod enum {
+    Get
+    Put
+    Post
+    Delete
+    Head
+}
+
+public type HttpRequestMeta struct {
+    public method: HttpMethod
+    public path: resp.ByteSpan
+    public query: resp.ByteSpan
+    public body: resp.ByteSpan
+    public keep_alive: Bool
+    public ttl_secs: UInt64
+    public prefix: resp.ByteSpan
+    public consumed: USize
+}
+
+/// Zero-copy views bound to `buf` via System Capless capture tracking (`^{buf}`).
+public function path_view(buf: []const Byte, req: HttpRequestMeta): []const Byte^{buf} {
+    return buf[req.path.start:req.path.end];
+}
+
+public function query_view(buf: []const Byte, req: HttpRequestMeta): []const Byte^{buf} {
+    return buf[req.query.start:req.query.end];
+}
+
+public function body_view(buf: []const Byte, req: HttpRequestMeta): []const Byte^{buf} {
+    return buf[req.body.start:req.body.end];
+}
+
+public function prefix_view(buf: []const Byte, req: HttpRequestMeta): []const Byte^{buf} {
+    return buf[req.prefix.start:req.prefix.end];
+}
+
+function find_header_end(buf: []const Byte): option.Option<USize> {
+    const n = len(value: buf);
+    if (n < 4usize) {
+        return .None;
+    }
+    var i = 0usize;
+    for (i + 3usize < n) {
+        if (buf[i] == '\r' && buf[i + 1usize] == '\n' && buf[i + 2usize] == '\r' && buf[i + 3usize] == '\n') {
+            return .Some(i);
+        }
+        i++;
+    }
+    return .None;
+}
+
+function find_byte_in(buf: []const Byte, start: USize, end: USize, target: Byte): option.Option<USize> {
+    var i = start;
+    for (i < end) {
+        if (buf[i] == target) {
+            return .Some(i);
+        }
+        i++;
+    }
+    return .None;
+}
+
+function parse_method(tok: []const Byte): result.Result<HttpMethod, error.ProtoError> {
+    if (slices.equal<Byte>(a: tok, b: "GET")) { return .Ok(.Get); }
+    if (slices.equal<Byte>(a: tok, b: "PUT")) { return .Ok(.Put); }
+    if (slices.equal<Byte>(a: tok, b: "POST")) { return .Ok(.Post); }
+    if (slices.equal<Byte>(a: tok, b: "DELETE")) { return .Ok(.Delete); }
+    if (slices.equal<Byte>(a: tok, b: "HEAD")) { return .Ok(.Head); }
+    return .Err(error.ProtoError.UnsupportedMethod);
+}
+
+function parse_query_params(
+    buf: []const Byte,
+    qspan: resp.ByteSpan,
+    ttl_out: *UInt64,
+    prefix_out: *resp.ByteSpan,
+) {
+    var pos = qspan.start;
+    for (pos < qspan.end) {
+        const amp = switch (find_byte_in(buf: buf, start: pos, end: qspan.end, target: '&')) {
+            case .Some(p): p
+            case .None: qspan.end
+        };
+        if let .Some(eq) = find_byte_in(buf: buf, start: pos, end: amp, target: '=') {
+            const k = buf[pos:eq];
+            const v_start = eq + 1usize;
+            const v = buf[v_start:amp];
+            if (slices.equal<Byte>(a: k, b: "ttl") || slices.equal<Byte>(a: k, b: "ex")) {
+                if let .Ok(secs) = parse.parse_uint64(text: v) {
+                    ttl_out.* = secs;
+                }
+            } else if (slices.equal<Byte>(a: k, b: "prefix")) {
+                prefix_out.* = resp.ByteSpan(start: v_start, end: amp);
+            }
+        }
+        if (amp >= qspan.end) {
+            break;
+        }
+        pos = amp + 1usize;
+    }
+}
+
+/// Parses a single HTTP/1.1 request from `buf`.
+/// Supports Content-Length bodies, Connection: keep-alive/close, and `?ttl=` / `?prefix=` query params.
+public function parse_request(
+    buf: []const Byte,
+    max_body_bytes: USize,
+): result.Result<HttpRequestMeta, error.ProtoError> {
+    const total = len(value: buf);
+    if (total == 0usize) {
+        return .Err(error.ProtoError.Incomplete);
+    }
+
+    const hdr_end = switch (find_header_end(buf: buf)) {
+        case .Some(p): p
+        case .None: {
+            if (total > 16384usize) {
+                return .Err(error.ProtoError.PayloadTooLarge);
+            }
+            return .Err(error.ProtoError.Incomplete);
+        }
+    };
+
+    // Parse request line: METHOD SP TARGET SP HTTP/1.x
+    const first_crlf = switch (find_byte_in(buf: buf, start: 0usize, end: hdr_end, target: '\r')) {
+        case .Some(p): p
+        case .None: hdr_end
+    };
+
+    const sp1 = switch (find_byte_in(buf: buf, start: 0usize, end: first_crlf, target: ' ')) {
+        case .Some(p): p
+        case .None: { return .Err(error.ProtoError.InvalidHttpRequest); }
+    };
+    const method = parse_method(tok: buf[0usize:sp1])?;
+
+    const sp2 = switch (find_byte_in(buf: buf, start: sp1 + 1usize, end: first_crlf, target: ' ')) {
+        case .Some(p): p
+        case .None: { return .Err(error.ProtoError.InvalidHttpRequest); }
+    };
+    if (sp2 <= sp1 + 1usize) {
+        return .Err(error.ProtoError.InvalidHttpRequest);
+    }
+
+    const ver_start = sp2 + 1usize;
+    const ver_slice = buf[ver_start:first_crlf];
+    var keep_alive = true;
+    if (slices.equal<Byte>(a: ver_slice, b: "HTTP/1.0")) {
+        keep_alive = false;
+    } else if (!slices.equal<Byte>(a: ver_slice, b: "HTTP/1.1")) {
+        return .Err(error.ProtoError.InvalidHttpRequest);
+    }
+
+    const target_start = sp1 + 1usize;
+    var path_span = resp.ByteSpan(start: target_start, end: sp2);
+    var query_span = resp.ByteSpan.empty();
+    if let .Some(qmark) = find_byte_in(buf: buf, start: target_start, end: sp2, target: '?') {
+        path_span = resp.ByteSpan(start: target_start, end: qmark);
+        query_span = resp.ByteSpan(start: qmark + 1usize, end: sp2);
+    }
+
+    var ttl_secs = 0u64;
+    var prefix_span = resp.ByteSpan.empty();
+    if (query_span.len() > 0usize) {
+        parse_query_params(buf: buf, qspan: query_span, ttl_out: &ttl_secs, prefix_out: &prefix_span);
+    }
+
+    // Parse headers (RFC 9112 §6.3: reject duplicate Content-Length and unsupported Transfer-Encoding)
+    var content_len = 0usize;
+    var has_content_len = false;
+    var cursor = first_crlf + 2usize;
+    for (cursor < hdr_end) {
+        var line_end = hdr_end;
+        if let .Some(cr) = find_byte_in(buf: buf, start: cursor, end: hdr_end, target: '\r') {
+            line_end = cr;
+        }
+        if let .Some(colon) = find_byte_in(buf: buf, start: cursor, end: line_end, target: ':') {
+            const hname = slices.trim(s: buf[cursor:colon]);
+            const hval = slices.trim(s: buf[colon + 1usize:line_end]);
+            if (resp.eq_ascii_ci(a: hname, b: "Content-Length")) {
+                if (has_content_len) {
+                    return .Err(error.ProtoError.InvalidHttpRequest);
+                }
+                has_content_len = true;
+                const parsed_len = switch (parse.parse_usize(text: hval)) {
+                    case .Ok(v): v
+                    case .Err(_): { return .Err(error.ProtoError.InvalidContentLength); }
+                };
+                if (parsed_len > max_body_bytes) {
+                    return .Err(error.ProtoError.PayloadTooLarge);
+                }
+                content_len = parsed_len;
+            } else if (resp.eq_ascii_ci(a: hname, b: "Transfer-Encoding")) {
+                return .Err(error.ProtoError.InvalidHttpRequest);
+            } else if (resp.eq_ascii_ci(a: hname, b: "Connection")) {
+                if (resp.eq_ascii_ci(a: hval, b: "close")) {
+                    keep_alive = false;
+                } else if (resp.eq_ascii_ci(a: hval, b: "keep-alive")) {
+                    keep_alive = true;
+                }
+            }
+        }
+        if (line_end + 2usize >= hdr_end) {
+            break;
+        }
+        cursor = line_end + 2usize;
+    }
+
+    const body_start = hdr_end + 4usize;
+    if (total < body_start || total - body_start < content_len) {
+        return .Err(error.ProtoError.Incomplete);
+    }
+
+    return .Ok(HttpRequestMeta(
+        method: method,
+        path: path_span,
+        query: query_span,
+        body: resp.ByteSpan(start: body_start, end: body_start + content_len),
+        keep_alive: keep_alive,
+        ttl_secs: ttl_secs,
+        prefix: prefix_span,
+        consumed: body_start + content_len,
+    ));
+}
+
+public function status_reason(_ code: UInt16): []const Byte {
+    return switch (code) {
+        case 200u16: "OK"
+        case 201u16: "Created"
+        case 204u16: "No Content"
+        case 400u16: "Bad Request"
+        case 404u16: "Not Found"
+        case 405u16: "Method Not Allowed"
+        case 413u16: "Payload Too Large"
+        case 503u16: "Service Unavailable"
+        default: "Internal Server Error"
+    };
+}
+
+function hex_nibble(_ n: UInt8): Byte {
+    if (n < 10u8) {
+        return '0' + n;
+    }
+    return 'a' + (n - 10u8);
+}
+
+/// Computes a short 16-hex-char SHA-256 ETag into `dst` (must be >= 18 bytes for quotes).
+public function format_etag(data: []const Byte, dst: []Byte): []const Byte^{dst} {
+    const digest = hash.sha256(data: data);
+    dst[0usize] = '"';
+    var i = 0usize;
+    for (i < 8usize) {
+        const b = digest.bytes[i];
+        dst[1usize + i * 2usize] = hex_nibble((b >> 4u8) & 0x0fu8);
+        dst[2usize + i * 2usize] = hex_nibble(b & 0x0fu8);
+        i++;
+    }
+    dst[17usize] = '"';
+    return dst[0usize:18usize];
+}
+
+function buf_append_bytes(dst: []Byte, pos: USize, src: []const Byte): USize {
+    const n = len(value: src);
+    const cap = len(value: dst);
+    if (pos >= cap || n == 0usize) {
+        return pos;
+    }
+    const avail = cap - pos;
+    const take = if (n < avail) { n } else { avail };
+    _ = slices.copy<Byte>(dst: dst[pos:pos + take], src: src[0usize:take]);
+    return pos + take;
+}
+
+function buf_append_u64(dst: []Byte, pos: USize, val: UInt64): USize {
+    var digits: [20usize]Byte;
+    var n = 0usize;
+    var cur = val;
+    if (cur == 0u64) {
+        digits[0usize] = '0';
+        n = 1usize;
+    } else {
+        for (cur > 0u64) {
+            const rem = cur % 10u64;
+            digits[n] = '0' + Byte.truncate(value: rem);
+            cur = cur / 10u64;
+            n++;
+        }
+    }
+    var p = pos;
+    const cap = len(value: dst);
+    var i = n;
+    for (i > 0usize && p < cap) {
+        i--;
+        dst[p] = digits[i];
+        p++;
+    }
+    return p;
+}
+
+/// Writes an HTTP/1.1 response using Writergate `io.Writer` with zero runtime format parsing.
+public function write_response(
+    w: io.Writer,
+    status: UInt16,
+    content_type: []const Byte,
+    body: []const Byte,
+    keep_alive: Bool,
+    include_etag: Bool,
+): result.Result<Void, error.ProtoError> {
+    var head_buf: [256usize]Byte;
+    const dst = head_buf[0usize:256usize];
+    var p = 0usize;
+    p = buf_append_bytes(dst: dst, pos: p, src: "HTTP/1.1 ");
+    p = buf_append_u64(dst: dst, pos: p, val: UInt64(value: status));
+    p = buf_append_bytes(dst: dst, pos: p, src: " ");
+    p = buf_append_bytes(dst: dst, pos: p, src: status_reason(status));
+    p = buf_append_bytes(dst: dst, pos: p, src: "\r\nContent-Type: ");
+    p = buf_append_bytes(dst: dst, pos: p, src: content_type);
+    p = buf_append_bytes(dst: dst, pos: p, src: "\r\nContent-Length: ");
+    p = buf_append_u64(dst: dst, pos: p, val: UInt64(value: len(value: body)));
+    if (keep_alive) {
+        p = buf_append_bytes(dst: dst, pos: p, src: "\r\nConnection: keep-alive\r\n");
+    } else {
+        p = buf_append_bytes(dst: dst, pos: p, src: "\r\nConnection: close\r\n");
+    }
+    if (include_etag) {
+        var etag_buf: [24usize]Byte;
+        const etag = format_etag(data: body, dst: etag_buf[0usize:24usize]);
+        p = buf_append_bytes(dst: dst, pos: p, src: "ETag: ");
+        p = buf_append_bytes(dst: dst, pos: p, src: etag);
+        p = buf_append_bytes(dst: dst, pos: p, src: "\r\n");
+    }
+    p = buf_append_bytes(dst: dst, pos: p, src: "\r\n");
+    _ = io.write_all_checked(to: w, data: dst[0usize:p])?;
+    if (len(value: body) > 0usize) {
+        _ = io.write_all_checked(to: w, data: body)?;
+    }
+    return .Ok();
+}
+
+/// Writes an HTTP/1.1 response with an O(1) version-based ETag (`"v<seq>"`), avoiding payload hashing.
+public function write_response_versioned(
+    w: io.Writer,
+    status: UInt16,
+    content_type: []const Byte,
+    body: []const Byte,
+    keep_alive: Bool,
+    version: UInt64,
+): result.Result<Void, error.ProtoError> {
+    var head_buf: [256usize]Byte;
+    const dst = head_buf[0usize:256usize];
+    var p = 0usize;
+    p = buf_append_bytes(dst: dst, pos: p, src: "HTTP/1.1 ");
+    p = buf_append_u64(dst: dst, pos: p, val: UInt64(value: status));
+    p = buf_append_bytes(dst: dst, pos: p, src: " ");
+    p = buf_append_bytes(dst: dst, pos: p, src: status_reason(status));
+    p = buf_append_bytes(dst: dst, pos: p, src: "\r\nContent-Type: ");
+    p = buf_append_bytes(dst: dst, pos: p, src: content_type);
+    p = buf_append_bytes(dst: dst, pos: p, src: "\r\nContent-Length: ");
+    p = buf_append_u64(dst: dst, pos: p, val: UInt64(value: len(value: body)));
+    if (keep_alive) {
+        p = buf_append_bytes(dst: dst, pos: p, src: "\r\nConnection: keep-alive\r\nETag: \"v");
+    } else {
+        p = buf_append_bytes(dst: dst, pos: p, src: "\r\nConnection: close\r\nETag: \"v");
+    }
+    p = buf_append_u64(dst: dst, pos: p, val: version);
+    p = buf_append_bytes(dst: dst, pos: p, src: "\"\r\n\r\n");
+    _ = io.write_all_checked(to: w, data: dst[0usize:p])?;
+    if (len(value: body) > 0usize) {
+        _ = io.write_all_checked(to: w, data: body)?;
+    }
+    return .Ok();
+}
+
+/// Formats a structured JSON error payload using `std.json.JsonWriter`.
+public function write_json_error_body(
+    w: io.Writer,
+    code: []const Byte,
+    message: []const Byte,
+) {
+    var jw = json.JsonWriter.init(to: w);
+    jw.begin_object();
+    jw.write_key(key: "error");
+    jw.write_string(s: code);
+    jw.write_key(key: "message");
+    jw.write_string(s: message);
+    jw.end_object();
+}
+
+@test
+function test_http_parse_and_response_encoding(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    const raw = "PUT /kv/session:99?ttl=120 HTTP/1.1\r\nHost: 127.0.0.1:7379\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhello-world";
+    const req = parse_request(buf: raw, max_body_bytes: 65536usize).expect(message: "parse put");
+    testing.expect_bytes_eq(actual: path_view(buf: raw, req: req), expected: "/kv/session:99", message: "path");
+    testing.expect_bytes_eq(actual: body_view(buf: raw, req: req), expected: "hello-world", message: "body");
+    testing.expect_eq_u64(actual: req.ttl_secs, expected: 120u64, message: "ttl 120");
+    testing.expect_true(cond: req.keep_alive, message: "keep alive");
+    testing.expect_eq_usize(actual: req.consumed, expected: len(value: raw), message: "full consumed");
+
+    // Incomplete body must return Incomplete
+    const partial = parse_request(buf: raw[0usize:len(value: raw) - 3usize], max_body_bytes: 65536usize);
+    testing.expect_true(cond: partial.is_err(), message: "partial err");
+    if let .Err(e) = partial {
+        testing.expect_true(cond: e.is_incomplete(), message: "partial is incomplete");
+    }
+
+    // Response encoding with ETag + JSON error helper
+    var out = collections.vec_empty<Byte>();
+    defer out.deinit(alloc: alloc);
+    var vw = io.VecByteWriter.init(target: &out, alloc: alloc);
+    write_response(
+        w: vw.writer(),
+        status: 200u16,
+        content_type: "application/octet-stream",
+        body: "payload",
+        keep_alive: true,
+        include_etag: true,
+    ).expect(message: "write resp");
+    testing.expect_true(
+        cond: slices.starts_with(haystack: out.as_slice(), prefix: "HTTP/1.1 200 OK\r\n"),
+        message: "status line",
+    );
+    testing.expect_true(
+        cond: slices.contains(haystack: out.as_slice(), needle: "ETag: \""),
+        message: "has etag",
+    );
+
+    var jbuf = collections.vec_empty<Byte>();
+    defer jbuf.deinit(alloc: alloc);
+    var jvw = io.VecByteWriter.init(target: &jbuf, alloc: alloc);
+    write_json_error_body(w: jvw.writer(), code: "ERR_NOT_FOUND", message: "missing key");
+    testing.expect_bytes_eq(
+        actual: jbuf.as_slice(),
+        expected: "{\"error\":\"ERR_NOT_FOUND\",\"message\":\"missing key\"}",
+        message: "json error",
+    );
+}
+
+@fuzz
+function fuzz_http_parse(data: []const Byte) {
+    const res = parse_request(buf: data, max_body_bytes: 4096usize);
+    if let .Ok(req) = res {
+        if (req.consumed > len(value: data)) {
+            builtin.trap(message: "http fuzz invariant violated");
+        }
+        _ = len(value: path_view(buf: data, req: req));
+        _ = len(value: body_view(buf: data, req: req));
+        _ = len(value: query_view(buf: data, req: req));
+        _ = len(value: prefix_view(buf: data, req: req));
+    }
+}
+
+@bench
+function bench_http_parse_and_encode() {
+    const raw = "GET /kv/bench:key:1 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    const req = parse_request(buf: raw, max_body_bytes: 65536usize).expect(message: "bench http parse");
+    var resp_buf: [256usize]Byte;
+    var sw = io.SliceWriter.init(buf: resp_buf[0usize:256usize]);
+    write_response(
+        w: io.from_raw(raw: &sw),
+        status: 200u16,
+        content_type: "text/plain",
+        body: "ok",
+        keep_alive: req.keep_alive,
+        include_etag: false,
+    ).expect(message: "bench http write");
+    _ = sw.len_written();
+}

@@ -83,7 +83,12 @@ func computeBuildCacheKey(
 		}
 	}
 
-	extraFlags := encodeCacheFlags(parsed, opts)
+	watchErr := hashManifestWatchPaths(inputs.manifest, fileHashes)
+	if watchErr != nil {
+		return "", watchErr
+	}
+
+	extraFlags := encodeCacheFlags(inputs.manifest, parsed, opts)
 
 	return project.ComputeArtifactKey(
 		project.CompilerVersion(),
@@ -173,7 +178,47 @@ func hashSingleCacheFile(filePath string, fileHashes map[string]string) error {
 	return nil
 }
 
-func encodeCacheFlags(parsed buildFlags, opts driver.CompileOptions) string {
+func hashManifestWatchPaths(manifest *project.Manifest, fileHashes map[string]string) error {
+	if manifest == nil || len(manifest.Build.WatchPaths) == 0 {
+		return nil
+	}
+
+	for _, rel := range manifest.Build.WatchPaths {
+		full := rel
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(manifest.RootDir, full)
+		}
+
+		info, statErr := os.Stat(full)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				fileHashes["watch:"+full] = "missing"
+
+				continue
+			}
+
+			return fmt.Errorf("stat build watch path %q: %w", full, statErr)
+		}
+
+		if info.IsDir() {
+			dirErr := collectDirFileHashes(full, fileHashes)
+			if dirErr != nil {
+				return dirErr
+			}
+
+			continue
+		}
+
+		fileErr := hashSingleCacheFile(full, fileHashes)
+		if fileErr != nil {
+			return fileErr
+		}
+	}
+
+	return nil
+}
+
+func encodeCacheFlags(manifest *project.Manifest, parsed buildFlags, opts driver.CompileOptions) string {
 	stackProt := "auto"
 
 	if opts.StackProtector != nil {
@@ -199,6 +244,8 @@ func encodeCacheFlags(parsed buildFlags, opts driver.CompileOptions) string {
 	links := slices.Clone(opts.ExtraLinkPaths)
 	slices.Sort(links)
 
+	envParts := encodeTrackedEnvFlags(manifest)
+
 	return strings.Join([]string{
 		"nopie=" + boolFlagStr(opts.NoPIE),
 		"nocet=" + boolFlagStr(opts.NoCET),
@@ -211,7 +258,23 @@ func encodeCacheFlags(parsed buildFlags, opts driver.CompileOptions) string {
 		"sframe=" + boolFlagStr(opts.EmitSFrame),
 		"remaps=" + strings.Join(remaps, ","),
 		"links=" + strings.Join(links, ","),
+		"env=" + envParts,
 	}, ";")
+}
+
+func encodeTrackedEnvFlags(manifest *project.Manifest) string {
+	parts := []string{"BUILD_PATH_PREFIX_MAP=" + os.Getenv("BUILD_PATH_PREFIX_MAP")}
+
+	if manifest != nil && len(manifest.Build.EnvVars) > 0 {
+		names := slices.Clone(manifest.Build.EnvVars)
+		slices.Sort(names)
+
+		for _, name := range names {
+			parts = append(parts, name+"="+os.Getenv(name))
+		}
+	}
+
+	return strings.Join(parts, ",")
 }
 
 func boolFlagStr(val bool) string {

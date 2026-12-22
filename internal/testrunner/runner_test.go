@@ -88,6 +88,7 @@ func defaultTestRunOpts(dir string, stdout, stderr *bytes.Buffer) testrunner.Run
 	return testrunner.RunOptions{
 		TargetPath:        dir,
 		Filter:            "",
+		Mode:              0,
 		Timeout:           10 * time.Second,
 		Seed:              0,
 		Format:            testrunner.FormatHuman,

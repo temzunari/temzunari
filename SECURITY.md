@@ -46,7 +46,7 @@ Public release keys and historical/revoked key statuses are authoritatively trac
 minisign -Vm SHA256SUMS -H -P RWRG4d3HQFpiMWKrM1AFhZ114xdGVKMG8GFCyXb44dge+kwHEAivV/PF
 ```
 
-For full key lifecycle, scheduled overlap rotation, emergency revocation, and zero-exposure 1Password CLI (`op`) signing procedures, see [`docs/KEY_MANAGEMENT.md`](./docs/KEY_MANAGEMENT.md).
+Key statuses in [`keys/minisign/keyring.json`](./keys/minisign/keyring.json) are `active` (current signing key), `retired` (retained permanently to verify historical releases), and `revoked` (automatically rejected by `scripts/key-ops.sh verify`). Scheduled rotations publish cross-signed transition statements under `keys/minisign/rotations/`.
 
 ## Reporting a Security Issue
 

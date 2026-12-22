@@ -185,21 +185,21 @@ func (stats *CompileStats) WriteHuman(writer io.Writer) error {
 		return nil
 	}
 
-	reduced := max(0, stats.IRInstsBeforeOpt-stats.IRInstsAfterOpt)
+	delta := stats.IRInstsAfterOpt - stats.IRInstsBeforeOpt
 
 	_, err := fmt.Fprintf(
 		writer,
 		"Compiler stats:\n"+
 			"  AST top-level decls : %d\n"+
 			"  Monomorphized funcs : %d\n"+
-			"  SSA IR insts        : %d -> %d (reduced %d)\n"+
+			"  SSA IR insts        : %d -> %d (delta %+d)\n"+
 			"  Build cache         : %d hits / %d misses\n"+
 			"  Memory (heap/total) : %d KiB / %d KiB\n",
 		stats.ASTDecls,
 		stats.MonoFuncs,
 		stats.IRInstsBeforeOpt,
 		stats.IRInstsAfterOpt,
-		reduced,
+		delta,
 		stats.CacheHits,
 		stats.CacheMisses,
 		stats.PeakAllocBytes/kibDivisor,
@@ -224,6 +224,7 @@ func (stats *CompileStats) WriteJSON(writer io.Writer) error {
 		"monomorphized_funcs": stats.MonoFuncs,
 		"ir_insts_before_opt": stats.IRInstsBeforeOpt,
 		"ir_insts_after_opt":  stats.IRInstsAfterOpt,
+		"ir_insts_delta":      stats.IRInstsAfterOpt - stats.IRInstsBeforeOpt,
 		"ir_insts_reduced":    max(0, stats.IRInstsBeforeOpt-stats.IRInstsAfterOpt),
 		"cache_hits":          stats.CacheHits,
 		"cache_misses":        stats.CacheMisses,

@@ -63,22 +63,34 @@ func CheckExternalBuildScriptBoundary(root *Manifest, deps []ResolvedDep) error 
 	}
 
 	for _, dep := range deps {
-		scriptPath := filepath.Join(dep.LocalDir, BuildScriptFileName)
-
-		_, statErr := os.Stat(scriptPath)
-		if statErr != nil {
+		scriptName, hasScript := detectExternalBuildScript(dep.LocalDir)
+		if !hasScript {
 			continue
 		}
 
 		if !allowed[dep.Spec.Name] {
 			return fmt.Errorf(
 				"%w: dependency %q has %s; add %q to [security] allow_build_scripts in %s to permit",
-				ErrBuildScriptDenied, dep.Spec.Name, BuildScriptFileName, dep.Spec.Name, ManifestFileName,
+				ErrBuildScriptDenied, dep.Spec.Name, scriptName, dep.Spec.Name, ManifestFileName,
 			)
 		}
 	}
 
 	return nil
+}
+
+func detectExternalBuildScript(depDir string) (string, bool) {
+	_, statErr := os.Stat(filepath.Join(depDir, BuildScriptFileName))
+	if statErr == nil {
+		return BuildScriptFileName, true
+	}
+
+	depManifest, err := LoadManifest(depDir)
+	if err == nil && depManifest.Build.Script != "" {
+		return depManifest.Build.Script, true
+	}
+
+	return "", false
 }
 
 // ComputeBuildScriptCacheKey computes a deterministic SHA-256 key over `build.tmznr`,

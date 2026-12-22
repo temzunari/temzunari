@@ -47,10 +47,14 @@ func toLSPDiagnostics(snap *DocSnapshot) []Diagnostic {
 	out := make([]Diagnostic, 0, len(snap.Diagnostics))
 
 	for _, item := range snap.Diagnostics {
-		primarySpan, ok := item.PrimarySpan()
+		primarySpan, hasPrimary := item.PrimarySpan()
+		if hasPrimary && snap.SrcFile != nil && primarySpan.File != snap.SrcFile.ID() {
+			continue
+		}
+
 		rng := zeroRange()
 
-		if ok {
+		if hasPrimary {
 			_, mapped, valid := spanToLSPRange(snap.FileSet, primarySpan)
 			if valid {
 				rng = mapped
@@ -325,7 +329,7 @@ func computeCodeActions(snap *DocSnapshot, reqRange Range) []CodeAction {
 	var actions []CodeAction
 
 	for _, item := range snap.Diagnostics {
-		if !diagMatchesActionRange(snap.FileSet, item, reqRange) {
+		if !diagMatchesActionRange(snap, item, reqRange) {
 			continue
 		}
 
@@ -335,7 +339,7 @@ func computeCodeActions(snap *DocSnapshot, reqRange Range) []CodeAction {
 	return actions
 }
 
-func diagMatchesActionRange(fileSet *source.FileSet, item diag.Diagnostic, reqRange Range) bool {
+func diagMatchesActionRange(snap *DocSnapshot, item diag.Diagnostic, reqRange Range) bool {
 	if len(item.Suggestions) == 0 {
 		return false
 	}
@@ -345,7 +349,11 @@ func diagMatchesActionRange(fileSet *source.FileSet, item diag.Diagnostic, reqRa
 		return true
 	}
 
-	_, diagRng, valid := spanToLSPRange(fileSet, pSpan)
+	if snap.SrcFile != nil && pSpan.File != snap.SrcFile.ID() {
+		return false
+	}
+
+	_, diagRng, valid := spanToLSPRange(snap.FileSet, pSpan)
 
 	return !valid || rangesOverlap(diagRng, reqRange)
 }
@@ -397,12 +405,14 @@ func isCommentSemanticToken(kind lexer.TokenKind) bool {
 	return kind == lexer.TokenLineComment || kind == lexer.TokenBlockComment || kind == lexer.TokenShebang
 }
 
-func computeWorkspaceSymbols(db *Database, query string) []SymbolInformation {
+func computeWorkspaceSymbols(database *Database, query string) []SymbolInformation {
+	database.IndexWorkspaceFiles()
+
 	normQuery := strings.ToLower(strings.TrimSpace(query))
 
 	var out []SymbolInformation
 
-	for _, doc := range db.AllSnapshots() {
+	for _, doc := range database.AllSnapshots() {
 		if doc.Program == nil {
 			continue
 		}

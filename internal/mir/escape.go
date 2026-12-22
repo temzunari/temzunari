@@ -175,6 +175,7 @@ func (set *localBitSet) hasExternalOrParam() bool {
 // funcEscapeSummary captures interprocedural parameter escape/flow behavior for one MIR function.
 type funcEscapeSummary struct {
 	paramCount          int
+	returnsExternal     bool
 	paramDirectToReturn []bool
 	paramDerefToReturn  []bool
 	paramDirectToGlobal []bool
@@ -194,6 +195,7 @@ func newFuncEscapeSummary(paramCount int) *funcEscapeSummary {
 
 	return &funcEscapeSummary{
 		paramCount:          paramCount,
+		returnsExternal:     false,
 		paramDirectToReturn: make([]bool, paramCount),
 		paramDerefToReturn:  make([]bool, paramCount),
 		paramDirectToGlobal: make([]bool, paramCount),
@@ -205,6 +207,7 @@ func newFuncEscapeSummary(paramCount int) *funcEscapeSummary {
 
 func newConservativeSummary(paramCount int) *funcEscapeSummary {
 	sum := newFuncEscapeSummary(paramCount)
+	sum.returnsExternal = true
 
 	for idx := range paramCount {
 		sum.paramDirectToReturn[idx] = true
@@ -215,6 +218,8 @@ func newConservativeSummary(paramCount int) *funcEscapeSummary {
 }
 
 func (sum *funcEscapeSummary) unionFrom(other *funcEscapeSummary) {
+	sum.returnsExternal = sum.returnsExternal || other.returnsExternal
+
 	limit := min(sum.paramCount, other.paramCount)
 	for idx := range limit {
 		sum.paramDirectToReturn[idx] = sum.paramDirectToReturn[idx] || other.paramDirectToReturn[idx]
@@ -229,11 +234,42 @@ func (sum *funcEscapeSummary) unionFrom(other *funcEscapeSummary) {
 	}
 }
 
+type vtableSlotKey struct {
+	trait *sema.TraitInfo
+	slot  uint32
+}
+
 type escapeProgramCtx struct {
-	prog        *Program
-	summaries   []*funcEscapeSummary
-	addrTaken   []FuncID
-	vtableSlots map[uint32][]FuncID
+	prog           *Program
+	summaries      []*funcEscapeSummary
+	addrTaken      []FuncID
+	vtableSlots    map[vtableSlotKey][]FuncID
+	vtableSlotsAny map[uint32][]FuncID
+	typeRefCache   map[*sema.Type]bool
+}
+
+func (ctx *escapeProgramCtx) vtableTargetsFor(trait *sema.TraitInfo, slot uint32) []FuncID {
+	if trait != nil {
+		return ctx.vtableSlots[vtableSlotKey{trait: trait, slot: slot}]
+	}
+
+	return ctx.vtableSlotsAny[slot]
+}
+
+func (ctx *escapeProgramCtx) typeMayContainRef(typ *sema.Type) bool {
+	typ = unwrapDistinct(typ)
+	if typ == nil {
+		return false
+	}
+
+	if cached, ok := ctx.typeRefCache[typ]; ok {
+		return cached
+	}
+
+	res := typeMayContainRef(typ, nil)
+	ctx.typeRefCache[typ] = res
+
+	return res
 }
 
 type escapeAnalyzer struct {
@@ -259,29 +295,12 @@ func analyzeEscapes(prog *Program) error {
 }
 
 func computeProgramEscapeSummaries(ctx *escapeProgramCtx) {
-	maxIters := len(ctx.prog.Funcs) + escapeSummaryExtraIt
-	for range maxIters {
-		if !runEscapeSummaryPass(ctx) {
-			return
-		}
+	graph := buildEscapeCallGraph(ctx)
+	sccs := computeCallGraphSCCs(graph)
+
+	for _, comp := range sccs {
+		solveEscapeSCC(ctx, graph, comp)
 	}
-}
-
-func runEscapeSummaryPass(ctx *escapeProgramCtx) bool {
-	changed := false
-
-	for idx, mirFunc := range ctx.prog.Funcs {
-		if mirFunc == nil || mirFunc.IsExtern || len(mirFunc.Blocks) == 0 {
-			continue
-		}
-
-		analyzer := runFuncPointsTo(ctx, mirFunc, ctx.summaries[idx])
-		if analyzer.summaryChanged {
-			changed = true
-		}
-	}
-
-	return changed
 }
 
 func checkProgramEscapes(ctx *escapeProgramCtx) error {
@@ -316,13 +335,15 @@ func buildEscapeProgramCtx(prog *Program) *escapeProgramCtx {
 		}
 	}
 
-	addrTaken, vtableSlots := collectIndirectCallTargets(prog)
+	addrTaken, vtableSlots, vtableSlotsAny := collectIndirectCallTargets(prog)
 
 	return &escapeProgramCtx{
-		prog:        prog,
-		summaries:   summaries,
-		addrTaken:   addrTaken,
-		vtableSlots: vtableSlots,
+		prog:           prog,
+		summaries:      summaries,
+		addrTaken:      addrTaken,
+		vtableSlots:    vtableSlots,
+		vtableSlotsAny: vtableSlotsAny,
+		typeRefCache:   make(map[*sema.Type]bool),
 	}
 }
 
@@ -349,14 +370,17 @@ func buildExternEscapeSummary(mirFunc *Func) *funcEscapeSummary {
 	return sum
 }
 
-func collectIndirectCallTargets(prog *Program) ([]FuncID, map[uint32][]FuncID) {
+func collectIndirectCallTargets(prog *Program) ([]FuncID, map[vtableSlotKey][]FuncID, map[uint32][]FuncID) {
 	seen := make(map[FuncID]bool)
-	vtableSlots := make(map[uint32][]FuncID)
+	vtableSlots := make(map[vtableSlotKey][]FuncID)
+	vtableSlotsAny := make(map[uint32][]FuncID)
 
 	for _, vt := range prog.VTables {
 		for slotIdx, fnID := range vt.Methods {
 			slot := clampUint32(slotIdx)
-			vtableSlots[slot] = append(vtableSlots[slot], fnID)
+			key := vtableSlotKey{trait: vt.Trait, slot: slot}
+			vtableSlots[key] = append(vtableSlots[key], fnID)
+			vtableSlotsAny[slot] = append(vtableSlotsAny[slot], fnID)
 			seen[fnID] = true
 		}
 	}
@@ -374,7 +398,7 @@ func collectIndirectCallTargets(prog *Program) ([]FuncID, map[uint32][]FuncID) {
 		addrTaken = append(addrTaken, fnID)
 	}
 
-	return addrTaken, vtableSlots
+	return addrTaken, vtableSlots, vtableSlotsAny
 }
 
 func collectFuncAddrTargetsInFunc(mirFunc *Func, seen map[FuncID]bool) {
@@ -545,7 +569,7 @@ func (ea *escapeAnalyzer) stepBlock(block *BasicBlock) {
 
 func (ea *escapeAnalyzer) stepTerminator(term *Terminator) {
 	if term.Kind == TermReturn && term.HasValue {
-		if typeMayContainRef(ea.fn.ReturnType, nil) {
+		if ea.ctx.typeMayContainRef(ea.fn.ReturnType) {
 			retSet := ea.evalOperand(term.Value)
 			ea.recordReturnFlow(retSet)
 		}
@@ -571,7 +595,17 @@ func isStoreLikeBuiltin(builtin sema.BuiltinID) bool {
 		builtin == sema.BuiltinAtomicXchg
 }
 
+func isUnsafeCellBuiltin(builtin sema.BuiltinID) bool {
+	return builtin == sema.BuiltinUnsafeCellNew ||
+		builtin == sema.BuiltinUnsafeCellGet ||
+		builtin == sema.BuiltinUnsafeCellIntoInner
+}
+
 func isProvenancePreservingBuiltin(builtin sema.BuiltinID) bool {
+	if isUnsafeCellBuiltin(builtin) {
+		return true
+	}
+
 	return builtin == sema.BuiltinSlicePtr || builtin == sema.BuiltinSliceFromRaw ||
 		builtin == sema.BuiltinMultiFromSingle || builtin == sema.BuiltinPtrFromAddr ||
 		builtin == sema.BuiltinPtrToAddr || builtin == sema.BuiltinIntBitCast ||
@@ -673,10 +707,10 @@ func (ea *escapeAnalyzer) evalCallSummaryResult(
 	argSets []localBitSet,
 ) localBitSet {
 	res := ea.emptySet()
-	res.external = true
+	res.external = summary.returnsExternal
 
 	dstType := ea.placeType(term.Dst)
-	if !typeMayContainRef(dstType, nil) {
+	if !ea.ctx.typeMayContainRef(dstType) {
 		return res
 	}
 
@@ -720,16 +754,16 @@ func (ea *escapeAnalyzer) resolveCallSummary(term *Terminator) *funcEscapeSummar
 	}
 
 	if term.Kind == TermCallDyn {
-		return ea.mergeVTableSlotSummary(term.VTableSlot, len(term.Args))
+		return ea.mergeVTableSlotSummary(term.DynTrait, term.VTableSlot, len(term.Args))
 	}
 
 	return ea.mergeIndirectSummary(len(term.Args), term.IsClosure)
 }
 
-func (ea *escapeAnalyzer) mergeVTableSlotSummary(slot uint32, argCount int) *funcEscapeSummary {
+func (ea *escapeAnalyzer) mergeVTableSlotSummary(trait *sema.TraitInfo, slot uint32, argCount int) *funcEscapeSummary {
 	merged := newFuncEscapeSummary(argCount)
 
-	for _, fnID := range ea.ctx.vtableSlots[slot] {
+	for _, fnID := range ea.ctx.vtableTargetsFor(trait, slot) {
 		if int(fnID) < len(ea.ctx.summaries) && ea.ctx.summaries[fnID] != nil {
 			// VTable methods take `self` as param 0, while TermCallDyn passes `self` in CalleeOp
 			// and explicit arguments in term.Args; shift by 1 when merging non-self params.
@@ -741,6 +775,8 @@ func (ea *escapeAnalyzer) mergeVTableSlotSummary(slot uint32, argCount int) *fun
 }
 
 func mergeShiftedSummary(dst, src *funcEscapeSummary, shift int) {
+	dst.returnsExternal = dst.returnsExternal || src.returnsExternal
+
 	for idx := range dst.paramCount {
 		srcIdx := idx + shift
 		if srcIdx >= src.paramCount {
@@ -802,6 +838,11 @@ func (ea *escapeAnalyzer) mergeIndirectSummary(argCount int, isClosure bool) *fu
 }
 
 func (ea *escapeAnalyzer) recordReturnFlow(retSet localBitSet) {
+	if retSet.external && !ea.summary.returnsExternal {
+		ea.summary.returnsExternal = true
+		ea.summaryChanged = true
+	}
+
 	forEachBit(retSet.paramDirect, func(paramIdx int) {
 		if paramIdx < ea.summary.paramCount && !ea.summary.paramDirectToReturn[paramIdx] {
 			ea.summary.paramDirectToReturn[paramIdx] = true
@@ -873,7 +914,7 @@ func (ea *escapeAnalyzer) flowIndirectStore(targets, rhs localBitSet) {
 }
 
 func (ea *escapeAnalyzer) assignToPlace(place Place, rhs localBitSet) {
-	if dstType := ea.placeType(place); dstType != nil && !typeMayContainRef(dstType, nil) && !place.IsGlobal {
+	if dstType := ea.placeType(place); dstType != nil && !ea.ctx.typeMayContainRef(dstType) && !place.IsGlobal {
 		if len(place.Projections) > 0 {
 			return
 		}
@@ -964,7 +1005,7 @@ func (ea *escapeAnalyzer) evalPlaceValue(place Place) localBitSet {
 
 	if len(place.Projections) > 0 {
 		finalType := ea.placeType(place)
-		if finalType != nil && !typeMayContainRef(finalType, nil) {
+		if finalType != nil && !ea.ctx.typeMayContainRef(finalType) {
 			return ea.emptySet()
 		}
 	}
@@ -1090,7 +1131,7 @@ func (ea *escapeAnalyzer) checkBlockEscapes(block *BasicBlock) error {
 
 func (ea *escapeAnalyzer) checkTermEscape(term *Terminator) error {
 	if term.Kind == TermReturn && term.HasValue {
-		if !typeMayContainRef(ea.fn.ReturnType, nil) {
+		if !ea.ctx.typeMayContainRef(ea.fn.ReturnType) {
 			return nil
 		}
 
@@ -1235,7 +1276,7 @@ func (ea *escapeAnalyzer) checkIndirectWriteEscape(targets, rhs localBitSet, spa
 }
 
 func (ea *escapeAnalyzer) checkStoreEscape(dst Place, rhs localBitSet, span source.Span) error {
-	if dstType := ea.placeType(dst); dstType != nil && !typeMayContainRef(dstType, nil) && len(dst.Projections) > 0 {
+	if dstType := ea.placeType(dst); dstType != nil && !ea.ctx.typeMayContainRef(dstType) && len(dst.Projections) > 0 {
 		return nil
 	}
 

@@ -110,7 +110,11 @@ type Unit struct {
 	AsmImports         []*sema.AsmImportInfo
 	GlobalCalls        map[*ast.CallExpr]ResolvedCall
 	GlobalFuncValues   map[ast.Expr]InstanceID
+	GlobalForInNext    map[*ast.ForInStmt]InstanceID
 	GlobalTraitOps     map[*ast.BinaryExpr]ResolvedCall
+	GlobalTryFromCalls map[*ast.TryExpr]ResolvedCall
+	GlobalIndexCalls   map[*ast.IndexExpr]ResolvedCall
+	GlobalIndexMutCalls map[*ast.IndexExpr]ResolvedCall
 	GlobalDynCoercions map[ast.Expr]string
 }
 

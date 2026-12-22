@@ -555,7 +555,7 @@ func addAllocatedTextAndDataHeaders(
 	if lay.hasTLS && lay.tlsFileSz > 0 {
 		builder.addHeaderOnly(
 			".tdata", progType, elfShfAlloc|elfShfWrite|elfShfTLS,
-			lay.rodataVAddr+lay.tlsImageOff, secOff(lay.rodataFileOff+lay.tlsImageOff),
+			lay.tlsImageVAddr(), secOff(lay.tlsImageFileOff()),
 			lay.tlsFileSz, max(lay.tlsAlign, 1),
 		)
 	}
@@ -563,7 +563,7 @@ func addAllocatedTextAndDataHeaders(
 	if lay.hasTLS && lay.tlsMemSz > lay.tlsFileSz {
 		builder.addHeaderOnly(
 			".tbss", elfShtNobits, elfShfAlloc|elfShfWrite|elfShfTLS,
-			lay.rodataVAddr+lay.tlsImageOff+lay.tlsFileSz, secOff(lay.rodataFileOff+lay.tlsImageOff+lay.tlsFileSz),
+			lay.tlsImageVAddr()+lay.tlsFileSz, secOff(lay.tlsImageFileOff()+lay.tlsFileSz),
 			lay.tlsMemSz-lay.tlsFileSz, max(lay.tlsAlign, 1),
 		)
 	}
@@ -664,7 +664,7 @@ func writeSplitDebugProgramHeaders(out []byte, lay *linkLayout, split splitDebug
 
 	if lay.hasTLS {
 		emitPhdr(
-			elfPtTLS, elfPfR, split.nobitsOff, lay.rodataVAddr+lay.tlsImageOff,
+			elfPtTLS, elfPfR, split.nobitsOff, lay.tlsImageVAddr(),
 			0, lay.tlsMemSz, max(lay.tlsAlign, 1),
 		)
 	}

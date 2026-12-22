@@ -206,6 +206,10 @@ func (watcher *linuxWatcher) processEventBuffer(data []byte) (bool, error) {
 }
 
 func (watcher *linuxWatcher) handleEvent(watchDesc int64, mask uint32, name string) (bool, error) {
+	if mask&syscall.IN_Q_OVERFLOW != 0 {
+		return true, nil
+	}
+
 	if mask&syscall.IN_IGNORED != 0 {
 		delete(watcher.wdToDir, watchDesc)
 

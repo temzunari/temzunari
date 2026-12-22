@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/temzunari/temzunari/internal/cst"
 	"github.com/temzunari/temzunari/internal/diag"
@@ -115,6 +114,41 @@ type streamItem struct {
 	trailingComm        *fmtToken
 	precedingLines      int
 	isGenericAngle      bool
+	isCaplessCaret      bool
+	isInlineBrace       bool
+	isSliceColon        bool
+	isUnaryOp           bool
+}
+
+type prevItemMeta struct {
+	kind           lexer.TokenKind
+	isGenericAngle bool
+	isCaplessCaret bool
+	isInlineBrace  bool
+	isSliceColon   bool
+	isUnaryOp      bool
+}
+
+func makePrevMeta(item streamItem) prevItemMeta {
+	return prevItemMeta{
+		kind:           item.tok.kind,
+		isGenericAngle: item.isGenericAngle,
+		isCaplessCaret: item.isCaplessCaret,
+		isInlineBrace:  item.isInlineBrace,
+		isSliceColon:   item.isSliceColon,
+		isUnaryOp:      item.isUnaryOp,
+	}
+}
+
+func simplePrevMeta(kind lexer.TokenKind) prevItemMeta {
+	return prevItemMeta{
+		kind:           kind,
+		isGenericAngle: false,
+		isCaplessCaret: false,
+		isInlineBrace:  false,
+		isSliceColon:   false,
+		isUnaryOp:      false,
+	}
 }
 
 const blankLineThreshold = 2
@@ -169,6 +203,10 @@ func groupTokensWithTrivia(raw []fmtToken) ([]streamItem, []fmtToken) {
 			trailingComm:        nil,
 			precedingLines:      newlines,
 			isGenericAngle:      false,
+			isCaplessCaret:      false,
+			isInlineBrace:       false,
+			isSliceColon:        false,
+			isUnaryOp:           false,
 		})
 		pendingComms = nil
 		blankBeforeC = false
@@ -202,6 +240,7 @@ type docStreamBuilder struct {
 func buildTokenStreamDoc(raw []fmtToken) Doc {
 	items, trailingComms := groupTokensWithTrivia(raw)
 	markGenericAngles(items)
+	annotateStreamItems(items)
 
 	builder := docStreamBuilder{items: items, pos: 0}
 	parts := builder.buildSequence(lexer.TokenEOF, false)
@@ -219,10 +258,9 @@ func buildTokenStreamDoc(raw []fmtToken) Doc {
 
 func (builder *docStreamBuilder) buildSequence(stopKind lexer.TokenKind, inSwitch bool) []Doc {
 	var (
-		parts       []Doc
-		prevKind    = lexer.TokenInvalid
-		prevGeneric = false
-		atStart     = true
+		parts   []Doc
+		prev    = simplePrevMeta(lexer.TokenInvalid)
+		atStart = true
 	)
 
 	for builder.pos < len(builder.items) {
@@ -231,20 +269,20 @@ func (builder *docStreamBuilder) buildSequence(stopKind lexer.TokenKind, inSwitc
 			return parts
 		}
 
-		parts, atStart = builder.emitLeadingTrivia(parts, item, atStart, prevKind)
+		parts, atStart = builder.emitLeadingTrivia(parts, item, atStart, prev.kind)
 		builder.pos++
 
 		var trailingComm *fmtToken
 
-		parts, prevKind, prevGeneric, trailingComm = builder.emitSequenceItem(
-			parts, item, prevKind, prevGeneric, atStart, inSwitch,
+		parts, prev, trailingComm = builder.emitSequenceItem(
+			parts, item, prev, atStart, inSwitch,
 		)
 		atStart = false
 
 		if trailingComm != nil {
 			parts = append(parts, Text(" "+trailingComm.text), HardLine())
 			atStart = true
-		} else if shouldBreakAfterToken(prevKind, item.tok.kind, builder.peekKind(), inSwitch) {
+		} else if shouldBreakAfterToken(prev, item.tok.kind, builder.peekKind(), inSwitch) {
 			parts = append(parts, HardLine())
 			atStart = true
 		}
@@ -256,26 +294,62 @@ func (builder *docStreamBuilder) buildSequence(stopKind lexer.TokenKind, inSwitc
 func (builder *docStreamBuilder) emitSequenceItem(
 	parts []Doc,
 	item streamItem,
-	prevKind lexer.TokenKind,
-	prevGeneric bool,
+	prev prevItemMeta,
 	atStart bool,
 	inSwitch bool,
-) ([]Doc, lexer.TokenKind, bool, *fmtToken) {
+) ([]Doc, prevItemMeta, *fmtToken) {
 	if item.tok.kind == lexer.TokenLBrace {
-		out, trailing := builder.emitBraceBlock(parts, item, prevKind)
+		if item.isInlineBrace {
+			out, trailing := builder.emitInlineBraceBlock(parts, prev)
+			nextPrev := simplePrevMeta(lexer.TokenRBrace)
+			nextPrev.isInlineBrace = true
 
-		return out, lexer.TokenRBrace, false, trailing
+			return out, nextPrev, trailing
+		}
+
+		out, trailing := builder.emitBraceBlock(parts, item, prev.kind)
+
+		return out, simplePrevMeta(lexer.TokenRBrace), trailing
 	}
 
 	if item.tok.kind == lexer.TokenLParen {
-		out, trailing := builder.emitParenGroup(parts, item, prevKind, prevGeneric)
+		out, trailing := builder.emitParenGroup(parts, item, prev)
 
-		return out, lexer.TokenRParen, false, trailing
+		return out, simplePrevMeta(lexer.TokenRParen), trailing
 	}
 
-	out := appendTokenWithSpacing(parts, item, prevKind, prevGeneric, atStart, inSwitch)
+	out := appendTokenWithSpacing(parts, item, prev, atStart, inSwitch)
 
-	return out, item.tok.kind, item.isGenericAngle, item.trailingComm
+	return out, makePrevMeta(item), item.trailingComm
+}
+
+func (builder *docStreamBuilder) emitInlineBraceBlock(parts []Doc, prev prevItemMeta) ([]Doc, *fmtToken) {
+	if len(parts) > 0 && needsSpaceBeforeOpenBrace(prev.kind) && !prev.isCaplessCaret {
+		parts = append(parts, Text(" "))
+	}
+
+	parts = append(parts, Text("{"))
+	innerPrev := lexer.TokenLBrace
+
+	for builder.pos < len(builder.items) {
+		cur := builder.items[builder.pos]
+		builder.pos++
+
+		if cur.tok.kind == lexer.TokenRBrace {
+			return append(parts, Text("}")), cur.trailingComm
+		}
+
+		if innerPrev == lexer.TokenComma || (innerPrev != lexer.TokenLBrace && cur.tok.kind == lexer.TokenKeywordAs) {
+			parts = append(parts, Text(" "))
+		} else if innerPrev == lexer.TokenKeywordAs {
+			parts = append(parts, Text(" "))
+		}
+
+		parts = append(parts, Text(cur.tok.text))
+		innerPrev = cur.tok.kind
+	}
+
+	return parts, nil
 }
 
 func (builder *docStreamBuilder) peekKind() lexer.TokenKind {
@@ -419,10 +493,9 @@ func isSwitchBlockHeader(items []streamItem, pos int) bool {
 func (builder *docStreamBuilder) emitParenGroup(
 	parts []Doc,
 	openItem streamItem,
-	prevKind lexer.TokenKind,
-	prevGeneric bool,
+	prev prevItemMeta,
 ) ([]Doc, *fmtToken) {
-	if needsSpaceBeforeOpenParen(prevKind, prevGeneric) {
+	if needsSpaceBeforeOpenParen(prev) {
 		parts = append(parts, Text(" "))
 	}
 
@@ -467,11 +540,10 @@ func (builder *docStreamBuilder) emitParenGroup(
 
 func (builder *docStreamBuilder) buildParenInner() (Doc, bool, *fmtToken) {
 	var (
-		parts       []Doc
-		prevKind    = lexer.TokenLParen
-		prevGeneric = false
-		atStart     = true
-		forceBreak  = false
+		parts      []Doc
+		prev       = simplePrevMeta(lexer.TokenLParen)
+		atStart    = true
+		forceBreak = false
 	)
 
 	for builder.pos < len(builder.items) {
@@ -506,8 +578,8 @@ func (builder *docStreamBuilder) buildParenInner() (Doc, bool, *fmtToken) {
 
 		var trailingComm *fmtToken
 
-		parts, prevKind, prevGeneric, atStart, trailingComm = builder.emitParenItem(
-			parts, item, prevKind, prevGeneric, atStart,
+		parts, prev, atStart, trailingComm = builder.emitParenItem(
+			parts, item, prev, atStart,
 		)
 
 		if trailingComm != nil {
@@ -546,20 +618,27 @@ func appendParenTrailingComment(
 func (builder *docStreamBuilder) emitParenItem(
 	parts []Doc,
 	item streamItem,
-	prevKind lexer.TokenKind,
-	prevGeneric bool,
+	prev prevItemMeta,
 	atStart bool,
-) ([]Doc, lexer.TokenKind, bool, bool, *fmtToken) {
+) ([]Doc, prevItemMeta, bool, *fmtToken) {
 	if item.tok.kind == lexer.TokenLParen {
-		out, trailing := builder.emitParenGroup(parts, item, prevKind, prevGeneric)
+		out, trailing := builder.emitParenGroup(parts, item, prev)
 
-		return out, lexer.TokenRParen, false, false, trailing
+		return out, simplePrevMeta(lexer.TokenRParen), false, trailing
 	}
 
 	if item.tok.kind == lexer.TokenLBrace {
-		out, trailing := builder.emitBraceBlock(parts, item, prevKind)
+		if item.isInlineBrace {
+			out, trailing := builder.emitInlineBraceBlock(parts, prev)
+			nextPrev := simplePrevMeta(lexer.TokenRBrace)
+			nextPrev.isInlineBrace = true
 
-		return out, lexer.TokenRBrace, false, false, trailing
+			return out, nextPrev, false, trailing
+		}
+
+		out, trailing := builder.emitBraceBlock(parts, item, prev.kind)
+
+		return out, simplePrevMeta(lexer.TokenRBrace), false, trailing
 	}
 
 	if item.tok.kind == lexer.TokenComma {
@@ -568,28 +647,27 @@ func (builder *docStreamBuilder) emitParenItem(
 			parts = append(parts, Line())
 		}
 
-		return parts, lexer.TokenComma, false, true, item.trailingComm
+		return parts, simplePrevMeta(lexer.TokenComma), true, item.trailingComm
 	}
 
-	out := appendTokenWithSpacing(parts, item, prevKind, prevGeneric, atStart, false)
+	out := appendTokenWithSpacing(parts, item, prev, atStart, false)
 
-	return out, item.tok.kind, item.isGenericAngle, false, item.trailingComm
+	return out, makePrevMeta(item), false, item.trailingComm
 }
 
 func appendTokenWithSpacing(
 	parts []Doc,
 	item streamItem,
-	prevKind lexer.TokenKind,
-	prevGeneric bool,
+	prev prevItemMeta,
 	atStart bool,
 	inSwitch bool,
 ) []Doc {
-	if !atStart && needsSpaceBetweenItems(prevKind, prevGeneric, item.tok.kind, item.isGenericAngle) {
+	if !atStart && needsSpaceBetweenItems(prev, item) {
 		parts = append(parts, Text(" "))
 	}
 
 	// Preserve single-line break between struct fields or attributes.
-	if !atStart && item.precedingLines >= 1 && shouldPreserveNewlineBefore(prevKind, item.tok.kind, inSwitch) {
+	if !atStart && item.precedingLines >= 1 && shouldPreserveNewlineBefore(prev.kind, item.tok.kind, inSwitch) {
 		parts = append(parts, HardLine())
 	}
 
@@ -623,19 +701,25 @@ func isRBraceFollower(kind lexer.TokenKind) bool {
 		lexer.TokenComma,
 		lexer.TokenSemicolon,
 		lexer.TokenRParen,
+		lexer.TokenDot,
+		lexer.TokenQuestion,
 	}, kind)
 }
 
-func shouldBreakAfterToken(curKind, prevKind, nextKind lexer.TokenKind, inSwitch bool) bool {
-	if curKind == lexer.TokenSemicolon {
+func shouldBreakAfterToken(prev prevItemMeta, rawPrevKind, nextKind lexer.TokenKind, inSwitch bool) bool {
+	if prev.kind == lexer.TokenSemicolon {
 		return !slices.Contains([]lexer.TokenKind{lexer.TokenRBrace, lexer.TokenEOF, lexer.TokenRParen}, nextKind)
 	}
 
-	if curKind == lexer.TokenRBrace {
+	if prev.kind == lexer.TokenRBrace {
+		if prev.isInlineBrace {
+			return false
+		}
+
 		return !isRBraceFollower(nextKind) && nextKind != lexer.TokenRBrace && nextKind != lexer.TokenEOF
 	}
 
-	return inSwitch && curKind == lexer.TokenColon && prevKind != lexer.TokenInvalid &&
+	return inSwitch && prev.kind == lexer.TokenColon && rawPrevKind != lexer.TokenInvalid &&
 		nextKind != lexer.TokenLBrace && nextKind != lexer.TokenRBrace
 }
 
@@ -645,8 +729,8 @@ func needsSpaceBeforeOpenBrace(prevKind lexer.TokenKind) bool {
 	}, prevKind)
 }
 
-func needsSpaceBeforeOpenParen(prevKind lexer.TokenKind, prevGeneric bool) bool {
-	if prevGeneric {
+func needsSpaceBeforeOpenParen(prev prevItemMeta) bool {
+	if prev.isGenericAngle || prev.isUnaryOp {
 		return false
 	}
 
@@ -654,11 +738,11 @@ func needsSpaceBeforeOpenParen(prevKind lexer.TokenKind, prevGeneric bool) bool 
 		lexer.TokenKeywordIf, lexer.TokenKeywordFor, lexer.TokenKeywordSwitch,
 		lexer.TokenKeywordReturn, lexer.TokenKeywordCase, lexer.TokenComma,
 		lexer.TokenColon, lexer.TokenEqual,
-	}, prevKind) {
+	}, prev.kind) {
 		return true
 	}
 
-	return isBinaryOpToken(prevKind)
+	return isBinaryOpToken(prev.kind) && !prev.isCaplessCaret
 }
 
 func isGenericAngleToken(kind lexer.TokenKind) bool {
@@ -669,25 +753,85 @@ func isGenericCloseToken(kind lexer.TokenKind) bool {
 	return kind == lexer.TokenGreater || kind == lexer.TokenGreaterGreater
 }
 
-func needsSpaceBetweenItems(
-	prev lexer.TokenKind,
-	prevGeneric bool,
-	cur lexer.TokenKind,
-	curGeneric bool,
-) bool {
-	if curGeneric && isGenericAngleToken(cur) {
+func needsSpaceBetweenItems(prev prevItemMeta, cur streamItem) bool {
+	if handled, need := caplessOrInlineSpacing(prev, cur); handled {
+		return need
+	}
+
+	if handled, need := genericAngleSpacing(prev, cur); handled {
+		return need
+	}
+
+	if handled, need := sliceOrUnarySpacing(prev, cur); handled {
+		return need
+	}
+
+	return needsSpaceBetween(prev.kind, cur.tok.kind)
+}
+
+func caplessOrInlineSpacing(prev prevItemMeta, cur streamItem) (bool, bool) {
+	if cur.isCaplessCaret {
+		return true, false
+	}
+
+	if prev.isCaplessCaret {
+		need := !isTightBefore(cur.tok.kind) && !cur.isGenericAngle && cur.tok.kind != lexer.TokenLBrace
+
+		return true, need
+	}
+
+	if prev.isInlineBrace && prev.kind == lexer.TokenRBrace {
+		need := !isTightBefore(cur.tok.kind) && !cur.isGenericAngle && cur.tok.kind != lexer.TokenLParen
+
+		return true, need
+	}
+
+	return false, false
+}
+
+func genericAngleSpacing(prev prevItemMeta, cur streamItem) (bool, bool) {
+	if cur.isGenericAngle && isGenericAngleToken(cur.tok.kind) {
+		return true, false
+	}
+
+	if prev.isGenericAngle && prev.kind == lexer.TokenLess {
+		return true, false
+	}
+
+	if prev.isGenericAngle && isGenericCloseToken(prev.kind) {
+		need := !isTightBefore(cur.tok.kind) && cur.tok.kind != lexer.TokenLParen && cur.tok.kind != lexer.TokenLBracket
+
+		return true, need
+	}
+
+	return false, false
+}
+
+func sliceOrUnarySpacing(prev prevItemMeta, cur streamItem) (bool, bool) {
+	if prev.isSliceColon {
+		return true, false
+	}
+
+	if prev.isUnaryOp {
+		need := (prev.kind == lexer.TokenMinus && cur.tok.kind == lexer.TokenMinus) ||
+			(prev.kind == lexer.TokenPlus && cur.tok.kind == lexer.TokenPlus)
+
+		return true, need
+	}
+
+	if cur.isUnaryOp {
+		return true, needsSpaceBeforeUnaryOp(prev)
+	}
+
+	return false, false
+}
+
+func needsSpaceBeforeUnaryOp(prev prevItemMeta) bool {
+	if isTightAfter(prev.kind) || prev.kind == lexer.TokenRBracket {
 		return false
 	}
 
-	if prevGeneric && prev == lexer.TokenLess {
-		return false
-	}
-
-	if prevGeneric && isGenericCloseToken(prev) {
-		return !isTightBefore(cur) && cur != lexer.TokenLParen && cur != lexer.TokenLBracket
-	}
-
-	return needsSpaceBetween(prev, cur)
+	return true
 }
 
 func needsSpaceBetween(prev, cur lexer.TokenKind) bool {
@@ -697,7 +841,7 @@ func needsSpaceBetween(prev, cur lexer.TokenKind) bool {
 
 	if cur == lexer.TokenDot {
 		return !slices.Contains([]lexer.TokenKind{
-			lexer.TokenIdent, lexer.TokenRParen, lexer.TokenRBracket,
+			lexer.TokenIdent, lexer.TokenRParen, lexer.TokenRBracket, lexer.TokenRBrace,
 			lexer.TokenLParen, lexer.TokenLBracket, lexer.TokenGreater, lexer.TokenGreaterGreater,
 		}, prev)
 	}
@@ -748,10 +892,6 @@ func isTightAfter(kind lexer.TokenKind) bool {
 }
 
 func isUnaryContext(prev, cur lexer.TokenKind) bool {
-	if isPrefixUnaryOp(cur) && isUnaryPrefixPreceder(prev) {
-		return true
-	}
-
 	if prev == lexer.TokenStar && isPointerElemStart(cur) {
 		return true
 	}
@@ -762,13 +902,6 @@ func isUnaryContext(prev, cur lexer.TokenKind) bool {
 func isPrefixUnaryOp(kind lexer.TokenKind) bool {
 	return slices.Contains([]lexer.TokenKind{
 		lexer.TokenMinus, lexer.TokenPlus, lexer.TokenAmp, lexer.TokenStar,
-	}, kind)
-}
-
-func isUnaryPrefixPreceder(kind lexer.TokenKind) bool {
-	return slices.Contains([]lexer.TokenKind{
-		lexer.TokenLParen, lexer.TokenLBracket, lexer.TokenComma, lexer.TokenColon,
-		lexer.TokenEqual, lexer.TokenKeywordReturn, lexer.TokenSemicolon, lexer.TokenBang,
 	}, kind)
 }
 
@@ -790,67 +923,4 @@ func isBinaryOpToken(kind lexer.TokenKind) bool {
 		lexer.TokenPipeEqual, lexer.TokenCaretEqual, lexer.TokenLessLessEqual,
 		lexer.TokenGreaterGreaterEqual,
 	}, kind)
-}
-
-// UnifiedDiff produces a minimal unified diff string comparing before and after for path.
-func UnifiedDiff(path, before, after string) string {
-	if before == after {
-		return ""
-	}
-
-	oldLines := splitLinesKeepEmpty(before)
-	newLines := splitLinesKeepEmpty(after)
-	prefix := commonDiffPrefix(oldLines, newLines)
-	oldEnd, newEnd := commonDiffSuffix(oldLines, newLines, prefix)
-
-	var builder strings.Builder
-
-	fmt.Fprintf(&builder, "--- a/%s\n+++ b/%s\n", path, path)
-	fmt.Fprintf(&builder, "@@ -1,%d +1,%d @@\n", len(oldLines), len(newLines))
-
-	writePrefixedLines(&builder, " ", oldLines[:prefix])
-	writePrefixedLines(&builder, "-", oldLines[prefix:oldEnd])
-	writePrefixedLines(&builder, "+", newLines[prefix:newEnd])
-	writePrefixedLines(&builder, " ", oldLines[oldEnd:])
-
-	return builder.String()
-}
-
-func commonDiffPrefix(oldLines, newLines []string) int {
-	prefix := 0
-	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
-		prefix++
-	}
-
-	return prefix
-}
-
-func commonDiffSuffix(oldLines, newLines []string, prefix int) (int, int) {
-	oldEnd := len(oldLines)
-	newEnd := len(newLines)
-
-	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
-		oldEnd--
-		newEnd--
-	}
-
-	return oldEnd, newEnd
-}
-
-func writePrefixedLines(builder *strings.Builder, prefix string, lines []string) {
-	for _, line := range lines {
-		builder.WriteString(prefix)
-		builder.WriteString(line)
-		builder.WriteByte('\n')
-	}
-}
-
-func splitLinesKeepEmpty(text string) []string {
-	if text == "" {
-		return nil
-	}
-
-	trimmed := strings.TrimSuffix(text, "\n")
-
-	return strings.Split(trimmed, "\n")
 }

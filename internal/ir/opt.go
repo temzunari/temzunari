@@ -29,20 +29,43 @@ func Optimize(mod *Module, level OptLevel) error {
 		return nil
 	}
 
-	// Module-level passes: devirtualize direct/vtable calls, then inline small helpers.
+	// Pre-inline cleanup shrinks callees (SROA/SCCP/DCE) before measuring inline budgets.
 	passDevirtualize(mod)
-	passInlining(mod)
+	optimizeFuncsPreInlineParallel(mod, mod.Funcs)
 
-	optimizeFuncsParallel(mod, mod.Funcs)
+	if passInlining(mod) {
+		optimizeFuncsPreInlineParallel(mod, mod.Funcs)
+	}
 
-	// Re-run devirtualization after SROA/inlining exposed concrete vtable pointers, then prune dead functions.
+	// Second devirtualize + inline round unlocks direct calls exposed by SROA/inlining
+	// (e.g. `*dyn Writer` constructed in a helper and passed into `write_response`).
+	passDevirtualize(mod)
+
+	if passInlining(mod) {
+		optimizeFuncsPreInlineParallel(mod, mod.Funcs)
+	}
+
+	runPostFixpointParallel(mod, mod.Funcs)
 	passDevirtualize(mod)
 	passModuleDCE(mod)
 
 	return nil
 }
 
-func optimizeFuncsParallel(mod *Module, funcs []*Func) {
+func optimizeFuncsPreInlineParallel(mod *Module, funcs []*Func) {
+	runFuncPool(funcs, func(fn *Func) {
+		optimizeFuncFixpointOnly(mod, fn)
+	})
+}
+
+func runPostFixpointParallel(mod *Module, funcs []*Func) {
+	runFuncPool(funcs, func(fn *Func) {
+		runPostFixpointOptPasses(mod, fn)
+		compactReachableBlocks(fn)
+	})
+}
+
+func runFuncPool(funcs []*Func, workFn func(*Func)) {
 	work := make([]*Func, 0, len(funcs))
 
 	for _, fn := range funcs {
@@ -54,7 +77,7 @@ func optimizeFuncsParallel(mod *Module, funcs []*Func) {
 	workers := min(runtime.GOMAXPROCS(0), len(work))
 	if workers <= 1 {
 		for _, fn := range work {
-			optimizeFunc(mod, fn)
+			workFn(fn)
 		}
 
 		return
@@ -77,7 +100,7 @@ func optimizeFuncsParallel(mod *Module, funcs []*Func) {
 					return
 				}
 
-				optimizeFunc(mod, work[idx])
+				workFn(work[idx])
 			}
 		}()
 	}
@@ -115,8 +138,9 @@ func (cache *funcAnalysisCache) getDom(irFunc *Func) *domTree {
 	return &cache.dom
 }
 
-func optimizeFunc(mod *Module, irFunc *Func) {
+func optimizeFuncFixpointOnly(mod *Module, irFunc *Func) {
 	passSROA(irFunc)
+	passOptimizeStackSlots(irFunc)
 
 	var cache funcAnalysisCache
 
@@ -127,7 +151,11 @@ func optimizeFunc(mod *Module, irFunc *Func) {
 		}
 	}
 
-	runPostFixpointOptPasses(mod, irFunc)
+	if passOptimizeStackSlots(irFunc) {
+		cache.invalidate()
+		runFuncOptIteration(mod, irFunc, &cache)
+	}
+
 	compactReachableBlocks(irFunc)
 }
 
@@ -408,22 +436,27 @@ func replaceAllUses(irFunc *Func, oldVal, newVal ValueID) {
 	irFunc.ReplaceAllUses(oldVal, newVal)
 }
 
-// passModuleDCE removes unreachable non-extern internal functions after inlining and devirtualization,
-// compacting mod.Funcs and remapping all FuncID references across the module.
+// passModuleDCE removes unreachable non-extern internal functions and unreferenced read-only data
+// objects (such as dead trait vtables after devirtualization), compacting mod.Funcs and
+// mod.ReadOnlyData and remapping all FuncID and DataID references across the module.
 func passModuleDCE(mod *Module) {
 	if len(mod.Funcs) == 0 {
 		return
 	}
 
-	live := collectLiveModuleFuncs(mod)
-	liveCount := countLiveFuncs(mod.Funcs, live)
+	liveFuncs, liveData := collectLiveModuleReachability(mod)
+	liveFuncCount := countLiveFuncs(mod.Funcs, liveFuncs)
 
-	if liveCount == len(mod.Funcs) {
-		return
+	if liveFuncCount < len(mod.Funcs) {
+		remap := compactModuleFuncs(mod, liveFuncs, liveFuncCount)
+		remapModuleFuncRefs(mod, remap)
 	}
 
-	remap := compactModuleFuncs(mod, live, liveCount)
-	remapModuleFuncRefs(mod, remap)
+	liveDataCount := countLiveFlags(liveData)
+	if liveDataCount < len(mod.ReadOnlyData) {
+		dataRemap := compactModuleReadOnlyData(mod, liveData, liveDataCount)
+		remapModuleDataRefs(mod, dataRemap)
+	}
 }
 
 func countLiveFuncs(funcs []*Func, live []bool) int {
@@ -436,6 +469,80 @@ func countLiveFuncs(funcs []*Func, live []bool) int {
 	}
 
 	return count
+}
+
+func countLiveFlags(flags []bool) int {
+	count := 0
+
+	for _, isLive := range flags {
+		if isLive {
+			count++
+		}
+	}
+
+	return count
+}
+
+func compactModuleReadOnlyData(mod *Module, liveData []bool, liveCount int) []DataID {
+	remap := make([]DataID, len(mod.ReadOnlyData))
+	compacted := make([]DataObject, 0, liveCount)
+	dedup := make(map[string]DataID, liveCount)
+
+	for oldIdx, obj := range mod.ReadOnlyData {
+		if !liveData[oldIdx] {
+			remap[oldIdx] = NoDataID
+
+			continue
+		}
+
+		newID := DataID(clampUint32(len(compacted)))
+		remap[oldIdx] = newID
+		obj.ID = newID
+		compacted = append(compacted, obj)
+
+		if len(obj.Relocs) == 0 {
+			dedup[string(obj.Bytes)] = newID
+		}
+	}
+
+	mod.ReadOnlyData = compacted
+	mod.rodataDedup = dedup
+
+	return remap
+}
+
+func remapModuleDataRefs(mod *Module, remap []DataID) {
+	for _, irFunc := range mod.Funcs {
+		if irFunc == nil || irFunc.IsExtern {
+			continue
+		}
+
+		for blockIdx := range irFunc.Blocks {
+			block := &irFunc.Blocks[blockIdx]
+			for _, instID := range block.Insts {
+				remapInstDataID(&irFunc.Insts[instID], remap)
+			}
+
+			if block.Term != NoInstID {
+				remapInstDataID(&irFunc.Insts[block.Term], remap)
+			}
+		}
+	}
+}
+
+func remapInstDataID(inst *Inst, remap []DataID) {
+	if !instUsesDataID(inst.Op) || inst.DataID == NoDataID || int(inst.DataID) >= len(remap) {
+		return
+	}
+
+	if newID := remap[inst.DataID]; newID != NoDataID {
+		inst.DataID = newID
+	}
+}
+
+func instUsesDataID(op Op) bool {
+	return op == OpDataAddr || op == OpTrap ||
+		op == OpCheckedAdd || op == OpCheckedSub || op == OpCheckedMul
 }
 
 func compactModuleFuncs(mod *Module, live []bool, liveCount int) []FuncID {
@@ -454,7 +561,10 @@ func compactModuleFuncs(mod *Module, live []bool, liveCount int) []FuncID {
 	}
 
 	mod.Funcs = compacted
-	mod.EntryFunc = remap[mod.EntryFunc]
+
+	if mod.EntryFunc != NoFuncID {
+		mod.EntryFunc = remap[mod.EntryFunc]
+	}
 
 	if mod.HasInitFunc {
 		mod.InitFunc = remap[mod.InitFunc]
@@ -483,6 +593,7 @@ type moduleReachState struct {
 	live      []bool
 	liveData  []bool
 	funcBySym map[string]FuncID
+	dataBySym map[string]DataID
 	queue     []FuncID
 }
 
@@ -507,6 +618,20 @@ func (st *moduleReachState) markDataRelocs(dataID DataID) {
 		if targetID, ok := st.funcBySym[reloc.Symbol]; ok {
 			st.markFunc(targetID)
 		}
+
+		if targetData, ok := st.dataBySym[reloc.Symbol]; ok {
+			st.markDataRelocs(targetData)
+		}
+	}
+}
+
+func (st *moduleReachState) scanInst(inst *Inst) {
+	if inst.Op == OpCall || inst.Op == OpFuncAddr {
+		st.markFunc(inst.Callee)
+	}
+
+	if instUsesDataID(inst.Op) && inst.DataID != NoDataID {
+		st.markDataRelocs(inst.DataID)
 	}
 }
 
@@ -516,29 +641,38 @@ func (st *moduleReachState) scanFunc(irFunc *Func) {
 	}
 
 	for _, blockID := range computeRPO(irFunc) {
-		for _, instID := range irFunc.Blocks[blockID].Insts {
-			inst := &irFunc.Insts[instID]
-			if inst.Op == OpCall || inst.Op == OpFuncAddr {
-				st.markFunc(inst.Callee)
-			}
+		block := &irFunc.Blocks[blockID]
+		for _, instID := range block.Insts {
+			st.scanInst(&irFunc.Insts[instID])
+		}
 
-			if inst.Op == OpDataAddr {
-				st.markDataRelocs(inst.DataID)
-			}
+		if block.Term != NoInstID {
+			st.scanInst(&irFunc.Insts[block.Term])
 		}
 	}
 }
 
-func collectLiveModuleFuncs(mod *Module) []bool {
+func collectLiveModuleReachability(mod *Module) ([]bool, []bool) {
 	state := &moduleReachState{
 		mod:       mod,
 		live:      make([]bool, len(mod.Funcs)),
 		liveData:  make([]bool, len(mod.ReadOnlyData)),
 		funcBySym: make(map[string]FuncID, len(mod.Funcs)),
+		dataBySym: make(map[string]DataID, len(mod.ReadOnlyData)),
 		queue:     make([]FuncID, 0, len(mod.Funcs)),
 	}
 
-	state.markFunc(mod.EntryFunc)
+	for idx, obj := range mod.ReadOnlyData {
+		state.dataBySym[obj.Symbol] = DataID(clampUint32(idx))
+	}
+
+	if mod.EntryFunc != NoFuncID {
+		state.markFunc(mod.EntryFunc)
+	} else {
+		for idx := range mod.Funcs {
+			state.markFunc(FuncID(clampUint32(idx)))
+		}
+	}
 
 	if mod.HasInitFunc {
 		state.markFunc(mod.InitFunc)
@@ -564,7 +698,7 @@ func collectLiveModuleFuncs(mod *Module) []bool {
 		state.scanFunc(mod.Funcs[currID])
 	}
 
-	return state.live
+	return state.live, state.liveData
 }
 
 func isInternalMangledName(linkName string) bool {

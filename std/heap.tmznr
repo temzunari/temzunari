@@ -149,17 +149,56 @@ implement PageAllocator {
     }
 }
 
-// GeneralPurposeAllocator: size-class segregated free-list slab allocator + direct mmap for large blocks (OS Layer).
+// GeneralPurposeAllocator: thread-safe size-class segregated free-list slab allocator + direct mmap for large blocks (OS Layer).
 // Size classes (9 classes): 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 bytes.
+// Slabs are 8 KiB with a 16-byte intrusive SlabHeader so `deinit()` can return all slab memory to the OS.
 const GPA_CLASS_COUNT: USize = 9usize;
+const GPA_SLAB_SIZE: USize = 8192usize;
 
 type FreeNode struct {
     next: USize
 }
 
+type SlabHeader struct {
+    next_slab: USize
+    map_size: USize
+}
+
 public type GeneralPurposeAllocator struct {
+    lock_state: UnsafeCell<UInt32>
     free_heads: [9usize]USize
+    slab_head: USize
     slab_count: USize
+}
+
+function gpa_lock(state_ptr: *UInt32) {
+    const prev = builtin.atomic_cmpxchg<UInt32>(
+        ptr: state_ptr,
+        expected: 0u32,
+        desired: 1u32,
+        success_order: builtin.AtomicOrder.Acquire,
+        failure_order: builtin.AtomicOrder.Monotonic,
+    );
+    if (prev != 0u32) {
+        for (builtin.atomic_xchg<UInt32>(
+            ptr: state_ptr,
+            value: 2u32,
+            order: builtin.AtomicOrder.Acquire,
+        ) != 0u32) {
+            os.futex_wait(addr: state_ptr, expected: 2u32);
+        }
+    }
+}
+
+function gpa_unlock(state_ptr: *UInt32) {
+    const prev = builtin.atomic_xchg<UInt32>(
+        ptr: state_ptr,
+        value: 0u32,
+        order: builtin.AtomicOrder.Release,
+    );
+    if (prev == 2u32) {
+        _ = os.futex_wake(addr: state_ptr, count: 1u32);
+    }
 }
 
 function gpa_size_class(size: USize, align: USize): USize {
@@ -185,29 +224,42 @@ function gpa_class_size(cls: USize): USize {
 
 implement mem.RawAllocator for GeneralPurposeAllocator {
     function alloc_raw(self: *Self, size: USize, align: USize): result.Result<USize, mem.AllocError> {
+        if (size == 0usize) {
+            return result.Result<USize, mem.AllocError>.Ok(value: 0usize);
+        }
         const cls = gpa_size_class(size: size, align: align);
         if (cls >= GPA_CLASS_COUNT) {
             var pa = PageAllocator.init();
             return pa.alloc_raw(size: size, align: align);
         }
 
+        const lock_ptr = self.lock_state.get();
+        gpa_lock(state_ptr: lock_ptr);
+        defer gpa_unlock(state_ptr: lock_ptr);
+
         if (self.free_heads[cls] == 0usize) {
             var pa = PageAllocator.init();
-            const slab = pa.alloc_raw(size: PAGE_SIZE, align: PAGE_SIZE)?;
+            const slab = pa.alloc_raw(size: GPA_SLAB_SIZE, align: PAGE_SIZE)?;
+            const hdr_slice = builtin.slice_from_raw<SlabHeader>(ptr: slab, len: 1usize);
+            hdr_slice[0usize] = SlabHeader(next_slab: self.slab_head, map_size: GPA_SLAB_SIZE);
+            self.slab_head = slab;
+
             const stride = gpa_class_size(cls: cls);
-            const count = PAGE_SIZE / stride;
+            // First usable slot starts at `slab + stride` (>= 16B header) to preserve full `stride` alignment.
+            const first_slot = slab + stride;
+            const count = (GPA_SLAB_SIZE - stride) / stride;
             var i = 0usize;
             for (i < count) {
-                const node_ptr = slab + i * stride;
+                const node_ptr = first_slot + i * stride;
                 const node_slice = builtin.slice_from_raw<FreeNode>(ptr: node_ptr, len: 1usize);
                 var next_ptr = 0usize;
                 if (i + 1usize < count) {
-                    next_ptr = slab + (i + 1usize) * stride;
+                    next_ptr = first_slot + (i + 1usize) * stride;
                 }
                 node_slice[0usize] = FreeNode(next: next_ptr);
                 i++;
             }
-            self.free_heads[cls] = slab;
+            self.free_heads[cls] = first_slot;
             self.slab_count++;
         }
 
@@ -219,13 +271,22 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
 
     function resize_raw(self: *Self, ptr: USize, old_size: USize, align: USize, new_size: USize): Bool {
         _ = self;
-        _ = ptr;
+        if (ptr == 0usize || old_size == 0usize || new_size == 0usize) {
+            return false;
+        }
         const old_cls = gpa_size_class(size: old_size, align: align);
         const new_cls = gpa_size_class(size: new_size, align: align);
         return old_cls < GPA_CLASS_COUNT && old_cls == new_cls;
     }
 
     function remap_raw(self: *Self, ptr: USize, old_size: USize, align: USize, new_size: USize): result.Result<USize, mem.AllocError> {
+        if (new_size == 0usize) {
+            self.free_raw(ptr: ptr, size: old_size, align: align);
+            return result.Result<USize, mem.AllocError>.Ok(value: 0usize);
+        }
+        if (ptr == 0usize || old_size == 0usize) {
+            return self.alloc_raw(size: new_size, align: align);
+        }
         if (self.resize_raw(ptr: ptr, old_size: old_size, align: align, new_size: new_size)) {
             return result.Result.Ok(value: ptr);
         }
@@ -253,12 +314,19 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
     }
 
     function free_raw(self: *Self, ptr: USize, size: USize, align: USize) {
+        if (ptr == 0usize || size == 0usize) {
+            return;
+        }
         const cls = gpa_size_class(size: size, align: align);
         if (cls >= GPA_CLASS_COUNT) {
             var pa = PageAllocator.init();
             pa.free_raw(ptr: ptr, size: size, align: align);
             return;
         }
+
+        const lock_ptr = self.lock_state.get();
+        gpa_lock(state_ptr: lock_ptr);
+        defer gpa_unlock(state_ptr: lock_ptr);
 
         const node_slice = builtin.slice_from_raw<FreeNode>(ptr: ptr, len: 1usize);
         node_slice[0usize] = FreeNode(next: self.free_heads[cls]);
@@ -269,10 +337,39 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
 implement GeneralPurposeAllocator {
     public function init(): GeneralPurposeAllocator {
         var heads: [9usize]USize;
-        return GeneralPurposeAllocator(free_heads: heads, slab_count: 0usize);
+        return GeneralPurposeAllocator(
+            lock_state: UnsafeCell.new(value: 0u32),
+            free_heads: heads,
+            slab_head: 0usize,
+            slab_count: 0usize,
+        );
     }
 
     public function allocator(self: *Self): mem.Allocator {
         return mem.Allocator.from_raw(raw: self);
+    }
+
+    // Releases all backing slab pages back to the OS via `munmap`.
+    // Call only after all allocations drawn from this GPA have been freed or abandoned.
+    public function deinit(self: *Self) {
+        const lock_ptr = self.lock_state.get();
+        gpa_lock(state_ptr: lock_ptr);
+        var cur = self.slab_head;
+        self.slab_head = 0usize;
+        self.slab_count = 0usize;
+        var i = 0usize;
+        for (i < GPA_CLASS_COUNT) {
+            self.free_heads[i] = 0usize;
+            i++;
+        }
+        gpa_unlock(state_ptr: lock_ptr);
+
+        for (cur != 0usize) {
+            const hdr_slice = builtin.slice_from_raw<SlabHeader>(ptr: cur, len: 1usize);
+            const next = hdr_slice[0usize].next_slab;
+            const sz = hdr_slice[0usize].map_size;
+            _ = os.munmap_raw(addr: cur, length: sz);
+            cur = next;
+        }
     }
 }

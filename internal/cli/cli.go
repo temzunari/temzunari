@@ -323,6 +323,7 @@ func testCommandSpecs() []CommandSpec {
 			Usage:   "temzunari test [path] [flags]",
 			Flags: []FlagSpec{
 				{Name: flagFilter, Description: "Run tests matching substring", HasValue: true},
+				{Name: flagMode, Description: "Build mode (debug|release-safe|release-fast)", HasValue: true},
 				{Name: flagTimeout, Description: "Per-test timeout (e.g. 10s)", HasValue: true},
 				{Name: flagSeed, Description: "Deterministic RNG seed", HasValue: true},
 				{Name: flagFormat, Description: "Output format (human|json|junit)", HasValue: true},

@@ -32,6 +32,9 @@ function os_err_to_io_err(err: os.OsError): io.IoError {
         case os.OsError.Exist: { return io.IoError.AlreadyExists; }
         case os.OsError.Inval: { return io.IoError.InvalidInput; }
         case os.OsError.Pipe: { return io.IoError.BrokenPipe; }
+        case os.OsError.NoMem: { return io.IoError.Other(code: 12i32); }
+        case os.OsError.AddrInUse: { return io.IoError.Other(code: 98i32); }
+        case os.OsError.ConnRefused: { return io.IoError.Other(code: 111i32); }
         case os.OsError.Unknown(code: code): { return io.error_from_errno(errno: Int32.truncate(value: code)); }
         default: { return io.IoError.Other(code: 5i32); }
     }
@@ -288,6 +291,35 @@ implement TcpStream {
         return set_sock_timeout_ms(fd: self.fd, optname: SO_SNDTIMEO, timeout_ms: timeout_ms);
     }
 
+    public function set_nodelay(self: *Self, enabled: Bool): result.Result<USize, os.OsError> {
+        var flag = 0i32;
+        if (enabled) {
+            flag = 1i32;
+        }
+        return os.setsockopt(
+            fd: self.fd,
+            level: os.IPPROTO_TCP_VAL,
+            optname: os.TCP_NODELAY_VAL,
+            optval: os.addr_of<Int32>(ptr: &flag),
+            optlen: 4usize,
+        );
+    }
+
+    public function set_nonblocking(self: *Self, nonblocking: Bool): result.Result<USize, os.OsError> {
+        const cur = os.fcntl(fd: self.fd, cmd: os.F_GETFL, arg: 0usize)?;
+        var next = cur;
+        if (nonblocking) {
+            next = cur | os.O_NONBLOCK;
+        } else {
+            next = cur & (~os.O_NONBLOCK);
+        }
+        return os.fcntl(fd: self.fd, cmd: os.F_SETFL, arg: next);
+    }
+
+    public function shutdown(self: *Self, how: USize): result.Result<USize, os.OsError> {
+        return os.shutdown(fd: self.fd, how: how);
+    }
+
     public function write_all(self: *Self, data: []const Byte): result.Result<USize, os.OsError> {
         const total = len(value: data);
         var off = 0usize;
@@ -306,7 +338,11 @@ implement TcpStream {
     }
 
     public function close(self: *Self) {
+        if (self.fd == 0xffffffffu32) {
+            return;
+        }
         _ = os.close(fd: self.fd);
+        self.fd = 0xffffffffu32;
     }
 }
 
@@ -795,14 +831,20 @@ function skip_dns_name(pkt: []const Byte, start: USize): USize {
             return pos + 1usize;
         }
         if ((l & 0xc0usize) == 0xc0usize) {
+            if (pos + 2usize > n) {
+                return n;
+            }
             return pos + 2usize;
+        }
+        if (l > 63usize || pos + 1usize + l > n) {
+            return n;
         }
         pos += 1usize + l;
     }
     return n;
 }
 
-// Resolves a hostname to IPv4 via literal IP parsing, `/etc/hosts`, or RFC 1035 UDP DNS A-record query.
+// Resolves a hostname to IPv4 via literal IP parsing, `/etc/hosts`, or RFC 1035/5452 UDP DNS A-record query.
 public function resolve_ipv4(ctx: io.Io, alloc: mem.Allocator, host: []const Byte): result.Result<Ipv4Addr, os.OsError> {
     if let option.Option.Some(lit) = Ipv4Addr.parse(text: host) {
         return result.Result<Ipv4Addr, os.OsError>.Ok(value: lit);
@@ -817,13 +859,25 @@ public function resolve_ipv4(ctx: io.Io, alloc: mem.Allocator, host: []const Byt
         return result.Result<Ipv4Addr, os.OsError>.Ok(value: Ipv4Addr.localhost());
     }
 
+    // Generate cryptographically random DNS transaction ID (RFC 5452).
+    var txid: [2usize]Byte = [2usize]Byte{0x5au8, 0xa5u8};
+    _ = os.getrandom(buf: txid[0usize:2usize], flags: 0usize);
+
+    // Strip optional trailing root dot (e.g. `example.com.`).
+    var hlen = len(value: host);
+    if (hlen > 0usize && host[hlen - 1usize] == '.') {
+        hlen--;
+    }
+    if (hlen == 0usize) {
+        return result.Result<Ipv4Addr, os.OsError>.Err(error: os.OsError.Inval);
+    }
+
     // Build RFC 1035 DNS A-record UDP query.
     var req: [512usize]Byte;
-    req[0usize] = 0x12u8; req[1usize] = 0x34u8; // ID
+    req[0usize] = txid[0usize]; req[1usize] = txid[1usize]; // random TXID
     req[2usize] = 0x01u8; req[3usize] = 0x00u8; // RD=1
     req[4usize] = 0x00u8; req[5usize] = 0x01u8; // QDCOUNT=1
     var pos = 12usize;
-    const hlen = len(value: host);
     var label_start = 0usize;
     var i = 0usize;
     for (i <= hlen) {
@@ -852,11 +906,21 @@ public function resolve_ipv4(ctx: io.Io, alloc: mem.Allocator, host: []const Byt
     var sock = UdpSocket.bind(ctx: ctx, addr: SocketAddrV4.new(ip: Ipv4Addr.new(a: 0u8, b: 0u8, c: 0u8, d: 0u8), port: 0u16))?;
     defer sock.close();
     _ = sock.set_read_timeout(timeout_ms: 2000u64);
-    _ = sock.send_to(data: req[0usize:pos], addr: SocketAddrV4.new(ip: ns, port: 53u16))?;
+    // Connect UDP socket to nameserver so kernel rejects packets from forged source IPs/ports.
+    var ns_sa = make_sockaddr_in(addr: SocketAddrV4.new(ip: ns, port: 53u16));
+    _ = os.connect(fd: sock.fd, addr: os.addr_of<SockAddrIn>(ptr: &ns_sa), addrlen: 16usize)?;
+    _ = os.write(fd: sock.fd, data: req[0usize:pos])?;
 
     var resp: [512usize]Byte;
-    const rlen = sock.recv_from(buf: resp[0usize:512usize])?;
+    const rlen = os.read(fd: sock.fd, buf: resp[0usize:512usize])?;
     if (rlen < 12usize) {
+        return result.Result<Ipv4Addr, os.OsError>.Err(error: os.OsError.NoEnt);
+    }
+    // Validate TXID, QR=1 (response), and RCODE==0 (NOERROR).
+    if (resp[0usize] != txid[0usize] || resp[1usize] != txid[1usize]) {
+        return result.Result<Ipv4Addr, os.OsError>.Err(error: os.OsError.NoEnt);
+    }
+    if ((resp[2usize] & 0x80u8) == 0u8 || (resp[3usize] & 0x0fu8) != 0u8) {
         return result.Result<Ipv4Addr, os.OsError>.Err(error: os.OsError.NoEnt);
     }
     const ancount = (USize(value: resp[6usize]) << 8usize) | USize(value: resp[7usize]);

@@ -275,6 +275,7 @@ func (state *analyzer) pushBreakTarget(label string, isBlock, isValue bool, expe
 		label:      label,
 		isBlock:    isBlock,
 		isValue:    isValue,
+		deferDepth: state.deferDepth,
 		expected:   expected,
 		resultType: expected,
 		hasBreak:   false,
@@ -316,7 +317,17 @@ func (state *analyzer) checkBreakStmt(stmt *ast.BreakStmt) {
 		return
 	}
 
-	if !target.isBlock {
+	if target.isBlock {
+		if target.deferDepth < state.deferDepth {
+			state.reportError(
+				diagCodeInvalidReturn,
+				"`break` cannot transfer control out of `defer` or `errdefer`",
+				"non-local control flow inside defer",
+				"",
+				stmt.Span(),
+			)
+		}
+	} else {
 		state.checkDeferLoopEscape("break", stmt.Label, stmt.Span())
 	}
 
@@ -424,6 +435,10 @@ func (state *analyzer) checkWhileLetStmt(stmt *ast.WhileLetStmt) {
 
 	state.loopDepth--
 	state.popBreakTarget()
+
+	if state.strictUnused {
+		state.checkUnusedLocals(loopScope)
+	}
 
 	if hasLabel {
 		state.loopLabels = state.loopLabels[:len(state.loopLabels)-1]
@@ -543,11 +558,79 @@ func (state *analyzer) resolveBlockExprResult(
 		return tailType
 	}
 
-	if expr.Body != nil && state.definitelyReturns(expr.Body) {
-		return state.types.Never()
+	if expr.Body != nil {
+		selfLabel := ""
+		if expr.Label != nil && expr.Label.IsValid() {
+			selfLabel = expr.Label.Name
+		}
+
+		if state.blockDefinitelyDiverges(expr.Body, selfLabel) {
+			return state.types.Never()
+		}
 	}
 
 	return state.types.Void()
+}
+
+func (state *analyzer) blockDefinitelyDiverges(block *ast.BlockStmt, selfLabel string) bool {
+	if block == nil {
+		return false
+	}
+
+	for _, stmt := range block.Stmts {
+		if state.stmtDefinitelyDiverges(stmt, selfLabel) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func breakExitsEnclosing(stmt *ast.BreakStmt, selfLabel string) bool {
+	return selfLabel == "" || stmt.Label == nil || !stmt.Label.IsValid() || stmt.Label.Name != selfLabel
+}
+
+func (state *analyzer) ifDefinitelyDiverges(stmt *ast.IfStmt, selfLabel string) bool {
+	return stmt.Else != nil &&
+		state.blockDefinitelyDiverges(stmt.Then, selfLabel) &&
+		state.stmtDefinitelyDiverges(stmt.Else, selfLabel)
+}
+
+func (state *analyzer) stmtDefinitelyDiverges(stmt ast.Stmt, selfLabel string) bool {
+	if state.definitelyReturns(stmt) {
+		return true
+	}
+
+	switch typed := stmt.(type) {
+	case *ast.ContinueStmt:
+		return true
+	case *ast.BreakStmt:
+		return breakExitsEnclosing(typed, selfLabel)
+	case *ast.BlockStmt:
+		return state.blockDefinitelyDiverges(typed, selfLabel)
+	case *ast.IfStmt:
+		return state.ifDefinitelyDiverges(typed, selfLabel)
+	case *ast.SwitchStmt:
+		return state.switchDefinitelyDiverges(typed, selfLabel)
+	default:
+		return false
+	}
+}
+
+func (state *analyzer) switchDefinitelyDiverges(stmt *ast.SwitchStmt, selfLabel string) bool {
+	if len(stmt.Cases) == 0 {
+		return false
+	}
+
+	for _, arm := range stmt.Cases {
+		if !slices.ContainsFunc(arm.Stmts, func(s ast.Stmt) bool {
+			return state.stmtDefinitelyDiverges(s, selfLabel)
+		}) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (state *analyzer) checkIsExpr(expr *ast.IsExpr) *Type {

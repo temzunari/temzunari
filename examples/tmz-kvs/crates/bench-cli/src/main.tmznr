@@ -1,0 +1,421 @@
+//! `tmz-kvs-bench` CLI: multi-threaded TCP load generator + end-to-end integration verifier.
+
+import builtin;
+import std.cli;
+import std.collections;
+import std.fmt;
+import std.heap;
+import std.io;
+import std.mem;
+import std.net;
+import std.os;
+import std.parse;
+import std.result;
+import std.slices;
+import std.start;
+import std.thread;
+import std.time;
+import client;
+import stats;
+
+type BenchConfig struct {
+    host: []const Byte
+    port: UInt16
+    protocol: []const Byte
+    mode: []const Byte
+    threads: USize
+    requests: UInt64
+    keyspace: UInt64
+    value_size: USize
+    json_output: Bool
+}
+
+type WorkerArgs struct {
+    ip: net.Ipv4Addr
+    port: UInt16
+    is_http: Bool
+    worker_id: USize
+    requests: UInt64
+    keyspace: UInt64
+    value_size: USize
+    samples_ptr: USize
+    samples_len: USize
+    ok_count: UInt64
+    err_count: UInt64
+}
+
+function print_usage() {
+    const usage = """
+tmz-kvs-bench — Pure Temzunari Load Generator & Integration Verifier for tmz-kvs
+
+Usage:
+  tmz-kvs-bench [flags]
+
+Flags:
+  --host <ipv4>          Target server IPv4 (default: 127.0.0.1)
+  --port <u16>           Target server TCP port (default: 7379)
+  --protocol <resp|http> Wire protocol (default: resp)
+  --mode <bench|verify>  Run load benchmark or integration test suite (default: bench)
+  --threads <n>          Concurrent client threads (default: 4)
+  --requests <n>         Total requests across all threads (default: 4000)
+  --keyspace <n>         Distinct key space size (default: 256)
+  --value-size <bytes>   Value payload size in bytes (default: 64)
+  --json                 Emit JSON benchmark summary
+  -h, --help             Show this help message
+""";
+    _ = io.write_all_checked(to: io.stdout(), data: usage);
+}
+
+function bench_worker(arg: USize) {
+    const args_slice = builtin.slice_from_raw<WorkerArgs>(ptr: arg, len: 1usize);
+    var wa = &args_slice[0usize];
+    const samples = builtin.slice_from_raw<UInt64>(ptr: wa.samples_ptr, len: wa.samples_len);
+
+    var gpa = heap.GeneralPurposeAllocator.init();
+    defer gpa.deinit();
+    const alloc = gpa.allocator();
+    const sys_io = io.Io.system();
+
+    var cli_conn = switch (client.KvsClient.connect(ctx: sys_io, alloc: alloc, ip: wa.ip, port: wa.port)) {
+        case .Ok(c): c
+        case .Err(_): {
+            wa.err_count = wa.requests;
+            return;
+        }
+    };
+    defer cli_conn.close(alloc: alloc);
+
+    var val_buf = collections.vec_empty<Byte>();
+    defer val_buf.deinit(alloc: alloc);
+    if (val_buf.resize(alloc: alloc, new_len: wa.value_size, fill: 'x').is_err()) {
+        wa.err_count = wa.requests;
+        return;
+    }
+    const payload = val_buf.as_slice();
+
+    var key_buf: [64usize]Byte;
+    var path_buf: [80usize]Byte;
+    var i = 0u64;
+    for (i < wa.requests) {
+        const kid = (i + UInt64(value: wa.worker_id) * 131u64) % wa.keyspace;
+        const key = fmt.buf_print!(buf: key_buf[0usize:64usize], format: "bench:k:{id}", id: kid);
+        const t0 = time.Instant.now();
+        var req_ok = false;
+
+        if (wa.is_http) {
+            const path = fmt.buf_print!(buf: path_buf[0usize:80usize], format: "/kv/{k}", k: key);
+            if ((i & 1u64) == 0u64) {
+                if let .Ok(rep) = cli_conn.http_request(alloc: alloc, method: "PUT", path: path, body: payload) {
+                    var owned = rep;
+                    req_ok = owned.status == 201u16 || owned.status == 200u16;
+                    owned.deinit(alloc: alloc);
+                }
+            } else {
+                if let .Ok(rep) = cli_conn.http_request(alloc: alloc, method: "GET", path: path, body: "") {
+                    var owned = rep;
+                    req_ok = owned.status == 200u16 || owned.status == 404u16;
+                    owned.deinit(alloc: alloc);
+                }
+            }
+        } else {
+            if ((i & 1u64) == 0u64) {
+                const cmd_args = [3usize][]const Byte{"SET", key, payload};
+                if let .Ok(rep) = cli_conn.resp_cmd(alloc: alloc, args: cmd_args[0usize:3usize]) {
+                    var owned = rep;
+                    req_ok = owned.kind is .Simple;
+                    owned.deinit(alloc: alloc);
+                }
+            } else {
+                const cmd_args = [2usize][]const Byte{"GET", key};
+                if let .Ok(rep) = cli_conn.resp_cmd(alloc: alloc, args: cmd_args[0usize:2usize]) {
+                    var owned = rep;
+                    req_ok = (owned.kind is .Bulk) || (owned.kind is .Null);
+                    owned.deinit(alloc: alloc);
+                }
+            }
+        }
+
+        const dt_ns = t0.elapsed().as_nanos();
+        const sidx = USize.truncate(value: i);
+        if (sidx < wa.samples_len) {
+            samples[sidx] = dt_ns;
+        }
+        if (req_ok) {
+            wa.ok_count += 1u64;
+        } else {
+            wa.err_count += 1u64;
+        }
+        i += 1u64;
+    }
+}
+
+function run_verify_suite(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    ip: net.Ipv4Addr,
+    port: UInt16,
+): result.Result<Void, client.ClientError> {
+    var resp_c = client.KvsClient.connect(ctx: ctx, alloc: alloc, ip: ip, port: port)?;
+    defer resp_c.close(alloc: alloc);
+    var http_c = client.KvsClient.connect(ctx: ctx, alloc: alloc, ip: ip, port: port)?;
+    defer http_c.close(alloc: alloc);
+
+    // 1. RESP PING
+    {
+        const ping_args = [1usize][]const Byte{"PING"};
+        var r = resp_c.resp_cmd(alloc: alloc, args: ping_args[0usize:1usize])?;
+        defer r.deinit(alloc: alloc);
+        if (!slices.equal<Byte>(a: r.data.as_slice(), b: "PONG")) {
+            return .Err(client.ClientError.BadResponse);
+        }
+    }
+
+    // 2. RESP SET -> HTTP GET cross-protocol consistency
+    {
+        const set_args = [3usize][]const Byte{"SET", "it:cross", "temzunari-v0.2"};
+        var r = resp_c.resp_cmd(alloc: alloc, args: set_args[0usize:3usize])?;
+        defer r.deinit(alloc: alloc);
+        if (!(r.kind is .Simple)) {
+            return .Err(client.ClientError.BadResponse);
+        }
+
+        var h = http_c.http_request(alloc: alloc, method: "GET", path: "/kv/it:cross", body: "")?;
+        defer h.deinit(alloc: alloc);
+        if (h.status != 200u16 || !slices.equal<Byte>(a: h.body.as_slice(), b: "temzunari-v0.2")) {
+            return .Err(client.ClientError.BadResponse);
+        }
+    }
+
+    // 3. HTTP PUT -> RESP GET -> RESP INCRBY -> RESP DEL
+    {
+        var hp = http_c.http_request(alloc: alloc, method: "PUT", path: "/kv/it:num", body: "100")?;
+        defer hp.deinit(alloc: alloc);
+        if (hp.status != 201u16) {
+            return .Err(client.ClientError.BadResponse);
+        }
+
+        const incr_args = [3usize][]const Byte{"INCRBY", "it:num", "23"};
+        var ir = resp_c.resp_cmd(alloc: alloc, args: incr_args[0usize:3usize])?;
+        defer ir.deinit(alloc: alloc);
+        if (!(ir.kind is .Integer) || ir.int_val != 123i64) {
+            return .Err(client.ClientError.BadResponse);
+        }
+
+        const del_args = [2usize][]const Byte{"DEL", "it:cross"};
+        var dr = resp_c.resp_cmd(alloc: alloc, args: del_args[0usize:2usize])?;
+        defer dr.deinit(alloc: alloc);
+        if (!(dr.kind is .Integer) || dr.int_val != 1i64) {
+            return .Err(client.ClientError.BadResponse);
+        }
+    }
+
+    // 4. HTTP /health, /admin/compact, /metrics
+    {
+        var hh = http_c.http_request(alloc: alloc, method: "GET", path: "/health", body: "")?;
+        defer hh.deinit(alloc: alloc);
+        if (hh.status != 200u16) {
+            return .Err(client.ClientError.BadResponse);
+        }
+
+        var hc = http_c.http_request(alloc: alloc, method: "POST", path: "/admin/compact", body: "")?;
+        defer hc.deinit(alloc: alloc);
+        if (hc.status != 200u16) {
+            return .Err(client.ClientError.BadResponse);
+        }
+
+        var hm = http_c.http_request(alloc: alloc, method: "GET", path: "/metrics", body: "")?;
+        defer hm.deinit(alloc: alloc);
+        if (hm.status != 200u16 || !slices.contains(haystack: hm.body.as_slice(), needle: "\"compactions\":")) {
+            return .Err(client.ClientError.BadResponse);
+        }
+    }
+
+    _ = io.write_all_checked(to: io.stdout(), data: "verify: PASS (RESP2 + HTTP/1.1 cross-protocol, INCRBY, DEL, COMPACT, /metrics)\n");
+    return .Ok();
+}
+
+function main(init: start.Init): Int32 {
+    _ = start.install_crash_handler();
+
+    if (cli.has_flag(init: init, long_name: "help", short_name: "h")) {
+        print_usage();
+        return 0i32;
+    }
+
+    var cfg = BenchConfig(
+        host: "127.0.0.1",
+        port: 7379u16,
+        protocol: "resp",
+        mode: "bench",
+        threads: 4usize,
+        requests: 4000u64,
+        keyspace: 256u64,
+        value_size: 64usize,
+        json_output: cli.has_flag(init: init, long_name: "json", short_name: ""),
+    );
+
+    if let .Some(h) = cli.get_option(init: init, name: "host") { cfg.host = h; }
+    if let .Some(p) = cli.get_option(init: init, name: "port") {
+        if let .Ok(pv) = parse.parse_uint64(text: p) {
+            cfg.port = UInt16.truncate(value: pv);
+        }
+    }
+    if let .Some(proto_s) = cli.get_option(init: init, name: "protocol") { cfg.protocol = proto_s; }
+    if let .Some(m) = cli.get_option(init: init, name: "mode") { cfg.mode = m; }
+    if let .Some(th) = cli.get_option(init: init, name: "threads") {
+        if let .Ok(tv) = parse.parse_usize(text: th) {
+            if (tv > 0usize && tv <= 64usize) { cfg.threads = tv; }
+        }
+    }
+    if let .Some(req_s) = cli.get_option(init: init, name: "requests") {
+        if let .Ok(rv) = parse.parse_uint64(text: req_s) {
+            if (rv > 0u64) { cfg.requests = rv; }
+        }
+    }
+    if let .Some(ks) = cli.get_option(init: init, name: "keyspace") {
+        if let .Ok(kv) = parse.parse_uint64(text: ks) {
+            if (kv > 0u64) { cfg.keyspace = kv; }
+        }
+    }
+    if let .Some(vs) = cli.get_option(init: init, name: "value-size") {
+        if let .Ok(vv) = parse.parse_usize(text: vs) {
+            if (vv > 0usize) { cfg.value_size = vv; }
+        }
+    }
+
+    const ip = switch (net.Ipv4Addr.parse(text: cfg.host)) {
+        case .Some(addr): addr
+        case .None: {
+            _ = io.write_all_checked(to: io.stderr(), data: "tmz-kvs-bench: invalid --host IPv4\n");
+            return 2i32;
+        }
+    };
+
+    var gpa = heap.GeneralPurposeAllocator.init();
+    defer gpa.deinit();
+    const alloc = gpa.allocator();
+    const sys_io = init.io();
+
+    if (slices.equal<Byte>(a: cfg.mode, b: "verify")) {
+        switch (run_verify_suite(ctx: sys_io, alloc: alloc, ip: ip, port: cfg.port)) {
+            case .Ok(): { return 0i32; }
+            case .Err(_): {
+                _ = io.write_all_checked(to: io.stderr(), data: "verify: FAIL\n");
+                return 1i32;
+            }
+        }
+    }
+
+    const is_http = slices.equal<Byte>(a: cfg.protocol, b: "http");
+    const total_samples = USize.truncate(value: cfg.requests);
+    var all_samples = collections.vec_empty<UInt64>();
+    defer all_samples.deinit(alloc: alloc);
+    if (all_samples.resize(alloc: alloc, new_len: total_samples, fill: 0u64).is_err()) {
+        return 1i32;
+    }
+
+    var worker_args = collections.vec_empty<WorkerArgs>();
+    defer worker_args.deinit(alloc: alloc);
+    if (worker_args.reserve(alloc: alloc, additional: cfg.threads).is_err()) {
+        return 1i32;
+    }
+
+    const base_per_thread = cfg.requests / UInt64(value: cfg.threads);
+    const rem_reqs = cfg.requests % UInt64(value: cfg.threads);
+    const base_samples_ptr = builtin.slice_ptr<UInt64>(slice: all_samples.as_mut_slice());
+    var sample_offset = 0usize;
+
+    var ti = 0usize;
+    for (ti < cfg.threads) {
+        var count = base_per_thread;
+        if (UInt64(value: ti) < rem_reqs) {
+            count += 1u64;
+        }
+        const count_usize = USize.truncate(value: count);
+        _ = worker_args.push(
+            alloc: alloc,
+            value: WorkerArgs(
+                ip: ip,
+                port: cfg.port,
+                is_http: is_http,
+                worker_id: ti,
+                requests: count,
+                keyspace: cfg.keyspace,
+                value_size: cfg.value_size,
+                samples_ptr: base_samples_ptr + sample_offset * 8usize,
+                samples_len: count_usize,
+                ok_count: 0u64,
+                err_count: 0u64,
+            ),
+        );
+        sample_offset += count_usize;
+        ti++;
+    }
+
+    var handles = collections.vec_empty<thread.JoinHandle>();
+    defer {
+        var dji = 0usize;
+        for (dji < handles.len()) {
+            if let .Some(hp) = handles.get_mut_ptr(index: dji) {
+                hp.join();
+            }
+            dji++;
+        }
+        handles.deinit(alloc: alloc);
+    }
+    if (handles.reserve(alloc: alloc, additional: cfg.threads).is_err()) {
+        return 1i32;
+    }
+
+    const wall_start = time.Instant.now();
+    var si = 0usize;
+    for (si < cfg.threads) {
+        if let .Some(wp) = worker_args.get_mut_ptr(index: si) {
+            switch (thread.spawn(entry: bench_worker, arg: os.addr_of<WorkerArgs>(ptr: wp))) {
+                case .Ok(h): { _ = handles.push(alloc: alloc, value: h); }
+                case .Err(_): { return 1i32; }
+            }
+        }
+        si++;
+    }
+
+    var ji = 0usize;
+    for (ji < handles.len()) {
+        if let .Some(hp) = handles.get_mut_ptr(index: ji) {
+            hp.join();
+        }
+        ji++;
+    }
+    handles.clear();
+    const wall_ns = wall_start.elapsed().as_nanos();
+
+    var total_ok = 0u64;
+    var total_err = 0u64;
+    var ai = 0usize;
+    for (ai < worker_args.len()) {
+        if let .Some(wa) = worker_args.get(index: ai) {
+            total_ok += wa.ok_count;
+            total_err += wa.err_count;
+        }
+        ai++;
+    }
+
+    const summary = stats.summarize(
+        protocol: cfg.protocol,
+        threads: cfg.threads,
+        requests: total_ok,
+        errors: total_err,
+        elapsed_ns: wall_ns,
+        samples_ns: all_samples.as_mut_slice(),
+    );
+    if (cfg.json_output) {
+        stats.write_json(w: io.stdout(), s: summary);
+    } else {
+        _ = stats.write_human(w: io.stdout(), s: summary);
+    }
+
+    if (total_err > 0u64) {
+        return 1i32;
+    }
+    return 0i32;
+}

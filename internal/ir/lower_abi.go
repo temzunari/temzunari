@@ -26,15 +26,15 @@ type abiParamPlan struct {
 }
 
 func scalarABIInfo() ParamABIInfo {
-	return ParamABIInfo{Kind: ParamABIScalar, ByValSize: 0}
+	return ParamABIInfo{Kind: ParamABIScalar, ByValSize: 0, ByValAlign: 0}
 }
 
 func group2ABIInfo() ParamABIInfo {
-	return ParamABIInfo{Kind: ParamABIGroup2, ByValSize: 0}
+	return ParamABIInfo{Kind: ParamABIGroup2, ByValSize: 0, ByValAlign: 0}
 }
 
-func byValABIInfo(size uint64) ParamABIInfo {
-	return ParamABIInfo{Kind: ParamABIByVal, ByValSize: size}
+func byValABIInfo(size, align uint64) ParamABIInfo {
+	return ParamABIInfo{Kind: ParamABIByVal, ByValSize: size, ByValAlign: align}
 }
 
 func eightbyteIRTypes(info layout.SysVABIInfo) []Type {
@@ -110,7 +110,7 @@ func planMemoryAggregateABI(typ *sema.Type, layouts *layout.Engine) (abiParamPla
 
 	if sysv.InMemory {
 		return abiParamPlan{
-			cls: classMemory, irTypes: []Type{TypePtr}, abiInfos: []ParamABIInfo{byValABIInfo(sysv.Size)},
+			cls: classMemory, irTypes: []Type{TypePtr}, abiInfos: []ParamABIInfo{byValABIInfo(sysv.Size, sysv.Align)},
 			regAgg: false, byVal: true, abiInfo: sysv,
 		}, nil
 	}

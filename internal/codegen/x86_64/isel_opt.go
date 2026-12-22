@@ -313,6 +313,45 @@ func (sel *funcSelector) trySelectArithImm(machBB int, inst *ir.Inst, size OpSiz
 	return false
 }
 
+func (sel *funcSelector) trySelectCheckedArithImm(machBB int, inst *ir.Inst, size OpSize) bool {
+	type checkedRIEntry struct {
+		op          MachOp
+		commutative bool
+		valid       bool
+	}
+
+	riOps := [...]checkedRIEntry{
+		ir.OpCheckedAdd: {op: MOpAddRI, commutative: true, valid: true},
+		ir.OpCheckedSub: {op: MOpSubRI, commutative: false, valid: true},
+	}
+
+	if int(inst.Op) >= len(riOps) || !riOps[inst.Op].valid {
+		return false
+	}
+
+	entry := riOps[inst.Op]
+	dst := VRegOf(sel.vregOf[inst.Result])
+	lhsID, rhsID := inst.Args[0], inst.Args[1]
+
+	if imm, ok := sel.constInt[rhsID]; ok && fitsAluImm(size, imm) {
+		sel.appendInst(machBB, makeMovRR64(dst, VRegOf(sel.vregOf[lhsID])))
+		sel.appendInst(machBB, makeOpRI(entry.op, size, dst, imm))
+
+		return true
+	}
+
+	if entry.commutative {
+		if imm, ok := sel.constInt[lhsID]; ok && fitsAluImm(size, imm) {
+			sel.appendInst(machBB, makeMovRR64(dst, VRegOf(sel.vregOf[rhsID])))
+			sel.appendInst(machBB, makeOpRI(entry.op, size, dst, imm))
+
+			return true
+		}
+	}
+
+	return false
+}
+
 func (sel *funcSelector) trySelectShiftImm(machBB int, inst *ir.Inst, size OpSize) bool {
 	imm, ok := sel.constInt[inst.Args[1]]
 	if !ok {

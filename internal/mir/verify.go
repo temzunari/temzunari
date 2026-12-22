@@ -8,20 +8,9 @@ import (
 
 // Verify checks structural and semantic invariants on every function and block in prog.
 func Verify(prog *Program) error {
-	if prog == nil {
-		return fmt.Errorf("%w: nil program", ErrVerify)
-	}
-
-	if len(prog.Funcs) == 0 {
-		return fmt.Errorf("%w: program has no functions", ErrVerify)
-	}
-
-	if int(prog.EntryFunc) >= len(prog.Funcs) {
-		return fmt.Errorf("%w: invalid entry function id %d", ErrVerify, prog.EntryFunc)
-	}
-
-	if prog.HasInitFunc && int(prog.InitFunc) >= len(prog.Funcs) {
-		return fmt.Errorf("%w: invalid init function id %d", ErrVerify, prog.InitFunc)
+	hdrErr := verifyProgramHeader(prog)
+	if hdrErr != nil {
+		return hdrErr
 	}
 
 	err := verifyGlobals(prog)
@@ -34,6 +23,30 @@ func Verify(prog *Program) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	return nil
+}
+
+func verifyProgramHeader(prog *Program) error {
+	if prog == nil {
+		return fmt.Errorf("%w: nil program", ErrVerify)
+	}
+
+	if len(prog.Funcs) == 0 {
+		if prog.EntryFunc == NoFuncID {
+			return nil
+		}
+
+		return fmt.Errorf("%w: program has no functions", ErrVerify)
+	}
+
+	if prog.EntryFunc != NoFuncID && int(prog.EntryFunc) >= len(prog.Funcs) {
+		return fmt.Errorf("%w: invalid entry function id %d", ErrVerify, prog.EntryFunc)
+	}
+
+	if prog.HasInitFunc && int(prog.InitFunc) >= len(prog.Funcs) {
+		return fmt.Errorf("%w: invalid init function id %d", ErrVerify, prog.InitFunc)
 	}
 
 	return nil

@@ -13,6 +13,7 @@ import (
 )
 
 const securityMitigationsSampleSrc = `@thread_local var tl_val: Int64 = 0i64;
+var dyn_selector: Int32 = 0i32;
 
 trait Greeter {
     function code(self: *const Self): Int32;
@@ -22,9 +23,19 @@ type Impl struct {
     n: Int32
 }
 
+type AltImpl struct {
+    n: Int32
+}
+
 implement Greeter for Impl {
     function code(self: *const Self): Int32 {
         return self.n;
+    }
+}
+
+implement Greeter for AltImpl {
+    function code(self: *const Self): Int32 {
+        return self.n + 1i32;
     }
 }
 
@@ -36,7 +47,12 @@ function run_dyn(g: *const dyn Greeter): Int32 {
 function main(): Int32 {
     tl_val = 40i64;
     var imp = Impl(n: 1i32);
-    const r = run_dyn(g: &imp);
+    var alt = AltImpl(n: 2i32);
+    var g: *const dyn Greeter = &imp;
+    if (dyn_selector != 0i32) {
+        g = &alt;
+    }
+    const r = run_dyn(g: g);
     return Int32.truncate(value: tl_val) + r;
 }
 `
@@ -372,5 +388,50 @@ func assertBinaryExitCode42(t *testing.T, binPath, label string) {
 	var exitErr *exec.ExitError
 	if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 42 {
 		t.Fatalf("expected exit code 42 for %s, got err=%v", label, runErr)
+	}
+}
+
+func TestCrashHandlerLiveSIGSEGVBacktrace(t *testing.T) {
+	t.Parallel()
+
+	src := `
+import builtin;
+import std.start;
+
+function deref_null(addr: USize): USize {
+    const ptr = builtin.ptr_from_addr<UInt64>(addr: addr);
+    return USize.truncate(value: ptr[0usize]);
+}
+
+function main(init: start.Init): Int32 {
+    _ = init;
+    _ = start.install_crash_handler();
+    return Int32.truncate(value: deref_null(addr: 0usize));
+}
+`
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "crash_bt.tmznr")
+
+	writeErr := os.WriteFile(srcPath, []byte(src), testFilePerm)
+	if writeErr != nil {
+		t.Fatalf("write crash backtrace source: %v", writeErr)
+	}
+
+	binPath := filepath.Join(dir, "crash_bt_bin")
+	compileSecurityBinary(t, []string{compileSubcommand, srcPath, "-o", binPath, flagModeSafe}, "crash-backtrace")
+
+	var stdout, stderr bytes.Buffer
+
+	runErr := runCompiledBinary(t, binPath, &stdout, &stderr)
+	if runErr == nil {
+		t.Fatalf("expected SIGSEGV crash exit, got nil (stderr=%q)", stderr.String())
+	}
+
+	errText := stderr.String()
+	if !strings.Contains(errText, "=== Temzunari Fatal Crash: SIGSEGV") ||
+		!strings.Contains(errText, "Stack backtrace:") ||
+		!strings.Contains(errText, "#0 0x") {
+		t.Fatalf("expected crash handler backtrace in stderr, got:\n%s", errText)
 	}
 }

@@ -146,6 +146,16 @@ func landlockFileOnlyMask() uint64 {
 		landlockAccessFSIoctlDev
 }
 
+const (
+	x32SyscallBit           = uint32(0x40000000)
+	sysOpenByHandleAt       = uint32(304)
+	sysProcessVMReadv       = uint32(310)
+	sysProcessVMWritev      = uint32(311)
+	sysMemfdCreate          = uint32(319)
+	sysExecveat             = uint32(322)
+	maxSandboxOutputBytes   = 16 << 20 // 16 MiB cap per stream to prevent OOM DoS
+)
+
 // DeniedSyscallsForPolicy returns the x86-64 syscall numbers blocked with EPERM by seccomp-bpf.
 func DeniedSyscallsForPolicy(policy SandboxPolicy) []uint32 {
 	denied := []uint32{
@@ -161,6 +171,11 @@ func DeniedSyscallsForPolicy(policy SandboxPolicy) []uint32 {
 		sysFinitModule,
 		sysBPF,
 		sysIOUringSetup,
+		sysOpenByHandleAt,
+		sysProcessVMReadv,
+		sysProcessVMWritev,
+		sysMemfdCreate,
+		sysExecveat,
 		syscall.SYS_SETUID,
 		syscall.SYS_SETGID,
 		syscall.SYS_SETREUID,
@@ -178,6 +193,7 @@ func DeniedSyscallsForPolicy(policy SandboxPolicy) []uint32 {
 	if !policy.AllowNetwork {
 		denied = append(denied,
 			syscall.SYS_SOCKET,
+			syscall.SYS_SOCKETPAIR,
 			syscall.SYS_CONNECT,
 			syscall.SYS_BIND,
 			syscall.SYS_LISTEN,
@@ -191,45 +207,50 @@ func DeniedSyscallsForPolicy(policy SandboxPolicy) []uint32 {
 	return denied
 }
 
-// BuildSeccompBPFProgram compiles policy into a Linux cBPF seccomp filter program for x86-64.
-func BuildSeccompBPFProgram(policy SandboxPolicy) []syscall.SockFilter {
-	denied := DeniedSyscallsForPolicy(policy)
-	// Program layout:
-	// [0] load arch
-	// [1] jeq AUDIT_ARCH_X86_64 -> +1 else +0
-	// [2] ret KILL_PROCESS
-	// [3] load nr
-	// [4 .. 4+len(denied)-1] jeq denied[i] -> denyIdx else next
-	// [4+len(denied)] ret ALLOW
-	// [5+len(denied)] ret ERRNO|EPERM
-	const (
-		headerInsns = 4
-		footerInsns = 2
-	)
-
-	prog := make([]syscall.SockFilter, 0, headerInsns+len(denied)+footerInsns)
-	prog = append(prog,
-		syscall.SockFilter{
+func seccompBPFHeader() []syscall.SockFilter {
+	return []syscall.SockFilter{
+		{
 			Code: syscall.BPF_LD | syscall.BPF_W | syscall.BPF_ABS,
 			Jt:   0, Jf: 0,
 			K: seccompDataArchOffset,
 		},
-		syscall.SockFilter{
+		{
 			Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K,
 			Jt:   1, Jf: 0,
 			K: auditArchX86_64,
 		},
-		syscall.SockFilter{
+		{
 			Code: syscall.BPF_RET | syscall.BPF_K,
 			Jt:   0, Jf: 0,
 			K: seccompRetKillProcess,
 		},
-		syscall.SockFilter{
+		{
 			Code: syscall.BPF_LD | syscall.BPF_W | syscall.BPF_ABS,
 			Jt:   0, Jf: 0,
 			K: seccompDataNROffset,
 		},
-	)
+		{
+			Code: syscall.BPF_JMP | syscall.BPF_JGE | syscall.BPF_K,
+			Jt:   0, Jf: 1,
+			K: x32SyscallBit,
+		},
+		{
+			Code: syscall.BPF_RET | syscall.BPF_K,
+			Jt:   0, Jf: 0,
+			K: seccompRetKillProcess,
+		},
+	}
+}
+
+// BuildSeccompBPFProgram compiles policy into a Linux cBPF seccomp filter program for x86-64.
+func BuildSeccompBPFProgram(policy SandboxPolicy) []syscall.SockFilter {
+	denied := DeniedSyscallsForPolicy(policy)
+	header := seccompBPFHeader()
+
+	const footerInsns = 2
+
+	prog := make([]syscall.SockFilter, 0, len(header)+len(denied)+footerInsns)
+	prog = append(prog, header...)
 
 	totalDenied := len(denied)
 	for idx, syscallNum := range denied {
@@ -302,19 +323,23 @@ func RunSandboxed(
 
 	defer func() { _ = devNull.Close() }()
 
-	var (
-		stdoutBuf bytes.Buffer
-		stderrBuf bytes.Buffer
-		cmd       exec.Cmd
-	)
+	stdoutBuf := &cappedBuffer{buf: bytes.Buffer{}, limit: maxSandboxOutputBytes}
+	stderrBuf := &cappedBuffer{buf: bytes.Buffer{}, limit: maxSandboxOutputBytes}
+
+	var cmd exec.Cmd
 
 	cmd.Path = binPath
 	cmd.Args = []string{binPath}
 	cmd.Dir = workDir
 	cmd.Env = env
 	cmd.Stdin = devNull
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	var procAttr syscall.SysProcAttr
+
+	procAttr.Setpgid = true
+	cmd.SysProcAttr = &procAttr
 
 	outcomeCh := make(chan sandboxLaunchOutcome, 1)
 
@@ -330,7 +355,26 @@ func RunSandboxed(
 		}, outcome.err
 	}
 
-	return awaitSandboxedCommand(ctx, &cmd, &stdoutBuf, &stderrBuf, outcome.report)
+	return awaitSandboxedCommand(ctx, &cmd, stdoutBuf, stderrBuf, outcome.report)
+}
+
+type cappedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (cb *cappedBuffer) Write(data []byte) (int, error) {
+	rem := cb.limit - cb.buf.Len()
+	if rem > 0 {
+		take := min(len(data), rem)
+		_, _ = cb.buf.Write(data[:take])
+	}
+
+	return len(data), nil
+}
+
+func (cb *cappedBuffer) String() string {
+	return cb.buf.String()
 }
 
 func launchOnSandboxedThread(cmd *exec.Cmd, policy SandboxPolicy, outcomeCh chan<- sandboxLaunchOutcome) {
@@ -362,7 +406,7 @@ func launchOnSandboxedThread(cmd *exec.Cmd, policy SandboxPolicy, outcomeCh chan
 func awaitSandboxedCommand(
 	ctx context.Context,
 	cmd *exec.Cmd,
-	stdoutBuf, stderrBuf *bytes.Buffer,
+	stdoutBuf, stderrBuf *cappedBuffer,
 	report SandboxReport,
 ) (SandboxExecResult, error) {
 	waitDone := make(chan struct{})
@@ -379,6 +423,7 @@ func awaitSandboxedCommand(
 	case <-waitDone:
 	case <-ctx.Done():
 		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Process.Kill()
 		}
 

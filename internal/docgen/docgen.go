@@ -231,7 +231,7 @@ func attachTraitImpl(
 	slices.SortFunc(methods, compareDocItems)
 
 	implDoc := ImplDoc{
-		TraitName:  impl.Trait.Name,
+		TraitName:  formatImplTraitDisplay(impl),
 		TargetName: targetName,
 		Methods:    methods,
 	}
@@ -243,6 +243,23 @@ func attachTraitImpl(
 	if traitIdx, ok := itemsByName[impl.Trait.Name]; ok && items[traitIdx].Kind == docKindTrait {
 		items[traitIdx].TraitImpls = append(items[traitIdx].TraitImpls, implDoc)
 	}
+}
+
+func formatImplTraitDisplay(impl *sema.ImplInfo) string {
+	if impl == nil || impl.Trait == nil {
+		return ""
+	}
+
+	if len(impl.TraitArgs) == 0 {
+		return impl.Trait.Name
+	}
+
+	parts := make([]string, 0, len(impl.TraitArgs))
+	for _, arg := range impl.TraitArgs {
+		parts = append(parts, typeStringOrUnknown(arg))
+	}
+
+	return impl.Trait.Name + "<" + strings.Join(parts, ", ") + ">"
 }
 
 func extractImplTargetName(typ *sema.Type) string {

@@ -17,6 +17,7 @@ const (
 	jsonRPCKey                  = "jsonrpc"
 	jsonRPCVersion              = "2.0"
 	textDocumentSyncIncremental = 2
+	lspErrorInvalidRequest      = -32600
 	lspErrorRequestCancelled    = -32800
 )
 
@@ -82,9 +83,22 @@ func (srv *Server) Run(ctx context.Context) error {
 		}
 
 		if shouldStop := srv.handleMessage(ctx, msg); shouldStop {
-			return nil
+			return srv.lastWriteErr()
+		}
+
+		writeErr := srv.lastWriteErr()
+		if writeErr != nil {
+			return writeErr
 		}
 	}
+}
+
+func (srv *Server) lastWriteErr() error {
+	srv.writeMu.Lock()
+	err := srv.writeErr
+	srv.writeMu.Unlock()
+
+	return err
 }
 
 func (srv *Server) waitAndCancelAll() {
@@ -99,6 +113,14 @@ func (srv *Server) waitAndCancelAll() {
 }
 
 func (srv *Server) handleMessage(ctx context.Context, msg *RPCMessage) bool {
+	if srv.shutdown && msg.Method != "exit" {
+		if len(msg.ID) > 0 {
+			srv.sendError(msg.ID, lspErrorInvalidRequest, "server is shutting down")
+		}
+
+		return false
+	}
+
 	if handled, stop := srv.handleLifecycleMessage(msg); handled {
 		return stop
 	}

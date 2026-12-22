@@ -19,6 +19,7 @@ import (
 	"github.com/temzunari/temzunari/internal/driver"
 	"github.com/temzunari/temzunari/internal/fix"
 	"github.com/temzunari/temzunari/internal/formatter"
+	"github.com/temzunari/temzunari/internal/mir"
 	"github.com/temzunari/temzunari/internal/project"
 	"github.com/temzunari/temzunari/internal/testrunner"
 )
@@ -42,6 +43,7 @@ const (
 type testCmdFlags struct {
 	targetPath       string
 	filter           string
+	modeRaw          string
 	timeoutRaw       string
 	seedRaw          string
 	formatRaw        string
@@ -56,6 +58,7 @@ func parseTestFlags(args []string) (testCmdFlags, error) {
 	parsed := testCmdFlags{
 		targetPath:       ".",
 		filter:           "",
+		modeRaw:          "",
 		timeoutRaw:       "",
 		seedRaw:          "",
 		formatRaw:        "",
@@ -72,6 +75,7 @@ func parseTestFlags(args []string) (testCmdFlags, error) {
 		nonEmpty bool
 	}{
 		{name: flagFilter, target: &parsed.filter, nonEmpty: false},
+		{name: flagMode, target: &parsed.modeRaw, nonEmpty: true},
 		{name: flagTimeout, target: &parsed.timeoutRaw, nonEmpty: true},
 		{name: flagSeed, target: &parsed.seedRaw, nonEmpty: true},
 		{name: flagFormat, target: &parsed.formatRaw, nonEmpty: false},
@@ -144,6 +148,11 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	mode, err := mir.ParseBuildMode(parsed.modeRaw)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrUsage, err)
+	}
+
 	outFmt, err := testrunner.ParseOutputFormat(parsed.formatRaw)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUsage, err)
@@ -162,7 +171,7 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 	compiler := driver.NewCompiler()
 
 	execOnce := func() error {
-		return executeTestRunOnce(compiler, parsed, outFmt, timeout, seed, stdout, stderr)
+		return executeTestRunOnce(compiler, parsed, mode, outFmt, timeout, seed, stdout, stderr)
 	}
 
 	if parsed.watchMode {
@@ -175,6 +184,28 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 func executeTestRunOnce(
 	compiler *driver.Compiler,
 	parsed testCmdFlags,
+	mode mir.BuildMode,
+	outFmt testrunner.OutputFormat,
+	timeout time.Duration,
+	seed uint64,
+	stdout, stderr io.Writer,
+) error {
+	workspace, isWS, err := tryLoadVirtualWorkspace(parsed.targetPath)
+	if err != nil {
+		return err
+	}
+
+	if isWS {
+		return executeWorkspaceTest(compiler, workspace, parsed, mode, outFmt, timeout, seed, stdout, stderr)
+	}
+
+	return executeSingleTestRun(compiler, parsed, mode, outFmt, timeout, seed, stdout, stderr)
+}
+
+func executeSingleTestRun(
+	compiler *driver.Compiler,
+	parsed testCmdFlags,
+	mode mir.BuildMode,
 	outFmt testrunner.OutputFormat,
 	timeout time.Duration,
 	seed uint64,
@@ -186,8 +217,8 @@ func executeTestRunOnce(
 	}
 
 	if parsed.verbose && !parsed.quiet {
-		logErr := writeVerboseLine(stderr, "test path=%s filter=%q strict_tc=%t",
-			parsed.targetPath, parsed.filter, !parsed.allowLegacyTests)
+		logErr := writeVerboseLine(stderr, "test path=%s mode=%s filter=%q strict_tc=%t",
+			parsed.targetPath, mode.String(), parsed.filter, !parsed.allowLegacyTests)
 		if logErr != nil {
 			return logErr
 		}
@@ -198,6 +229,7 @@ func executeTestRunOnce(
 	summary, runErr := testrunner.RunTests(testrunner.RunOptions{
 		TargetPath:        parsed.targetPath,
 		Filter:            parsed.filter,
+		Mode:              mode,
 		Timeout:           timeout,
 		Seed:              seed,
 		Format:            outFmt,
@@ -355,6 +387,24 @@ func executeBenchmarks(
 	iters int,
 	stdout, stderr io.Writer,
 ) error {
+	workspace, isWS, err := tryLoadVirtualWorkspace(parsed.targetPath)
+	if err != nil {
+		return err
+	}
+
+	if isWS {
+		return executeWorkspaceBench(workspace, parsed, outFmt, iters, stdout, stderr)
+	}
+
+	return executeSingleBenchmarks(parsed, outFmt, iters, stdout, stderr)
+}
+
+func executeSingleBenchmarks(
+	parsed benchCmdFlags,
+	outFmt testrunner.OutputFormat,
+	iters int,
+	stdout, stderr io.Writer,
+) error {
 	loader, err := resolveToolLoader(parsed.targetPath)
 	if err != nil {
 		return err
@@ -373,6 +423,7 @@ func executeBenchmarks(
 	_, err = testrunner.RunBenchmarks(testrunner.RunOptions{
 		TargetPath:        parsed.targetPath,
 		Filter:            parsed.filter,
+		Mode:              mir.ModeReleaseFast,
 		Timeout:           0,
 		Seed:              0,
 		Format:            outFmt,
@@ -488,6 +539,25 @@ func executeFuzzTargets(
 	timeout time.Duration,
 	stdout, stderr io.Writer,
 ) error {
+	workspace, isWS, err := tryLoadVirtualWorkspace(parsed.targetPath)
+	if err != nil {
+		return err
+	}
+
+	if isWS {
+		return executeWorkspaceFuzz(workspace, parsed, seed, iters, timeout, stdout, stderr)
+	}
+
+	return executeSingleFuzzTargets(parsed, seed, iters, timeout, stdout, stderr)
+}
+
+func executeSingleFuzzTargets(
+	parsed fuzzCmdFlags,
+	seed uint64,
+	iters int,
+	timeout time.Duration,
+	stdout, stderr io.Writer,
+) error {
 	loader, err := resolveToolLoader(parsed.targetPath)
 	if err != nil {
 		return err
@@ -504,6 +574,7 @@ func executeFuzzTargets(
 	reports, err := testrunner.RunFuzz(testrunner.RunOptions{
 		TargetPath:        parsed.targetPath,
 		Filter:            parsed.filter,
+		Mode:              mir.ModeReleaseSafe,
 		Timeout:           timeout,
 		Seed:              seed,
 		Format:            testrunner.FormatHuman,

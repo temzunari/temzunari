@@ -6,9 +6,9 @@ import (
 )
 
 const (
-	inlineMaxCalleeInsts = 36
-	inlineMaxCalleeBlks  = 8
-	inlineMaxCallerInsts = 400
+	inlineMaxCalleeInsts = 48
+	inlineMaxCalleeBlks  = 10
+	inlineMaxCallerInsts = 600
 )
 
 type inlineCalleeSummary struct {
@@ -299,7 +299,8 @@ func materializeInlineByValArgs(caller *Func, callBB BlockID, callee *Func, call
 			continue
 		}
 
-		slotID := caller.NewStackSlot(abiInfo.ByValSize, byValSlotAlign)
+		slotAlign := max(uint64(byValSlotAlign), abiInfo.ByValAlign)
+		slotID := caller.NewStackSlot(abiInfo.ByValSize, slotAlign)
 		slotPtr := caller.NewValue(TypePtr, callBB, NoInstID)
 		addrInst := newInst(OpStackAddr, TypePtr, slotPtr, nil)
 		addrInst.SlotID = slotID

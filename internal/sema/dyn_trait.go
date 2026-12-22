@@ -520,13 +520,7 @@ func (state *analyzer) instantiateDynMethodSig(
 	fnType *FuncTypeInfo,
 	dynInfo *DynTraitInfo,
 ) ([]*ParamInfo, *Type) {
-	bindings := make(map[*Type]*Type)
-
-	for idx, typeParam := range entry.Trait.TypeParams {
-		if idx < len(dynInfo.TypeArgs) {
-			bindings[typeParam] = dynInfo.TypeArgs[idx]
-		}
-	}
+	bindings := state.buildDynMethodBindings(entry.Trait, dynInfo)
 
 	expectedParams := make([]*ParamInfo, 0, len(fnType.Params)-1)
 
@@ -544,6 +538,64 @@ func (state *analyzer) instantiateDynMethodSig(
 	retType := state.substituteDynAssoc(state.types.Substitute(fnType.Return, bindings), dynInfo.AssocBindings)
 
 	return expectedParams, retType
+}
+
+func (state *analyzer) buildDynMethodBindings(methodTrait *TraitInfo, dynInfo *DynTraitInfo) map[*Type]*Type {
+	rootBindings := make(map[*Type]*Type, len(dynInfo.Trait.TypeParams))
+
+	for idx, typeParam := range dynInfo.Trait.TypeParams {
+		if idx < len(dynInfo.TypeArgs) {
+			rootBindings[typeParam] = dynInfo.TypeArgs[idx]
+		}
+	}
+
+	if methodTrait == dynInfo.Trait {
+		return rootBindings
+	}
+
+	visited := make(map[*TraitInfo]bool)
+	if sub, ok := state.findSuperTraitBindings(dynInfo.Trait, rootBindings, methodTrait, visited); ok {
+		return sub
+	}
+
+	return rootBindings
+}
+
+func (state *analyzer) findSuperTraitBindings(
+	curTrait *TraitInfo,
+	curBindings map[*Type]*Type,
+	target *TraitInfo,
+	visited map[*TraitInfo]bool,
+) (map[*Type]*Type, bool) {
+	if curTrait == nil || visited[curTrait] {
+		return nil, false
+	}
+
+	visited[curTrait] = true
+
+	for _, superBound := range curTrait.SuperTraits {
+		if superBound == nil || superBound.Trait == nil {
+			continue
+		}
+
+		nextBindings := make(map[*Type]*Type, len(superBound.Trait.TypeParams))
+
+		for idx, tp := range superBound.Trait.TypeParams {
+			if idx < len(superBound.TypeArgs) {
+				nextBindings[tp] = state.types.Substitute(superBound.TypeArgs[idx], curBindings)
+			}
+		}
+
+		if superBound.Trait == target {
+			return nextBindings, true
+		}
+
+		if found, ok := state.findSuperTraitBindings(superBound.Trait, nextBindings, target, visited); ok {
+			return found, true
+		}
+	}
+
+	return nil, false
 }
 
 func (state *analyzer) checkDynMethodCallArgs(call *ast.CallExpr, expectedParams []*ParamInfo) {
@@ -603,16 +655,98 @@ func (state *analyzer) substituteDynAssocCompound(typ *Type, assoc map[string]*T
 		}
 	case TypePointer:
 		return state.substituteDynAssocPointer(typ, assoc)
+	case TypeArray:
+		return state.substituteDynAssocArray(typ, assoc)
 	case TypeStruct:
 		return state.substituteDynAssocStruct(typ, assoc)
 	case TypeEnum:
 		return state.substituteDynAssocEnum(typ, assoc)
-	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat, TypeArray,
-		TypeDistinct, TypeFunc, TypeTypeParam, TypeTrait, TypeDynTrait, TypeConstVal, TypeModule, TypeMeta:
+	case TypeFunc:
+		return state.substituteDynAssocFunc(typ, assoc)
+	case TypeDynTrait:
+		return state.substituteDynAssocDynTrait(typ, assoc)
+	case TypeInvalid, TypeVoid, TypeNever, TypeBool, TypeInt, TypeFloat,
+		TypeDistinct, TypeTypeParam, TypeTrait, TypeConstVal, TypeModule, TypeMeta:
 		return typ
 	}
 
 	return typ
+}
+
+func (state *analyzer) substituteDynAssocArray(typ *Type, assoc map[string]*Type) *Type {
+	elem := state.substituteDynAssoc(typ.ArrayElem, assoc)
+	if elem == typ.ArrayElem {
+		return typ
+	}
+
+	if typ.ArrayLenParam != nil {
+		return state.types.ArrayWithParam(elem, typ.ArrayLenParam)
+	}
+
+	return state.types.Array(elem, typ.ArrayLen)
+}
+
+func (state *analyzer) substituteDynAssocFunc(typ *Type, assoc map[string]*Type) *Type {
+	if typ.Func == nil {
+		return typ
+	}
+
+	changed := false
+	nextParams := make([]*ParamInfo, len(typ.Func.Params))
+
+	for idx, param := range typ.Func.Params {
+		sub := state.substituteDynAssoc(param.Type, assoc)
+		if sub != param.Type {
+			changed = true
+		}
+
+		nextParams[idx] = &ParamInfo{
+			Name:      param.Name,
+			Type:      sub,
+			Span:      param.Span,
+			OmitLabel: param.OmitLabel,
+		}
+	}
+
+	nextRet := state.substituteDynAssoc(typ.Func.Return, assoc)
+	if !changed && nextRet == typ.Func.Return {
+		return typ
+	}
+
+	cloned := *typ.Func
+	cloned.Params = nextParams
+	cloned.Return = nextRet
+
+	return state.types.NewFunc(&cloned)
+}
+
+func (state *analyzer) substituteDynAssocDynTrait(typ *Type, assoc map[string]*Type) *Type {
+	if typ.DynTrait == nil {
+		return typ
+	}
+
+	nextArgs, argsChanged := state.substituteDynAssocList(typ.DynTrait.TypeArgs, assoc)
+	assocChanged := false
+	nextAssoc := make(map[string]*Type, len(typ.DynTrait.AssocBindings))
+
+	for k, v := range typ.DynTrait.AssocBindings {
+		sub := state.substituteDynAssoc(v, assoc)
+		nextAssoc[k] = sub
+
+		if sub != v {
+			assocChanged = true
+		}
+	}
+
+	if !argsChanged && !assocChanged {
+		return typ
+	}
+
+	return state.types.NewDynTrait(&DynTraitInfo{
+		Trait:         typ.DynTrait.Trait,
+		TypeArgs:      nextArgs,
+		AssocBindings: nextAssoc,
+	})
 }
 
 func (state *analyzer) substituteDynAssocPointer(typ *Type, assoc map[string]*Type) *Type {

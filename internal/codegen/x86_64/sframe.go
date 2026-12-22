@@ -105,6 +105,52 @@ func BuildSFrameV3WithRelocs(machMod *MachModule, textSyms []TextSymbol) ([]byte
 	return out, relocs
 }
 
+// BuildPerFuncSFrameV3 emits one standalone 1-FDE SFrame V3 fragment per function symbol
+// so the linker's `--gc-sections` pass can discard unwind metadata for unreachable functions
+// and merge surviving fragments into a single unified `.sframe` section.
+func BuildPerFuncSFrameV3(machMod *MachModule, textSyms []TextSymbol) []FuncEhFrame {
+	if len(textSyms) == 0 {
+		return nil
+	}
+
+	funcByName := make(map[string]*MachFunc, len(machMod.Funcs))
+	for _, machFn := range machMod.Funcs {
+		funcByName[machFn.Name] = machFn
+	}
+
+	frags := make([]FuncEhFrame, 0, len(textSyms))
+
+	for _, sym := range textSyms {
+		machFn := funcByName[sym.Name]
+
+		var fres []byte
+
+		fres, freCount := appendSFrameV3FuncAttrAndFREs(fres, machFn, sym.Size, machMod.EmitCET)
+		fdes := appendSFrameFDEIdxV3(nil, sym.Size, 0)
+
+		flags := sframeFlagFDESorted | sframeFlagFDEFuncStartPCRel
+		fixedFPOff := sframeFixedFPOffInvalid
+
+		if machFn != nil && !machFn.Naked && !machFn.OmitFramePointer {
+			flags |= sframeFlagFramePointer
+			fixedFPOff = sframeFixedFPOffNeg16
+		}
+
+		fragBytes := assembleSFrameV3(flags, fixedFPOff, 1, uint32(freCount), fdes, fres)
+		frags = append(frags, FuncEhFrame{
+			Symbol: sym.Name,
+			Bytes:  fragBytes,
+			Reloc: DataReloc{
+				Offset: uint64(sframeHeaderFixedSize),
+				Symbol: sym.Name,
+				Addend: 0,
+			},
+		})
+	}
+
+	return frags
+}
+
 func inspectSFrameFPMode(funcByName map[string]*MachFunc, textSyms []TextSymbol) (bool, bool) {
 	hasNonNaked := false
 	allNonNakedFP := true

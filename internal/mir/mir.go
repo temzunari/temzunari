@@ -107,6 +107,9 @@ const NoBlockID BlockID = ^BlockID(0)
 // FuncID identifies a function within a MIR Program.
 type FuncID uint32
 
+// NoFuncID marks the absence of an entry function (e.g. library crates compiled without `main`).
+const NoFuncID FuncID = ^FuncID(0)
+
 // GlobalID identifies a module-level global variable or constant within a MIR Program.
 type GlobalID uint32
 
@@ -455,6 +458,7 @@ type Terminator struct {
 	CalleeOp    Operand
 	IsClosure   bool
 	VTableSlot  uint32
+	DynTrait    *sema.TraitInfo
 	DynRetType  *sema.Type
 	Builtin     sema.BuiltinID
 	TypeArgs    []*sema.Type
@@ -497,6 +501,7 @@ type Func struct {
 // VTable describes a static vtable blob emitted in `.rodata` for `*dyn Trait` dispatch.
 type VTable struct {
 	Symbol  string
+	Trait   *sema.TraitInfo
 	Size    uint64
 	Align   uint64
 	Methods []FuncID

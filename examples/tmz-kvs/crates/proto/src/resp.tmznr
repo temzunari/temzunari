@@ -1,0 +1,365 @@
+//! RESP2 (Redis Serialization Protocol) streaming zero-copy parser and Writergate encoder.
+
+import builtin;
+import std.collections;
+import std.fmt;
+import std.io;
+import std.mem;
+import std.option;
+import std.parse;
+import std.result;
+import std.testing;
+import proto.error;
+
+public const MAX_RESP_ARGS: USize = 16usize;
+
+public type ByteSpan struct {
+    public start: USize
+    public end: USize
+}
+
+implement ByteSpan {
+    public function empty(): ByteSpan {
+        return ByteSpan(start: 0usize, end: 0usize);
+    }
+
+    public function len(self: *const Self): USize {
+        if (self.end >= self.start) {
+            return self.end - self.start;
+        }
+        return 0usize;
+    }
+}
+
+/// Zero-copy slice extraction bound to `buf` via System Capless capture tracking (`^{buf}`).
+public function span_view(buf: []const Byte, span: ByteSpan): []const Byte^{buf} {
+    return buf[span.start:span.end];
+}
+
+public type RespFrame struct {
+    public args: [16usize]ByteSpan
+    public arg_count: USize
+    public consumed: USize
+}
+
+public function ascii_upper(_ b: Byte): Byte {
+    if (b >= 'a' && b <= 'z') {
+        return b - 32u8;
+    }
+    return b;
+}
+
+public function eq_ascii_ci(a: []const Byte, b: []const Byte): Bool {
+    const n = len(value: a);
+    if (n != len(value: b)) {
+        return false;
+    }
+    var i = 0usize;
+    for (i < n) {
+        if (ascii_upper(a[i]) != ascii_upper(b[i])) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+function find_crlf(buf: []const Byte, from: USize): option.Option<USize> {
+    const n = len(value: buf);
+    if (from + 1usize >= n) {
+        return .None;
+    }
+    var i = from;
+    for (i + 1usize < n) {
+        if (buf[i] == '\r' && buf[i + 1usize] == '\n') {
+            return .Some(i);
+        }
+        i++;
+    }
+    return .None;
+}
+
+function find_lf(buf: []const Byte, from: USize): option.Option<USize> {
+    const n = len(value: buf);
+    var i = from;
+    for (i < n) {
+        if (buf[i] == '\n') {
+            return .Some(i);
+        }
+        i++;
+    }
+    return .None;
+}
+
+function parse_inline_frame(buf: []const Byte, max_payload: USize): result.Result<RespFrame, error.ProtoError> {
+    const lf_pos = switch (find_lf(buf: buf, from: 0usize)) {
+        case .Some(p): p
+        case .None: {
+            if (len(value: buf) > max_payload) {
+                return .Err(error.ProtoError.PayloadTooLarge);
+            }
+            return .Err(error.ProtoError.Incomplete);
+        }
+    };
+
+    var line_end = lf_pos;
+    if (line_end > 0usize && buf[line_end - 1usize] == '\r') {
+        line_end -= 1usize;
+    }
+
+    var args: [16usize]ByteSpan;
+    var count = 0usize;
+    var pos = 0usize;
+    for (pos < line_end) {
+        for (pos < line_end && (buf[pos] == ' ' || buf[pos] == '\t')) {
+            pos++;
+        }
+        if (pos >= line_end) {
+            break;
+        }
+        if (count >= MAX_RESP_ARGS) {
+            return .Err(error.ProtoError.InvalidFrame);
+        }
+        const start = pos;
+        for (pos < line_end && buf[pos] != ' ' && buf[pos] != '\t') {
+            pos++;
+        }
+        args[count] = ByteSpan(start: start, end: pos);
+        count++;
+    }
+
+    if (count == 0usize) {
+        return .Err(error.ProtoError.InvalidFrame);
+    }
+
+    return .Ok(RespFrame(
+        args: args,
+        arg_count: count,
+        consumed: lf_pos + 1usize,
+    ));
+}
+
+/// Parses a single RESP2 array (`*N\r\n$L\r\n...\r\n`) or inline command from `buf`.
+/// Returns `ProtoError.Incomplete` when more bytes need to be read from the socket.
+public function parse_frame(
+    buf: []const Byte,
+    max_payload: USize,
+): result.Result<RespFrame, error.ProtoError> {
+    const total = len(value: buf);
+    if (total == 0usize) {
+        return .Err(error.ProtoError.Incomplete);
+    }
+
+    if (buf[0usize] != '*') {
+        return parse_inline_frame(buf: buf, max_payload: max_payload);
+    }
+
+    const header_end = switch (find_crlf(buf: buf, from: 1usize)) {
+        case .Some(p): p
+        case .None: {
+            if (total > 64usize) {
+                return .Err(error.ProtoError.InvalidFrame);
+            }
+            return .Err(error.ProtoError.Incomplete);
+        }
+    };
+
+    const count_raw = parse.parse_int64(text: buf[1usize:header_end])?;
+    if (count_raw <= 0i64 || USize.bit_cast(value: count_raw) > MAX_RESP_ARGS) {
+        return .Err(error.ProtoError.InvalidFrame);
+    }
+    const arg_count = USize.bit_cast(value: count_raw);
+
+    var args: [16usize]ByteSpan;
+    var cursor = header_end + 2usize;
+    var idx = 0usize;
+    for (idx < arg_count) {
+        if (cursor >= total) {
+            return .Err(error.ProtoError.Incomplete);
+        }
+        if (buf[cursor] != '$') {
+            return .Err(error.ProtoError.InvalidFrame);
+        }
+
+        const len_end = switch (find_crlf(buf: buf, from: cursor + 1usize)) {
+            case .Some(p): p
+            case .None: {
+                if (total - cursor > 64usize) {
+                    return .Err(error.ProtoError.InvalidFrame);
+                }
+                return .Err(error.ProtoError.Incomplete);
+            }
+        };
+
+        const blen_raw = parse.parse_int64(text: buf[cursor + 1usize:len_end])?;
+        if (blen_raw < 0i64) {
+            return .Err(error.ProtoError.InvalidFrame);
+        }
+        const blen = USize.bit_cast(value: blen_raw);
+        if (blen > max_payload) {
+            return .Err(error.ProtoError.PayloadTooLarge);
+        }
+
+        const payload_start = len_end + 2usize;
+        if (total < payload_start || total - payload_start < blen + 2usize) {
+            return .Err(error.ProtoError.Incomplete);
+        }
+        const payload_end = payload_start + blen;
+        if (buf[payload_end] != '\r' || buf[payload_end + 1usize] != '\n') {
+            return .Err(error.ProtoError.InvalidFrame);
+        }
+
+        args[idx] = ByteSpan(start: payload_start, end: payload_end);
+        cursor = payload_end + 2usize;
+        idx++;
+    }
+
+    return .Ok(RespFrame(
+        args: args,
+        arg_count: arg_count,
+        consumed: cursor,
+    ));
+}
+
+// --- Writergate `io.Writer` RESP2 Response Encoders ---
+
+public function write_simple_string(w: io.Writer, msg: []const Byte): result.Result<Void, error.ProtoError> {
+    _ = io.write_all_checked(to: w, data: "+")?;
+    _ = io.write_all_checked(to: w, data: msg)?;
+    _ = io.write_all_checked(to: w, data: "\r\n")?;
+    return .Ok();
+}
+
+public function write_error(w: io.Writer, code: []const Byte, msg: []const Byte): result.Result<Void, error.ProtoError> {
+    _ = io.write_all_checked(to: w, data: "-")?;
+    _ = io.write_all_checked(to: w, data: code)?;
+    _ = io.write_all_checked(to: w, data: " ")?;
+    _ = io.write_all_checked(to: w, data: msg)?;
+    _ = io.write_all_checked(to: w, data: "\r\n")?;
+    return .Ok();
+}
+
+public function write_integer(w: io.Writer, val: Int64): result.Result<Void, error.ProtoError> {
+    var num_buf: [32usize]Byte;
+    const text = fmt.buf_print!(buf: num_buf[0usize:32usize], format: ":{v}\r\n", v: val);
+    _ = io.write_all_checked(to: w, data: text)?;
+    return .Ok();
+}
+
+public function write_bulk_string(w: io.Writer, data: []const Byte): result.Result<Void, error.ProtoError> {
+    var hdr_buf: [32usize]Byte;
+    const hdr = fmt.buf_print!(buf: hdr_buf[0usize:32usize], format: "${n}\r\n", n: len(value: data));
+    _ = io.write_all_checked(to: w, data: hdr)?;
+    if (len(value: data) > 0usize) {
+        _ = io.write_all_checked(to: w, data: data)?;
+    }
+    _ = io.write_all_checked(to: w, data: "\r\n")?;
+    return .Ok();
+}
+
+public function write_null_bulk(w: io.Writer): result.Result<Void, error.ProtoError> {
+    _ = io.write_all_checked(to: w, data: "$-1\r\n")?;
+    return .Ok();
+}
+
+public function write_array_header(w: io.Writer, count: USize): result.Result<Void, error.ProtoError> {
+    var hdr_buf: [32usize]Byte;
+    const hdr = fmt.buf_print!(buf: hdr_buf[0usize:32usize], format: "*{n}\r\n", n: count);
+    _ = io.write_all_checked(to: w, data: hdr)?;
+    return .Ok();
+}
+
+/// Helper to encode a client RESP2 command array of 1..4 arguments into a `Vec<Byte>`.
+public function encode_command_args(
+    alloc: mem.Allocator,
+    out: *collections.Vec<Byte>,
+    args: []const []const Byte,
+): result.Result<Void, error.ProtoError> {
+    var vw = io.VecByteWriter.init(target: out, alloc: alloc);
+    const w = vw.writer();
+    write_array_header(w: w, count: len(value: args))?;
+    var i = 0usize;
+    for (i < len(value: args)) {
+        write_bulk_string(w: w, data: args[i])?;
+        i++;
+    }
+    return .Ok();
+}
+
+@test
+function test_resp_parse_multibulk_inline_and_incomplete(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    const raw = "*5\r\n$3\r\nset\r\n$4\r\nuser\r\n$5\r\nalice\r\n$2\r\nEX\r\n$2\r\n60\r\n";
+    const frame = parse_frame(buf: raw, max_payload: 65536usize).expect(message: "parse set");
+    testing.expect_eq_usize(actual: frame.arg_count, expected: 5usize, message: "5 args");
+    testing.expect_eq_usize(actual: frame.consumed, expected: len(value: raw), message: "full consumed");
+    testing.expect_true(
+        cond: eq_ascii_ci(a: span_view(buf: raw, span: frame.args[0usize]), b: "SET"),
+        message: "cmd SET",
+    );
+    testing.expect_bytes_eq(
+        actual: span_view(buf: raw, span: frame.args[1usize]),
+        expected: "user",
+        message: "key",
+    );
+    testing.expect_bytes_eq(
+        actual: span_view(buf: raw, span: frame.args[2usize]),
+        expected: "alice",
+        message: "val",
+    );
+
+    // Partial frame must yield Incomplete
+    const partial = parse_frame(buf: raw[0usize:20usize], max_payload: 65536usize);
+    testing.expect_true(cond: partial.is_err(), message: "partial err");
+    if let .Err(e) = partial {
+        testing.expect_true(cond: e.is_incomplete(), message: "is incomplete");
+    }
+
+    // Inline command support
+    const inline_raw = "PING hello\r\n";
+    const inline_f = parse_frame(buf: inline_raw, max_payload: 65536usize).expect(message: "inline ping");
+    testing.expect_eq_usize(actual: inline_f.arg_count, expected: 2usize, message: "2 inline args");
+    testing.expect_bytes_eq(
+        actual: span_view(buf: inline_raw, span: inline_f.args[1usize]),
+        expected: "hello",
+        message: "ping arg",
+    );
+
+    // Encode roundtrip via VecByteWriter + Writer
+    var out = collections.vec_empty<Byte>();
+    defer out.deinit(alloc: alloc);
+    var vw = io.VecByteWriter.init(target: &out, alloc: alloc);
+    const w = vw.writer();
+    write_simple_string(w: w, msg: "PONG").expect(message: "write pong");
+    write_integer(w: w, val: -42i64).expect(message: "write int");
+    write_bulk_string(w: w, data: "ok").expect(message: "write bulk");
+    write_null_bulk(w: w).expect(message: "write null");
+    testing.expect_bytes_eq(
+        actual: out.as_slice(),
+        expected: "+PONG\r\n:-42\r\n$2\r\nok\r\n$-1\r\n",
+        message: "encoded stream",
+    );
+}
+
+@fuzz
+function fuzz_resp_parse(data: []const Byte) {
+    const res = parse_frame(buf: data, max_payload: 4096usize);
+    if let .Ok(frame) = res {
+        if (frame.consumed > len(value: data) || frame.arg_count > MAX_RESP_ARGS) {
+            builtin.trap(message: "resp fuzz invariant violated");
+        }
+        var i = 0usize;
+        for (i < frame.arg_count) {
+            const s = span_view(buf: data, span: frame.args[i]);
+            _ = len(value: s);
+            i++;
+        }
+    }
+}
+
+@bench
+function bench_resp_parse_set_get() {
+    const raw = "*3\r\n$3\r\nSET\r\n$10\r\nbench:key1\r\n$16\r\n0123456789abcdef\r\n";
+    const f = parse_frame(buf: raw, max_payload: 65536usize).expect(message: "bench resp");
+    _ = f.consumed;
+}

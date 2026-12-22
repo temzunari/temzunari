@@ -110,6 +110,8 @@ func AllocateRegistersAndVerify(machFunc *MachFunc) error {
 		return nil
 	}
 
+	eliminateDeadVirtualInsts(machFunc)
+
 	pre := CloneMachFunc(machFunc)
 
 	spans, err := allocateAndRewriteFunc(machFunc)
@@ -123,6 +125,7 @@ func AllocateRegistersAndVerify(machFunc *MachFunc) error {
 	}
 
 	insertPrologueEpilogue(machFunc)
+	RunPeephole(machFunc)
 
 	return nil
 }

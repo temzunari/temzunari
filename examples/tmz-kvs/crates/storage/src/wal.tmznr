@@ -1,0 +1,565 @@
+//! Write-Ahead Log (WAL) binary framing, CRC32 integrity verification, and crash recovery.
+//!
+//! Frame layout (all integers little-endian):
+//!   [0..4]   magic      = "TZWL" (0x4C575A54 LE)
+//!   [4]      version    = 1
+//!   [5]      op         = 1 (Set) | 2 (Delete) | 3 (Checkpoint)
+//!   [6..8]   flags      = 0 (reserved)
+//!   [8..16]  seq        = UInt64 monotonically increasing sequence number
+//!   [16..24] expire_ms  = UInt64 unix timestamp in ms (0 = no expiration)
+//!   [24..28] key_len    = UInt32
+//!   [28..32] val_len    = UInt32
+//!   [32..]   key bytes, then value bytes
+//!   [end-8..end-4] crc32 over header + key + value
+//!   [end-4..end]   trailer magic = "RDNE" (0x454E4452 LE)
+
+import builtin;
+import std.bits;
+import std.collections;
+import std.encoding;
+import std.fs;
+import std.hash;
+import std.io;
+import std.mem;
+import std.result;
+import std.testing;
+import storage.error;
+
+public const WAL_MAGIC: UInt32 = 0x4c575a54u32;
+public const WAL_TRAILER: UInt32 = 0x454e4452u32;
+public const WAL_VERSION: UInt8 = 1u8;
+
+public const WAL_HEADER_SIZE: USize = 32usize;
+public const WAL_FOOTER_SIZE: USize = 8usize;
+public const WAL_OVERHEAD_SIZE: USize = 40usize;
+
+public const WAL_OP_SET: UInt8 = 1u8;
+public const WAL_OP_DEL: UInt8 = 2u8;
+public const WAL_OP_CHECKPOINT: UInt8 = 3u8;
+
+public const DEFAULT_MAX_RECORD_KEY: USize = 65536usize;
+public const DEFAULT_MAX_RECORD_VAL: USize = 16777216usize;
+
+public type WalHeader struct {
+    public version: UInt8
+    public op: UInt8
+    public flags: UInt16
+    public seq: UInt64
+    public expire_at_ms: UInt64
+    public key_len: UInt32
+    public val_len: UInt32
+}
+
+public type WalRecordMeta struct {
+    public op: UInt8
+    public seq: UInt64
+    public expire_at_ms: UInt64
+    public key_start: USize
+    public key_end: USize
+    public val_start: USize
+    public val_end: USize
+    public next_offset: USize
+    public crc32: UInt32
+}
+
+public type ReplaySummary struct {
+    public records_applied: UInt64
+    public sets_applied: UInt64
+    public dels_applied: UInt64
+    public checkpoints_seen: UInt64
+    public last_seq: UInt64
+    public valid_end_offset: USize
+    public truncated_tail_bytes: USize
+}
+
+/// Zero-copy slice extraction using System Capless capture tracking (`^{buf}`).
+public function record_key_view(buf: []const Byte, meta: WalRecordMeta): []const Byte^{buf} {
+    return buf[meta.key_start:meta.key_end];
+}
+
+/// Zero-copy slice extraction using System Capless capture tracking (`^{buf}`).
+public function record_val_view(buf: []const Byte, meta: WalRecordMeta): []const Byte^{buf} {
+    return buf[meta.val_start:meta.val_end];
+}
+
+/// Computes the deterministic frame size in bytes for a key/value pair.
+public function encoded_frame_size(_ key_len: USize, _ val_len: USize): USize {
+    return WAL_OVERHEAD_SIZE + key_len + val_len;
+}
+
+/// Computes a bit-mixed integrity tag combining sequence number and CRC32.
+public function frame_fingerprint(seq: UInt64, crc: UInt32): UInt64 {
+    const rot = bits.rotl64(x: seq, k: 17u32);
+    return rot ^ UInt64(value: crc).wrapping_mul(other: 0x9e3779b97f4a7c15u64);
+}
+
+/// Encodes a single WAL frame directly into `out` (appending to any existing bytes).
+public function encode_frame_into(
+    alloc: mem.Allocator,
+    out: *collections.Vec<Byte>,
+    op: UInt8,
+    seq: UInt64,
+    expire_at_ms: UInt64,
+    key: []const Byte,
+    val: []const Byte,
+): result.Result<USize, error.StorageError> {
+    const klen = len(value: key);
+    const vlen = len(value: val);
+    if (klen > DEFAULT_MAX_RECORD_KEY) {
+        return .Err(error.StorageError.InvalidKey);
+    }
+    if (vlen > DEFAULT_MAX_RECORD_VAL) {
+        return .Err(error.StorageError.ValueTooLarge);
+    }
+
+    const total = encoded_frame_size(klen, vlen);
+    _ = out.reserve(alloc: alloc, additional: total)?;
+
+    var header: [32usize]Byte;
+    encoding.write_u32_le(dst: header[0usize:4usize], value: WAL_MAGIC);
+    header[4usize] = WAL_VERSION;
+    header[5usize] = op;
+    encoding.write_u16_le(dst: header[6usize:8usize], value: 0u16);
+    encoding.write_u64_le(dst: header[8usize:16usize], value: seq);
+    encoding.write_u64_le(dst: header[16usize:24usize], value: expire_at_ms);
+    encoding.write_u32_le(dst: header[24usize:28usize], value: UInt32.truncate(value: klen));
+    encoding.write_u32_le(dst: header[28usize:32usize], value: UInt32.truncate(value: vlen));
+
+    var crc = hash.crc32_update(crc: 0u32, data: header[0usize:32usize]);
+    if (klen > 0usize) {
+        crc = hash.crc32_update(crc: crc, data: key);
+    }
+    if (vlen > 0usize) {
+        crc = hash.crc32_update(crc: crc, data: val);
+    }
+
+    var footer: [8usize]Byte;
+    encoding.write_u32_le(dst: footer[0usize:4usize], value: crc);
+    encoding.write_u32_le(dst: footer[4usize:8usize], value: WAL_TRAILER);
+
+    _ = out.extend_from_slice(alloc: alloc, slice: header[0usize:32usize])?;
+    if (klen > 0usize) {
+        _ = out.extend_from_slice(alloc: alloc, slice: key)?;
+    }
+    if (vlen > 0usize) {
+        _ = out.extend_from_slice(alloc: alloc, slice: val)?;
+    }
+    _ = out.extend_from_slice(alloc: alloc, slice: footer[0usize:8usize])?;
+
+    return .Ok(total);
+}
+
+/// Decodes and validates a single WAL frame starting at `offset` in `buf`.
+public function decode_frame_at(
+    buf: []const Byte,
+    offset: USize,
+    max_key_bytes: USize,
+    max_val_bytes: USize,
+): result.Result<WalRecordMeta, error.StorageError> {
+    const total_len = len(value: buf);
+    if (offset >= total_len || total_len - offset < WAL_OVERHEAD_SIZE) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_TRUNCATED,
+        ));
+    }
+
+    const hdr_slice = buf[offset:offset + WAL_HEADER_SIZE];
+    const magic = encoding.read_u32_le(src: hdr_slice[0usize:4usize]);
+    if (magic != WAL_MAGIC) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_MAGIC,
+        ));
+    }
+
+    const ver = hdr_slice[4usize];
+    if (ver != WAL_VERSION) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_VERSION,
+        ));
+    }
+
+    const op = hdr_slice[5usize];
+    if (op != WAL_OP_SET && op != WAL_OP_DEL && op != WAL_OP_CHECKPOINT) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_OP,
+        ));
+    }
+
+    const seq = encoding.read_u64_le(src: hdr_slice[8usize:16usize]);
+    const expire_at_ms = encoding.read_u64_le(src: hdr_slice[16usize:24usize]);
+    const klen = USize(value: encoding.read_u32_le(src: hdr_slice[24usize:28usize]));
+    const vlen = USize(value: encoding.read_u32_le(src: hdr_slice[28usize:32usize]));
+
+    if (klen > max_key_bytes || vlen > max_val_bytes) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_LIMIT,
+        ));
+    }
+
+    const remaining = total_len - offset;
+    if (klen > remaining - WAL_OVERHEAD_SIZE || vlen > remaining - WAL_OVERHEAD_SIZE - klen) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_TRUNCATED,
+        ));
+    }
+
+    const key_start = offset + WAL_HEADER_SIZE;
+    const key_end = key_start + klen;
+    const val_start = key_end;
+    const val_end = val_start + vlen;
+    const footer_start = val_end;
+    const next_offset = footer_start + WAL_FOOTER_SIZE;
+
+    const stored_crc = encoding.read_u32_le(src: buf[footer_start:footer_start + 4usize]);
+    const stored_trailer = encoding.read_u32_le(src: buf[footer_start + 4usize:next_offset]);
+    if (stored_trailer != WAL_TRAILER) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_TRAILER,
+        ));
+    }
+
+    const computed_crc = hash.crc32(data: buf[offset:footer_start]);
+    if (computed_crc != stored_crc) {
+        return .Err(error.StorageError.CorruptWal(
+            offset: offset,
+            reason: error.CORRUPT_REASON_CHECKSUM,
+        ));
+    }
+
+    return .Ok(WalRecordMeta(
+        op: op,
+        seq: seq,
+        expire_at_ms: expire_at_ms,
+        key_start: key_start,
+        key_end: key_end,
+        val_start: val_start,
+        val_end: val_end,
+        next_offset: next_offset,
+        crc32: stored_crc,
+    ));
+}
+
+/// Scans a WAL byte buffer and returns all valid record metadata plus crash-recovery tail info.
+/// Truncated trailing frames (characteristic of an abrupt power loss) are safely tolerated
+/// and reported in `truncated_tail_bytes`; corruption in the middle of the log returns an error.
+public function scan_wal_records(
+    alloc: mem.Allocator,
+    buf: []const Byte,
+    max_key_bytes: USize,
+    max_val_bytes: USize,
+    out_records: *collections.Vec<WalRecordMeta>,
+): result.Result<ReplaySummary, error.StorageError> {
+    const total = len(value: buf);
+    var offset = 0usize;
+    var summary = ReplaySummary(
+        records_applied: 0u64,
+        sets_applied: 0u64,
+        dels_applied: 0u64,
+        checkpoints_seen: 0u64,
+        last_seq: 0u64,
+        valid_end_offset: 0usize,
+        truncated_tail_bytes: 0usize,
+    );
+
+    for (offset < total) {
+        const res = decode_frame_at(
+            buf: buf,
+            offset: offset,
+            max_key_bytes: max_key_bytes,
+            max_val_bytes: max_val_bytes,
+        );
+        switch (res) {
+            case .Ok(meta): {
+                _ = out_records.push(alloc: alloc, value: meta)?;
+                summary.records_applied += 1u64;
+                if (meta.op == WAL_OP_SET) {
+                    summary.sets_applied += 1u64;
+                } else if (meta.op == WAL_OP_DEL) {
+                    summary.dels_applied += 1u64;
+                } else {
+                    summary.checkpoints_seen += 1u64;
+                }
+                if (meta.seq > summary.last_seq) {
+                    summary.last_seq = meta.seq;
+                }
+                offset = meta.next_offset;
+                summary.valid_end_offset = offset;
+            }
+            case .Err(e): {
+                switch (e) {
+                    case .CorruptWal(offset: _, reason: reason): {
+                        if (reason == error.CORRUPT_REASON_TRUNCATED) {
+                            summary.truncated_tail_bytes = total - offset;
+                            return .Ok(summary);
+                        }
+                        return .Err(e);
+                    }
+                    default: {
+                        return .Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    return .Ok(summary);
+}
+
+public type WalWriter struct {
+    file: fs.File
+    sync_on_write: Bool
+    bytes_written: UInt64
+    records_written: UInt64
+    scratch: collections.Vec<Byte>
+}
+
+implement WalWriter {
+    public function open(
+        ctx: io.Io,
+        path: []const Byte,
+        sync_on_write: Bool,
+    ): result.Result<WalWriter, error.StorageError> {
+        const f = fs.File.open_append(ctx: ctx, path: path)?;
+        var initial_bytes = 0u64;
+        if let .Ok(meta) = f.metadata() {
+            initial_bytes = meta.size;
+        }
+        return .Ok(WalWriter(
+            file: f,
+            sync_on_write: sync_on_write,
+            bytes_written: initial_bytes,
+            records_written: 0u64,
+            scratch: collections.vec_empty<Byte>(),
+        ));
+    }
+
+    public function append_record(
+        self: *Self,
+        alloc: mem.Allocator,
+        op: UInt8,
+        seq: UInt64,
+        expire_at_ms: UInt64,
+        key: []const Byte,
+        val: []const Byte,
+    ): result.Result<USize, error.StorageError> {
+        self.scratch.clear();
+        const frame_bytes = encode_frame_into(
+            alloc: alloc,
+            out: &self.scratch,
+            op: op,
+            seq: seq,
+            expire_at_ms: expire_at_ms,
+            key: key,
+            val: val,
+        )?;
+        _ = self.file.write_all(data: self.scratch.as_slice())?;
+        if (self.sync_on_write) {
+            _ = self.file.sync_data()?;
+        }
+        self.bytes_written += UInt64(value: frame_bytes);
+        self.records_written += 1u64;
+        return .Ok(frame_bytes);
+    }
+
+    public function sync(self: *const Self): result.Result<Void, error.StorageError> {
+        _ = self.file.sync_all()?;
+        return .Ok();
+    }
+
+    public function bytes_on_disk(self: *const Self): UInt64 {
+        return self.bytes_written;
+    }
+
+    public function close(self: *Self, alloc: mem.Allocator) {
+        self.scratch.deinit(alloc: alloc);
+        self.file.close();
+    }
+}
+
+/// Truncates a WAL file to `valid_end_offset` after recovering from an incomplete tail write.
+public function repair_truncated_tail(
+    ctx: io.Io,
+    path: []const Byte,
+    valid_end_offset: USize,
+): result.Result<Void, error.StorageError> {
+    var f = fs.File.open_rw(ctx: ctx, path: path)?;
+    defer f.close();
+    _ = f.set_len(size: UInt64(value: valid_end_offset))?;
+    _ = f.sync_all()?;
+    return .Ok();
+}
+
+@test
+function test_wal_encode_decode_roundtrip(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    var buf = collections.vec_empty<Byte>();
+    defer buf.deinit(alloc: alloc);
+
+    const n1 = encode_frame_into(
+        alloc: alloc,
+        out: &buf,
+        op: WAL_OP_SET,
+        seq: 1u64,
+        expire_at_ms: 99999u64,
+        key: "user:42",
+        val: "alice",
+    ).expect(message: "encode set");
+    testing.expect_eq_usize(actual: n1, expected: 40usize + 7usize + 5usize, message: "frame 1 len");
+
+    const n2 = encode_frame_into(
+        alloc: alloc,
+        out: &buf,
+        op: WAL_OP_DEL,
+        seq: 2u64,
+        expire_at_ms: 0u64,
+        key: "user:42",
+        val: "",
+    ).expect(message: "encode del");
+    testing.expect_eq_usize(actual: n2, expected: 40usize + 7usize, message: "frame 2 len");
+
+    var records = collections.vec_empty<WalRecordMeta>();
+    defer records.deinit(alloc: alloc);
+
+    const summary = scan_wal_records(
+        alloc: alloc,
+        buf: buf.as_slice(),
+        max_key_bytes: 1024usize,
+        max_val_bytes: 1024usize,
+        out_records: &records,
+    ).expect(message: "scan wal");
+
+    testing.expect_eq_u64(actual: summary.records_applied, expected: 2u64, message: "record count");
+    testing.expect_eq_u64(actual: summary.sets_applied, expected: 1u64, message: "sets count");
+    testing.expect_eq_u64(actual: summary.dels_applied, expected: 1u64, message: "dels count");
+    testing.expect_eq_u64(actual: summary.last_seq, expected: 2u64, message: "last seq");
+    testing.expect_eq_usize(actual: summary.truncated_tail_bytes, expected: 0usize, message: "no tail");
+
+    const r0 = records.get(index: 0usize).expect(message: "r0");
+    testing.expect_bytes_eq(
+        actual: record_key_view(buf: buf.as_slice(), meta: r0),
+        expected: "user:42",
+        message: "r0 key",
+    );
+    testing.expect_bytes_eq(
+        actual: record_val_view(buf: buf.as_slice(), meta: r0),
+        expected: "alice",
+        message: "r0 val",
+    );
+    const fp = frame_fingerprint(seq: r0.seq, crc: r0.crc32);
+    testing.expect_true(cond: fp != 0u64, message: "fingerprint non-zero");
+}
+
+@test
+function test_wal_bitflip_and_truncated_tail(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    var buf = collections.vec_empty<Byte>();
+    defer buf.deinit(alloc: alloc);
+
+    _ = encode_frame_into(
+        alloc: alloc,
+        out: &buf,
+        op: WAL_OP_SET,
+        seq: 10u64,
+        expire_at_ms: 0u64,
+        key: "k1",
+        val: "hello-world",
+    ).expect(message: "encode 1");
+
+    const valid_len = buf.len();
+    _ = encode_frame_into(
+        alloc: alloc,
+        out: &buf,
+        op: WAL_OP_SET,
+        seq: 11u64,
+        expire_at_ms: 0u64,
+        key: "k2",
+        val: "partial-payload",
+    ).expect(message: "encode 2");
+
+    // Simulate crash mid-write on the second frame.
+    const partial_slice = buf.as_slice()[0usize:valid_len + 18usize];
+    var recs = collections.vec_empty<WalRecordMeta>();
+    defer recs.deinit(alloc: alloc);
+
+    const summary = scan_wal_records(
+        alloc: alloc,
+        buf: partial_slice,
+        max_key_bytes: 1024usize,
+        max_val_bytes: 1024usize,
+        out_records: &recs,
+    ).expect(message: "partial tail should recover");
+
+    testing.expect_eq_u64(actual: summary.records_applied, expected: 1u64, message: "only 1 valid");
+    testing.expect_eq_usize(actual: summary.valid_end_offset, expected: valid_len, message: "valid offset");
+    testing.expect_eq_usize(actual: summary.truncated_tail_bytes, expected: 18usize, message: "tail bytes");
+
+    // Flip a payload byte inside frame 1 and verify CRC mismatch error.
+    var corrupted = buf.as_mut_slice();
+    corrupted[WAL_HEADER_SIZE + 2usize] = corrupted[WAL_HEADER_SIZE + 2usize] ^ 0xffu8;
+    const err_res = decode_frame_at(
+        buf: buf.as_slice(),
+        offset: 0usize,
+        max_key_bytes: 1024usize,
+        max_val_bytes: 1024usize,
+    );
+    testing.expect_true(cond: err_res.is_err(), message: "corrupt frame must error");
+    switch (err_res) {
+        case .Err(e): {
+            testing.expect_true(cond: e.is_corrupt(), message: "is_corrupt true");
+            testing.expect_bytes_eq(actual: e.code(), expected: "ERR_CORRUPT_WAL", message: "code");
+        }
+        case .Ok(_): {
+            testing.expect_true(cond: false, message: "unreachable");
+        }
+    }
+}
+
+@fuzz
+function fuzz_wal_decode(data: []const Byte) {
+    // Must never trap or crash on arbitrary malformed byte streams.
+    const res = decode_frame_at(
+        buf: data,
+        offset: 0usize,
+        max_key_bytes: 4096usize,
+        max_val_bytes: 65536usize,
+    );
+    if let .Ok(meta) = res {
+        const k = record_key_view(buf: data, meta: meta);
+        const v = record_val_view(buf: data, meta: meta);
+        if (meta.next_offset > len(value: data)) {
+            builtin.trap(message: "wal fuzz invariant violated: next_offset out of range");
+        }
+        _ = len(value: k) + len(value: v);
+    }
+}
+
+@bench
+function bench_wal_encode_decode() {
+    var backing: [4096usize]Byte;
+    var fba = mem.FixedBufferAllocator.init(buffer: backing[0usize:4096usize]);
+    const alloc = fba.allocator();
+    var buf = collections.vec_empty<Byte>();
+    _ = encode_frame_into(
+        alloc: alloc,
+        out: &buf,
+        op: WAL_OP_SET,
+        seq: 42u64,
+        expire_at_ms: 0u64,
+        key: "bench:key:000042",
+        val: "value-payload-for-wal-benchmarking-0123456789",
+    ).expect(message: "bench encode");
+    const meta = decode_frame_at(
+        buf: buf.as_slice(),
+        offset: 0usize,
+        max_key_bytes: 4096usize,
+        max_val_bytes: 4096usize,
+    ).expect(message: "bench decode");
+    _ = meta.crc32;
+}

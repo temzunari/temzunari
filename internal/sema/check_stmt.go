@@ -34,17 +34,25 @@ func (state *analyzer) checkBlockStatements(block *ast.BlockStmt, scope *Scope) 
 	state.currentScope = prevScope
 }
 
+func shouldReportUnusedLocal(sym *Symbol) bool {
+	if sym == nil || sym.Used || sym.IsGlobal {
+		return false
+	}
+
+	if sym.Kind != SymVar && sym.Kind != SymConst {
+		return false
+	}
+
+	return sym.Name != "" && !strings.HasPrefix(sym.Name, "_")
+}
+
 func (state *analyzer) checkUnusedLocals(scope *Scope) {
+	if state.bag != nil && state.bag.HasErrors() {
+		return
+	}
+
 	for _, sym := range scope.Symbols() {
-		if sym == nil || sym.Used || sym.IsGlobal {
-			continue
-		}
-
-		if sym.Kind != SymVar && sym.Kind != SymConst {
-			continue
-		}
-
-		if sym.Name == "" || strings.HasPrefix(sym.Name, "_") {
+		if !shouldReportUnusedLocal(sym) {
 			continue
 		}
 
