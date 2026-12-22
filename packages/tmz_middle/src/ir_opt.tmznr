@@ -1,0 +1,2088 @@
+//! Braun SSA IR Release Optimizer & Verifier.
+//! Runs Mem2Reg/SROA, Constant Folding, Algebraic Simplification & Strength Reduction,
+//! Local Store-to-Load Forwarding, MemCopy Forwarding, Dead StackSlot Compaction,
+//! Local GVN/CSE, and Dead Code Elimination (DCE) to match or exceed Go backend code quality.
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import std.testing;
+import tmz_core;
+import tmz_front;
+import tmz_middle.ir;
+
+public type OptStats struct {
+    public before_insts: USize
+    public after_insts: USize
+    public slots_eliminated: USize
+    public folds: USize
+}
+
+public function verify_ir_module(
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Bool, mem.AllocError> {
+    var ok = true;
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        const f = &ir_mod.funcs.as_slice()[fi];
+        const bcount = UInt32.truncate(value: f.blocks.len());
+        var bi = 0usize;
+        for (bi < f.blocks.len()) {
+            const blk = &f.blocks.as_slice()[bi];
+            switch (blk.term) {
+                case .Jmp(target: t, args: _): {
+                    if (t >= bcount) {
+                        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Jmp target out of range")?;
+                        ok = false;
+                    }
+                }
+                case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                    if (tb >= bcount || eb >= bcount) {
+                        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br target out of range")?;
+                        ok = false;
+                    }
+                }
+                default: {}
+            }
+            bi++;
+        }
+        fi++;
+    }
+    return .Ok(ok);
+}
+
+public function optimize_module(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    mode: tmz_core.target.BuildMode,
+): result.Result<OptStats, mem.AllocError> {
+    var stats = OptStats(before_insts: 0usize, after_insts: 0usize, slots_eliminated: 0usize, folds: 0usize);
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        stats.before_insts += ir_mod.funcs.as_slice()[fi].live_inst_count();
+        fi++;
+    }
+
+    if (!mode.optimize()) {
+        stats.after_insts = stats.before_insts;
+        return .Ok(stats);
+    }
+
+    // Phase 1: Pre-inline cleanup so small helpers shrink to their true size before inlining
+    fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        if let .Some(f) = ir_mod.funcs.get_mut_ptr(index: fi) {
+            if (!mode.safety_checks()) { strip_checked_ops(f: f); }
+            stats.folds += pass_const_fold_and_algebraic(f: f);
+            stats.folds += pass_single_def_mem2reg(alloc: alloc, f: f)?;
+            stats.folds += pass_store_to_load_forward(alloc: alloc, f: f)?;
+            stats.folds += pass_const_fold_and_algebraic(f: f);
+            pass_dce(alloc: alloc, f: f)?;
+            stats.slots_eliminated += pass_compact_stack_slots(alloc: alloc, f: f)?;
+        }
+        fi++;
+    }
+
+    // Phase 2: Small-function inlining (2 rounds, loop-aware so crc32->crc32_update inlines without blowing up decode_frame_at!)
+    var inl_round = 0usize;
+    for (inl_round < 2usize) {
+        const added = pass_inline_small_funcs(alloc: alloc, ir_mod: ir_mod, interner: interner)?;
+        stats.folds += added;
+        if (added == 0usize) { break; }
+        inl_round++;
+    }
+
+    // Phase 3: RPO block ordering + Full-CFG Braun SSA Mem2Reg + folding + DCE + slot compaction
+    fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        if let .Some(f) = ir_mod.funcs.get_mut_ptr(index: fi) {
+            if (!mode.safety_checks()) { strip_checked_ops(f: f); }
+            pass_rpo_order(alloc: alloc, f: f)?;
+            stats.folds += pass_const_fold_and_algebraic(f: f);
+            stats.folds += pass_single_def_mem2reg(alloc: alloc, f: f)?;
+            stats.folds += pass_store_to_load_forward(alloc: alloc, f: f)?;
+            stats.folds += pass_const_fold_and_algebraic(f: f);
+            pass_dce(alloc: alloc, f: f)?;
+            stats.slots_eliminated += pass_compact_stack_slots(alloc: alloc, f: f)?;
+
+            // Promote remaining mutable loop scalars (`var i`, `var c`, `var pos`) to SSA BlockParams!
+            stats.folds += pass_full_mem2reg(alloc: alloc, f: f)?;
+
+            var round = 0usize;
+            for (round < 2usize) {
+                stats.folds += pass_single_def_mem2reg(alloc: alloc, f: f)?;
+                stats.folds += pass_store_to_load_forward(alloc: alloc, f: f)?;
+                stats.folds += pass_const_fold_and_algebraic(f: f);
+                pass_dce(alloc: alloc, f: f)?;
+                stats.slots_eliminated += pass_compact_stack_slots(alloc: alloc, f: f)?;
+                round++;
+            }
+            pass_rpo_order(alloc: alloc, f: f)?;
+        }
+        fi++;
+    }
+
+    fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        stats.after_insts += ir_mod.funcs.as_slice()[fi].live_inst_count();
+        fi++;
+    }
+    return .Ok(stats);
+}
+
+/// In `release-fast`, converts CheckedAdd/CheckedSub/CheckedMul to plain Add/Sub/Mul.
+function strip_checked_ops(f: *ir.IrFunc) {
+    var i = 0usize;
+    for (i < f.insts.len()) {
+        if let .Some(inst) = f.insts.get_mut_ptr(index: i) {
+            switch (inst.op) {
+                case .CheckedAdd(a: a, b: b, signed: _): { inst.op = .Add(a: a, b: b); }
+                case .CheckedSub(a: a, b: b, signed: _): { inst.op = .Sub(a: a, b: b); }
+                case .CheckedMul(a: a, b: b, signed: _): { inst.op = .Mul(a: a, b: b); }
+                default: {}
+            }
+        }
+        i++;
+    }
+}
+
+/// Computes which StackSlots escape (address used by anything other than direct non-volatile Load/Store).
+function compute_escaping_slots(alloc: mem.Allocator, f: *const ir.IrFunc): result.Result<collections.Vec<Bool>, mem.AllocError> {
+    const scount = f.slots.len();
+    var esc = collections.vec_empty<Bool>();
+    errdefer esc.deinit(alloc: alloc);
+    _ = esc.resize(alloc: alloc, new_len: scount, fill: false)?;
+
+    var si = 0usize;
+    for (si < scount) {
+        if (f.slots.as_slice()[si].is_sret) {
+            _ = esc.set(index: si, value: true);
+        }
+        si++;
+    }
+
+    var i = 0usize;
+    for (i < f.insts.len()) {
+        const inst = f.insts.as_slice()[i];
+        if (!inst.dead) {
+            switch (inst.op) {
+                case .Load(addr: a, is_volatile: vol): {
+                    if (vol) { mark_slot_if_addr(f: f, v: a, used: &esc); }
+                    else if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                        if ((off & 7i32) != 0i32 && USize(value: sl) < esc.len()) { _ = esc.set(index: USize(value: sl), value: true); }
+                    }
+                }
+                case .Store(addr: a, val: v, val_ty: _, is_volatile: vol): {
+                    if (vol) { mark_slot_if_addr(f: f, v: a, used: &esc); }
+                    else if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                        if ((off & 7i32) != 0i32 && USize(value: sl) < esc.len()) { _ = esc.set(index: USize(value: sl), value: true); }
+                    }
+                    mark_slot_if_addr(f: f, v: v, used: &esc);
+                }
+                case .Neg(a: a), .BitNot(a: a), .FNeg(a: a), .ZExt(a: a), .SExt(a: a), .Trunc(a: a), .IntToFloat(a: a, signed: _), .FloatToInt(a: a, signed: _), .FloatConv(a: a), .BitCast(a: a), .Copy(val: a), .ExtractRet2(call_val: a), .AtomicLoad(addr: a, order: _): {
+                    mark_slot_if_addr(f: f, v: a, used: &esc);
+                }
+                case .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b), .SDiv(a: a, b: b), .UDiv(a: a, b: b), .SRem(a: a, b: b), .URem(a: a, b: b), .CheckedAdd(a: a, b: b, signed: _), .CheckedSub(a: a, b: b, signed: _), .CheckedMul(a: a, b: b, signed: _), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b), .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b), .FAdd(a: a, b: b), .FSub(a: a, b: b), .FMul(a: a, b: b), .FDiv(a: a, b: b), .ICmp(pred: _, a: a, b: b), .FCmp(pred: _, a: a, b: b), .MemCopy(dst: a, src: b, size: _), .MemSet(dst: a, fill_byte: b, size: _), .AtomicStore(addr: a, val: b, order: _), .AtomicRmw(rmw_op: _, addr: a, val: b, order: _): {
+                    mark_slot_if_addr(f: f, v: a, used: &esc);
+                    mark_slot_if_addr(f: f, v: b, used: &esc);
+                }
+                case .Select(cond: a, tval: b, fval: c), .AtomicCmpXchg(addr: a, expected: b, desired: c, order: _): {
+                    mark_slot_if_addr(f: f, v: a, used: &esc);
+                    mark_slot_if_addr(f: f, v: b, used: &esc);
+                    mark_slot_if_addr(f: f, v: c, used: &esc);
+                }
+                case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
+                    var k = 0usize;
+                    for (k < USize(value: ar.count)) {
+                        mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k], used: &esc);
+                        k++;
+                    }
+                }
+                case .IndirectCall(callee_ptr: cp, args: ar): {
+                    mark_slot_if_addr(f: f, v: cp, used: &esc);
+                    var k = 0usize;
+                    for (k < USize(value: ar.count)) {
+                        mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k], used: &esc);
+                        k++;
+                    }
+                }
+                default: {}
+            }
+        }
+        i++;
+    }
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        switch (f.blocks.as_slice()[bi].term) {
+            case .Jmp(target: _, args: ar): {
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k], used: &esc);
+                    k++;
+                }
+            }
+            case .Ret(val: v1, val2: v2): {
+                mark_slot_if_addr(f: f, v: v1, used: &esc);
+                mark_slot_if_addr(f: f, v: v2, used: &esc);
+            }
+            case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+                mark_slot_if_addr(f: f, v: c, used: &esc);
+                var k = 0usize;
+                for (k < USize(value: ta.count)) {
+                    mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ta.start) + k], used: &esc);
+                    k++;
+                }
+                k = 0usize;
+                for (k < USize(value: ea.count)) {
+                    mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ea.start) + k], used: &esc);
+                    k++;
+                }
+            }
+            default: {}
+        }
+        bi++;
+    }
+    return .Ok(esc);
+}
+
+function remap_val(map: []const UInt32, v: UInt32): UInt32 {
+    if (v == ir.NO_VAL || USize(value: v) >= len(value: map)) { return ir.NO_VAL; }
+    return map[USize(value: v)];
+}
+
+function clone_op_remapped(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    callee: *const ir.IrFunc,
+    op: ir.IrOp,
+    val_map: []const UInt32,
+    slot_map: []const UInt32,
+    call_args: []const UInt32,
+): result.Result<ir.IrOp, mem.AllocError> {
+    switch (op) {
+        case .ConstInt(val: v): { return .Ok(.ConstInt(val: v)); }
+        case .ConstFloat(bits: b): { return .Ok(.ConstFloat(bits: b)); }
+        case .ConstSym(sym_name: s): { return .Ok(.ConstSym(sym_name: s)); }
+        case .TlsAddr(sym_name: s): { return .Ok(.TlsAddr(sym_name: s)); }
+        case .ConstData(rodata_idx: r): { return .Ok(.ConstData(rodata_idx: r)); }
+        case .StackAddr(slot: sl, offset: off): { return .Ok(.StackAddr(slot: slot_map[USize(value: sl)], offset: off)); }
+        case .FuncParam(param_idx: pi): {
+            if (USize(value: pi) < len(value: call_args)) { return .Ok(.Copy(val: call_args[USize(value: pi)])); }
+            return .Ok(.ConstInt(val: 0u64));
+        }
+        case .Load(addr: a, is_volatile: vol): { return .Ok(.Load(addr: remap_val(map: val_map, v: a), is_volatile: vol)); }
+        case .Store(addr: a, val: v, val_ty: vt, is_volatile: vol): { return .Ok(.Store(addr: remap_val(map: val_map, v: a), val: remap_val(map: val_map, v: v), val_ty: vt, is_volatile: vol)); }
+        case .MemCopy(dst: d, src: s, size: sz): { return .Ok(.MemCopy(dst: remap_val(map: val_map, v: d), src: remap_val(map: val_map, v: s), size: sz)); }
+        case .MemSet(dst: d, fill_byte: fb, size: sz): { return .Ok(.MemSet(dst: remap_val(map: val_map, v: d), fill_byte: remap_val(map: val_map, v: fb), size: sz)); }
+        case .Add(a: a, b: b): { return .Ok(.Add(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Sub(a: a, b: b): { return .Ok(.Sub(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Mul(a: a, b: b): { return .Ok(.Mul(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .SDiv(a: a, b: b): { return .Ok(.SDiv(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .UDiv(a: a, b: b): { return .Ok(.UDiv(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .SRem(a: a, b: b): { return .Ok(.SRem(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .URem(a: a, b: b): { return .Ok(.URem(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .CheckedAdd(a: a, b: b, signed: s): { return .Ok(.CheckedAdd(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b), signed: s)); }
+        case .CheckedSub(a: a, b: b, signed: s): { return .Ok(.CheckedSub(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b), signed: s)); }
+        case .CheckedMul(a: a, b: b, signed: s): { return .Ok(.CheckedMul(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b), signed: s)); }
+        case .And(a: a, b: b): { return .Ok(.And(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Or(a: a, b: b): { return .Ok(.Or(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Xor(a: a, b: b): { return .Ok(.Xor(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Shl(a: a, b: b): { return .Ok(.Shl(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .LShr(a: a, b: b): { return .Ok(.LShr(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .AShr(a: a, b: b): { return .Ok(.AShr(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Neg(a: a): { return .Ok(.Neg(a: remap_val(map: val_map, v: a))); }
+        case .BitNot(a: a): { return .Ok(.BitNot(a: remap_val(map: val_map, v: a))); }
+        case .FAdd(a: a, b: b): { return .Ok(.FAdd(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FSub(a: a, b: b): { return .Ok(.FSub(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FMul(a: a, b: b): { return .Ok(.FMul(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FDiv(a: a, b: b): { return .Ok(.FDiv(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FNeg(a: a): { return .Ok(.FNeg(a: remap_val(map: val_map, v: a))); }
+        case .ICmp(pred: p, a: a, b: b): { return .Ok(.ICmp(pred: p, a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FCmp(pred: p, a: a, b: b): { return .Ok(.FCmp(pred: p, a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .ZExt(a: a): { return .Ok(.ZExt(a: remap_val(map: val_map, v: a))); }
+        case .SExt(a: a): { return .Ok(.SExt(a: remap_val(map: val_map, v: a))); }
+        case .Trunc(a: a): { return .Ok(.Trunc(a: remap_val(map: val_map, v: a))); }
+        case .IntToFloat(a: a, signed: s): { return .Ok(.IntToFloat(a: remap_val(map: val_map, v: a), signed: s)); }
+        case .FloatToInt(a: a, signed: s): { return .Ok(.FloatToInt(a: remap_val(map: val_map, v: a), signed: s)); }
+        case .FloatConv(a: a): { return .Ok(.FloatConv(a: remap_val(map: val_map, v: a))); }
+        case .BitCast(a: a): { return .Ok(.BitCast(a: remap_val(map: val_map, v: a))); }
+        case .Select(cond: c, tval: t, fval: fv): { return .Ok(.Select(cond: remap_val(map: val_map, v: c), tval: remap_val(map: val_map, v: t), fval: remap_val(map: val_map, v: fv))); }
+        case .AtomicLoad(addr: a, order: o): { return .Ok(.AtomicLoad(addr: remap_val(map: val_map, v: a), order: o)); }
+        case .AtomicStore(addr: a, val: v, order: o): { return .Ok(.AtomicStore(addr: remap_val(map: val_map, v: a), val: remap_val(map: val_map, v: v), order: o)); }
+        case .AtomicRmw(rmw_op: ro, addr: a, val: v, order: o): { return .Ok(.AtomicRmw(rmw_op: ro, addr: remap_val(map: val_map, v: a), val: remap_val(map: val_map, v: v), order: o)); }
+        case .AtomicCmpXchg(addr: a, expected: e, desired: d, order: o): { return .Ok(.AtomicCmpXchg(addr: remap_val(map: val_map, v: a), expected: remap_val(map: val_map, v: e), desired: remap_val(map: val_map, v: d), order: o)); }
+        case .AtomicFence(order: o): { return .Ok(.AtomicFence(order: o)); }
+        case .Call(callee_sym: cs, args: ar): {
+            var nargs = collections.vec_empty<UInt32>();
+            defer nargs.deinit(alloc: alloc);
+            var k = 0usize;
+            for (k < USize(value: ar.count)) {
+                _ = nargs.push(alloc: alloc, value: remap_val(map: val_map, v: callee.arg_pool.as_slice()[USize(value: ar.start) + k]))?;
+                k++;
+            }
+            const nr = caller.push_args(alloc: alloc, vals: nargs.as_slice())?;
+            return .Ok(.Call(callee_sym: cs, args: nr));
+        }
+        case .IndirectCall(callee_ptr: cp, args: ar): {
+            var nargs = collections.vec_empty<UInt32>();
+            defer nargs.deinit(alloc: alloc);
+            var k = 0usize;
+            for (k < USize(value: ar.count)) {
+                _ = nargs.push(alloc: alloc, value: remap_val(map: val_map, v: callee.arg_pool.as_slice()[USize(value: ar.start) + k]))?;
+                k++;
+            }
+            const nr = caller.push_args(alloc: alloc, vals: nargs.as_slice())?;
+            return .Ok(.IndirectCall(callee_ptr: remap_val(map: val_map, v: cp), args: nr));
+        }
+        case .ExtractRet2(call_val: cv): { return .Ok(.ExtractRet2(call_val: remap_val(map: val_map, v: cv))); }
+        case .Syscall(args: ar): {
+            var nargs = collections.vec_empty<UInt32>();
+            defer nargs.deinit(alloc: alloc);
+            var k = 0usize;
+            for (k < USize(value: ar.count)) {
+                _ = nargs.push(alloc: alloc, value: remap_val(map: val_map, v: callee.arg_pool.as_slice()[USize(value: ar.start) + k]))?;
+                k++;
+            }
+            const nr = caller.push_args(alloc: alloc, vals: nargs.as_slice())?;
+            return .Ok(.Syscall(args: nr));
+        }
+        case .Trap(code: c): { return .Ok(.Trap(code: c)); }
+        case .Copy(val: v): { return .Ok(.Copy(val: remap_val(map: val_map, v: v))); }
+        default: { return .Ok(.Nop); }
+    }
+}
+
+/// Reorders basic blocks into Reverse Post-Order (RPO) from b0 and drops unreachable blocks.
+/// Ensures forward edges always go low->high (preventing bogus backward-edge live range extension
+/// in linear scan regalloc after inlining / split blocks) and aligns then_bb at bi+1 for fallthrough!
+function pass_rpo_order(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<Void, mem.AllocError> {
+    const bcount = f.blocks.len();
+    if (bcount <= 1usize) { return .Ok(()); }
+
+    var visited = collections.vec_empty<Bool>();
+    defer visited.deinit(alloc: alloc);
+    _ = visited.resize(alloc: alloc, new_len: bcount, fill: false)?;
+
+    var stack_bb = collections.vec_empty<UInt32>();
+    defer stack_bb.deinit(alloc: alloc);
+    var stack_st = collections.vec_empty<UInt8>();
+    defer stack_st.deinit(alloc: alloc);
+    var postorder = collections.vec_empty<UInt32>();
+    defer postorder.deinit(alloc: alloc);
+
+    _ = stack_bb.push(alloc: alloc, value: 0u32)?;
+    _ = stack_st.push(alloc: alloc, value: 0u8)?;
+
+    for (stack_bb.len() > 0usize) {
+        const idx = stack_bb.len() - 1usize;
+        const cur = stack_bb.as_slice()[idx];
+        const st = stack_st.as_slice()[idx];
+        stack_bb.truncate(new_len: idx);
+        stack_st.truncate(new_len: idx);
+        const cu = USize(value: cur);
+        if (st == 1u8) {
+            _ = postorder.push(alloc: alloc, value: cur)?;
+            continue;
+        }
+        if (cu >= bcount || visited.as_slice()[cu]) { continue; }
+        _ = visited.set(index: cu, value: true);
+        _ = stack_bb.push(alloc: alloc, value: cur)?;
+        _ = stack_st.push(alloc: alloc, value: 1u8)?;
+        switch (f.blocks.as_slice()[cu].term) {
+            case .Jmp(target: t, args: _): {
+                if (USize(value: t) < bcount && !visited.as_slice()[USize(value: t)]) {
+                    _ = stack_bb.push(alloc: alloc, value: t)?;
+                    _ = stack_st.push(alloc: alloc, value: 0u8)?;
+                }
+            }
+            case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                // Push then_bb first, else_bb second so else_bb finishes first in postorder -> then_bb lands at bi+1 in RPO!
+                if (USize(value: tb) < bcount && !visited.as_slice()[USize(value: tb)]) {
+                    _ = stack_bb.push(alloc: alloc, value: tb)?;
+                    _ = stack_st.push(alloc: alloc, value: 0u8)?;
+                }
+                if (USize(value: eb) < bcount && !visited.as_slice()[USize(value: eb)]) {
+                    _ = stack_bb.push(alloc: alloc, value: eb)?;
+                    _ = stack_st.push(alloc: alloc, value: 0u8)?;
+                }
+            }
+            default: {}
+        }
+    }
+
+    const nreach = postorder.len();
+    if (nreach == 0usize) { return .Ok(()); }
+
+    // Check if already in exact RPO with no unreachable blocks
+    var already = nreach == bcount;
+    if (already) {
+        var k = 0usize;
+        for (k < nreach) {
+            if (USize(value: postorder.as_slice()[nreach - 1usize - k]) != k) {
+                already = false;
+                break;
+            }
+            k++;
+        }
+    }
+    if (already) { return .Ok(()); }
+
+    var old_to_new = collections.vec_empty<UInt32>();
+    defer old_to_new.deinit(alloc: alloc);
+    _ = old_to_new.resize(alloc: alloc, new_len: bcount, fill: 0xffffffffu32)?;
+    var k = 0usize;
+    for (k < nreach) {
+        const old_b = postorder.as_slice()[nreach - 1usize - k];
+        _ = old_to_new.set(index: USize(value: old_b), value: UInt32.truncate(value: k));
+        k++;
+    }
+
+    // Mark instructions in unreachable blocks dead and free their Vecs
+    var bi = 0usize;
+    for (bi < bcount) {
+        if (old_to_new.as_slice()[bi] == 0xffffffffu32) {
+            var ii = 0usize;
+            for (ii < f.blocks.as_slice()[bi].params.len()) {
+                const pv = f.blocks.as_slice()[bi].params.as_slice()[ii];
+                if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: pv)) { ip.dead = true; }
+                ii++;
+            }
+            ii = 0usize;
+            for (ii < f.blocks.as_slice()[bi].insts.len()) {
+                const iv = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+                if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: iv)) { ip.dead = true; }
+                ii++;
+            }
+            if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+                bp.deinit(alloc: alloc);
+            }
+        }
+        bi++;
+    }
+
+    // Build reordered blocks in RPO order and remap terminator targets + BlockParam block_ids
+    var new_blocks = collections.vec_empty<ir.IrBlock>();
+    errdefer new_blocks.deinit(alloc: alloc);
+    k = 0usize;
+    for (k < nreach) {
+        const old_b = USize(value: postorder.as_slice()[nreach - 1usize - k]);
+        const new_id = UInt32.truncate(value: k);
+        var blk = f.blocks.as_slice()[old_b];
+        blk.id = new_id;
+        var pi = 0usize;
+        for (pi < blk.params.len()) {
+            const pvid = blk.params.as_slice()[pi];
+            if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: pvid)) {
+                if let .BlockParam(block_id: _, param_idx: pidx) = ip.op {
+                    ip.op = .BlockParam(block_id: new_id, param_idx: pidx);
+                }
+            }
+            pi++;
+        }
+        switch (blk.term) {
+            case .Jmp(target: t, args: ar): {
+                blk.term = .Jmp(target: old_to_new.as_slice()[USize(value: t)], args: ar);
+            }
+            case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+                blk.term = .Br(
+                    cond: c,
+                    then_bb: old_to_new.as_slice()[USize(value: tb)],
+                    then_args: ta,
+                    else_bb: old_to_new.as_slice()[USize(value: eb)],
+                    else_args: ea,
+                );
+            }
+            default: {}
+        }
+        _ = new_blocks.push(alloc: alloc, value: blk)?;
+        k++;
+    }
+
+    f.blocks.deinit(alloc: alloc);
+    f.blocks = new_blocks;
+    return .Ok(());
+}
+
+/// Inlines small non-recursive helper functions (loop-free <= 45 insts / <= 6 blocks; loops only into tiny wrappers!).
+function pass_inline_small_funcs(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+): result.Result<USize, mem.AllocError> {
+    const fcount = ir_mod.funcs.len();
+    var can_inline = collections.vec_empty<Bool>();
+    defer can_inline.deinit(alloc: alloc);
+    _ = can_inline.resize(alloc: alloc, new_len: fcount, fill: false)?;
+    var callee_has_loop = collections.vec_empty<Bool>();
+    defer callee_has_loop.deinit(alloc: alloc);
+    _ = callee_has_loop.resize(alloc: alloc, new_len: fcount, fill: false)?;
+
+    var name_to_fi = collections.hashmap_with_seed<collections.String, USize>(seed: 0x494e4c3031u64);
+    defer {
+        // keys are owned copies inside name_to_fi; track separately to free cleanly
+        name_to_fi.deinit(alloc: alloc);
+    }
+    var owned_keys = collections.vec_empty<collections.String>();
+    defer {
+        var ki = 0usize;
+        for (ki < owned_keys.len()) {
+            if let .Some(kp) = owned_keys.get_mut_ptr(index: ki) { kp.deinit(alloc: alloc); }
+            ki++;
+        }
+        owned_keys.deinit(alloc: alloc);
+    }
+
+    var fi = 0usize;
+    for (fi < fcount) {
+        const f = &ir_mod.funcs.as_slice()[fi];
+        if (!f.is_extern && !f.has_sret && (f.ret_ty2 is .Void) && f.blocks.len() >= 1usize && f.blocks.len() <= 12usize) {
+            const lc = f.live_inst_count();
+            const limit = if (f.is_inline) { 80usize } else { 55usize };
+            if (lc > 0usize && lc <= limit) {
+                var ok = true;
+                var has_lp = false;
+                var bi = 0usize;
+                for (bi < f.blocks.len()) {
+                    if (f.blocks.as_slice()[bi].params.len() > 0usize) { ok = false; break; }
+                    switch (f.blocks.as_slice()[bi].term) {
+                        case .Jmp(target: t, args: _): { if (USize(value: t) <= bi) { has_lp = true; } }
+                        case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                            if (USize(value: tb) <= bi || USize(value: eb) <= bi) { has_lp = true; }
+                        }
+                        default: {}
+                    }
+                    var ii = 0usize;
+                    for (ii < f.blocks.as_slice()[bi].insts.len()) {
+                        const vid = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+                        const inst = f.insts.as_slice()[USize(value: vid)];
+                        if (!inst.dead) {
+                            if let .Call(callee_sym: cs, args: _) = inst.op {
+                                if (interner.get(id: cs) == f.link_name.as_bytes()) { ok = false; break; }
+                            }
+                        }
+                        ii++;
+                    }
+                    if (!ok) { break; }
+                    bi++;
+                }
+                if (ok) {
+                    _ = can_inline.set(index: fi, value: true);
+                    _ = callee_has_loop.set(index: fi, value: has_lp);
+                    const kstr = collections.String.from_bytes(alloc: alloc, bytes: f.link_name.as_bytes())?;
+                    _ = owned_keys.push(alloc: alloc, value: kstr)?;
+                    const key_ref = owned_keys.as_slice()[owned_keys.len() - 1usize];
+                    _ = name_to_fi.insert(alloc: alloc, key: key_ref, value: fi)?;
+                }
+            }
+        }
+        fi++;
+    }
+
+    var inlines = 0usize;
+    fi = 0usize;
+    for (fi < fcount) {
+        var func_inlines = 0usize;
+        const caller_is_tiny = ir_mod.funcs.as_slice()[fi].blocks.len() <= 2usize && ir_mod.funcs.as_slice()[fi].live_inst_count() <= 20usize;
+        var bi = 0usize;
+        for (bi < ir_mod.funcs.as_slice()[fi].blocks.len() && func_inlines < 24usize && ir_mod.funcs.as_slice()[fi].insts.len() < 2000usize) {
+            var ii = 0usize;
+            for (ii < ir_mod.funcs.as_slice()[fi].blocks.as_slice()[bi].insts.len() && func_inlines < 24usize && ir_mod.funcs.as_slice()[fi].insts.len() < 2000usize) {
+                const call_vid = ir_mod.funcs.as_slice()[fi].blocks.as_slice()[bi].insts.as_slice()[ii];
+                const cinst = ir_mod.funcs.as_slice()[fi].insts.as_slice()[USize(value: call_vid)];
+                if (cinst.dead) { ii++; continue; }
+                var callee_fi = fcount;
+                var call_ar = tmz_front.ast.IdxRange.empty();
+                if let .Call(callee_sym: cs, args: ar) = cinst.op {
+                    var probe = collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: cs))?;
+                    defer probe.deinit(alloc: alloc);
+                    if let .Some(cfi) = name_to_fi.get(key: probe) {
+                        if (cfi != fi && can_inline.as_slice()[cfi] && (!callee_has_loop.as_slice()[cfi] || caller_is_tiny)) {
+                            callee_fi = cfi;
+                            call_ar = ar;
+                        }
+                    }
+                }
+                if (callee_fi >= fcount) { ii++; continue; }
+
+                // Snapshot call args & callee slots/blocks/insts so we can mutate ir_mod.funcs[fi] safely!
+                var cargs = collections.vec_empty<UInt32>();
+                defer cargs.deinit(alloc: alloc);
+                var ak = 0usize;
+                for (ak < USize(value: call_ar.count)) {
+                    _ = cargs.push(alloc: alloc, value: ir_mod.funcs.as_slice()[fi].arg_pool.as_slice()[USize(value: call_ar.start) + ak])?;
+                    ak++;
+                }
+
+                // Allocate remapped stack slots in caller
+                const c_scount = ir_mod.funcs.as_slice()[callee_fi].slots.len();
+                var slot_map = collections.vec_empty<UInt32>();
+                defer slot_map.deinit(alloc: alloc);
+                var si = 0usize;
+                for (si < c_scount) {
+                    const csl = ir_mod.funcs.as_slice()[callee_fi].slots.as_slice()[si];
+                    var nsl = 0u32;
+                    if let .Some(caller) = ir_mod.funcs.get_mut_ptr(index: fi) {
+                        nsl = caller.add_slot(alloc: alloc, size: csl.size, align: csl.align, is_sret: false)?;
+                    }
+                    _ = slot_map.push(alloc: alloc, value: nsl)?;
+                    si++;
+                }
+
+                const c_bcount = ir_mod.funcs.as_slice()[callee_fi].blocks.len();
+                const c_icount = ir_mod.funcs.as_slice()[callee_fi].insts.len();
+                const c_ret_ty = ir_mod.funcs.as_slice()[callee_fi].ret_ty;
+                const need_ret_slot = !(c_ret_ty is .Void) && c_bcount > 1usize;
+                var ret_slot = ir.NO_SLOT;
+                if (need_ret_slot) {
+                    if let .Some(caller) = ir_mod.funcs.get_mut_ptr(index: fi) {
+                        ret_slot = caller.add_slot(alloc: alloc, size: 8u64, align: 8u64, is_sret: false)?;
+                    }
+                }
+
+                // Split caller block `bi` at `ii`: [0..ii) stays in `bi`, [ii+1..) moves to `cont_bb`
+                var cont_bb = 0u32;
+                var blk_map = collections.vec_empty<UInt32>();
+                defer blk_map.deinit(alloc: alloc);
+                if let .Some(caller) = ir_mod.funcs.get_mut_ptr(index: fi) {
+                    var cbi = 0usize;
+                    for (cbi < c_bcount) {
+                        const nb = caller.add_block(alloc: alloc)?;
+                        _ = blk_map.push(alloc: alloc, value: nb)?;
+                        cbi++;
+                    }
+                    cont_bb = caller.add_block(alloc: alloc)?;
+                    // Move tail instructions [ii+1..) and terminator of `bi` into `cont_bb`
+                    const orig_term = caller.blocks.as_slice()[bi].term;
+                    var tail = collections.vec_empty<UInt32>();
+                    defer tail.deinit(alloc: alloc);
+                    var ti = ii + 1usize;
+                    for (ti < caller.blocks.as_slice()[bi].insts.len()) {
+                        _ = tail.push(alloc: alloc, value: caller.blocks.as_slice()[bi].insts.as_slice()[ti])?;
+                        ti++;
+                    }
+                    if let .Some(bp) = caller.blocks.get_mut_ptr(index: bi) {
+                        bp.insts.truncate(new_len: ii);
+                        bp.term = .Jmp(target: blk_map.as_slice()[0usize], args: tmz_front.ast.IdxRange.empty());
+                    }
+                    if let .Some(cp) = caller.blocks.get_mut_ptr(index: USize(value: cont_bb)) {
+                        cp.term = orig_term;
+                    }
+                    if (need_ret_slot) {
+                        const raddr = caller.emit(alloc: alloc, bb: cont_bb, ty: .Ptr, op: .StackAddr(slot: ret_slot, offset: 0i32))?;
+                        // Replace original call_vid in-place with Load(raddr) and place it in cont_bb!
+                        if let .Some(cip) = caller.insts.get_mut_ptr(index: USize(value: call_vid)) {
+                            cip.op = .Load(addr: raddr, is_volatile: false);
+                        }
+                        if let .Some(cp2) = caller.blocks.get_mut_ptr(index: USize(value: cont_bb)) {
+                            _ = cp2.insts.push(alloc: alloc, value: call_vid)?;
+                        }
+                    }
+                    if let .Some(cp3) = caller.blocks.get_mut_ptr(index: USize(value: cont_bb)) {
+                        _ = cp3.insts.extend_from_slice(alloc: alloc, slice: tail.as_slice())?;
+                    }
+                }
+
+                // Pass A: Pre-allocate ALL remapped ValIds across ALL callee blocks first (immune to block order!)
+                var val_map = collections.vec_empty<UInt32>();
+                defer val_map.deinit(alloc: alloc);
+                _ = val_map.resize(alloc: alloc, new_len: c_icount, fill: ir.NO_VAL)?;
+
+                var cbi = 0usize;
+                for (cbi < c_bcount) {
+                    const target_bb = blk_map.as_slice()[cbi];
+                    const c_inst_len = ir_mod.funcs.as_slice()[callee_fi].blocks.as_slice()[cbi].insts.len();
+                    var cii = 0usize;
+                    for (cii < c_inst_len) {
+                        const cvid = ir_mod.funcs.as_slice()[callee_fi].blocks.as_slice()[cbi].insts.as_slice()[cii];
+                        const orig = ir_mod.funcs.as_slice()[callee_fi].insts.as_slice()[USize(value: cvid)];
+                        if (!orig.dead) {
+                            const nvid = ir_mod.funcs.get_mut_ptr(index: fi).expect(message: "caller").emit(
+                                alloc: alloc, bb: target_bb, ty: orig.ty, op: .Nop,
+                            )?;
+                            _ = val_map.set(index: USize(value: cvid), value: nvid);
+                        }
+                        cii++;
+                    }
+                    cbi++;
+                }
+
+                // Pass B: Populate remapped ops & terminators using complete val_map!
+                var single_ret_val = ir.NO_VAL;
+                cbi = 0usize;
+                for (cbi < c_bcount) {
+                    const target_bb = blk_map.as_slice()[cbi];
+                    const c_inst_len = ir_mod.funcs.as_slice()[callee_fi].blocks.as_slice()[cbi].insts.len();
+                    var cii = 0usize;
+                    for (cii < c_inst_len) {
+                        const cvid = ir_mod.funcs.as_slice()[callee_fi].blocks.as_slice()[cbi].insts.as_slice()[cii];
+                        const orig = ir_mod.funcs.as_slice()[callee_fi].insts.as_slice()[USize(value: cvid)];
+                        if (!orig.dead) {
+                            const nvid = val_map.as_slice()[USize(value: cvid)];
+                            const new_op = clone_op_remapped(
+                                alloc: alloc,
+                                caller: ir_mod.funcs.get_mut_ptr(index: fi).expect(message: "caller"),
+                                callee: &ir_mod.funcs.as_slice()[callee_fi],
+                                op: orig.op,
+                                val_map: val_map.as_slice(),
+                                slot_map: slot_map.as_slice(),
+                                call_args: cargs.as_slice(),
+                            )?;
+                            if let .Some(caller) = ir_mod.funcs.get_mut_ptr(index: fi) {
+                                if let .Some(ip) = caller.insts.get_mut_ptr(index: USize(value: nvid)) {
+                                    ip.op = new_op;
+                                }
+                            }
+                        }
+                        cii++;
+                    }
+                    const cterm = ir_mod.funcs.as_slice()[callee_fi].blocks.as_slice()[cbi].term;
+                    if let .Some(caller) = ir_mod.funcs.get_mut_ptr(index: fi) {
+                        switch (cterm) {
+                            case .Jmp(target: t, args: _): {
+                                if let .Some(bp) = caller.blocks.get_mut_ptr(index: USize(value: target_bb)) {
+                                    bp.term = .Jmp(target: blk_map.as_slice()[USize(value: t)], args: tmz_front.ast.IdxRange.empty());
+                                }
+                            }
+                            case .Br(cond: c, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                                const nc = remap_val(map: val_map.as_slice(), v: c);
+                                if let .Some(bp) = caller.blocks.get_mut_ptr(index: USize(value: target_bb)) {
+                                    bp.term = .Br(cond: nc, then_bb: blk_map.as_slice()[USize(value: tb)], then_args: tmz_front.ast.IdxRange.empty(), else_bb: blk_map.as_slice()[USize(value: eb)], else_args: tmz_front.ast.IdxRange.empty());
+                                }
+                            }
+                            case .Ret(val: rv, val2: _): {
+                                if (rv != ir.NO_VAL) {
+                                    const nrv = remap_val(map: val_map.as_slice(), v: rv);
+                                    if (need_ret_slot) {
+                                        const raddr = caller.emit(alloc: alloc, bb: target_bb, ty: .Ptr, op: .StackAddr(slot: ret_slot, offset: 0i32))?;
+                                        _ = caller.emit(alloc: alloc, bb: target_bb, ty: .Void, op: .Store(addr: raddr, val: nrv, val_ty: c_ret_ty, is_volatile: false))?;
+                                    } else {
+                                        single_ret_val = nrv;
+                                    }
+                                }
+                                if let .Some(bp) = caller.blocks.get_mut_ptr(index: USize(value: target_bb)) {
+                                    bp.term = .Jmp(target: cont_bb, args: tmz_front.ast.IdxRange.empty());
+                                }
+                            }
+                            case .Unreachable: {
+                                if let .Some(bp) = caller.blocks.get_mut_ptr(index: USize(value: target_bb)) {
+                                    bp.term = .Unreachable;
+                                }
+                            }
+                        }
+                    }
+                    cbi++;
+                }
+
+                if (!need_ret_slot) {
+                    if let .Some(caller) = ir_mod.funcs.get_mut_ptr(index: fi) {
+                        if (single_ret_val != ir.NO_VAL) {
+                            if let .Some(cip) = caller.insts.get_mut_ptr(index: USize(value: call_vid)) {
+                                cip.op = .Copy(val: single_ret_val);
+                            }
+                            if let .Some(cp) = caller.blocks.get_mut_ptr(index: USize(value: cont_bb)) {
+                                // Place Copy at start of cont_bb so def precedes all uses in cont_bb!
+                                var nvec = collections.vec_empty<UInt32>();
+                                errdefer nvec.deinit(alloc: alloc);
+                                _ = nvec.push(alloc: alloc, value: call_vid)?;
+                                _ = nvec.extend_from_slice(alloc: alloc, slice: cp.insts.as_slice())?;
+                                cp.insts.deinit(alloc: alloc);
+                                cp.insts = nvec;
+                            }
+                        } else if let .Some(cip) = caller.insts.get_mut_ptr(index: USize(value: call_vid)) {
+                            cip.dead = true;
+                        }
+                    }
+                }
+
+                inlines++;
+                func_inlines++;
+                // `bi` was truncated at `ii`, move to next block!
+                break;
+            }
+            bi++;
+        }
+        fi++;
+    }
+    return .Ok(inlines);
+}
+
+function same_reg_ty(a: ir.IrTy, b: ir.IrTy): Bool {
+    if (a == b) { return true; }
+    return ((a is .I64) && (b is .Ptr)) || ((a is .Ptr) && (b is .I64));
+}
+
+/// Full-CFG Braun SSA Mem2Reg for mutable non-escaping scalar StackSlots (`var i`, `var c`, `var pos`)
+/// using BlockParams + fixed-point trivial phi elimination.
+function pass_full_mem2reg(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    const bcount = f.blocks.len();
+    const scount = f.slots.len();
+    if (bcount <= 1usize || bcount > 256usize || scount == 0usize) { return .Ok(0usize); }
+
+    // Ensure b0 has no incoming back-edge (entry executes strictly once)
+    var bi = 0usize;
+    for (bi < bcount) {
+        switch (f.blocks.as_slice()[bi].term) {
+            case .Jmp(target: t, args: _): { if (t == 0u32) { return .Ok(0usize); } }
+            case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                if (tb == 0u32 || eb == 0u32) { return .Ok(0usize); }
+            }
+            default: {}
+        }
+        bi++;
+    }
+
+    // BFS reachability from b0
+    var reach = collections.vec_empty<Bool>();
+    defer reach.deinit(alloc: alloc);
+    _ = reach.resize(alloc: alloc, new_len: bcount, fill: false)?;
+    var bfs = collections.vec_empty<UInt32>();
+    defer bfs.deinit(alloc: alloc);
+    _ = reach.set(index: 0usize, value: true);
+    _ = bfs.push(alloc: alloc, value: 0u32)?;
+    var qi = 0usize;
+    for (qi < bfs.len()) {
+        const cur = USize(value: bfs.as_slice()[qi]);
+        switch (f.blocks.as_slice()[cur].term) {
+            case .Jmp(target: t, args: _): {
+                if (USize(value: t) < bcount && !reach.as_slice()[USize(value: t)]) {
+                    _ = reach.set(index: USize(value: t), value: true);
+                    _ = bfs.push(alloc: alloc, value: t)?;
+                }
+            }
+            case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                if (USize(value: tb) < bcount && !reach.as_slice()[USize(value: tb)]) {
+                    _ = reach.set(index: USize(value: tb), value: true);
+                    _ = bfs.push(alloc: alloc, value: tb)?;
+                }
+                if (USize(value: eb) < bcount && !reach.as_slice()[USize(value: eb)]) {
+                    _ = reach.set(index: USize(value: eb), value: true);
+                    _ = bfs.push(alloc: alloc, value: eb)?;
+                }
+            }
+            default: {}
+        }
+        qi++;
+    }
+
+    var esc = compute_escaping_slots(alloc: alloc, f: f)?;
+    defer esc.deinit(alloc: alloc);
+
+    // Find strictly scalar non-escaping slots: offset == 0 everywhere, uniform IrTy, stored in b0 before any load in b0
+    var slot_ty = collections.vec_empty<ir.IrTy>();
+    defer slot_ty.deinit(alloc: alloc);
+    var slot_has_ty = collections.vec_empty<Bool>();
+    defer slot_has_ty.deinit(alloc: alloc);
+    var slot_b0_init = collections.vec_empty<Bool>();
+    defer slot_b0_init.deinit(alloc: alloc);
+    var slot_loads = collections.vec_empty<UInt32>();
+    defer slot_loads.deinit(alloc: alloc);
+    var slot_stores = collections.vec_empty<UInt32>();
+    defer slot_stores.deinit(alloc: alloc);
+    _ = slot_ty.resize(alloc: alloc, new_len: scount, fill: .Void)?;
+    _ = slot_has_ty.resize(alloc: alloc, new_len: scount, fill: false)?;
+    _ = slot_b0_init.resize(alloc: alloc, new_len: scount, fill: false)?;
+    _ = slot_loads.resize(alloc: alloc, new_len: scount, fill: 0u32)?;
+    _ = slot_stores.resize(alloc: alloc, new_len: scount, fill: 0u32)?;
+
+    bi = 0usize;
+    for (bi < bcount) {
+        if (!reach.as_slice()[bi]) { bi++; continue; }
+        var ii = 0usize;
+        for (ii < f.blocks.as_slice()[bi].insts.len()) {
+            const vid = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+            switch (inst.op) {
+                case .Store(addr: a, val: _, val_ty: vt, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                            const s = USize(value: sl);
+                            if (s < scount && !esc.as_slice()[s]) {
+                                if (off != 0i32 || (vt is .Void) || (vt is .V128)) {
+                                    _ = esc.set(index: s, value: true);
+                                } else if (!slot_has_ty.as_slice()[s]) {
+                                    _ = slot_has_ty.set(index: s, value: true);
+                                    _ = slot_ty.set(index: s, value: vt);
+                                } else if (!same_reg_ty(a: slot_ty.as_slice()[s], b: vt)) {
+                                    _ = esc.set(index: s, value: true);
+                                }
+                                if (bi == 0usize) { _ = slot_b0_init.set(index: s, value: true); }
+                                _ = slot_stores.set(index: s, value: slot_stores.as_slice()[s] + 1u32);
+                            }
+                        }
+                    }
+                }
+                case .Load(addr: a, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                            const s = USize(value: sl);
+                            if (s < scount && !esc.as_slice()[s]) {
+                                if (off != 0i32 || (inst.ty is .Void) || (inst.ty is .V128)) {
+                                    _ = esc.set(index: s, value: true);
+                                } else if (bi == 0usize && !slot_b0_init.as_slice()[s]) {
+                                    // Load before initial store in b0 -> skip!
+                                    _ = esc.set(index: s, value: true);
+                                } else if (!slot_has_ty.as_slice()[s]) {
+                                    _ = slot_has_ty.set(index: s, value: true);
+                                    _ = slot_ty.set(index: s, value: inst.ty);
+                                } else if (!same_reg_ty(a: slot_ty.as_slice()[s], b: inst.ty)) {
+                                    _ = esc.set(index: s, value: true);
+                                }
+                                _ = slot_loads.set(index: s, value: slot_loads.as_slice()[s] + 1u32);
+                            }
+                        }
+                    }
+                }
+                default: {}
+            }
+            ii++;
+        }
+        bi++;
+    }
+
+    var promo_slots = collections.vec_empty<UInt32>();
+    defer promo_slots.deinit(alloc: alloc);
+    var slot_to_promo = collections.vec_empty<UInt32>();
+    defer slot_to_promo.deinit(alloc: alloc);
+    _ = slot_to_promo.resize(alloc: alloc, new_len: scount, fill: 0xffffffffu32)?;
+
+    var si = 0usize;
+    for (si < scount && promo_slots.len() < 24usize) {
+        if (!esc.as_slice()[si] && slot_has_ty.as_slice()[si] && slot_loads.as_slice()[si] > 0u32 && slot_stores.as_slice()[si] >= 1u32) {
+            const p = UInt32.truncate(value: promo_slots.len());
+            _ = promo_slots.push(alloc: alloc, value: UInt32.truncate(value: si))?;
+            _ = slot_to_promo.set(index: si, value: p);
+        }
+        si++;
+    }
+    const pcount = promo_slots.len();
+    if (pcount == 0usize) { return .Ok(0usize); }
+
+    // Allocate one BlockParam per (reachable block bi > 0, promoted slot p)
+    // block_out[bi * pcount + p] = SSA ValId live at end of block bi
+    var block_out = collections.vec_empty<UInt32>();
+    defer block_out.deinit(alloc: alloc);
+    _ = block_out.resize(alloc: alloc, new_len: bcount * pcount, fill: ir.NO_VAL)?;
+    var bp_offset_in_block = collections.vec_empty<USize>();
+    defer bp_offset_in_block.deinit(alloc: alloc);
+    _ = bp_offset_in_block.resize(alloc: alloc, new_len: bcount, fill: 0usize)?;
+
+    var folds = 0usize;
+    bi = 0usize;
+    for (bi < bcount) {
+        if (!reach.as_slice()[bi]) { bi++; continue; }
+        var cur = collections.vec_empty<UInt32>();
+        defer cur.deinit(alloc: alloc);
+        _ = cur.resize(alloc: alloc, new_len: pcount, fill: ir.NO_VAL)?;
+
+        if (bi > 0usize) {
+            const base_pidx = f.blocks.as_slice()[bi].params.len();
+            _ = bp_offset_in_block.set(index: bi, value: base_pidx);
+            var p = 0usize;
+            for (p < pcount) {
+                const sl = promo_slots.as_slice()[p];
+                const bpid = UInt32.truncate(value: f.insts.len());
+                _ = f.insts.push(alloc: alloc, value: ir.IrInst(
+                    id: bpid,
+                    ty: slot_ty.as_slice()[USize(value: sl)],
+                    op: .BlockParam(block_id: UInt32.truncate(value: bi), param_idx: UInt32.truncate(value: base_pidx + p)),
+                    dead: false,
+                ))?;
+                if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+                    _ = bp.params.push(alloc: alloc, value: bpid)?;
+                }
+                _ = cur.set(index: p, value: bpid);
+                p++;
+            }
+        }
+
+        var ii = 0usize;
+        for (ii < f.blocks.as_slice()[bi].insts.len()) {
+            const vid = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+            switch (inst.op) {
+                case .Load(addr: a, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: _) = f.insts.as_slice()[USize(value: a)].op {
+                            const p = slot_to_promo.as_slice()[USize(value: sl)];
+                            if (p != 0xffffffffu32) {
+                                const cv = cur.as_slice()[USize(value: p)];
+                                if (cv != ir.NO_VAL) {
+                                    if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: vid)) {
+                                        ip.op = .Copy(val: cv);
+                                        folds++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                case .Store(addr: a, val: v, val_ty: _, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: _) = f.insts.as_slice()[USize(value: a)].op {
+                            const p = slot_to_promo.as_slice()[USize(value: sl)];
+                            if (p != 0xffffffffu32) {
+                                _ = cur.set(index: USize(value: p), value: v);
+                                if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: vid)) {
+                                    ip.dead = true;
+                                    folds++;
+                                }
+                            }
+                        }
+                    }
+                }
+                default: {}
+            }
+            ii++;
+        }
+
+        var p = 0usize;
+        for (p < pcount) {
+            var out_v = cur.as_slice()[p];
+            if (bi == 0usize && out_v == ir.NO_VAL) {
+                const sl = promo_slots.as_slice()[p];
+                out_v = f.emit(alloc: alloc, bb: 0u32, ty: slot_ty.as_slice()[USize(value: sl)], op: .ConstInt(val: 0u64))?;
+            }
+            _ = block_out.set(index: bi * pcount + p, value: out_v);
+            p++;
+        }
+        bi++;
+    }
+
+    // Wire block_out into outgoing Jmp/Br edge arguments for all reachable blocks!
+    bi = 0usize;
+    for (bi < bcount) {
+        if (!reach.as_slice()[bi]) { bi++; continue; }
+        const term = f.blocks.as_slice()[bi].term;
+        switch (term) {
+            case .Jmp(target: t, args: ar): {
+                if (t > 0u32 && USize(value: t) < bcount) {
+                    var nargs = collections.vec_empty<UInt32>();
+                    defer nargs.deinit(alloc: alloc);
+                    var k = 0usize;
+                    for (k < USize(value: ar.count)) { _ = nargs.push(alloc: alloc, value: f.arg_pool.as_slice()[USize(value: ar.start) + k])?; k++; }
+                    var p = 0usize;
+                    for (p < pcount) { _ = nargs.push(alloc: alloc, value: block_out.as_slice()[bi * pcount + p])?; p++; }
+                    const nr = f.push_args(alloc: alloc, vals: nargs.as_slice())?;
+                    if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) { bp.term = .Jmp(target: t, args: nr); }
+                }
+            }
+            case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+                var nta = ta;
+                var nea = ea;
+                if (tb > 0u32 && USize(value: tb) < bcount) {
+                    var nargs = collections.vec_empty<UInt32>();
+                    defer nargs.deinit(alloc: alloc);
+                    var k = 0usize;
+                    for (k < USize(value: ta.count)) { _ = nargs.push(alloc: alloc, value: f.arg_pool.as_slice()[USize(value: ta.start) + k])?; k++; }
+                    var p = 0usize;
+                    for (p < pcount) { _ = nargs.push(alloc: alloc, value: block_out.as_slice()[bi * pcount + p])?; p++; }
+                    nta = f.push_args(alloc: alloc, vals: nargs.as_slice())?;
+                }
+                if (eb > 0u32 && USize(value: eb) < bcount) {
+                    var nargs = collections.vec_empty<UInt32>();
+                    defer nargs.deinit(alloc: alloc);
+                    var k = 0usize;
+                    for (k < USize(value: ea.count)) { _ = nargs.push(alloc: alloc, value: f.arg_pool.as_slice()[USize(value: ea.start) + k])?; k++; }
+                    var p = 0usize;
+                    for (p < pcount) { _ = nargs.push(alloc: alloc, value: block_out.as_slice()[bi * pcount + p])?; p++; }
+                    nea = f.push_args(alloc: alloc, vals: nargs.as_slice())?;
+                }
+                if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+                    bp.term = .Br(cond: c, then_bb: tb, then_args: nta, else_bb: eb, else_args: nea);
+                }
+            }
+            default: {}
+        }
+        bi++;
+    }
+
+    // Trivial BlockParam elimination (Braun et al. CC 2013 Section 2.2) to fixed point!
+    var changed = true;
+    for (changed) {
+        changed = false;
+        bi = 1usize;
+        for (bi < bcount) {
+            if (!reach.as_slice()[bi]) { bi++; continue; }
+            const np = f.blocks.as_slice()[bi].params.len();
+            var pi = 0usize;
+            for (pi < np) {
+                const pvid = f.blocks.as_slice()[bi].params.as_slice()[pi];
+                const pinst = f.insts.as_slice()[USize(value: pvid)];
+                if (!pinst.dead && (pinst.op is .BlockParam(_, _))) {
+                    var unique = ir.NO_VAL;
+                    var trivial = true;
+                    var pbi = 0usize;
+                    for (pbi < bcount && trivial) {
+                        if (!reach.as_slice()[pbi]) { pbi++; continue; }
+                        switch (f.blocks.as_slice()[pbi].term) {
+                            case .Jmp(target: t, args: ar): {
+                                if (USize(value: t) == bi && pi < USize(value: ar.count)) {
+                                    const av = resolve_copy(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + pi]);
+                                    if (av != pvid) {
+                                        if (unique == ir.NO_VAL) { unique = av; }
+                                        else if (unique != av) { trivial = false; }
+                                    }
+                                }
+                            }
+                            case .Br(cond: _, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+                                if (USize(value: tb) == bi && pi < USize(value: ta.count)) {
+                                    const av = resolve_copy(f: f, v: f.arg_pool.as_slice()[USize(value: ta.start) + pi]);
+                                    if (av != pvid) {
+                                        if (unique == ir.NO_VAL) { unique = av; }
+                                        else if (unique != av) { trivial = false; }
+                                    }
+                                }
+                                if (trivial && USize(value: eb) == bi && pi < USize(value: ea.count)) {
+                                    const av = resolve_copy(f: f, v: f.arg_pool.as_slice()[USize(value: ea.start) + pi]);
+                                    if (av != pvid) {
+                                        if (unique == ir.NO_VAL) { unique = av; }
+                                        else if (unique != av) { trivial = false; }
+                                    }
+                                }
+                            }
+                            default: {}
+                        }
+                        pbi++;
+                    }
+                    if (trivial && unique != ir.NO_VAL) {
+                        if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: pvid)) {
+                            ip.op = .Copy(val: unique);
+                            changed = true;
+                            folds++;
+                        }
+                    }
+                }
+                pi++;
+            }
+            bi++;
+        }
+    }
+    return .Ok(folds);
+}
+
+/// Inter-block Zero-Phi Mem2Reg: promotes non-escaping `(slot, offset)` entries that have
+/// exactly ONE Store in entry block `b0` (with no back-edge to `b0` and no earlier Load in `b0`)
+/// directly into SSA values across ALL blocks in the function (params, slice ptr/len, const locals!).
+function pass_single_def_mem2reg(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    if (f.blocks.len() == 0usize || f.slots.len() == 0usize) { return .Ok(0usize); }
+    // Ensure entry block b0 has no incoming back-edge (so b0 executes strictly once and dominates all blocks)
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        switch (f.blocks.as_slice()[bi].term) {
+            case .Jmp(target: t, args: _): { if (t == 0u32) { return .Ok(0usize); } }
+            case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                if (tb == 0u32 || eb == 0u32) { return .Ok(0usize); }
+            }
+            default: {}
+        }
+        bi++;
+    }
+
+    var esc = compute_escaping_slots(alloc: alloc, f: f)?;
+    defer esc.deinit(alloc: alloc);
+
+    // Track per (slot, offset): store count, single stored value, and whether any store is outside b0 or partial-overlapping
+    var store_count = collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x4d32523031u64);
+    defer store_count.deinit(alloc: alloc);
+    var store_val = collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x4d32523032u64);
+    defer store_val.deinit(alloc: alloc);
+    var store_pos_b0 = collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x4d32523033u64);
+    defer store_pos_b0.deinit(alloc: alloc);
+    // Track slot access alignment/overlap: only allow offsets that are multiples of 8 (or sole offset 0) with matching store/load size
+    var slot_min_sz = collections.vec_empty<UInt64>();
+    defer slot_min_sz.deinit(alloc: alloc);
+    var slot_has_nonzero_off = collections.vec_empty<Bool>();
+    defer slot_has_nonzero_off.deinit(alloc: alloc);
+    _ = slot_min_sz.resize(alloc: alloc, new_len: f.slots.len(), fill: 0u64)?;
+    _ = slot_has_nonzero_off.resize(alloc: alloc, new_len: f.slots.len(), fill: false)?;
+
+    bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const icount = f.blocks.as_slice()[bi].insts.len();
+        var ii = 0usize;
+        for (ii < icount) {
+            const vid = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+            switch (inst.op) {
+                case .Store(addr: a, val: v, val_ty: vt, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                            if (USize(value: sl) < esc.len() && !esc.as_slice()[USize(value: sl)]) {
+                                if (off != 0i32) {
+                                    _ = slot_has_nonzero_off.set(index: USize(value: sl), value: true);
+                                    if ((off & 7i32) != 0i32 || vt.size_bytes() > 8u64) {
+                                        _ = esc.set(index: USize(value: sl), value: true);
+                                    }
+                                }
+                                const key = (UInt64(value: sl) << 32u64) | UInt64(value: UInt32.bit_cast(value: off));
+                                const prev = switch (store_count.get(key: key)) { case .Some(c): c case .None: 0u32 };
+                                _ = store_count.insert(alloc: alloc, key: key, value: prev + 1u32)?;
+                                if (bi == 0usize && prev == 0u32) {
+                                    _ = store_val.insert(alloc: alloc, key: key, value: v)?;
+                                    _ = store_pos_b0.insert(alloc: alloc, key: key, value: UInt32.truncate(value: ii))?;
+                                } else {
+                                    // Stored in non-entry block or stored multiple times -> not promotable!
+                                    _ = store_count.insert(alloc: alloc, key: key, value: 2u32)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                case .Load(addr: a, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                            if (USize(value: sl) < esc.len() && !esc.as_slice()[USize(value: sl)]) {
+                                if (off != 0i32 && ((off & 7i32) != 0i32 || inst.ty.size_bytes() > 8u64)) {
+                                    _ = esc.set(index: USize(value: sl), value: true);
+                                }
+                            }
+                        }
+                    }
+                }
+                default: {}
+            }
+            ii++;
+        }
+        bi++;
+    }
+
+    // Rewrite every dominated Load of a single-def entry-block `(slot, off)` to `Copy(val)`!
+    var folds = 0usize;
+    bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const icount = f.blocks.as_slice()[bi].insts.len();
+        var ii = 0usize;
+        for (ii < icount) {
+            const vid = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+            if let .Load(addr: a, is_volatile: vol) = inst.op {
+                if (!vol) {
+                    if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                        if (USize(value: sl) < esc.len() && !esc.as_slice()[USize(value: sl)]) {
+                            const key = (UInt64(value: sl) << 32u64) | UInt64(value: UInt32.bit_cast(value: off));
+                            if let .Some(sc) = store_count.get(key: key) {
+                                if (sc == 1u32) {
+                                    if let .Some(sv) = store_val.get(key: key) {
+                                        const spos = switch (store_pos_b0.get(key: key)) { case .Some(p): p case .None: 0xffffffffu32 };
+                                        const dominated = (bi > 0usize) || (UInt32.truncate(value: ii) > spos);
+                                        if (dominated && same_reg_ty(a: f.insts.as_slice()[USize(value: sv)].ty, b: inst.ty)) {
+                                            if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: vid)) {
+                                                ip.op = .Copy(val: sv);
+                                                folds++;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ii++;
+        }
+        bi++;
+    }
+    return .Ok(folds);
+}
+
+/// Intra-block Mem2Reg / Store-to-Load forwarding + Dead Store Elimination.
+/// Non-escaping StackSlots survive across calls and unknown pointer stores!
+function pass_store_to_load_forward(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    var folds = 0usize;
+    var esc = compute_escaping_slots(alloc: alloc, f: f)?;
+    defer esc.deinit(alloc: alloc);
+
+    // Separate maps for escaping vs non-escaping slots so Calls/unknown stores ONLY invalidate escaping slots!
+    var nonesc_val = collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x53324c3031u64);
+    defer nonesc_val.deinit(alloc: alloc);
+    var nonesc_last_st = collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x53324c3032u64);
+    defer nonesc_last_st.deinit(alloc: alloc);
+    var esc_val = collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x53324c3033u64);
+    defer esc_val.deinit(alloc: alloc);
+
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        nonesc_val.clear();
+        nonesc_last_st.clear();
+        esc_val.clear();
+        const icount = f.blocks.as_slice()[bi].insts.len();
+        var ii = 0usize;
+        for (ii < icount) {
+            const vid = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+
+            switch (inst.op) {
+                case .Store(addr: a, val: v, val_ty: vt, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                            const key = (UInt64(value: sl) << 32u64) | UInt64(value: UInt32.bit_cast(value: off));
+                            if (USize(value: sl) < esc.len() && !esc.as_slice()[USize(value: sl)]) {
+                                // Dead Store Elimination: if previous store to exact same (slot, off) had same size and wasn't loaded, kill it!
+                                if let .Some(prev_st) = nonesc_last_st.get(key: key) {
+                                    if let .Store(addr: _, val: _, val_ty: pvt, is_volatile: _) = f.insts.as_slice()[USize(value: prev_st)].op {
+                                        if (pvt == vt) {
+                                            if let .Some(pip) = f.insts.get_mut_ptr(index: USize(value: prev_st)) {
+                                                pip.dead = true;
+                                                folds++;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ = nonesc_val.insert(alloc: alloc, key: key, value: v)?;
+                                _ = nonesc_last_st.insert(alloc: alloc, key: key, value: vid)?;
+                            } else {
+                                _ = esc_val.insert(alloc: alloc, key: key, value: v)?;
+                            }
+                        } else {
+                            // Unknown pointer store: ONLY invalidates escaping slots!
+                            esc_val.clear();
+                        }
+                    } else {
+                        esc_val.clear();
+                    }
+                }
+                case .Load(addr: a, is_volatile: vol): {
+                    if (!vol) {
+                        if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                            const key = (UInt64(value: sl) << 32u64) | UInt64(value: UInt32.bit_cast(value: off));
+                            const is_ne = USize(value: sl) < esc.len() && !esc.as_slice()[USize(value: sl)];
+                            const found = if (is_ne) { nonesc_val.get(key: key) } else { esc_val.get(key: key) };
+                            if let .Some(sv) = found {
+                                if (same_reg_ty(a: f.insts.as_slice()[USize(value: sv)].ty, b: inst.ty)) {
+                                    if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: vid)) {
+                                        ip.op = .Copy(val: sv);
+                                        folds++;
+                                    }
+                                } else if (is_ne) {
+                                    _ = nonesc_last_st.remove(key: key);
+                                }
+                            } else if (is_ne) {
+                                _ = nonesc_last_st.remove(key: key);
+                            }
+                        }
+                    }
+                }
+                case .Call(_, _), .IndirectCall(_, _), .Syscall(_), .MemCopy(_, _, _), .MemSet(_, _, _), .AtomicStore(_, _, _), .AtomicRmw(_, _, _, _), .AtomicCmpXchg(_, _, _, _), .AtomicFence(_): {
+                    // Only escaping slots can be observed/mutated by calls or raw memory ops!
+                    esc_val.clear();
+                }
+                default: {}
+            }
+            ii++;
+        }
+        bi++;
+    }
+    return .Ok(folds);
+}
+
+function resolve_copy(f: *const ir.IrFunc, v: UInt32): UInt32 {
+    var cur = v;
+    var guard = 0usize;
+    for (cur != ir.NO_VAL && USize(value: cur) < f.insts.len() && guard < 16usize) {
+        if let .Copy(val: inner) = f.insts.as_slice()[USize(value: cur)].op {
+            cur = inner;
+            guard++;
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+function get_const_u64(f: *const ir.IrFunc, v: UInt32): option.Option<UInt64> {
+    const r = resolve_copy(f: f, v: v);
+    if (r == ir.NO_VAL || USize(value: r) >= f.insts.len()) { return .None; }
+    if let .ConstInt(val: c) = f.insts.as_slice()[USize(value: r)].op {
+        return .Some(c);
+    }
+    return .None;
+}
+
+function is_pow2(v: UInt64): Bool {
+    return v > 0u64 && (v & (v - 1u64)) == 0u64;
+}
+
+function ctz_u64(v: UInt64): UInt64 {
+    var x = v;
+    var s = 0u64;
+    for (x > 1u64) { x = x >> 1u64; s++; }
+    return s;
+}
+
+/// Constant folding, copy propagation, algebraic simplification, strength reduction, and constant branch folding.
+function pass_const_fold_and_algebraic(f: *ir.IrFunc): USize {
+    var folds = 0usize;
+    var i = 0usize;
+    for (i < f.insts.len()) {
+        const inst = f.insts.as_slice()[i];
+        if (inst.dead) { i++; continue; }
+
+        switch (inst.op) {
+            case .Add(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    const res = ca.expect(message: "a").wrapping_add(other: cb.expect(message: "b"));
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: res); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) {
+                        if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; }
+                    } else if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: a)].op {
+                        const sv = Int64.bit_cast(value: v);
+                        if (sv >= -65536i64 && sv <= 65536i64) {
+                            if let .Some(ip) = f.insts.get_mut_ptr(index: i) {
+                                ip.op = .StackAddr(slot: sl, offset: off + Int32.truncate(value: sv));
+                                folds++;
+                            }
+                        } else if (a != a0 || b != b0) {
+                            if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Add(a: a, b: b); }
+                        }
+                    } else if (a != a0 || b != b0) {
+                        if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Add(a: a, b: b); }
+                    }
+                } else if let .Some(v) = ca {
+                    if (v == 0u64) {
+                        if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: b); folds++; }
+                    } else if let .StackAddr(slot: sl, offset: off) = f.insts.as_slice()[USize(value: b)].op {
+                        const sv = Int64.bit_cast(value: v);
+                        if (sv >= -65536i64 && sv <= 65536i64) {
+                            if let .Some(ip) = f.insts.get_mut_ptr(index: i) {
+                                ip.op = .StackAddr(slot: sl, offset: off + Int32.truncate(value: sv));
+                                folds++;
+                            }
+                        } else if (a != a0 || b != b0) {
+                            if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Add(a: a, b: b); }
+                        }
+                    } else if (a != a0 || b != b0) {
+                        if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Add(a: a, b: b); }
+                    }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Add(a: a, b: b); }
+                }
+            }
+            case .Sub(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    const res = ca.expect(message: "a").wrapping_sub(other: cb.expect(message: "b"));
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: res); folds++; }
+                } else if (a == b) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: 0u64); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; } }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Sub(a: a, b: b); }
+                }
+            }
+            case .Mul(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    const res = ca.expect(message: "a").wrapping_mul(other: cb.expect(message: "b"));
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: res); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: 0u64); folds++; } }
+                    else if (v == 1u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; } }
+                    else if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Mul(a: a, b: b); } }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Mul(a: a, b: b); }
+                }
+            }
+            case .Xor(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca.expect(message: "a") ^ cb.expect(message: "b")); folds++; }
+                } else if (a == b) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: 0u64); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; } }
+                    else if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Xor(a: a, b: b); } }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Xor(a: a, b: b); }
+                }
+            }
+            case .And(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca.expect(message: "a") & cb.expect(message: "b")); folds++; }
+                } else if (a == b) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: 0u64); folds++; } }
+                    else if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .And(a: a, b: b); } }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .And(a: a, b: b); }
+                }
+            }
+            case .Or(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca.expect(message: "a") | cb.expect(message: "b")); folds++; }
+                } else if (a == b) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; } }
+                    else if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Or(a: a, b: b); } }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Or(a: a, b: b); }
+                }
+            }
+            case .Shl(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca.expect(message: "a") << (cb.expect(message: "b") & 63u64)); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; } }
+                    else if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Shl(a: a, b: b); } }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Shl(a: a, b: b); }
+                }
+            }
+            case .LShr(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some()) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca.expect(message: "a") >> (cb.expect(message: "b") & 63u64)); folds++; }
+                } else if let .Some(v) = cb {
+                    if (v == 0u64) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; } }
+                    else if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .LShr(a: a, b: b); } }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .LShr(a: a, b: b); }
+                }
+            }
+            case .AShr(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .AShr(a: a, b: b); }
+                }
+            }
+            case .CheckedAdd(a: a0, b: b0, signed: sgn): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .CheckedAdd(a: a, b: b, signed: sgn); } }
+            }
+            case .CheckedSub(a: a0, b: b0, signed: sgn): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .CheckedSub(a: a, b: b, signed: sgn); } }
+            }
+            case .CheckedMul(a: a0, b: b0, signed: sgn): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .CheckedMul(a: a, b: b, signed: sgn); } }
+            }
+            case .SDiv(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0); const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .SDiv(a: a, b: b); } }
+            }
+            case .UDiv(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0); const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .UDiv(a: a, b: b); } }
+            }
+            case .SRem(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0); const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .SRem(a: a, b: b); } }
+            }
+            case .URem(a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0); const b = resolve_copy(f: f, v: b0);
+                if (a != a0 || b != b0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .URem(a: a, b: b); } }
+            }
+            case .ICmp(pred: p, a: a0, b: b0): {
+                const a = resolve_copy(f: f, v: a0);
+                const b = resolve_copy(f: f, v: b0);
+                const ca = get_const_u64(f: f, v: a);
+                const cb = get_const_u64(f: f, v: b);
+                if (ca.is_some() && cb.is_some() && f.insts.as_slice()[USize(value: a)].ty.size_bytes() == 8u64) {
+                    const ua = ca.expect(message: "a");
+                    const ub = cb.expect(message: "b");
+                    const sa = Int64.bit_cast(value: ua);
+                    const sb = Int64.bit_cast(value: ub);
+                    const ok: Bool = switch (p) {
+                        case .Eq: ua == ub
+                        case .Ne: ua != ub
+                        case .ULt: ua < ub
+                        case .ULe: ua <= ub
+                        case .UGt: ua > ub
+                        case .UGe: ua >= ub
+                        case .SLt: sa < sb
+                        case .SLe: sa <= sb
+                        case .SGt: sa > sb
+                        case .SGe: sa >= sb
+                    };
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: if (ok) { 1u64 } else { 0u64 }); folds++; }
+                } else if (a != a0 || b != b0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ICmp(pred: p, a: a, b: b); }
+                }
+            }
+            case .Load(addr: a0, is_volatile: vol): {
+                const a = resolve_copy(f: f, v: a0);
+                if (a != a0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Load(addr: a, is_volatile: vol); } }
+            }
+            case .Neg(a: a0): {
+                const a = resolve_copy(f: f, v: a0);
+                if let .Some(ca) = get_const_u64(f: f, v: a) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: (0u64).wrapping_sub(other: ca)); folds++; }
+                } else if (a != a0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Neg(a: a); }
+                }
+            }
+            case .BitNot(a: a0): {
+                const a = resolve_copy(f: f, v: a0);
+                if let .Some(ca) = get_const_u64(f: f, v: a) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca ^ 0xffffffffffffffffu64); folds++; }
+                } else if (a != a0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .BitNot(a: a); }
+                }
+            }
+            case .ZExt(a: a0): {
+                const a = resolve_copy(f: f, v: a0);
+                const aty = f.insts.as_slice()[USize(value: a)].ty;
+                if let .Some(ca) = get_const_u64(f: f, v: a) {
+                    const mask: UInt64 = switch (aty) {
+                        case .I8: 0xffu64
+                        case .I16: 0xffffu64
+                        case .I32: 0xffffffffu64
+                        default: 0xffffffffffffffffu64
+                    };
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca & mask); folds++; }
+                } else if (aty == inst.ty) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; }
+                } else if (a != a0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ZExt(a: a); }
+                }
+            }
+            case .SExt(a: a0): {
+                const a = resolve_copy(f: f, v: a0);
+                if (f.insts.as_slice()[USize(value: a)].ty == inst.ty) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; }
+                } else if (a != a0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .SExt(a: a); }
+                }
+            }
+            case .Trunc(a: a0): {
+                const a = resolve_copy(f: f, v: a0);
+                if let .Some(ca) = get_const_u64(f: f, v: a) {
+                    const mask: UInt64 = switch (inst.ty) {
+                        case .I8: 0xffu64
+                        case .I16: 0xffffu64
+                        case .I32: 0xffffffffu64
+                        default: 0xffffffffffffffffu64
+                    };
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .ConstInt(val: ca & mask); folds++; }
+                } else if (f.insts.as_slice()[USize(value: a)].ty == inst.ty) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Copy(val: a); folds++; }
+                } else if (a != a0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Trunc(a: a); }
+                }
+            }
+            case .BitCast(a: a0): {
+                const a = resolve_copy(f: f, v: a0);
+                if (a != a0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .BitCast(a: a); } }
+            }
+            case .MemCopy(dst: d0, src: s0, size: sz): {
+                const d = resolve_copy(f: f, v: d0);
+                const s = resolve_copy(f: f, v: s0);
+                if (d != d0 || s != s0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .MemCopy(dst: d, src: s, size: sz); } }
+            }
+            case .MemSet(dst: d0, fill_byte: fb0, size: sz): {
+                const d = resolve_copy(f: f, v: d0);
+                const fb = resolve_copy(f: f, v: fb0);
+                if (d != d0 || fb != fb0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .MemSet(dst: d, fill_byte: fb, size: sz); } }
+            }
+            case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    const a0 = f.arg_pool.as_slice()[USize(value: ar.start) + k];
+                    const a = resolve_copy(f: f, v: a0);
+                    if (a != a0) { _ = f.arg_pool.set(index: USize(value: ar.start) + k, value: a); }
+                    k++;
+                }
+            }
+            case .IndirectCall(callee_ptr: cp0, args: ar): {
+                const cp = resolve_copy(f: f, v: cp0);
+                if (cp != cp0) { if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .IndirectCall(callee_ptr: cp, args: ar); } }
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    const a0 = f.arg_pool.as_slice()[USize(value: ar.start) + k];
+                    const a = resolve_copy(f: f, v: a0);
+                    if (a != a0) { _ = f.arg_pool.set(index: USize(value: ar.start) + k, value: a); }
+                    k++;
+                }
+            }
+            case .Store(addr: a0, val: v0, val_ty: vt, is_volatile: vol): {
+                const a = resolve_copy(f: f, v: a0);
+                const v = resolve_copy(f: f, v: v0);
+                if (a != a0 || v != v0) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.op = .Store(addr: a, val: v, val_ty: vt, is_volatile: vol); }
+                }
+            }
+            default: {}
+        }
+        i++;
+    }
+
+    // Propagate copies into terminators & edge arguments & fold constant branches
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const term = f.blocks.as_slice()[bi].term;
+        switch (term) {
+            case .Jmp(target: _, args: ar): {
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    const a0 = f.arg_pool.as_slice()[USize(value: ar.start) + k];
+                    const a = resolve_copy(f: f, v: a0);
+                    if (a != a0) { _ = f.arg_pool.set(index: USize(value: ar.start) + k, value: a); }
+                    k++;
+                }
+            }
+            case .Ret(val: v1, val2: v2): {
+                const r1 = resolve_copy(f: f, v: v1);
+                const r2 = resolve_copy(f: f, v: v2);
+                if (r1 != v1 || r2 != v2) {
+                    if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) { bp.term = .Ret(val: r1, val2: r2); }
+                }
+            }
+            case .Br(cond: c0, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+                var k = 0usize;
+                for (k < USize(value: ta.count)) {
+                    const a0 = f.arg_pool.as_slice()[USize(value: ta.start) + k];
+                    const a = resolve_copy(f: f, v: a0);
+                    if (a != a0) { _ = f.arg_pool.set(index: USize(value: ta.start) + k, value: a); }
+                    k++;
+                }
+                k = 0usize;
+                for (k < USize(value: ea.count)) {
+                    const a0 = f.arg_pool.as_slice()[USize(value: ea.start) + k];
+                    const a = resolve_copy(f: f, v: a0);
+                    if (a != a0) { _ = f.arg_pool.set(index: USize(value: ea.start) + k, value: a); }
+                    k++;
+                }
+                const c = resolve_copy(f: f, v: c0);
+                if let .Some(cv) = get_const_u64(f: f, v: c) {
+                    if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+                        bp.term = if (cv != 0u64) { ir.IrTerm.Jmp(target: tb, args: ta) } else { ir.IrTerm.Jmp(target: eb, args: ea) };
+                        folds++;
+                    }
+                } else if (c != c0) {
+                    if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+                        bp.term = .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea);
+                    }
+                }
+            }
+            default: {}
+        }
+        bi++;
+    }
+    return folds;
+}
+
+function has_side_effect(op: ir.IrOp): Bool {
+    switch (op) {
+        case .Store(_, _, _, _), .MemCopy(_, _, _), .MemSet(_, _, _), .Call(_, _), .IndirectCall(_, _), .Syscall(_), .Trap(_), .CheckedAdd(_, _, _), .CheckedSub(_, _, _), .CheckedMul(_, _, _), .SDiv(_, _), .UDiv(_, _), .SRem(_, _), .URem(_, _), .AtomicLoad(_, _), .AtomicStore(_, _, _), .AtomicRmw(_, _, _, _), .AtomicCmpXchg(_, _, _, _), .AtomicFence(_): { return true; }
+        case .Load(_, is_volatile: vol): { return vol; }
+        default: { return false; }
+    }
+}
+
+function pass_dce(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<Void, mem.AllocError> {
+    const n = f.insts.len();
+    var live = collections.vec_empty<Bool>();
+    defer live.deinit(alloc: alloc);
+    _ = live.resize(alloc: alloc, new_len: n, fill: false)?;
+
+    var wl = collections.vec_empty<UInt32>();
+    defer wl.deinit(alloc: alloc);
+
+    // Seed from side-effecting insts and terminator operands
+    var i = 0usize;
+    for (i < n) {
+        const inst = f.insts.as_slice()[i];
+        if (!inst.dead && has_side_effect(op: inst.op)) {
+            _ = live.set(index: i, value: true);
+            _ = wl.push(alloc: alloc, value: UInt32.truncate(value: i))?;
+        }
+        i++;
+    }
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        switch (f.blocks.as_slice()[bi].term) {
+            case .Ret(val: v1, val2: v2): {
+                if (v1 != ir.NO_VAL && !live.as_slice()[USize(value: v1)]) { _ = live.set(index: USize(value: v1), value: true); _ = wl.push(alloc: alloc, value: v1)?; }
+                if (v2 != ir.NO_VAL && !live.as_slice()[USize(value: v2)]) { _ = live.set(index: USize(value: v2), value: true); _ = wl.push(alloc: alloc, value: v2)?; }
+            }
+            case .Br(cond: c, then_bb: _, then_args: _, else_bb: _, else_args: _): {
+                if (c != ir.NO_VAL && !live.as_slice()[USize(value: c)]) { _ = live.set(index: USize(value: c), value: true); _ = wl.push(alloc: alloc, value: c)?; }
+            }
+            default: {}
+        }
+        bi++;
+    }
+
+    // Mark transitive dependencies (including incoming edge args for live BlockParams!)
+    var wi = 0usize;
+    for (wi < wl.len()) {
+        const vid = wl.as_slice()[wi];
+        const op = f.insts.as_slice()[USize(value: vid)].op;
+        if let .BlockParam(block_id: bbid, param_idx: pidx) = op {
+            var pbi = 0usize;
+            for (pbi < f.blocks.len()) {
+                switch (f.blocks.as_slice()[pbi].term) {
+                    case .Jmp(target: t, args: ar): {
+                        if (t == bbid && pidx < ar.count) {
+                            mark_val(alloc: alloc, v: f.arg_pool.as_slice()[USize(value: ar.start) + USize(value: pidx)], live: &live, wl: &wl)?;
+                        }
+                    }
+                    case .Br(cond: _, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+                        if (tb == bbid && pidx < ta.count) {
+                            mark_val(alloc: alloc, v: f.arg_pool.as_slice()[USize(value: ta.start) + USize(value: pidx)], live: &live, wl: &wl)?;
+                        }
+                        if (eb == bbid && pidx < ea.count) {
+                            mark_val(alloc: alloc, v: f.arg_pool.as_slice()[USize(value: ea.start) + USize(value: pidx)], live: &live, wl: &wl)?;
+                        }
+                    }
+                    default: {}
+                }
+                pbi++;
+            }
+        } else {
+            mark_op_uses(alloc: alloc, f: f, op: op, live: &live, wl: &wl)?;
+        }
+        wi++;
+    }
+
+    // Sweep dead pure instructions
+    i = 0usize;
+    for (i < n) {
+        if (!live.as_slice()[i]) {
+            if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.dead = true; }
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function mark_val(alloc: mem.Allocator, v: UInt32, live: *collections.Vec<Bool>, wl: *collections.Vec<UInt32>): result.Result<Void, mem.AllocError> {
+    if (v != ir.NO_VAL && USize(value: v) < live.len() && !live.as_slice()[USize(value: v)]) {
+        _ = live.set(index: USize(value: v), value: true);
+        _ = wl.push(alloc: alloc, value: v)?;
+    }
+    return .Ok(());
+}
+
+function mark_op_uses(alloc: mem.Allocator, f: *const ir.IrFunc, op: ir.IrOp, live: *collections.Vec<Bool>, wl: *collections.Vec<UInt32>): result.Result<Void, mem.AllocError> {
+    switch (op) {
+        case .Load(addr: a, is_volatile: _), .Neg(a: a), .BitNot(a: a), .FNeg(a: a), .ZExt(a: a), .SExt(a: a), .Trunc(a: a), .IntToFloat(a: a, signed: _), .FloatToInt(a: a, signed: _), .FloatConv(a: a), .BitCast(a: a), .Copy(val: a), .ExtractRet2(call_val: a), .AtomicLoad(addr: a, order: _): {
+            mark_val(alloc: alloc, v: a, live: live, wl: wl)?;
+        }
+        case .Store(addr: a, val: b, val_ty: _, is_volatile: _), .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b), .SDiv(a: a, b: b), .UDiv(a: a, b: b), .SRem(a: a, b: b), .URem(a: a, b: b), .CheckedAdd(a: a, b: b, signed: _), .CheckedSub(a: a, b: b, signed: _), .CheckedMul(a: a, b: b, signed: _), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b), .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b), .FAdd(a: a, b: b), .FSub(a: a, b: b), .FMul(a: a, b: b), .FDiv(a: a, b: b), .ICmp(pred: _, a: a, b: b), .FCmp(pred: _, a: a, b: b), .MemCopy(dst: a, src: b, size: _), .MemSet(dst: a, fill_byte: b, size: _), .AtomicStore(addr: a, val: b, order: _), .AtomicRmw(rmw_op: _, addr: a, val: b, order: _): {
+            mark_val(alloc: alloc, v: a, live: live, wl: wl)?;
+            mark_val(alloc: alloc, v: b, live: live, wl: wl)?;
+        }
+        case .Select(cond: a, tval: b, fval: c), .AtomicCmpXchg(addr: a, expected: b, desired: c, order: _): {
+            mark_val(alloc: alloc, v: a, live: live, wl: wl)?;
+            mark_val(alloc: alloc, v: b, live: live, wl: wl)?;
+            mark_val(alloc: alloc, v: c, live: live, wl: wl)?;
+        }
+        case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
+            var i = 0usize;
+            for (i < USize(value: ar.count)) {
+                mark_val(alloc: alloc, v: f.arg_pool.as_slice()[USize(value: ar.start) + i], live: live, wl: wl)?;
+                i++;
+            }
+        }
+        case .IndirectCall(callee_ptr: cp, args: ar): {
+            mark_val(alloc: alloc, v: cp, live: live, wl: wl)?;
+            var i = 0usize;
+            for (i < USize(value: ar.count)) {
+                mark_val(alloc: alloc, v: f.arg_pool.as_slice()[USize(value: ar.start) + i], live: live, wl: wl)?;
+                i++;
+            }
+        }
+        default: {}
+    }
+    return .Ok(());
+}
+
+/// Marks StackSlots that have no remaining live Load/address-escape as dead (compacting stack frames!).
+function mark_slot_if_addr(f: *const ir.IrFunc, v: UInt32, used: *collections.Vec<Bool>) {
+    if (v == ir.NO_VAL || USize(value: v) >= f.insts.len()) { return; }
+    if let .StackAddr(slot: sl, offset: _) = f.insts.as_slice()[USize(value: v)].op {
+        if (USize(value: sl) < used.len()) { _ = used.set(index: USize(value: sl), value: true); }
+    }
+}
+
+function pass_compact_stack_slots(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    const scount = f.slots.len();
+    var used = collections.vec_empty<Bool>();
+    defer used.deinit(alloc: alloc);
+    _ = used.resize(alloc: alloc, new_len: scount, fill: false)?;
+
+    // A slot is live if ANY live instruction uses its StackAddr as anything other than a non-volatile Store destination!
+    var i = 0usize;
+    for (i < f.insts.len()) {
+        const inst = f.insts.as_slice()[i];
+        if (!inst.dead) {
+            switch (inst.op) {
+                case .Store(addr: a, val: v, val_ty: _, is_volatile: vol): {
+                    if (vol) { mark_slot_if_addr(f: f, v: a, used: &used); }
+                    mark_slot_if_addr(f: f, v: v, used: &used);
+                }
+                case .Load(addr: a, is_volatile: _), .Neg(a: a), .BitNot(a: a), .FNeg(a: a), .ZExt(a: a), .SExt(a: a), .Trunc(a: a), .IntToFloat(a: a, signed: _), .FloatToInt(a: a, signed: _), .FloatConv(a: a), .BitCast(a: a), .Copy(val: a), .ExtractRet2(call_val: a), .AtomicLoad(addr: a, order: _): {
+                    mark_slot_if_addr(f: f, v: a, used: &used);
+                }
+                case .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b), .SDiv(a: a, b: b), .UDiv(a: a, b: b), .SRem(a: a, b: b), .URem(a: a, b: b), .CheckedAdd(a: a, b: b, signed: _), .CheckedSub(a: a, b: b, signed: _), .CheckedMul(a: a, b: b, signed: _), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b), .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b), .FAdd(a: a, b: b), .FSub(a: a, b: b), .FMul(a: a, b: b), .FDiv(a: a, b: b), .ICmp(pred: _, a: a, b: b), .FCmp(pred: _, a: a, b: b), .MemCopy(dst: a, src: b, size: _), .MemSet(dst: a, fill_byte: b, size: _), .AtomicStore(addr: a, val: b, order: _), .AtomicRmw(rmw_op: _, addr: a, val: b, order: _): {
+                    mark_slot_if_addr(f: f, v: a, used: &used);
+                    mark_slot_if_addr(f: f, v: b, used: &used);
+                }
+                case .Select(cond: a, tval: b, fval: c), .AtomicCmpXchg(addr: a, expected: b, desired: c, order: _): {
+                    mark_slot_if_addr(f: f, v: a, used: &used);
+                    mark_slot_if_addr(f: f, v: b, used: &used);
+                    mark_slot_if_addr(f: f, v: c, used: &used);
+                }
+                case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
+                    var k = 0usize;
+                    for (k < USize(value: ar.count)) {
+                        mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k], used: &used);
+                        k++;
+                    }
+                }
+                case .IndirectCall(callee_ptr: cp, args: ar): {
+                    mark_slot_if_addr(f: f, v: cp, used: &used);
+                    var k = 0usize;
+                    for (k < USize(value: ar.count)) {
+                        mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k], used: &used);
+                        k++;
+                    }
+                }
+                default: {}
+            }
+        }
+        i++;
+    }
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        switch (f.blocks.as_slice()[bi].term) {
+            case .Jmp(target: _, args: ar): {
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k], used: &used);
+                    k++;
+                }
+            }
+            case .Ret(val: v1, val2: v2): {
+                mark_slot_if_addr(f: f, v: v1, used: &used);
+                mark_slot_if_addr(f: f, v: v2, used: &used);
+            }
+            case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+                mark_slot_if_addr(f: f, v: c, used: &used);
+                var k = 0usize;
+                for (k < USize(value: ta.count)) {
+                    mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ta.start) + k], used: &used);
+                    k++;
+                }
+                k = 0usize;
+                for (k < USize(value: ea.count)) {
+                    mark_slot_if_addr(f: f, v: f.arg_pool.as_slice()[USize(value: ea.start) + k], used: &used);
+                    k++;
+                }
+            }
+            default: {}
+        }
+        bi++;
+    }
+
+    var elim = 0usize;
+    // Kill stores to unused non-sret stack slots
+    i = 0usize;
+    for (i < f.insts.len()) {
+        const inst = f.insts.as_slice()[i];
+        if (!inst.dead) {
+            if let .Store(addr: a, val: _, val_ty: _, is_volatile: vol) = inst.op {
+                if (!vol) {
+                    if let .StackAddr(slot: sl, offset: _) = f.insts.as_slice()[USize(value: a)].op {
+                        if (USize(value: sl) < scount && !used.as_slice()[USize(value: sl)] && !f.slots.as_slice()[USize(value: sl)].is_sret) {
+                            if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.dead = true; }
+                        }
+                    }
+                }
+            }
+        }
+        i++;
+    }
+    var si = 0usize;
+    for (si < scount) {
+        if (!used.as_slice()[si] && !f.slots.as_slice()[si].is_sret && !f.slots.as_slice()[si].is_dead) {
+            if let .Some(sp) = f.slots.get_mut_ptr(index: si) {
+                sp.is_dead = true;
+                elim++;
+            }
+        }
+        si++;
+    }
+    return .Ok(elim);
+}
+
+@test
+function test_ir_opt_sroa_const_fold_and_slot_compaction(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var ir_mod = ir.IrModule.init();
+    defer ir_mod.deinit(alloc: alloc);
+
+    var f = ir.IrFunc.init(alloc: alloc, link_name: "calc", ret_ty: .I64).expect(message: "fn");
+    const s0 = f.add_slot(alloc: alloc, size: 8u64, align: 8u64, is_sret: false).expect(message: "s0");
+    const b0 = f.add_block(alloc: alloc).expect(message: "b0");
+    const c20 = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .ConstInt(val: 20u64)).expect(message: "c20");
+    const c22 = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .ConstInt(val: 22u64)).expect(message: "c22");
+    const sum = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .CheckedAdd(a: c20, b: c22, signed: true)).expect(message: "sum");
+    const addr = f.emit(alloc: alloc, bb: b0, ty: .Ptr, op: .StackAddr(slot: s0, offset: 0i32)).expect(message: "addr");
+    _ = f.emit(alloc: alloc, bb: b0, ty: .Void, op: .Store(addr: addr, val: sum, val_ty: .I64, is_volatile: false)).expect(message: "st");
+    const ld = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .Load(addr: addr, is_volatile: false)).expect(message: "ld");
+    if let .Some(bp) = f.blocks.get_mut_ptr(index: USize(value: b0)) {
+        bp.term = .Ret(val: ld, val2: ir.NO_VAL);
+    }
+    _ = ir_mod.funcs.push(alloc: alloc, value: f).expect(message: "push");
+
+    var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
+    defer interner.deinit(alloc: alloc);
+    const stats = optimize_module(alloc: alloc, ir_mod: &ir_mod, interner: &interner, mode: .ReleaseFast).expect(message: "opt");
+    testing.expect_true(cond: stats.after_insts < stats.before_insts, message: "ir shrunk");
+    testing.expect_eq_usize(actual: stats.slots_eliminated, expected: 1usize, message: "slot compacted");
+    // Return value must have folded to ConstInt(42)!
+    if let .Ret(val: rv, val2: _) = ir_mod.funcs.as_slice()[0usize].blocks.as_slice()[0usize].term {
+        if let .ConstInt(val: c) = ir_mod.funcs.as_slice()[0usize].insts.as_slice()[USize(value: rv)].op {
+            testing.expect_eq_u64(actual: c, expected: 42u64, message: "folded to 42");
+        } else {
+            testing.expect_true(cond: false, message: "expected folded ConstInt(42)");
+        }
+    }
+}

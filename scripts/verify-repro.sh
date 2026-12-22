@@ -1,17 +1,19 @@
 #!/bin/sh
-# Verifies bit-for-bit reproducibility of Temzunari release builds by running two
-# independent builds from distinct directory depths and noisy environment variables.
+# Verifies bit-for-bit reproducibility of pure self-hosted Temzunari release builds by running
+# two independent builds from distinct directory depths and noisy environment variables.
 set -eu
 
 VERSION=""
+BOOTSTRAP_BIN="${TEMZUNARI_BOOTSTRAP:-}"
+BOOTSTRAP_ORIGIN=""
 KEEP_TMP="0"
 
 usage() {
 	cat <<'EOF'
-Usage: scripts/verify-repro.sh --version <X.Y.Z> [--keep-tmp]
+Usage: scripts/verify-repro.sh --version <X.Y.Z> [--bootstrap <path>] [--bootstrap-origin <origin>] [--keep-tmp]
 
-Runs two isolated builds in different directory structures and verifies 100% SHA-256
-bit-exact equality of all binaries, archives, SPDX SBOM, and SHA256SUMS.
+Runs two isolated self-hosted builds in different directory structures and verifies 100%
+SHA-256 bit-exact equality of all binaries, archives, SPDX SBOM, and SHA256SUMS.
 EOF
 }
 
@@ -19,6 +21,14 @@ while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--version)
 			VERSION="${2:-}"
+			shift 2
+			;;
+		--bootstrap)
+			BOOTSTRAP_BIN="${2:-}"
+			shift 2
+			;;
+		--bootstrap-origin)
+			BOOTSTRAP_ORIGIN="${2:-}"
 			shift 2
 			;;
 		--keep-tmp)
@@ -48,6 +58,16 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 COMMIT="$(git rev-parse HEAD)"
 EPOCH="$(git log -1 --pretty=%ct)"
 
+if [ -z "${BOOTSTRAP_BIN}" ]; then
+	if [ -x "${REPO_ROOT}/target/temzunari" ]; then
+		BOOTSTRAP_BIN="${REPO_ROOT}/target/temzunari"
+	elif command -v temzunari >/dev/null 2>&1; then
+		BOOTSTRAP_BIN="$(command -v temzunari)"
+	else
+		BOOTSTRAP_BIN="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
+	fi
+fi
+
 BASE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/temzunari-repro-XXXXXX")"
 cleanup() {
 	if [ "${KEEP_TMP}" = "0" ]; then
@@ -58,7 +78,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Intentionally use distinct directory depths and names to test -trimpath & path independence.
+# Intentionally use distinct directory depths and names to verify --remap-path-prefix independence.
 SRC_A="${BASE_TMP}/alpha/src"
 SRC_B="${BASE_TMP}/beta/nested/checkout/src"
 OUT_A="${BASE_TMP}/out-a"
@@ -70,6 +90,11 @@ git -C "${SRC_A}" checkout --quiet "${COMMIT}"
 git clone --quiet --no-hardlinks "${REPO_ROOT}" "${SRC_B}"
 git -C "${SRC_B}" checkout --quiet "${COMMIT}"
 
+ORIGIN_FLAG=""
+if [ -n "${BOOTSTRAP_ORIGIN}" ]; then
+	ORIGIN_FLAG="${BOOTSTRAP_ORIGIN}"
+fi
+
 printf '==> Repro Build A (dir=%s, noisy env #1)\n' "${SRC_A}"
 (
 	cd "${SRC_A}"
@@ -79,6 +104,8 @@ printf '==> Repro Build A (dir=%s, noisy env #1)\n' "${SRC_A}"
 	BUILD_NOISE="build-alpha-1" \
 		sh -c 'mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
 			--version "${VERSION}" \
+			--bootstrap "${BOOTSTRAP_BIN}" \
+			${ORIGIN_FLAG:+--bootstrap-origin "${ORIGIN_FLAG}"} \
 			--out-dir "${OUT_A}" \
 			--commit "${COMMIT}" \
 			--source-date-epoch "${EPOCH}"
@@ -93,6 +120,8 @@ printf '==> Repro Build B (dir=%s, noisy env #2)\n' "${SRC_B}"
 	BUILD_NOISE="build-beta-2" \
 		sh -c 'mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
 			--version "${VERSION}" \
+			--bootstrap "${BOOTSTRAP_BIN}" \
+			${ORIGIN_FLAG:+--bootstrap-origin "${ORIGIN_FLAG}"} \
 			--out-dir "${OUT_B}" \
 			--commit "${COMMIT}" \
 			--source-date-epoch "${EPOCH}"
@@ -103,7 +132,6 @@ if ! diff -u "${OUT_A}/SHA256SUMS" "${OUT_B}/SHA256SUMS"; then
 	exit 1
 fi
 
-# Also extract the binary archives and verify individual executables match bit-for-bit.
 EXT_A="${BASE_TMP}/ext-a"
 EXT_B="${BASE_TMP}/ext-b"
 mkdir -p "${EXT_A}" "${EXT_B}"
@@ -118,7 +146,17 @@ for bin in temzunari temzunari-lsp; do
 		printf 'ERROR: binary %s mismatch: A=%s B=%s\n' "${bin}" "${HASH_A}" "${HASH_B}" >&2
 		exit 1
 	fi
-	printf '    verified %s: %s\n' "${bin}" "${HASH_A}"
+	printf '  [OK] %s bit-for-bit identical: %s\n' "${bin}" "${HASH_A}"
 done
 
-printf '==> REPRODUCIBLE BUILD VERIFIED (100%% bit-exact match across Build A and Build B)\n'
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+	VER_A="$("${EXT_A}/${PKG_NAME}/bin/temzunari" version --json)"
+	VER_B="$("${EXT_B}/${PKG_NAME}/bin/temzunari" version --json)"
+	if [ "${VER_A}" != "${VER_B}" ]; then
+		printf 'ERROR: version --json mismatch between Build A and Build B!\n' >&2
+		exit 1
+	fi
+	printf '  [OK] version --json identical: %s\n' "${VER_A}"
+fi
+
+printf '==> SUCCESS: Bit-for-bit reproducibility verified!\n'

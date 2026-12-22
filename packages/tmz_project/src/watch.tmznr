@@ -1,0 +1,532 @@
+//! Linux `inotify` recursive directory watcher for `--watch` mode with `IN_Q_OVERFLOW` handling.
+
+import builtin;
+import std.collections;
+import std.encoding;
+import std.fs;
+import std.io;
+import std.mem;
+import std.option;
+import std.os;
+import std.path;
+import std.result;
+import std.testing;
+import std.time;
+
+// Linux x86-64 inotify syscall numbers & UAPI constants.
+public const SYS_INOTIFY_ADD_WATCH: USize = 254usize;
+public const SYS_INOTIFY_RM_WATCH: USize = 255usize;
+public const SYS_INOTIFY_INIT1: USize = 294usize;
+
+public const IN_CLOEXEC: USize = 0x80000usize;
+public const IN_NONBLOCK: USize = 0x800usize;
+
+public const IN_MODIFY: UInt32 = 0x00000002u32;
+public const IN_CLOSE_WRITE: UInt32 = 0x00000008u32;
+public const IN_MOVED_FROM: UInt32 = 0x00000040u32;
+public const IN_MOVED_TO: UInt32 = 0x00000080u32;
+public const IN_CREATE: UInt32 = 0x00000100u32;
+public const IN_DELETE: UInt32 = 0x00000200u32;
+public const IN_Q_OVERFLOW: UInt32 = 0x00004000u32;
+public const IN_IGNORED: UInt32 = 0x00008000u32;
+public const IN_ISDIR: UInt32 = 0x40000000u32;
+
+public const INOTIFY_WATCH_MASK: UInt32 = IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM;
+public const SIZEOF_INOTIFY_EVENT: USize = 16usize;
+public const DEFAULT_WATCH_DEBOUNCE_MS: UInt64 = 80u64;
+
+const ERRNO_ENOSPC: Int64 = 28i64;
+
+public type WatchError enum {
+    WatchLimitExceeded
+    IoError(err: os.OsError)
+    OutOfMemory
+}
+
+function has_suffix(s: []const Byte, suffix: []const Byte): Bool {
+    const ns = len(value: s);
+    const nsu = len(value: suffix);
+    if (ns < nsu) {
+        return false;
+    }
+    return s[ns - nsu:ns] == suffix;
+}
+
+/// Reports whether `name` is a source, assembly, or manifest file that triggers rebuilds.
+public function is_watched_file(name: []const Byte): Bool {
+    return name == "temzunari.toml"
+        || has_suffix(s: name, suffix: ".tmznr")
+        || has_suffix(s: name, suffix: ".s")
+        || has_suffix(s: name, suffix: ".asm");
+}
+
+/// Reports whether a directory basename should be skipped from recursive watching.
+public function is_ignored_dir(name: []const Byte): Bool {
+    return name == ".git" || name == "vendor" || name == "target";
+}
+
+public type WatchEntry struct {
+    public wd: Int32
+    public dir: collections.String
+}
+
+public type PollResult struct {
+    public changed: Bool
+    public overflow: Bool
+}
+
+public type InotifyWatcher struct {
+    public fd: UInt32
+    watches: collections.Vec<WatchEntry>
+}
+
+function deinit_dir_entries(entries: *collections.Vec<fs.DirEntry>, alloc: mem.Allocator) {
+    var i = 0usize;
+    for (i < entries.len()) {
+        if let .Some(e) = entries.get_mut_ptr(index: i) {
+            e.deinit(alloc: alloc);
+        }
+        i++;
+    }
+    entries.deinit(alloc: alloc);
+}
+
+function copy_cpath(p: []const Byte, dst: []Byte): result.Result<USize, WatchError> {
+    const n = len(value: p);
+    if (n == 0usize || n >= len(value: dst)) {
+        return .Err(WatchError.IoError(err: os.OsError.Inval));
+    }
+    for (var i = 0usize; i < n; i++) {
+        if (p[i] == 0u8) {
+            return .Err(WatchError.IoError(err: os.OsError.Inval));
+        }
+        dst[i] = p[i];
+    }
+    dst[n] = 0u8;
+    return .Ok(builtin.slice_ptr<Byte>(slice: dst));
+}
+
+function trim_trailing_nul(s: []const Byte): []const Byte {
+    var end = len(value: s);
+    for (end > 0usize && s[end - 1usize] == 0u8) {
+        end--;
+    }
+    return s[0usize:end];
+}
+
+implement InotifyWatcher {
+    /// Creates a new non-blocking, close-on-exec Linux `inotify` instance via `inotify_init1(2)`.
+    public function init(ctx: io.Io): result.Result<InotifyWatcher, WatchError> {
+        if (ctx.is_mock) {
+            return .Err(WatchError.IoError(err: os.OsError.Perm));
+        }
+        const raw = builtin.syscall1(num: SYS_INOTIFY_INIT1, a1: IN_CLOEXEC | IN_NONBLOCK);
+        if (os.is_syscall_error(raw: raw)) {
+            const eno = os.raw_errno(raw: raw);
+            return .Err(WatchError.IoError(err: os.errno_to_error(code: eno)));
+        }
+        const fd = UInt32.truncate(value: USize.bit_cast(value: raw));
+        return .Ok(InotifyWatcher(fd: fd, watches: collections.vec_empty<WatchEntry>()));
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        if (self.fd != 0xffffffffu32) {
+            _ = os.close(fd: self.fd);
+            self.fd = 0xffffffffu32;
+        }
+        var i = 0usize;
+        for (i < self.watches.len()) {
+            if let .Some(w) = self.watches.get_mut_ptr(index: i) {
+                w.dir.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.watches.deinit(alloc: alloc);
+    }
+
+    public function watch_count(self: *const Self): USize {
+        return self.watches.len();
+    }
+
+    function upsert_watch_entry(self: *Self, alloc: mem.Allocator, wd: Int32, dir_path: []const Byte): result.Result<Bool, WatchError> {
+        const n = self.watches.len();
+        for (var i = 0usize; i < n; i++) {
+            if let .Some(w) = self.watches.get_mut_ptr(index: i) {
+                if (w.wd == wd) {
+                    w.dir.clear();
+                    if (w.dir.push_str(alloc: alloc, text: dir_path).is_err()) {
+                        return .Err(WatchError.OutOfMemory);
+                    }
+                    return .Ok(true);
+                }
+            }
+        }
+        var dstr = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: dir_path)) {
+            case .Ok(value: s): { dstr = s; }
+            case .Err(error: _): { return .Err(WatchError.OutOfMemory); }
+        }
+        if (self.watches.push(alloc: alloc, value: WatchEntry(wd: wd, dir: dstr)).is_err()) {
+            dstr.deinit(alloc: alloc);
+            return .Err(WatchError.OutOfMemory);
+        }
+        return .Ok(true);
+    }
+
+    function remove_watch_entry(self: *Self, alloc: mem.Allocator, wd: Int32) {
+        const n = self.watches.len();
+        for (var i = 0usize; i < n; i++) {
+            const sl = self.watches.as_slice();
+            if (sl[i].wd == wd) {
+                if let .Some(mut_entry) = self.watches.get_mut_ptr(index: i) {
+                    mut_entry.dir.deinit(alloc: alloc);
+                }
+                _ = self.watches.swap_remove(index: i);
+                return;
+            }
+        }
+    }
+
+    function find_dir_for_wd(self: *const Self, wd: Int32): option.Option<[]const Byte> {
+        const sl = self.watches.as_slice();
+        for (var i = 0usize; i < len(value: sl); i++) {
+            if (sl[i].wd == wd) {
+                return .Some(sl[i].dir.as_bytes());
+            }
+        }
+        return .None;
+    }
+
+    /// Registers an inotify watch on `dir_path`. Returns `WatchLimitExceeded` on `ENOSPC`,
+    /// and returns `-1` (without error) on transient `ENOENT`/`ENOTDIR`.
+    public function add_watch(self: *Self, alloc: mem.Allocator, dir_path: []const Byte): result.Result<Int32, WatchError> {
+        var cbuf: [4096usize]Byte;
+        const paddr = copy_cpath(p: dir_path, dst: cbuf[0usize:4096usize])?;
+        const raw = builtin.syscall3(
+            num: SYS_INOTIFY_ADD_WATCH,
+            a1: USize(value: self.fd),
+            a2: paddr,
+            a3: USize(value: INOTIFY_WATCH_MASK),
+        );
+        if (os.is_syscall_error(raw: raw)) {
+            const eno = os.raw_errno(raw: raw);
+            if (eno == ERRNO_ENOSPC) {
+                return .Err(WatchError.WatchLimitExceeded);
+            }
+            if (eno == os.ERRNO_ENOENT || eno == os.ERRNO_ENOTDIR) {
+                return .Ok(-1i32);
+            }
+            return .Err(WatchError.IoError(err: os.errno_to_error(code: eno)));
+        }
+        const wd = Int32.truncate(value: USize.bit_cast(value: raw));
+        if (wd >= 0i32) {
+            _ = self.upsert_watch_entry(alloc: alloc, wd: wd, dir_path: dir_path)?;
+        }
+        return .Ok(wd);
+    }
+
+    /// Recursively registers inotify watches on `root_dir` and all non-ignored subdirectories.
+    /// Returns `true` if at least one watched file was observed during traversal.
+    public function add_recursive(
+        self: *Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        root_dir: []const Byte,
+    ): result.Result<Bool, WatchError> {
+        _ = self.add_watch(alloc: alloc, dir_path: root_dir)?;
+
+        var entries = collections.vec_empty<fs.DirEntry>();
+        switch (fs.read_dir(ctx: ctx, alloc: alloc, path: root_dir)) {
+            case .Ok(value: v): { entries = v; }
+            case .Err(error: os.OsError.NoEnt): { return .Ok(false); }
+            case .Err(error: os.OsError.NotDir): { return .Ok(false); }
+            case .Err(error: e): { return .Err(WatchError.IoError(err: e)); }
+        }
+        defer deinit_dir_entries(entries: &entries, alloc: alloc);
+
+        var found_watched = false;
+        const sl = entries.as_slice();
+        for (var i = 0usize; i < len(value: sl); i++) {
+            const ename = sl[i].name.as_bytes();
+            var is_dir = sl[i].is_dir();
+            if (!is_dir && sl[i].d_type == fs.DT_UNKNOWN) {
+                var full_tmp = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+                switch (path.join(alloc: alloc, a: root_dir, b: ename)) {
+                    case .Ok(value: b): { full_tmp = b; }
+                    case .Err(error: _): { return .Err(WatchError.OutOfMemory); }
+                }
+                defer alloc.free<Byte>(slice: full_tmp);
+                switch (fs.lstat(ctx: ctx, path: full_tmp)) {
+                    case .Ok(value: m): { is_dir = m.is_dir(); }
+                    case .Err(error: _): {}
+                }
+            }
+
+            if (!is_dir) {
+                if (is_watched_file(name: ename)) {
+                    found_watched = true;
+                }
+                continue;
+            }
+            if (is_ignored_dir(name: ename)) {
+                continue;
+            }
+
+            var sub = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            switch (path.join(alloc: alloc, a: root_dir, b: ename)) {
+                case .Ok(value: b): { sub = b; }
+                case .Err(error: _): { return .Err(WatchError.OutOfMemory); }
+            }
+            defer alloc.free<Byte>(slice: sub);
+
+            const sub_found = self.add_recursive(ctx: ctx, alloc: alloc, root_dir: sub)?;
+            if (sub_found) {
+                found_watched = true;
+            }
+        }
+        return .Ok(found_watched);
+    }
+
+    /// Decodes a raw Linux `inotify_event` byte buffer, handling `IN_Q_OVERFLOW`, `IN_IGNORED`,
+    /// dynamic subdirectory creation (`IN_ISDIR`), and watched source file filtering.
+    public function process_event_buffer(
+        self: *Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        data: []const Byte,
+    ): result.Result<PollResult, WatchError> {
+        var res = PollResult(changed: false, overflow: false);
+        const total = len(value: data);
+        var offset = 0usize;
+
+        for (offset + SIZEOF_INOTIFY_EVENT <= total) {
+            const wd = Int32.bit_cast(value: encoding.read_u32_le(src: data[offset:offset + 4usize]));
+            const mask = encoding.read_u32_le(src: data[offset + 4usize:offset + 8usize]);
+            const name_len = USize(value: encoding.read_u32_le(src: data[offset + 12usize:offset + 16usize]));
+            const name_start = offset + SIZEOF_INOTIFY_EVENT;
+            const name_end = if (name_start + name_len <= total) { name_start + name_len } else { total };
+            const name = trim_trailing_nul(s: data[name_start:name_end]);
+            offset = name_end;
+
+            if ((mask & IN_Q_OVERFLOW) != 0u32) {
+                res.changed = true;
+                res.overflow = true;
+                continue;
+            }
+            if ((mask & IN_IGNORED) != 0u32) {
+                self.remove_watch_entry(alloc: alloc, wd: wd);
+                continue;
+            }
+            if ((mask & IN_ISDIR) != 0u32) {
+                if ((mask & (IN_CREATE | IN_MOVED_TO)) != 0u32 && len(value: name) > 0usize && !is_ignored_dir(name: name)) {
+                    if let .Some(parent_dir) = self.find_dir_for_wd(wd: wd) {
+                        var sub = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+                        switch (path.join(alloc: alloc, a: parent_dir, b: name)) {
+                            case .Ok(value: b): { sub = b; }
+                            case .Err(error: _): { return .Err(WatchError.OutOfMemory); }
+                        }
+                        defer alloc.free<Byte>(slice: sub);
+                        const found_files = self.add_recursive(ctx: ctx, alloc: alloc, root_dir: sub)?;
+                        if (found_files) {
+                            res.changed = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (is_watched_file(name: name)) {
+                res.changed = true;
+            }
+        }
+        return .Ok(res);
+    }
+
+    /// Waits up to `timeout_ms` for inotify events via `poll(2)`, drains all queued events, and classifies them.
+    public function poll_events(
+        self: *Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        timeout_ms: Int32,
+    ): result.Result<PollResult, WatchError> {
+        var pfd: [1usize]os.PollFd = [1usize]os.PollFd{
+            os.PollFd(fd: Int32.bit_cast(value: self.fd), events: os.POLLIN, revents: 0i16)
+        };
+        const ready = os.poll(fds: pfd[0usize:1usize], timeout_ms: timeout_ms);
+        switch (ready) {
+            case .Err(error: e): { return .Err(WatchError.IoError(err: e)); }
+            case .Ok(value: n): {
+                if (n == 0usize) {
+                    return .Ok(PollResult(changed: false, overflow: false));
+                }
+            }
+        }
+
+        var combined = PollResult(changed: false, overflow: false);
+        var buf: [4096usize]Byte;
+        for (true) {
+            switch (os.read(fd: self.fd, buf: buf[0usize:4096usize])) {
+                case .Err(error: os.OsError.Again): {
+                    return .Ok(combined);
+                }
+                case .Err(error: e): {
+                    return .Err(WatchError.IoError(err: e));
+                }
+                case .Ok(value: n): {
+                    if (n == 0usize) {
+                        return .Ok(combined);
+                    }
+                    const pr = self.process_event_buffer(ctx: ctx, alloc: alloc, data: buf[0usize:n])?;
+                    if (pr.changed) { combined.changed = true; }
+                    if (pr.overflow) { combined.overflow = true; }
+                }
+            }
+        }
+        return .Ok(combined);
+    }
+}
+
+/// Runs a debounced recursive inotify watch loop on `root_dir`, invoking `on_change(user_data)`
+/// initially and after each debounced batch of file changes.
+/// If `max_events > 0`, returns after `max_events` total invocations (including initial run).
+public function watch_loop(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    debounce_ms: UInt64,
+    max_events: USize,
+    on_change: function(user_data: USize),
+    user_data: USize,
+): result.Result<USize, WatchError> {
+    var watcher = InotifyWatcher.init(ctx: ctx)?;
+    defer watcher.deinit(alloc: alloc);
+
+    _ = watcher.add_recursive(ctx: ctx, alloc: alloc, root_dir: root_dir)?;
+
+    var triggers = 0usize;
+    on_change(user_data: user_data);
+    triggers++;
+    if (max_events > 0usize && triggers >= max_events) {
+        return .Ok(triggers);
+    }
+
+    var dirty = false;
+    var last_event = time.Instant.now();
+
+    for (true) {
+        const poll_ms: Int32 = if (dirty) { 20i32 } else { 50i32 };
+        const pr = watcher.poll_events(ctx: ctx, alloc: alloc, timeout_ms: poll_ms)?;
+        if (pr.overflow) {
+            // Re-sync recursive watches on kernel queue overflow so no directories are missed.
+            _ = watcher.add_recursive(ctx: ctx, alloc: alloc, root_dir: root_dir)?;
+        }
+        if (pr.changed) {
+            dirty = true;
+            last_event = time.Instant.now();
+        }
+        if (dirty && last_event.elapsed().as_millis() >= debounce_ms) {
+            dirty = false;
+            on_change(user_data: user_data);
+            triggers++;
+            if (max_events > 0usize && triggers >= max_events) {
+                return .Ok(triggers);
+            }
+        }
+    }
+    return .Ok(triggers);
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+function push_pid_watch(s: *collections.String, alloc: mem.Allocator) {
+    var v = UInt64(value: UInt32.bit_cast(value: os.getpid()));
+    var buf: [24usize]Byte;
+    var pos = 24usize;
+    if (v == 0u64) {
+        pos--;
+        buf[pos] = '0';
+    } else {
+        for (v > 0u64) {
+            pos--;
+            buf[pos] = Byte.truncate(value: (v % 10u64) + 48u64);
+            v = v / 10u64;
+        }
+    }
+    _ = s.push_str(alloc: alloc, text: buf[pos:24usize]).expect(message: "pid");
+}
+
+@test
+function test_watch_filters(tc: *testing.TestContext) {
+    _ = tc;
+    testing.expect_true(cond: is_watched_file(name: "main.tmznr"), message: ".tmznr watched");
+    testing.expect_true(cond: is_watched_file(name: "temzunari.toml"), message: "manifest watched");
+    testing.expect_true(cond: is_watched_file(name: "boot.s"), message: ".s watched");
+    testing.expect_true(cond: is_watched_file(name: "entry.asm"), message: ".asm watched");
+    testing.expect_true(cond: !is_watched_file(name: "README.md"), message: ".md ignored");
+
+    testing.expect_true(cond: is_ignored_dir(name: ".git"), message: ".git ignored");
+    testing.expect_true(cond: is_ignored_dir(name: "vendor"), message: "vendor ignored");
+    testing.expect_true(cond: is_ignored_dir(name: "target"), message: "target ignored");
+    testing.expect_true(cond: !is_ignored_dir(name: "src"), message: "src not ignored");
+}
+
+@test
+function test_inotify_overflow_and_live_event(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const sys_io = io.Io.system();
+
+    var root = collections.String.init();
+    defer root.deinit(alloc: alloc);
+    _ = root.push_str(alloc: alloc, text: "/tmp/tmz_project_test_watch_").expect(message: "root");
+    push_pid_watch(s: &root, alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: root.as_bytes()).expect(message: "mkdir");
+    defer _ = fs.remove_dir_all(ctx: sys_io, alloc: alloc, path: root.as_bytes());
+
+    var watcher = InotifyWatcher.init(ctx: sys_io).expect(message: "inotify init");
+    defer watcher.deinit(alloc: alloc);
+
+    // 1. Synthetic IN_Q_OVERFLOW event must set changed = true & overflow = true.
+    var ov_buf: [16usize]Byte;
+    encoding.write_u32_le(dst: ov_buf[0usize:4usize], value: 0xffffffffu32);
+    encoding.write_u32_le(dst: ov_buf[4usize:8usize], value: IN_Q_OVERFLOW);
+    encoding.write_u32_le(dst: ov_buf[8usize:12usize], value: 0u32);
+    encoding.write_u32_le(dst: ov_buf[12usize:16usize], value: 0u32);
+
+    const ov_res = watcher.process_event_buffer(ctx: sys_io, alloc: alloc, data: ov_buf[0usize:16usize]).expect(message: "process overflow");
+    testing.expect_true(cond: ov_res.changed, message: "overflow marks changed");
+    testing.expect_true(cond: ov_res.overflow, message: "overflow flag set");
+
+    // 2. Live recursive watch + file write detection.
+    _ = watcher.add_recursive(ctx: sys_io, alloc: alloc, root_dir: root.as_bytes()).expect(message: "add_recursive");
+    testing.expect_eq_usize(actual: watcher.watch_count(), expected: 1usize, message: "1 watch active");
+
+    var src_file = collections.String.init();
+    defer src_file.deinit(alloc: alloc);
+    _ = src_file.push_str(alloc: alloc, text: root.as_bytes()).expect(message: "f");
+    _ = src_file.push_str(alloc: alloc, text: "/hello.tmznr").expect(message: "f");
+    _ = fs.write_file(ctx: sys_io, path: src_file.as_bytes(), data: "function main() {}\n").expect(message: "write .tmznr");
+
+    const live_res = watcher.poll_events(ctx: sys_io, alloc: alloc, timeout_ms: 200i32).expect(message: "poll live");
+    testing.expect_true(cond: live_res.changed, message: "live .tmznr write detected");
+    testing.expect_true(cond: !live_res.overflow, message: "no overflow on live event");
+
+    // 3. Creating a new subdirectory registers a watch automatically via IN_ISDIR | IN_CREATE.
+    var sub_dir = collections.String.init();
+    defer sub_dir.deinit(alloc: alloc);
+    _ = sub_dir.push_str(alloc: alloc, text: root.as_bytes()).expect(message: "s");
+    _ = sub_dir.push_str(alloc: alloc, text: "/subpkg").expect(message: "s");
+    _ = fs.create_dir_all(ctx: sys_io, path: sub_dir.as_bytes()).expect(message: "mkdir subpkg");
+    _ = watcher.poll_events(ctx: sys_io, alloc: alloc, timeout_ms: 200i32).expect(message: "poll subdir create");
+    testing.expect_eq_usize(actual: watcher.watch_count(), expected: 2usize, message: "new subdir auto-watched");
+
+    // 4. Synthetic IN_IGNORED removes watch entry cleanly without leaks.
+    var ign_buf: [16usize]Byte;
+    encoding.write_u32_le(dst: ign_buf[0usize:4usize], value: 1u32);
+    encoding.write_u32_le(dst: ign_buf[4usize:8usize], value: IN_IGNORED);
+    encoding.write_u32_le(dst: ign_buf[8usize:12usize], value: 0u32);
+    encoding.write_u32_le(dst: ign_buf[12usize:16usize], value: 0u32);
+    _ = watcher.process_event_buffer(ctx: sys_io, alloc: alloc, data: ign_buf[0usize:16usize]).expect(message: "process ignored");
+    testing.expect_eq_usize(actual: watcher.watch_count(), expected: 1usize, message: "IN_IGNORED removed watch");
+}

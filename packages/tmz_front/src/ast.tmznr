@@ -1,0 +1,2971 @@
+//! Data-Oriented flat-arena Abstract Syntax Tree (AST) and CST → AST lowerer.
+//! All nodes live in contiguous `Vec`s indexed by `UInt32`, with child slices stored
+//! in a single `idx_pool: Vec<UInt32>` and decoded strings in `str_pool: Vec<Byte>`.
+//! O(1) bulk `deinit`, zero per-node heap allocations, and strict `E0201` literal validation.
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.parse;
+import std.result;
+import std.testing;
+import tmz_core;
+import tmz_front.cst;
+import tmz_front.parser;
+
+public const NO_IDX: UInt32 = 0xffffffffu32;
+
+public type IdxRange struct {
+    public start: UInt32
+    public count: UInt32
+}
+
+implement IdxRange {
+    public function empty(): IdxRange {
+        return IdxRange(start: 0u32, count: 0u32);
+    }
+}
+
+public type Visibility enum {
+    Private,
+    Package,
+    Public,
+}
+
+public type IntSuffix enum {
+    None,
+    I8,
+    I16,
+    I32,
+    I64,
+    ISize,
+    U8,
+    U16,
+    U32,
+    U64,
+    USize,
+}
+
+public type FloatSuffix enum {
+    F32,
+    F64,
+}
+
+public type BinaryOp enum {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogAnd,
+    LogOr,
+    RangeExcl,
+    RangeIncl,
+}
+
+public type UnaryOp enum {
+    Pos,
+    Neg,
+    Not,
+    BitNot,
+    AddrOf,
+}
+
+public type AssignOp enum {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+    ShlAssign,
+    ShrAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+}
+
+public type Attribute struct {
+    public span: tmz_core.source.Span
+    public name: UInt32      // StrId
+    public is_inner: Bool    // @!name
+    public arg: UInt32       // ExprIdx or NO_IDX
+}
+
+public type ImportItem struct {
+    public span: tmz_core.source.Span
+    public name: UInt32      // StrId
+    public alias: UInt32     // StrId or STR_EMPTY
+}
+
+public type AsmItemKind enum {
+    Func,
+    Const,
+    Var,
+}
+
+public type AsmItem struct {
+    public span: tmz_core.source.Span
+    public kind: AsmItemKind
+    public name: UInt32      // StrId
+    public params: IdxRange  // into params
+    public ret_type: UInt32  // TypeExprIdx or NO_IDX
+    public sym_name: UInt32  // StrId
+}
+
+public type TypeParam struct {
+    public span: tmz_core.source.Span
+    public is_const: Bool
+    public name: UInt32      // StrId
+    public const_type: UInt32 // TypeExprIdx or NO_IDX
+    public default_ty: UInt32 // TypeExprIdx or NO_IDX
+    public bounds: IdxRange  // into trait_bounds
+}
+
+public type Param struct {
+    public span: tmz_core.source.Span
+    public omit_label: Bool
+    public name: UInt32      // StrId
+    public ty: UInt32        // TypeExprIdx
+}
+
+public type FieldDecl struct {
+    public span: tmz_core.source.Span
+    public vis: Visibility
+    public name: UInt32      // StrId
+    public ty: UInt32        // TypeExprIdx
+}
+
+public type EnumVariant struct {
+    public span: tmz_core.source.Span
+    public name: UInt32      // StrId
+    public params: IdxRange  // into params (payload fields)
+}
+
+public type TraitBound struct {
+    public span: tmz_core.source.Span
+    public ty: UInt32        // TypeExprIdx (NamedType or FuncType)
+}
+
+public type WherePred struct {
+    public span: tmz_core.source.Span
+    public target: UInt32    // StrId
+    public bounds: IdxRange  // into trait_bounds
+}
+
+public type AssocBinding struct {
+    public span: tmz_core.source.Span
+    public name: UInt32      // StrId
+    public ty: UInt32        // TypeExprIdx
+}
+
+public type CallArg struct {
+    public span: tmz_core.source.Span
+    public label: UInt32     // StrId or STR_EMPTY
+    public value: UInt32     // ExprIdx
+}
+
+public type CaptureItem struct {
+    public span: tmz_core.source.Span
+    public by_ref: Bool
+    public name: UInt32      // StrId
+}
+
+public type SwitchCase struct {
+    public span: tmz_core.source.Span
+    public is_default: Bool
+    public pats: IdxRange    // into idx_pool -> PatIdx
+    public guard: UInt32     // ExprIdx or NO_IDX
+    public body_stmts: IdxRange // into idx_pool -> StmtIdx (for SwitchStmt)
+    public body_expr: UInt32 // ExprIdx or NO_IDX (for SwitchExpr)
+    public body_decls: IdxRange // into idx_pool -> DeclIdx (for StaticSwitchDecl)
+}
+
+public type VariantPatArg struct {
+    public span: tmz_core.source.Span
+    public label: UInt32     // StrId or STR_EMPTY
+    public pat: UInt32       // PatIdx
+}
+
+public type PatKind enum {
+    Wildcard,
+    Ident(name: UInt32),
+    IntLit(val: UInt64, neg: Bool, suffix: IntSuffix),
+    ByteLit(val: Byte),
+    BoolLit(val: Bool),
+    StringLit(bytes: IdxRange),
+    Range(lo: UInt64, lo_neg: Bool, hi: UInt64, hi_neg: Bool, inclusive: Bool, suffix: IntSuffix),
+    Variant(path: IdxRange, type_args: IdxRange, leading_dot: Bool, args: IdxRange), // path: idx_pool StrIds, args: VariantPatArg range
+    Tuple(elems: IdxRange),   // idx_pool -> PatIdx
+    Slice(elems: IdxRange, rest_pos: UInt32, rest_name: UInt32),
+    Bad,
+}
+
+public type Pat struct {
+    public span: tmz_core.source.Span
+    public kind: PatKind
+}
+
+public type TypeExprKind enum {
+    Named(path: IdxRange, type_args: IdxRange, assoc_bindings: IdxRange), // path: idx_pool StrIds; type_args: idx_pool TypeExprIdx
+    Slice(elem: UInt32, is_const: Bool),
+    Array(len_expr: UInt32, elem: UInt32),
+    Pointer(elem: UInt32, is_const: Bool),
+    MultiPointer(elem: UInt32, is_const: Bool),
+    DynTrait(inner: UInt32),
+    Func(params: IdxRange, ret: UInt32),
+    Tuple(elems: IdxRange),
+    Struct(fields: IdxRange),
+    Enum(variants: IdxRange),
+    Capturing(base: UInt32, caps: IdxRange), // caps: idx_pool (StrId | (is_reach << 31))
+    ConstArg(expr: UInt32),
+    Bad,
+}
+
+public type TypeExpr struct {
+    public span: tmz_core.source.Span
+    public kind: TypeExprKind
+}
+
+public type MacroParam struct {
+    public name: UInt32
+    public kind_name: UInt32
+    public is_variadic: Bool
+}
+
+public type ExprKind enum {
+    Ident(name: UInt32),
+    IntLit(val: UInt64, suffix: IntSuffix),
+    FloatLit(val: Float64, suffix: FloatSuffix),
+    ByteLit(val: Byte),
+    BoolLit(val: Bool),
+    StringLit(bytes: IdxRange),
+    Paren(inner: UInt32),
+    Tuple(elems: IdxRange),
+    Unary(op: UnaryOp, operand: UInt32),
+    Binary(op: BinaryOp, left: UInt32, right: UInt32),
+    Selector(base: UInt32, member: UInt32, tuple_idx: Int32),
+    LeadingDot(name: UInt32),
+    Deref(operand: UInt32),
+    Try(operand: UInt32),
+    Index(base: UInt32, index: UInt32),
+    Slice(base: UInt32, low: UInt32, high: UInt32),
+    TypeInst(base: UInt32, type_args: IdxRange),
+    Call(callee: UInt32, type_args: IdxRange, args: IdxRange),
+    ArrayLit(arr_ty: UInt32, elems: IdxRange),
+    FuncLit(captures: IdxRange, params: IdxRange, ret: UInt32, body: UInt32),
+    IfExpr(pat: UInt32, cond: UInt32, then_blk: UInt32, else_expr: UInt32),
+    SwitchExpr(target: UInt32, cases: IdxRange),
+    LabeledBlock(label: UInt32, body: UInt32),
+    LoopExpr(loop_stmt: UInt32),
+    IsExpr(expr: UInt32, pat: UInt32, guard: UInt32),
+    MacroCall(callee: UInt32, args: IdxRange, binders: IdxRange, body: UInt32),
+    Quote(kind_name: UInt32, raw_bytes: IdxRange),
+    MetaVar(name: UInt32),
+    Bad,
+}
+
+public type Expr struct {
+    public span: tmz_core.source.Span
+    public kind: ExprKind
+}
+
+public type StmtKind enum {
+    Block(stmts: IdxRange),
+    VarDecl(name: UInt32, pat: UInt32, ty: UInt32, init: UInt32, is_meta: Bool),
+    ConstDecl(name: UInt32, pat: UInt32, ty: UInt32, init: UInt32, is_meta: Bool),
+    Return(value: UInt32),
+    If(pat: UInt32, cond: UInt32, then_blk: UInt32, else_stmt: UInt32),
+    For(label: UInt32, init: UInt32, cond: UInt32, post: UInt32, body: UInt32),
+    ForIn(label: UInt32, var_name: UInt32, iter: UInt32, body: UInt32),
+    WhileLet(label: UInt32, pat: UInt32, expr: UInt32, body: UInt32),
+    Break(label: UInt32, explicit_label: Bool, value: UInt32),
+    Continue(label: UInt32),
+    Defer(is_err: Bool, body: UInt32),
+    Switch(target: UInt32, cases: IdxRange),
+    Assign(op: AssignOp, target: UInt32, value: UInt32),
+    IncDec(is_inc: Bool, target: UInt32),
+    ExprStmt(expr: UInt32),
+    StaticIf(cond: UInt32, then_blk: UInt32, else_stmt: UInt32),
+    StaticFor(var_name: UInt32, iter: UInt32, body: UInt32),
+    StaticSwitch(target: UInt32, cases: IdxRange),
+    MetaVarStmt(name: UInt32),
+    Bad,
+}
+
+public type Stmt struct {
+    public span: tmz_core.source.Span
+    public kind: StmtKind
+}
+
+public type DeclKind enum {
+    Import(vis: Visibility, path: IdxRange, alias: UInt32, items: IdxRange),
+    ImportAsm(path_bytes: IdxRange, alias: UInt32, items: IdxRange),
+    Function(
+        vis: Visibility,
+        is_const: Bool,
+        extern_abi: UInt32,
+        is_variadic: Bool,
+        name: UInt32,
+        type_params: IdxRange,
+        params: IdxRange,
+        ret_type: UInt32,
+        where_preds: IdxRange,
+        body: UInt32,
+    ),
+    TypeDecl(vis: Visibility, name: UInt32, type_params: IdxRange, body: UInt32),
+    TraitDecl(vis: Visibility, name: UInt32, type_params: IdxRange, supers: IdxRange, where_preds: IdxRange, items: IdxRange),
+    AssocType(name: UInt32, target_ty: UInt32),
+    Implement(type_params: IdxRange, target_a: UInt32, target_b: UInt32, where_preds: IdxRange, items: IdxRange),
+    Var(vis: Visibility, name: UInt32, ty: UInt32, init: UInt32),
+    Const(vis: Visibility, name: UInt32, ty: UInt32, init: UInt32),
+    StaticIf(cond: UInt32, then_decls: IdxRange, else_decls: IdxRange),
+    StaticFor(var_name: UInt32, iter: UInt32, body_decls: IdxRange),
+    StaticSwitch(target: UInt32, cases: IdxRange),
+    Macro(vis: Visibility, name: UInt32, params: IdxRange, binder_params: IdxRange, block_param: UInt32, body: UInt32),
+    MacroCall(expr: UInt32),
+    Bad,
+}
+
+public type Decl struct {
+    public span: tmz_core.source.Span
+    public attrs: IdxRange
+    public kind: DeclKind
+}
+
+public type FileAst struct {
+    public file_id: UInt32
+    public top_decls: IdxRange
+    public decls: collections.Vec<Decl>
+    public stmts: collections.Vec<Stmt>
+    public exprs: collections.Vec<Expr>
+    public types: collections.Vec<TypeExpr>
+    public pats: collections.Vec<Pat>
+    public params: collections.Vec<Param>
+    public type_params: collections.Vec<TypeParam>
+    public fields: collections.Vec<FieldDecl>
+    public variants: collections.Vec<EnumVariant>
+    public args: collections.Vec<CallArg>
+    public cases: collections.Vec<SwitchCase>
+    public attrs: collections.Vec<Attribute>
+    public where_preds: collections.Vec<WherePred>
+    public trait_bounds: collections.Vec<TraitBound>
+    public assoc_bindings: collections.Vec<AssocBinding>
+    public import_items: collections.Vec<ImportItem>
+    public asm_items: collections.Vec<AsmItem>
+    public captures: collections.Vec<CaptureItem>
+    public vpat_args: collections.Vec<VariantPatArg>
+    public macro_params: collections.Vec<MacroParam>
+    public idx_pool: collections.Vec<UInt32>
+    public str_pool: collections.Vec<Byte>
+}
+
+implement FileAst {
+    public function init(file_id: UInt32): FileAst {
+        return FileAst(
+            file_id: file_id,
+            top_decls: IdxRange.empty(),
+            decls: collections.vec_empty<Decl>(),
+            stmts: collections.vec_empty<Stmt>(),
+            exprs: collections.vec_empty<Expr>(),
+            types: collections.vec_empty<TypeExpr>(),
+            pats: collections.vec_empty<Pat>(),
+            params: collections.vec_empty<Param>(),
+            type_params: collections.vec_empty<TypeParam>(),
+            fields: collections.vec_empty<FieldDecl>(),
+            variants: collections.vec_empty<EnumVariant>(),
+            args: collections.vec_empty<CallArg>(),
+            cases: collections.vec_empty<SwitchCase>(),
+            attrs: collections.vec_empty<Attribute>(),
+            where_preds: collections.vec_empty<WherePred>(),
+            trait_bounds: collections.vec_empty<TraitBound>(),
+            assoc_bindings: collections.vec_empty<AssocBinding>(),
+            import_items: collections.vec_empty<ImportItem>(),
+            asm_items: collections.vec_empty<AsmItem>(),
+            captures: collections.vec_empty<CaptureItem>(),
+            vpat_args: collections.vec_empty<VariantPatArg>(),
+            macro_params: collections.vec_empty<MacroParam>(),
+            idx_pool: collections.vec_empty<UInt32>(),
+            str_pool: collections.vec_empty<Byte>(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.decls.deinit(alloc: alloc);
+        self.stmts.deinit(alloc: alloc);
+        self.exprs.deinit(alloc: alloc);
+        self.types.deinit(alloc: alloc);
+        self.pats.deinit(alloc: alloc);
+        self.params.deinit(alloc: alloc);
+        self.type_params.deinit(alloc: alloc);
+        self.fields.deinit(alloc: alloc);
+        self.variants.deinit(alloc: alloc);
+        self.args.deinit(alloc: alloc);
+        self.cases.deinit(alloc: alloc);
+        self.attrs.deinit(alloc: alloc);
+        self.where_preds.deinit(alloc: alloc);
+        self.trait_bounds.deinit(alloc: alloc);
+        self.assoc_bindings.deinit(alloc: alloc);
+        self.import_items.deinit(alloc: alloc);
+        self.asm_items.deinit(alloc: alloc);
+        self.captures.deinit(alloc: alloc);
+        self.vpat_args.deinit(alloc: alloc);
+        self.macro_params.deinit(alloc: alloc);
+        self.idx_pool.deinit(alloc: alloc);
+        self.str_pool.deinit(alloc: alloc);
+    }
+
+    public function str_bytes(self: *const Self, r: IdxRange): []const Byte {
+        const s = USize(value: r.start);
+        const e = s + USize(value: r.count);
+        return self.str_pool.as_slice()[s:e];
+    }
+
+    public function idx_slice(self: *const Self, r: IdxRange): []const UInt32 {
+        const s = USize(value: r.start);
+        const e = s + USize(value: r.count);
+        return self.idx_pool.as_slice()[s:e];
+    }
+}
+
+// --- Literal Decoders ---
+
+function hex_val(b: Byte): Int32 {
+    if (b >= '0' && b <= '9') { return Int32(value: b - '0'); }
+    if (b >= 'a' && b <= 'f') { return Int32(value: b - 'a') + 10i32; }
+    if (b >= 'A' && b <= 'F') { return Int32(value: b - 'A') + 10i32; }
+    return -1i32;
+}
+
+public type DecodedInt struct {
+    public val: UInt64
+    public suffix: IntSuffix
+    public ok: Bool
+}
+
+public function decode_int_literal(raw: []const Byte): DecodedInt {
+    const n = len(value: raw);
+    if (n == 0usize) {
+        return DecodedInt(val: 0u64, suffix: .None, ok: false);
+    }
+    var base = 10u64;
+    var start = 0usize;
+    if (n >= 2usize && raw[0usize] == '0') {
+        const p = raw[1usize];
+        if (p == 'x' || p == 'X') { base = 16u64; start = 2usize; }
+        else if (p == 'b' || p == 'B') { base = 2u64; start = 2usize; }
+        else if (p == 'o' || p == 'O') { base = 8u64; start = 2usize; }
+    }
+
+    // Find suffix start (first 'i' or 'u' after digits).
+    var suf_pos = n;
+    var i = start;
+    for (i < n) {
+        const b = raw[i];
+        if (b == 'i' || b == 'u') {
+            suf_pos = i;
+            break;
+        }
+        i++;
+    }
+
+    const suf_str = raw[suf_pos:n];
+    var suf = IntSuffix.None;
+    if (suf_str == "i8") { suf = .I8; }
+    else if (suf_str == "i16") { suf = .I16; }
+    else if (suf_str == "i32") { suf = .I32; }
+    else if (suf_str == "i64") { suf = .I64; }
+    else if (suf_str == "isize") { suf = .ISize; }
+    else if (suf_str == "u8") { suf = .U8; }
+    else if (suf_str == "u16") { suf = .U16; }
+    else if (suf_str == "u32") { suf = .U32; }
+    else if (suf_str == "u64") { suf = .U64; }
+    else if (suf_str == "usize") { suf = .USize; }
+    else if (len(value: suf_str) > 0usize) {
+        return DecodedInt(val: 0u64, suffix: .None, ok: false);
+    }
+
+    var acc = 0u64;
+    var digits = 0usize;
+    var j = start;
+    for (j < suf_pos) {
+        const b = raw[j];
+        if (b == '_') { j++; continue; }
+        const d = hex_val(b: b);
+        if (d < 0i32 || UInt64.truncate(value: d) >= base) {
+            return DecodedInt(val: 0u64, suffix: suf, ok: false);
+        }
+        acc = acc.wrapping_mul(other: base).wrapping_add(other: UInt64.truncate(value: d));
+        digits++;
+        j++;
+    }
+    if (digits == 0usize) {
+        return DecodedInt(val: 0u64, suffix: suf, ok: false);
+    }
+    return DecodedInt(val: acc, suffix: suf, ok: true);
+}
+
+public function decode_string_into(
+    alloc: mem.Allocator,
+    raw: []const Byte,
+    pool: *collections.Vec<Byte>,
+): result.Result<IdxRange, mem.AllocError> {
+    const start_out = UInt32.truncate(value: pool.len());
+    const n = len(value: raw);
+    if (n < 2usize) {
+        return .Ok(IdxRange(start: start_out, count: 0u32));
+    }
+
+    // Raw string: r"..." or r#"..."#
+    if (raw[0usize] == 'r') {
+        var h = 1usize;
+        for (h < n && raw[h] == '#') { h++; }
+        const hashes = h - 1usize;
+        const inner_start = h + 1usize;
+        const inner_end = if (n >= inner_start + 1usize + hashes) { n - 1usize - hashes } else { inner_start };
+        _ = pool.extend_from_slice(alloc: alloc, slice: raw[inner_start:inner_end])?;
+        return .Ok(IdxRange(start: start_out, count: UInt32.truncate(value: pool.len()) - start_out));
+    }
+
+    // Multiline string: """..."""
+    if (n >= 6usize && raw[0usize] == '"' && raw[1usize] == '"' && raw[2usize] == '"') {
+        var s = 3usize;
+        if (s < n - 3usize && raw[s] == '\r') { s++; }
+        if (s < n - 3usize && raw[s] == '\n') { s++; }
+        const e = n - 3usize;
+        _ = pool.extend_from_slice(alloc: alloc, slice: raw[s:e])?;
+        return .Ok(IdxRange(start: start_out, count: UInt32.truncate(value: pool.len()) - start_out));
+    }
+
+    // Standard quoted string "..."
+    var i = 1usize;
+    const end = n - 1usize;
+    for (i < end) {
+        const b = raw[i];
+        if (b != '\\') {
+            _ = pool.push(alloc: alloc, value: b)?;
+            i++;
+            continue;
+        }
+        i++;
+        if (i >= end) { break; }
+        const esc = raw[i];
+        i++;
+        if (esc == 'n') { _ = pool.push(alloc: alloc, value: '\n')?; }
+        else if (esc == 'r') { _ = pool.push(alloc: alloc, value: '\r')?; }
+        else if (esc == 't') { _ = pool.push(alloc: alloc, value: '\t')?; }
+        else if (esc == '0') { _ = pool.push(alloc: alloc, value: 0u8)?; }
+        else if (esc == '\\') { _ = pool.push(alloc: alloc, value: '\\')?; }
+        else if (esc == '"') { _ = pool.push(alloc: alloc, value: '"')?; }
+        else if (esc == '\'') { _ = pool.push(alloc: alloc, value: '\'')?; }
+        else if (esc == 'x' && i + 1usize < end) {
+            const hi = hex_val(b: raw[i]);
+            const lo = hex_val(b: raw[i + 1usize]);
+            if (hi >= 0i32 && lo >= 0i32) {
+                _ = pool.push(alloc: alloc, value: Byte.truncate(value: (hi << 4i32) | lo))?;
+                i += 2usize;
+            }
+        } else {
+            _ = pool.push(alloc: alloc, value: esc)?;
+        }
+    }
+    return .Ok(IdxRange(start: start_out, count: UInt32.truncate(value: pool.len()) - start_out));
+}
+
+public function decode_byte_literal(raw: []const Byte): Byte {
+    const n = len(value: raw);
+    if (n < 3usize) { return 0u8; }
+    if (raw[1usize] != '\\') { return raw[1usize]; }
+    if (n < 4usize) { return 0u8; }
+    const esc = raw[2usize];
+    if (esc == 'n') { return '\n'; }
+    if (esc == 'r') { return '\r'; }
+    if (esc == 't') { return '\t'; }
+    if (esc == '0') { return 0u8; }
+    if (esc == '\\') { return '\\'; }
+    if (esc == '\'') { return '\''; }
+    if (esc == '"') { return '"'; }
+    if (esc == 'x' && n >= 6usize) {
+        const hi = hex_val(b: raw[3usize]);
+        const lo = hex_val(b: raw[4usize]);
+        if (hi >= 0i32 && lo >= 0i32) {
+            return Byte.truncate(value: (hi << 4i32) | lo);
+        }
+    }
+    return esc;
+}
+
+// --- CST -> AST Lowerer ---
+
+type Lowerer struct {
+    tree: *const cst.CstTree
+    src: []const Byte
+    interner: *tmz_core.intern.Interner
+    bag: *tmz_core.diag.Bag
+    out: *FileAst
+}
+
+public function lower_cst(
+    alloc: mem.Allocator,
+    tree: *const cst.CstTree,
+    src: []const Byte,
+    interner: *tmz_core.intern.Interner,
+    bag: *tmz_core.diag.Bag,
+): result.Result<FileAst, mem.AllocError> {
+    var out = FileAst.init(file_id: tree.file_id);
+    errdefer out.deinit(alloc: alloc);
+    var l = Lowerer(
+        tree: tree,
+        src: src,
+        interner: interner,
+        bag: bag,
+        out: &out,
+    );
+    if (tree.root != cst.NO_NODE) {
+        out.top_decls = l.lower_decl_children(alloc: alloc, node_idx: tree.root)?;
+    }
+    return .Ok(out);
+}
+
+implement Lowerer {
+    function tok_text(self: *const Self, tidx: UInt32): []const Byte {
+        const sp = self.tree.tokens.as_slice()[USize(value: tidx)].span;
+        return self.src[USize(value: sp.start):USize(value: sp.end)];
+    }
+
+    function intern_tok(self: *Self, alloc: mem.Allocator, tidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        return self.interner.intern(alloc: alloc, s: self.tok_text(tidx: tidx));
+    }
+
+    function push_idx_slice(self: *Self, alloc: mem.Allocator, vals: []const UInt32): result.Result<IdxRange, mem.AllocError> {
+        const start = UInt32.truncate(value: self.out.idx_pool.len());
+        _ = self.out.idx_pool.extend_from_slice(alloc: alloc, slice: vals)?;
+        return .Ok(IdxRange(start: start, count: UInt32.truncate(value: len(value: vals))));
+    }
+
+    function lower_path(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        var segs = collections.vec_empty<UInt32>();
+        defer segs.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Tok(idx: ti) = kids[i] {
+                const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                if ((k is .Ident) || (k is .KwMacro)) {
+                    const sid = self.intern_tok(alloc: alloc, tidx: ti)?;
+                    _ = segs.push(alloc: alloc, value: sid)?;
+                }
+            }
+            i++;
+        }
+        return self.push_idx_slice(alloc: alloc, vals: segs.as_slice());
+    }
+
+    function lower_attrs(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        var list = collections.vec_empty<Attribute>();
+        defer list.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: ni) = kids[i] {
+                const nd = self.tree.nodes.as_slice()[USize(value: ni)];
+                if (nd.kind is .Attribute) {
+                    var name = tmz_core.intern.STR_EMPTY;
+                    var is_inner = false;
+                    var arg = NO_IDX;
+                    const akids = self.tree.node_children(idx: ni);
+                    var j = 0usize;
+                    for (j < len(value: akids)) {
+                        switch (akids[j]) {
+                            case .Tok(idx: ti): {
+                                const tk = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                                if (tk is .Bang) { is_inner = true; }
+                                else if ((tk is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                                    name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                }
+                            }
+                            case .Node(idx: sub): {
+                                arg = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                            }
+                        }
+                        j++;
+                    }
+                    _ = list.push(alloc: alloc, value: Attribute(span: nd.span, name: name, is_inner: is_inner, arg: arg))?;
+                }
+            }
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.attrs.len());
+        _ = self.out.attrs.extend_from_slice(alloc: alloc, slice: list.as_slice())?;
+        return .Ok(IdxRange(start: start, count: UInt32.truncate(value: list.len())));
+    }
+
+    function extract_vis(self: *const Self, node_idx: UInt32): Visibility {
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Tok(idx: ti) = kids[i] {
+                const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                if (k is .KwPublic) { return .Public; }
+                if (k is .KwPackage) { return .Package; }
+                if (!k.is_trivia()) { return .Private; }
+            }
+            i++;
+        }
+        return .Private;
+    }
+
+    function lower_decl_children(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        var ids = collections.vec_empty<UInt32>();
+        defer ids.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: ni) = kids[i] {
+                const nk = self.tree.nodes.as_slice()[USize(value: ni)].kind;
+                if (!(nk is .Error)) {
+                    const did = self.lower_decl(alloc: alloc, node_idx: ni)?;
+                    _ = ids.push(alloc: alloc, value: did)?;
+                }
+            }
+            i++;
+        }
+        return self.push_idx_slice(alloc: alloc, vals: ids.as_slice());
+    }
+
+    function add_decl(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, attrs: IdxRange, kind: DeclKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.decls.len());
+        _ = self.out.decls.push(alloc: alloc, value: Decl(span: span, attrs: attrs, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function lower_decl(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<UInt32, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const attrs = self.lower_attrs(alloc: alloc, node_idx: node_idx)?;
+        const vis = self.extract_vis(node_idx: node_idx);
+        const kids = self.tree.node_children(idx: node_idx);
+
+        switch (nd.kind) {
+            case .ImportDecl: {
+                var path_r = IdxRange.empty();
+                var alias = tmz_core.intern.STR_EMPTY;
+                var items_vec = collections.vec_empty<ImportItem>();
+                defer items_vec.deinit(alloc: alloc);
+                var saw_as = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .KwAs) { saw_as = true; }
+                            else if ((k is .Ident) && saw_as) {
+                                alias = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                saw_as = false;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .Path) {
+                                path_r = self.lower_path(alloc: alloc, node_idx: sub)?;
+                            } else if (sk is .ImportList) {
+                                const lkids = self.tree.node_children(idx: sub);
+                                var j = 0usize;
+                                for (j < len(value: lkids)) {
+                                    if let .Node(idx: item_ni) = lkids[j] {
+                                        const ind = self.tree.nodes.as_slice()[USize(value: item_ni)];
+                                        if (ind.kind is .ImportItem) {
+                                            var iname = tmz_core.intern.STR_EMPTY;
+                                            var ialias = tmz_core.intern.STR_EMPTY;
+                                            var i_as = false;
+                                            const ikids = self.tree.node_children(idx: item_ni);
+                                            var m = 0usize;
+                                            for (m < len(value: ikids)) {
+                                                if let .Tok(idx: iti) = ikids[m] {
+                                                    const ik = self.tree.tokens.as_slice()[USize(value: iti)].kind;
+                                                    if (ik is .KwAs) { i_as = true; }
+                                                    else if (ik is .Ident) {
+                                                        const sid = self.intern_tok(alloc: alloc, tidx: iti)?;
+                                                        if (i_as) { ialias = sid; } else { iname = sid; }
+                                                    }
+                                                }
+                                                m++;
+                                            }
+                                            _ = items_vec.push(alloc: alloc, value: ImportItem(span: ind.span, name: iname, alias: ialias))?;
+                                        }
+                                    }
+                                    j++;
+                                }
+                            }
+                        }
+                    }
+                    i++;
+                }
+                const istart = UInt32.truncate(value: self.out.import_items.len());
+                _ = self.out.import_items.extend_from_slice(alloc: alloc, slice: items_vec.as_slice())?;
+                const items_r = IdxRange(start: istart, count: UInt32.truncate(value: items_vec.len()));
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .Import(vis: vis, path: path_r, alias: alias, items: items_r));
+            }
+
+            case .ImportAsmDecl: {
+                var path_bytes = IdxRange.empty();
+                var alias = tmz_core.intern.STR_EMPTY;
+                var saw_as = false;
+                var aitems = collections.vec_empty<AsmItem>();
+                defer aitems.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .String) {
+                                path_bytes = decode_string_into(alloc: alloc, raw: self.tok_text(tidx: ti), pool: &self.out.str_pool)?;
+                            } else if (k is .KwAs) { saw_as = true; }
+                            else if ((k is .Ident) && saw_as) { alias = self.intern_tok(alloc: alloc, tidx: ti)?; saw_as = false; }
+                        }
+                        case .Node(idx: sub): {
+                            const snd = self.tree.nodes.as_slice()[USize(value: sub)];
+                            if (snd.kind is .AsmItem) {
+                                var akind = AsmItemKind.Func;
+                                var aname = tmz_core.intern.STR_EMPTY;
+                                var aparams = IdxRange.empty();
+                                var aret = NO_IDX;
+                                var asym = tmz_core.intern.STR_EMPTY;
+                                const akids = self.tree.node_children(idx: sub);
+                                var j = 0usize;
+                                for (j < len(value: akids)) {
+                                    switch (akids[j]) {
+                                        case .Tok(idx: ati): {
+                                            const atk = self.tree.tokens.as_slice()[USize(value: ati)].kind;
+                                            if (atk is .KwFunction) { akind = .Func; }
+                                            else if (atk is .KwConst) { akind = .Const; }
+                                            else if (atk is .KwVar) { akind = .Var; }
+                                            else if ((atk is .Ident) && aname == tmz_core.intern.STR_EMPTY) {
+                                                aname = self.intern_tok(alloc: alloc, tidx: ati)?;
+                                            } else if (atk is .String) {
+                                                const sr = decode_string_into(alloc: alloc, raw: self.tok_text(tidx: ati), pool: &self.out.str_pool)?;
+                                                asym = self.interner.intern(alloc: alloc, s: self.out.str_bytes(r: sr))?;
+                                            }
+                                        }
+                                        case .Node(idx: asub): {
+                                            const ask = self.tree.nodes.as_slice()[USize(value: asub)].kind;
+                                            if (ask is .ParamList) { aparams = self.lower_param_list(alloc: alloc, node_idx: asub)?; }
+                                            else if (ask is .ReturnType) { aret = self.lower_return_type(alloc: alloc, node_idx: asub)?; }
+                                            else { aret = self.lower_type(alloc: alloc, node_idx: asub)?; }
+                                        }
+                                    }
+                                    j++;
+                                }
+                                _ = aitems.push(alloc: alloc, value: AsmItem(span: snd.span, kind: akind, name: aname, params: aparams, ret_type: aret, sym_name: asym))?;
+                            }
+                        }
+                    }
+                    i++;
+                }
+                const astart = UInt32.truncate(value: self.out.asm_items.len());
+                _ = self.out.asm_items.extend_from_slice(alloc: alloc, slice: aitems.as_slice())?;
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .ImportAsm(
+                    path_bytes: path_bytes,
+                    alias: alias,
+                    items: IdxRange(start: astart, count: UInt32.truncate(value: aitems.len())),
+                ));
+            }
+
+            case .FunctionDecl: {
+                var is_const = false;
+                var extern_abi = tmz_core.intern.STR_EMPTY;
+                var saw_extern = false;
+                var is_variadic = false;
+                var name = tmz_core.intern.STR_EMPTY;
+                var tparams = IdxRange.empty();
+                var params = IdxRange.empty();
+                var ret_ty = NO_IDX;
+                var wpreds = IdxRange.empty();
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .KwConst) { is_const = true; }
+                            else if (k is .KwExtern) {
+                                saw_extern = true;
+                                extern_abi = self.interner.intern(alloc: alloc, s: "C")?;
+                            } else if ((k is .String) && saw_extern) {
+                                const sr = decode_string_into(alloc: alloc, raw: self.tok_text(tidx: ti), pool: &self.out.str_pool)?;
+                                extern_abi = self.interner.intern(alloc: alloc, s: self.out.str_bytes(r: sr))?;
+                            } else if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                                name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, node_idx: sub)?; }
+                            else if (sk is .ParamList) {
+                                params = self.lower_param_list(alloc: alloc, node_idx: sub)?;
+                                is_variadic = self.param_list_has_variadic(node_idx: sub);
+                            } else if (sk is .ReturnType) { ret_ty = self.lower_return_type(alloc: alloc, node_idx: sub)?; }
+                            else if (sk is .WhereClause) { wpreds = self.lower_where_clause(alloc: alloc, node_idx: sub)?; }
+                            else if (sk is .Block) { body = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .Function(
+                    vis: vis, is_const: is_const, extern_abi: extern_abi, is_variadic: is_variadic,
+                    name: name, type_params: tparams, params: params, ret_type: ret_ty,
+                    where_preds: wpreds, body: body,
+                ));
+            }
+
+            case .TypeDecl: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var tparams = IdxRange.empty();
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                                name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, node_idx: sub)?; }
+                            else if (!(sk is .Attribute)) { body = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .TypeDecl(vis: vis, name: name, type_params: tparams, body: body));
+            }
+
+            case .TraitDecl: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var tparams = IdxRange.empty();
+                var supers_v = collections.vec_empty<TraitBound>();
+                defer supers_v.deinit(alloc: alloc);
+                var wpreds = IdxRange.empty();
+                var item_ids = collections.vec_empty<UInt32>();
+                defer item_ids.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                                name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, node_idx: sub)?; }
+                            else if (sk is .TraitBound) { _ = supers_v.push(alloc: alloc, value: self.lower_trait_bound(alloc: alloc, node_idx: sub)?)?; }
+                            else if (sk is .WhereClause) { wpreds = self.lower_where_clause(alloc: alloc, node_idx: sub)?; }
+                            else if ((sk is .FunctionDecl) || (sk is .AssocTypeDecl)) {
+                                _ = item_ids.push(alloc: alloc, value: self.lower_decl(alloc: alloc, node_idx: sub)?)?;
+                            }
+                        }
+                    }
+                    i++;
+                }
+                const sstart = UInt32.truncate(value: self.out.trait_bounds.len());
+                _ = self.out.trait_bounds.extend_from_slice(alloc: alloc, slice: supers_v.as_slice())?;
+                const items_r = self.push_idx_slice(alloc: alloc, vals: item_ids.as_slice())?;
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .TraitDecl(
+                    vis: vis, name: name, type_params: tparams,
+                    supers: IdxRange(start: sstart, count: UInt32.truncate(value: supers_v.len())),
+                    where_preds: wpreds, items: items_r,
+                ));
+            }
+
+            case .AssocTypeDecl: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var target_ty = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                                name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            if (!(self.tree.nodes.as_slice()[USize(value: sub)].kind is .Attribute)) {
+                                target_ty = self.lower_type(alloc: alloc, node_idx: sub)?;
+                            }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .AssocType(name: name, target_ty: target_ty));
+            }
+
+            case .ImplementDecl: {
+                var tparams = IdxRange.empty();
+                var target_a = NO_IDX;
+                var target_b = NO_IDX;
+                var wpreds = IdxRange.empty();
+                var item_ids = collections.vec_empty<UInt32>();
+                defer item_ids.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .WhereClause) { wpreds = self.lower_where_clause(alloc: alloc, node_idx: sub)?; }
+                        else if ((sk is .FunctionDecl) || (sk is .AssocTypeDecl)) {
+                            _ = item_ids.push(alloc: alloc, value: self.lower_decl(alloc: alloc, node_idx: sub)?)?;
+                        } else if (!(sk is .Attribute)) {
+                            const ty = self.lower_type(alloc: alloc, node_idx: sub)?;
+                            if (target_a == NO_IDX) { target_a = ty; } else { target_b = ty; }
+                        }
+                    }
+                    i++;
+                }
+                const items_r = self.push_idx_slice(alloc: alloc, vals: item_ids.as_slice())?;
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .Implement(
+                    type_params: tparams, target_a: target_a, target_b: target_b, where_preds: wpreds, items: items_r,
+                ));
+            }
+
+            case .VarDecl: {
+                return self.lower_top_binding(alloc: alloc, node_idx: node_idx, attrs: attrs, vis: vis, is_const: false);
+            }
+            case .ConstDecl: {
+                return self.lower_top_binding(alloc: alloc, node_idx: node_idx, attrs: attrs, vis: vis, is_const: true);
+            }
+            case .MacroDecl: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var params_r = IdxRange.empty();
+                var binder_r = IdxRange.empty();
+                var block_param = NO_IDX;
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (name == tmz_core.intern.STR_EMPTY && (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident)) {
+                                name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .ParamList) {
+                                params_r = self.lower_macro_param_list(alloc: alloc, node_idx: sub)?;
+                            } else if (sk is .MacroBinderClause) {
+                                binder_r = self.lower_macro_param_list(alloc: alloc, node_idx: sub)?;
+                            } else if (sk is .MacroBlockParam) {
+                                const bpr = self.lower_macro_param_list(alloc: alloc, node_idx: sub)?;
+                                if (bpr.count > 0u32) { block_param = bpr.start; }
+                            } else if (sk is .Block) {
+                                body = self.lower_stmt(alloc: alloc, node_idx: sub)?;
+                            }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .Macro(
+                    vis: vis, name: name, params: params_r, binder_params: binder_r, block_param: block_param, body: body,
+                ));
+            }
+            case .MacroCallDecl: {
+                var expr = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        expr = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                        break;
+                    }
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .MacroCall(expr: expr));
+            }
+            case .StaticIfDecl: {
+                var cond = NO_IDX;
+                var then_decls = IdxRange.empty();
+                var else_decls = IdxRange.empty();
+                var got_then = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .Block) {
+                            if (!got_then) {
+                                then_decls = self.lower_decl_block(alloc: alloc, node_idx: sub)?;
+                                got_then = true;
+                            } else {
+                                else_decls = self.lower_decl_block(alloc: alloc, node_idx: sub)?;
+                            }
+                        } else if (sk is .StaticIfDecl) {
+                            const ed = self.lower_decl(alloc: alloc, node_idx: sub)?;
+                            var one: [1usize]UInt32 = [1usize]UInt32{ed};
+                            else_decls = self.push_idx_slice(alloc: alloc, vals: one[0usize:1usize])?;
+                        } else if (cond == NO_IDX) {
+                            cond = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                        }
+                    }
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .StaticIf(cond: cond, then_decls: then_decls, else_decls: else_decls));
+            }
+            case .StaticForDecl: {
+                var vname = tmz_core.intern.STR_EMPTY;
+                var iter_e = NO_IDX;
+                var body_decls = IdxRange.empty();
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (vname == tmz_core.intern.STR_EMPTY && (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident)) {
+                                vname = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .Block) { body_decls = self.lower_decl_block(alloc: alloc, node_idx: sub)?; }
+                            else if (iter_e == NO_IDX) { iter_e = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .StaticFor(var_name: vname, iter: iter_e, body_decls: body_decls));
+            }
+            case .StaticSwitchDecl: {
+                var target = NO_IDX;
+                var cvec = collections.vec_empty<SwitchCase>();
+                defer cvec.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .StaticSwitchCase) {
+                            _ = cvec.push(alloc: alloc, value: self.lower_static_switch_decl_case(alloc: alloc, node_idx: sub)?)?;
+                        } else if (target == NO_IDX) {
+                            target = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                        }
+                    }
+                    i++;
+                }
+                const cstart = UInt32.truncate(value: self.out.cases.len());
+                _ = self.out.cases.extend_from_slice(alloc: alloc, slice: cvec.as_slice())?;
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .StaticSwitch(target: target, cases: IdxRange(start: cstart, count: UInt32.truncate(value: cvec.len()))));
+            }
+            default: {
+                return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .Bad);
+            }
+        }
+    }
+
+    function lower_macro_param_list(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        const kids = self.tree.node_children(idx: node_idx);
+        var mpvec = collections.vec_empty<MacroParam>();
+        defer mpvec.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: sub) = kids[i] {
+                if (self.tree.nodes.as_slice()[USize(value: sub)].kind is .MacroParam) {
+                    const pkids = self.tree.node_children(idx: sub);
+                    var pname = tmz_core.intern.STR_EMPTY;
+                    var pkind = tmz_core.intern.STR_EMPTY;
+                    var is_var = false;
+                    var saw_colon = false;
+                    var j = 0usize;
+                    for (j < len(value: pkids)) {
+                        if let .Tok(idx: ti) = pkids[j] {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .DotDotDot) { is_var = true; }
+                            else if (k is .Colon) { saw_colon = true; }
+                            else if (k is .Ident) {
+                                if (!saw_colon && pname == tmz_core.intern.STR_EMPTY) {
+                                    pname = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                } else if (saw_colon && pkind == tmz_core.intern.STR_EMPTY) {
+                                    pkind = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                }
+                            }
+                        }
+                        j++;
+                    }
+                    _ = mpvec.push(alloc: alloc, value: MacroParam(name: pname, kind_name: pkind, is_variadic: is_var))?;
+                }
+            }
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.macro_params.len());
+        _ = self.out.macro_params.extend_from_slice(alloc: alloc, slice: mpvec.as_slice())?;
+        return .Ok(IdxRange(start: start, count: UInt32.truncate(value: mpvec.len())));
+    }
+
+    function lower_decl_block(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        const kids = self.tree.node_children(idx: node_idx);
+        var dvec = collections.vec_empty<UInt32>();
+        defer dvec.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: sub) = kids[i] {
+                const d = self.lower_decl(alloc: alloc, node_idx: sub)?;
+                _ = dvec.push(alloc: alloc, value: d)?;
+            }
+            i++;
+        }
+        return self.push_idx_slice(alloc: alloc, vals: dvec.as_slice());
+    }
+
+    function lower_static_switch_decl_case(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<SwitchCase, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+        var is_def = false;
+        var saw_colon = false;
+        var pvec = collections.vec_empty<UInt32>();
+        defer pvec.deinit(alloc: alloc);
+        var dvec = collections.vec_empty<UInt32>();
+        defer dvec.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            switch (kids[i]) {
+                case .Tok(idx: ti): {
+                    const tk = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                    if (tk is .KwDefault) { is_def = true; }
+                    else if (tk is .Colon) { saw_colon = true; }
+                }
+                case .Node(idx: sub): {
+                    if (!saw_colon) {
+                        _ = pvec.push(alloc: alloc, value: self.lower_pat(alloc: alloc, node_idx: sub)?)?;
+                    } else {
+                        const d = self.lower_decl(alloc: alloc, node_idx: sub)?;
+                        _ = dvec.push(alloc: alloc, value: d)?;
+                    }
+                }
+            }
+            i++;
+        }
+        const pats = self.push_idx_slice(alloc: alloc, vals: pvec.as_slice())?;
+        const dr = self.push_idx_slice(alloc: alloc, vals: dvec.as_slice())?;
+        return .Ok(SwitchCase(
+            span: nd.span, is_default: is_def, pats: pats, guard: NO_IDX,
+            body_stmts: IdxRange.empty(), body_expr: NO_IDX, body_decls: dr,
+        ));
+    }
+
+    function lower_top_binding(self: *Self, alloc: mem.Allocator, node_idx: UInt32, attrs: IdxRange, vis: Visibility, is_const: Bool): result.Result<UInt32, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+        var name = tmz_core.intern.STR_EMPTY;
+        var ty = NO_IDX;
+        var init = NO_IDX;
+        var saw_colon = false;
+        var saw_eq = false;
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            switch (kids[i]) {
+                case .Tok(idx: ti): {
+                    const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                    if (k is .Colon) { saw_colon = true; }
+                    else if (k is .Equal) { saw_eq = true; saw_colon = false; }
+                    else if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY && !saw_colon && !saw_eq) {
+                        name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                    }
+                }
+                case .Node(idx: sub): {
+                    const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                    if (sk is .Attribute) { }
+                    else if (saw_colon && ty == NO_IDX) { ty = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                    else if (saw_eq) { init = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                }
+            }
+            i++;
+        }
+        if (is_const) {
+            return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .Const(vis: vis, name: name, ty: ty, init: init));
+        }
+        return self.add_decl(alloc: alloc, span: nd.span, attrs: attrs, kind: .Var(vis: vis, name: name, ty: ty, init: init));
+    }
+
+    function param_list_has_variadic(self: *const Self, node_idx: UInt32): Bool {
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Tok(idx: ti) = kids[i] {
+                if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .DotDotDot) { return true; }
+            }
+            i++;
+        }
+        return false;
+    }
+
+    function lower_param_list(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        var list = collections.vec_empty<Param>();
+        defer list.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: pni) = kids[i] {
+                const pnd = self.tree.nodes.as_slice()[USize(value: pni)];
+                if (pnd.kind is .Param) {
+                    var omit = false;
+                    var name = tmz_core.intern.STR_EMPTY;
+                    var ty = NO_IDX;
+                    var ident_count = 0usize;
+                    const pkids = self.tree.node_children(idx: pni);
+                    var j = 0usize;
+                    for (j < len(value: pkids)) {
+                        switch (pkids[j]) {
+                            case .Tok(idx: ti): {
+                                if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                                    if (ident_count == 0usize && self.tok_text(tidx: ti) == "_") {
+                                        omit = true;
+                                    } else {
+                                        name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                    }
+                                    ident_count++;
+                                }
+                            }
+                            case .Node(idx: tni): {
+                                ty = self.lower_type(alloc: alloc, node_idx: tni)?;
+                            }
+                        }
+                        j++;
+                    }
+                    if (name == tmz_core.intern.STR_EMPTY && omit) {
+                        name = self.interner.intern(alloc: alloc, s: "_")?;
+                        omit = false;
+                    }
+                    _ = list.push(alloc: alloc, value: Param(span: pnd.span, omit_label: omit, name: name, ty: ty))?;
+                }
+            }
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.params.len());
+        _ = self.out.params.extend_from_slice(alloc: alloc, slice: list.as_slice())?;
+        return .Ok(IdxRange(start: start, count: UInt32.truncate(value: list.len())));
+    }
+
+    function lower_type_param_list(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        var list = collections.vec_empty<TypeParam>();
+        defer list.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: tpni) = kids[i] {
+                const tpnd = self.tree.nodes.as_slice()[USize(value: tpni)];
+                if (tpnd.kind is .TypeParam) {
+                    var is_const = false;
+                    var name = tmz_core.intern.STR_EMPTY;
+                    var cty = NO_IDX;
+                    var dty = NO_IDX;
+                    var saw_eq = false;
+                    var bvec = collections.vec_empty<TraitBound>();
+                    defer bvec.deinit(alloc: alloc);
+                    const tpkids = self.tree.node_children(idx: tpni);
+                    var j = 0usize;
+                    for (j < len(value: tpkids)) {
+                        switch (tpkids[j]) {
+                            case .Tok(idx: ti): {
+                                const tk = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                                if (tk is .KwConst) { is_const = true; }
+                                else if (tk is .Equal) { saw_eq = true; }
+                                else if ((tk is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                                    name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                }
+                            }
+                            case .Node(idx: sub): {
+                                const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                                if (sk is .TraitBound) { _ = bvec.push(alloc: alloc, value: self.lower_trait_bound(alloc: alloc, node_idx: sub)?)?; }
+                                else if (saw_eq) { dty = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                                else { cty = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                            }
+                        }
+                        j++;
+                    }
+                    const bstart = UInt32.truncate(value: self.out.trait_bounds.len());
+                    _ = self.out.trait_bounds.extend_from_slice(alloc: alloc, slice: bvec.as_slice())?;
+                    _ = list.push(alloc: alloc, value: TypeParam(
+                        span: tpnd.span, is_const: is_const, name: name, const_type: cty, default_ty: dty,
+                        bounds: IdxRange(start: bstart, count: UInt32.truncate(value: bvec.len())),
+                    ))?;
+                }
+            }
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.type_params.len());
+        _ = self.out.type_params.extend_from_slice(alloc: alloc, slice: list.as_slice())?;
+        return .Ok(IdxRange(start: start, count: UInt32.truncate(value: list.len())));
+    }
+
+    function lower_return_type(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<UInt32, mem.AllocError> {
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: sub) = kids[i] {
+                return self.lower_type(alloc: alloc, node_idx: sub);
+            }
+            i++;
+        }
+        return .Ok(NO_IDX);
+    }
+
+    function lower_trait_bound(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<TraitBound, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+        var ty = NO_IDX;
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: sub) = kids[i] {
+                ty = self.lower_type(alloc: alloc, node_idx: sub)?;
+                break;
+            }
+            i++;
+        }
+        return .Ok(TraitBound(span: nd.span, ty: ty));
+    }
+
+    function lower_where_clause(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        var list = collections.vec_empty<WherePred>();
+        defer list.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: pni) = kids[i] {
+                const pnd = self.tree.nodes.as_slice()[USize(value: pni)];
+                if (pnd.kind is .WherePredicate) {
+                    var target = tmz_core.intern.STR_EMPTY;
+                    var bvec = collections.vec_empty<TraitBound>();
+                    defer bvec.deinit(alloc: alloc);
+                    const pkids = self.tree.node_children(idx: pni);
+                    var j = 0usize;
+                    for (j < len(value: pkids)) {
+                        switch (pkids[j]) {
+                            case .Tok(idx: ti): {
+                                if ((self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) && target == tmz_core.intern.STR_EMPTY) {
+                                    target = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                }
+                            }
+                            case .Node(idx: bni): {
+                                if (self.tree.nodes.as_slice()[USize(value: bni)].kind is .TraitBound) {
+                                    _ = bvec.push(alloc: alloc, value: self.lower_trait_bound(alloc: alloc, node_idx: bni)?)?;
+                                }
+                            }
+                        }
+                        j++;
+                    }
+                    const bstart = UInt32.truncate(value: self.out.trait_bounds.len());
+                    _ = self.out.trait_bounds.extend_from_slice(alloc: alloc, slice: bvec.as_slice())?;
+                    _ = list.push(alloc: alloc, value: WherePred(
+                        span: pnd.span, target: target,
+                        bounds: IdxRange(start: bstart, count: UInt32.truncate(value: bvec.len())),
+                    ))?;
+                }
+            }
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.where_preds.len());
+        _ = self.out.where_preds.extend_from_slice(alloc: alloc, slice: list.as_slice())?;
+        return .Ok(IdxRange(start: start, count: UInt32.truncate(value: list.len())));
+    }
+
+    // --- Types ---
+
+    function add_type(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: TypeExprKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.types.len());
+        _ = self.out.types.push(alloc: alloc, value: TypeExpr(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function lower_type_args(self: *Self, alloc: mem.Allocator, node_idx: UInt32, out_assoc: *collections.Vec<AssocBinding>): result.Result<IdxRange, mem.AllocError> {
+        var ids = collections.vec_empty<UInt32>();
+        defer ids.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: sub) = kids[i] {
+                const snd = self.tree.nodes.as_slice()[USize(value: sub)];
+                if (snd.kind is .AssocTypeBinding) {
+                    var aname = tmz_core.intern.STR_EMPTY;
+                    var aty = NO_IDX;
+                    const akids = self.tree.node_children(idx: sub);
+                    var j = 0usize;
+                    for (j < len(value: akids)) {
+                        switch (akids[j]) {
+                            case .Tok(idx: ti): {
+                                if ((self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) && aname == tmz_core.intern.STR_EMPTY) {
+                                    aname = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                }
+                            }
+                            case .Node(idx: tni): { aty = self.lower_type(alloc: alloc, node_idx: tni)?; }
+                        }
+                        j++;
+                    }
+                    _ = out_assoc.push(alloc: alloc, value: AssocBinding(span: snd.span, name: aname, ty: aty))?;
+                } else {
+                    const tid = self.lower_type(alloc: alloc, node_idx: sub)?;
+                    _ = ids.push(alloc: alloc, value: tid)?;
+                }
+            }
+            i++;
+        }
+        return self.push_idx_slice(alloc: alloc, vals: ids.as_slice());
+    }
+
+    function lower_type(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<UInt32, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+
+        switch (nd.kind) {
+            case .NamedType: {
+                var path_r = IdxRange.empty();
+                var ta_r = IdxRange.empty();
+                var assoc_v = collections.vec_empty<AssocBinding>();
+                defer assoc_v.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .Path) { path_r = self.lower_path(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .TypeArgList) { ta_r = self.lower_type_args(alloc: alloc, node_idx: sub, out_assoc: &assoc_v)?; }
+                    }
+                    i++;
+                }
+                const astart = UInt32.truncate(value: self.out.assoc_bindings.len());
+                _ = self.out.assoc_bindings.extend_from_slice(alloc: alloc, slice: assoc_v.as_slice())?;
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Named(
+                    path: path_r, type_args: ta_r,
+                    assoc_bindings: IdxRange(start: astart, count: UInt32.truncate(value: assoc_v.len())),
+                ));
+            }
+            case .SliceType: {
+                var is_const = false;
+                var elem = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): { if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .KwConst) { is_const = true; } }
+                        case .Node(idx: sub): { elem = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Slice(elem: elem, is_const: is_const));
+            }
+            case .PointerType: {
+                var is_const = false;
+                var elem = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): { if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .KwConst) { is_const = true; } }
+                        case .Node(idx: sub): { elem = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Pointer(elem: elem, is_const: is_const));
+            }
+            case .MultiPointerType: {
+                var is_const = false;
+                var elem = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): { if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .KwConst) { is_const = true; } }
+                        case .Node(idx: sub): { elem = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_type(alloc: alloc, span: nd.span, kind: .MultiPointer(elem: elem, is_const: is_const));
+            }
+            case .ArrayType: {
+                var len_expr = NO_IDX;
+                var elem = NO_IDX;
+                var saw_rbrack = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): { if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .RBracket) { saw_rbrack = true; } }
+                        case .Node(idx: sub): {
+                            if (!saw_rbrack) { len_expr = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                            else { elem = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Array(len_expr: len_expr, elem: elem));
+            }
+            case .DynTraitType: {
+                var inner = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { inner = self.lower_type(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_type(alloc: alloc, span: nd.span, kind: .DynTrait(inner: inner));
+            }
+            case .FuncType: {
+                var params = IdxRange.empty();
+                var ret = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .ParamList) { params = self.lower_param_list(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .ReturnType) { ret = self.lower_return_type(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Func(params: params, ret: ret));
+            }
+            case .TupleType: {
+                var elems = collections.vec_empty<UInt32>();
+                defer elems.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        _ = elems.push(alloc: alloc, value: self.lower_type(alloc: alloc, node_idx: sub)?)?;
+                    }
+                    i++;
+                }
+                const er = self.push_idx_slice(alloc: alloc, vals: elems.as_slice())?;
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Tuple(elems: er));
+            }
+            case .StructType: {
+                var fvec = collections.vec_empty<FieldDecl>();
+                defer fvec.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: fni) = kids[i] {
+                        const fnd = self.tree.nodes.as_slice()[USize(value: fni)];
+                        if (fnd.kind is .FieldDecl) {
+                            const fvis = self.extract_vis(node_idx: fni);
+                            var fname = tmz_core.intern.STR_EMPTY;
+                            var fty = NO_IDX;
+                            const fkids = self.tree.node_children(idx: fni);
+                            var j = 0usize;
+                            for (j < len(value: fkids)) {
+                                switch (fkids[j]) {
+                                    case .Tok(idx: ti): {
+                                        if ((self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) && fname == tmz_core.intern.STR_EMPTY) {
+                                            fname = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                        }
+                                    }
+                                    case .Node(idx: tni): { fty = self.lower_type(alloc: alloc, node_idx: tni)?; }
+                                }
+                                j++;
+                            }
+                            _ = fvec.push(alloc: alloc, value: FieldDecl(span: fnd.span, vis: fvis, name: fname, ty: fty))?;
+                        }
+                    }
+                    i++;
+                }
+                const fstart = UInt32.truncate(value: self.out.fields.len());
+                _ = self.out.fields.extend_from_slice(alloc: alloc, slice: fvec.as_slice())?;
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Struct(fields: IdxRange(start: fstart, count: UInt32.truncate(value: fvec.len()))));
+            }
+            case .EnumType: {
+                var vvec = collections.vec_empty<EnumVariant>();
+                defer vvec.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: vni) = kids[i] {
+                        const vnd = self.tree.nodes.as_slice()[USize(value: vni)];
+                        if (vnd.kind is .EnumVariant) {
+                            var vname = tmz_core.intern.STR_EMPTY;
+                            var vparams = IdxRange.empty();
+                            const vkids = self.tree.node_children(idx: vni);
+                            var j = 0usize;
+                            for (j < len(value: vkids)) {
+                                switch (vkids[j]) {
+                                    case .Tok(idx: ti): {
+                                        if ((self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) && vname == tmz_core.intern.STR_EMPTY) {
+                                            vname = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                        }
+                                    }
+                                    case .Node(idx: pni): {
+                                        if (self.tree.nodes.as_slice()[USize(value: pni)].kind is .ParamList) {
+                                            vparams = self.lower_param_list(alloc: alloc, node_idx: pni)?;
+                                        }
+                                    }
+                                }
+                                j++;
+                            }
+                            _ = vvec.push(alloc: alloc, value: EnumVariant(span: vnd.span, name: vname, params: vparams))?;
+                        }
+                    }
+                    i++;
+                }
+                const vstart = UInt32.truncate(value: self.out.variants.len());
+                _ = self.out.variants.extend_from_slice(alloc: alloc, slice: vvec.as_slice())?;
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Enum(variants: IdxRange(start: vstart, count: UInt32.truncate(value: vvec.len()))));
+            }
+            case .CapturingType: {
+                var base = NO_IDX;
+                var caps = collections.vec_empty<UInt32>();
+                defer caps.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .CaptureSet) {
+                            const ckids = self.tree.node_children(idx: sub);
+                            var j = 0usize;
+                            for (j < len(value: ckids)) {
+                                if let .Tok(idx: ti) = ckids[j] {
+                                    const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                                    if (k is .Ident) {
+                                        const sid = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                        _ = caps.push(alloc: alloc, value: sid)?;
+                                    } else if ((k is .Star) && caps.len() > 0usize) {
+                                        const last = caps.as_slice()[caps.len() - 1usize];
+                                        _ = caps.set(index: caps.len() - 1usize, value: last | 0x80000000u32);
+                                    }
+                                }
+                                j++;
+                            }
+                        } else if (base == NO_IDX) {
+                            base = self.lower_type(alloc: alloc, node_idx: sub)?;
+                        }
+                    }
+                    i++;
+                }
+                const cr = self.push_idx_slice(alloc: alloc, vals: caps.as_slice())?;
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Capturing(base: base, caps: cr));
+            }
+            case .ConstArgType: {
+                var expr = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { expr = self.lower_expr(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_type(alloc: alloc, span: nd.span, kind: .ConstArg(expr: expr));
+            }
+            default: {
+                return self.add_type(alloc: alloc, span: nd.span, kind: .Bad);
+            }
+        }
+    }
+
+    // --- Patterns ---
+
+    function add_pat(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: PatKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.pats.len());
+        _ = self.out.pats.push(alloc: alloc, value: Pat(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function lower_pat(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<UInt32, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+
+        // Check nested TuplePattern / SlicePattern
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: sub) = kids[i] {
+                const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                if (sk is .TuplePattern) {
+                    var elems = collections.vec_empty<UInt32>();
+                    defer elems.deinit(alloc: alloc);
+                    const tkids = self.tree.node_children(idx: sub);
+                    var j = 0usize;
+                    for (j < len(value: tkids)) {
+                        if let .Node(idx: pni) = tkids[j] {
+                            _ = elems.push(alloc: alloc, value: self.lower_pat(alloc: alloc, node_idx: pni)?)?;
+                        }
+                        j++;
+                    }
+                    const er = self.push_idx_slice(alloc: alloc, vals: elems.as_slice())?;
+                    return self.add_pat(alloc: alloc, span: nd.span, kind: .Tuple(elems: er));
+                }
+                if (sk is .SlicePattern) {
+                    var elems = collections.vec_empty<UInt32>();
+                    defer elems.deinit(alloc: alloc);
+                    var rest_pos = NO_IDX;
+                    var rest_name = tmz_core.intern.STR_EMPTY;
+                    var saw_dd = false;
+                    const skids = self.tree.node_children(idx: sub);
+                    var j = 0usize;
+                    for (j < len(value: skids)) {
+                        switch (skids[j]) {
+                            case .Tok(idx: ti): {
+                                const tk = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                                if (tk is .DotDot) { rest_pos = UInt32.truncate(value: elems.len()); saw_dd = true; }
+                                else if ((tk is .Ident) && saw_dd) { rest_name = self.intern_tok(alloc: alloc, tidx: ti)?; saw_dd = false; }
+                            }
+                            case .Node(idx: pni): {
+                                _ = elems.push(alloc: alloc, value: self.lower_pat(alloc: alloc, node_idx: pni)?)?;
+                            }
+                        }
+                        j++;
+                    }
+                    const er = self.push_idx_slice(alloc: alloc, vals: elems.as_slice())?;
+                    return self.add_pat(alloc: alloc, span: nd.span, kind: .Slice(elems: er, rest_pos: rest_pos, rest_name: rest_name));
+                }
+            }
+            i++;
+        }
+
+        // Literal, range, leading-dot, path/variant, or ident/wildcard
+        var leading_dot = false;
+        var has_lparen = false;
+        var path_segs = collections.vec_empty<UInt32>();
+        defer path_segs.deinit(alloc: alloc);
+        var ta_r = IdxRange.empty();
+        var vargs = collections.vec_empty<VariantPatArg>();
+        defer vargs.deinit(alloc: alloc);
+        var neg1 = false;
+        var has_lit1 = false;
+        var lit1_val = 0u64;
+        var lit1_suf = IntSuffix.None;
+        var saw_range = false;
+        var range_incl = false;
+        var neg2 = false;
+        var has_lit2 = false;
+        var lit2_val = 0u64;
+
+        i = 0usize;
+        for (i < len(value: kids)) {
+            switch (kids[i]) {
+                case .Tok(idx: ti): {
+                    const tok = self.tree.tokens.as_slice()[USize(value: ti)];
+                    const k = tok.kind;
+                    if (k is .Dot) {
+                        if (path_segs.len() == 0usize && !has_lit1) { leading_dot = true; }
+                    } else if (k is .LParen) { has_lparen = true; }
+                    else if (k is .Minus) {
+                        if (saw_range) { neg2 = true; } else { neg1 = true; }
+                    } else if (k is .DotDot) { saw_range = true; range_incl = false; }
+                    else if (k is .DotDotEqual) { saw_range = true; range_incl = true; }
+                    else if (k is .Int) {
+                        const dec = decode_int_literal(raw: self.tok_text(tidx: ti));
+                        if (dec.suffix is .None) {
+                            _ = self.bag.error(alloc: alloc, code: "E0201", span: tok.span, message: "integer literal requires explicit type suffix")?;
+                        }
+                        if (saw_range) { has_lit2 = true; lit2_val = dec.val; }
+                        else { has_lit1 = true; lit1_val = dec.val; lit1_suf = dec.suffix; }
+                    } else if (k is .Byte) {
+                        const bv = decode_byte_literal(raw: self.tok_text(tidx: ti));
+                        if (saw_range) { has_lit2 = true; lit2_val = UInt64(value: bv); }
+                        else if (self.pat_has_range(node_idx: node_idx)) { has_lit1 = true; lit1_val = UInt64(value: bv); lit1_suf = .U8; }
+                        else { return self.add_pat(alloc: alloc, span: nd.span, kind: .ByteLit(val: bv)); }
+                    } else if (k is .KwTrue) { return self.add_pat(alloc: alloc, span: nd.span, kind: .BoolLit(val: true)); }
+                    else if (k is .KwFalse) { return self.add_pat(alloc: alloc, span: nd.span, kind: .BoolLit(val: false)); }
+                    else if (k is .String) {
+                        const sr = decode_string_into(alloc: alloc, raw: self.tok_text(tidx: ti), pool: &self.out.str_pool)?;
+                        return self.add_pat(alloc: alloc, span: nd.span, kind: .StringLit(bytes: sr));
+                    } else if (k is .Ident) {
+                        const sid = self.intern_tok(alloc: alloc, tidx: ti)?;
+                        _ = path_segs.push(alloc: alloc, value: sid)?;
+                    }
+                }
+                case .Node(idx: sub): {
+                    const snd = self.tree.nodes.as_slice()[USize(value: sub)];
+                    if (snd.kind is .Path) {
+                        const pr = self.lower_path(alloc: alloc, node_idx: sub)?;
+                        _ = path_segs.extend_from_slice(alloc: alloc, slice: self.out.idx_slice(r: pr))?;
+                    } else if (snd.kind is .TypeArgList) {
+                        var dummy_assoc = collections.vec_empty<AssocBinding>();
+                        defer dummy_assoc.deinit(alloc: alloc);
+                        ta_r = self.lower_type_args(alloc: alloc, node_idx: sub, out_assoc: &dummy_assoc)?;
+                    } else if (snd.kind is .VariantPatternArg) {
+                        var vlabel = tmz_core.intern.STR_EMPTY;
+                        var vpat = NO_IDX;
+                        const vkids = self.tree.node_children(idx: sub);
+                        var j = 0usize;
+                        for (j < len(value: vkids)) {
+                            switch (vkids[j]) {
+                                case .Tok(idx: vti): {
+                                    if ((self.tree.tokens.as_slice()[USize(value: vti)].kind is .Ident) && vlabel == tmz_core.intern.STR_EMPTY) {
+                                        vlabel = self.intern_tok(alloc: alloc, tidx: vti)?;
+                                    }
+                                }
+                                case .Node(idx: vpni): { vpat = self.lower_pat(alloc: alloc, node_idx: vpni)?; }
+                            }
+                            j++;
+                        }
+                        _ = vargs.push(alloc: alloc, value: VariantPatArg(span: snd.span, label: vlabel, pat: vpat))?;
+                    }
+                }
+            }
+            i++;
+        }
+
+        if (saw_range && has_lit1 && has_lit2) {
+            return self.add_pat(alloc: alloc, span: nd.span, kind: .Range(lo: lit1_val, lo_neg: neg1, hi: lit2_val, hi_neg: neg2, inclusive: range_incl, suffix: lit1_suf));
+        }
+        if (has_lit1) {
+            return self.add_pat(alloc: alloc, span: nd.span, kind: .IntLit(val: lit1_val, neg: neg1, suffix: lit1_suf));
+        }
+        if (leading_dot || has_lparen || path_segs.len() > 1usize || ta_r.count > 0u32) {
+            const pr = self.push_idx_slice(alloc: alloc, vals: path_segs.as_slice())?;
+            const vstart = UInt32.truncate(value: self.out.vpat_args.len());
+            _ = self.out.vpat_args.extend_from_slice(alloc: alloc, slice: vargs.as_slice())?;
+            return self.add_pat(alloc: alloc, span: nd.span, kind: .Variant(
+                path: pr, type_args: ta_r, leading_dot: leading_dot,
+                args: IdxRange(start: vstart, count: UInt32.truncate(value: vargs.len())),
+            ));
+        }
+        if (path_segs.len() == 1usize) {
+            const sid = path_segs.as_slice()[0usize];
+            if (self.interner.get(id: sid) == "_") {
+                return self.add_pat(alloc: alloc, span: nd.span, kind: .Wildcard);
+            }
+            return self.add_pat(alloc: alloc, span: nd.span, kind: .Ident(name: sid));
+        }
+        return self.add_pat(alloc: alloc, span: nd.span, kind: .Bad);
+    }
+
+    function pat_has_range(self: *const Self, node_idx: UInt32): Bool {
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Tok(idx: ti) = kids[i] {
+                const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                if ((k is .DotDot) || (k is .DotDotEqual)) { return true; }
+            }
+            i++;
+        }
+        return false;
+    }
+
+    // --- Statements ---
+
+    function add_stmt(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: StmtKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.stmts.len());
+        _ = self.out.stmts.push(alloc: alloc, value: Stmt(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function lower_stmt(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<UInt32, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+
+        switch (nd.kind) {
+            case .Block: {
+                var sids = collections.vec_empty<UInt32>();
+                defer sids.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        if (!(self.tree.nodes.as_slice()[USize(value: sub)].kind is .Error)) {
+                            _ = sids.push(alloc: alloc, value: self.lower_stmt(alloc: alloc, node_idx: sub)?)?;
+                        }
+                    }
+                    i++;
+                }
+                const sr = self.push_idx_slice(alloc: alloc, vals: sids.as_slice())?;
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Block(stmts: sr));
+            }
+            case .VarDecl: { return self.lower_local_binding(alloc: alloc, node_idx: node_idx, is_const: false); }
+            case .ConstDecl: { return self.lower_local_binding(alloc: alloc, node_idx: node_idx, is_const: true); }
+            case .ReturnStmt: {
+                var val = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { val = self.lower_expr(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Return(value: val));
+            }
+            case .IfStmt: {
+                var pat = NO_IDX;
+                var cond = NO_IDX;
+                var then_blk = NO_IDX;
+                var else_st = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .Pattern) { pat = self.lower_pat(alloc: alloc, node_idx: sub)?; }
+                        else if ((sk is .Block) && then_blk == NO_IDX) { then_blk = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .ElseClause) {
+                            const ekids = self.tree.node_children(idx: sub);
+                            var j = 0usize;
+                            for (j < len(value: ekids)) {
+                                if let .Node(idx: esub) = ekids[j] { else_st = self.lower_stmt(alloc: alloc, node_idx: esub)?; break; }
+                                j++;
+                            }
+                        } else if (cond == NO_IDX) { cond = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .If(pat: pat, cond: cond, then_blk: then_blk, else_stmt: else_st));
+            }
+            case .ForStmt: {
+                var label = tmz_core.intern.STR_EMPTY;
+                var init_s = NO_IDX;
+                var cond_e = NO_IDX;
+                var post_s = NO_IDX;
+                var body_s = NO_IDX;
+                var saw_for = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .KwFor) { saw_for = true; }
+                            else if ((k is .Ident) && !saw_for) { label = self.intern_tok(alloc: alloc, tidx: ti)?; }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .ForInit) {
+                                const ikids = self.tree.node_children(idx: sub);
+                                var j = 0usize;
+                                for (j < len(value: ikids)) {
+                                    if let .Node(idx: isub) = ikids[j] { init_s = self.lower_stmt(alloc: alloc, node_idx: isub)?; break; }
+                                    j++;
+                                }
+                            } else if (sk is .ForCond) {
+                                const ckids = self.tree.node_children(idx: sub);
+                                var j = 0usize;
+                                for (j < len(value: ckids)) {
+                                    if let .Node(idx: csub) = ckids[j] { cond_e = self.lower_expr(alloc: alloc, node_idx: csub)?; break; }
+                                    j++;
+                                }
+                            } else if (sk is .ForPost) {
+                                const pkids = self.tree.node_children(idx: sub);
+                                var j = 0usize;
+                                for (j < len(value: pkids)) {
+                                    if let .Node(idx: psub) = pkids[j] { post_s = self.lower_stmt(alloc: alloc, node_idx: psub)?; break; }
+                                    j++;
+                                }
+                            } else if (sk is .Block) { body_s = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .For(label: label, init: init_s, cond: cond_e, post: post_s, body: body_s));
+            }
+            case .ForInStmt: {
+                var label = tmz_core.intern.STR_EMPTY;
+                var vname = tmz_core.intern.STR_EMPTY;
+                var iter_e = NO_IDX;
+                var body_s = NO_IDX;
+                var saw_for = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .KwFor) { saw_for = true; }
+                            else if ((k is .Ident) && !saw_for) { label = self.intern_tok(alloc: alloc, tidx: ti)?; }
+                            else if ((k is .Ident) && saw_for && vname == tmz_core.intern.STR_EMPTY) {
+                                vname = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .Block) { body_s = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                            else { iter_e = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .ForIn(label: label, var_name: vname, iter: iter_e, body: body_s));
+            }
+            case .WhileLetStmt: {
+                var label = tmz_core.intern.STR_EMPTY;
+                var pat = NO_IDX;
+                var expr = NO_IDX;
+                var body = NO_IDX;
+                var saw_while = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                                if (!saw_while) {
+                                    if (self.tok_text(tidx: ti) == "while") { saw_while = true; }
+                                    else { label = self.intern_tok(alloc: alloc, tidx: ti)?; }
+                                }
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .Pattern) { pat = self.lower_pat(alloc: alloc, node_idx: sub)?; }
+                            else if (sk is .Block) { body = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                            else { expr = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .WhileLet(label: label, pat: pat, expr: expr, body: body));
+            }
+            case .BreakStmt: {
+                var label = tmz_core.intern.STR_EMPTY;
+                var explicit_label = false;
+                var val = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .Colon) { explicit_label = true; }
+                            else if (k is .Ident) { label = self.intern_tok(alloc: alloc, tidx: ti)?; }
+                        }
+                        case .Node(idx: sub): { val = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Break(label: label, explicit_label: explicit_label, value: val));
+            }
+            case .ContinueStmt: {
+                var label = tmz_core.intern.STR_EMPTY;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Tok(idx: ti) = kids[i] {
+                        if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                            label = self.intern_tok(alloc: alloc, tidx: ti)?;
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Continue(label: label));
+            }
+            case .DeferStmt: {
+                var is_err = false;
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .KwErrdefer) { is_err = true; }
+                        }
+                        case .Node(idx: sub): { body = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Defer(is_err: is_err, body: body));
+            }
+            case .SwitchStmt: {
+                var target = NO_IDX;
+                var cvec = collections.vec_empty<SwitchCase>();
+                defer cvec.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .SwitchCase) { _ = cvec.push(alloc: alloc, value: self.lower_switch_case(alloc: alloc, node_idx: sub, is_expr: false)?)?; }
+                        else if (target == NO_IDX) { target = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                const cstart = UInt32.truncate(value: self.out.cases.len());
+                _ = self.out.cases.extend_from_slice(alloc: alloc, slice: cvec.as_slice())?;
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Switch(target: target, cases: IdxRange(start: cstart, count: UInt32.truncate(value: cvec.len()))));
+            }
+            case .AssignStmt: {
+                var op = AssignOp.Assign;
+                var target = NO_IDX;
+                var val = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            switch (k) {
+                                case .Equal: { op = .Assign; }
+                                case .PlusEqual: { op = .AddAssign; }
+                                case .MinusEqual: { op = .SubAssign; }
+                                case .StarEqual: { op = .MulAssign; }
+                                case .SlashEqual: { op = .DivAssign; }
+                                case .PercentEqual: { op = .RemAssign; }
+                                case .LessLessEqual: { op = .ShlAssign; }
+                                case .GreaterGreaterEqual: { op = .ShrAssign; }
+                                case .AmpEqual: { op = .BitAndAssign; }
+                                case .PipeEqual: { op = .BitOrAssign; }
+                                case .CaretEqual: { op = .BitXorAssign; }
+                                default: {}
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            if (target == NO_IDX) { target = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                            else { val = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Assign(op: op, target: target, value: val));
+            }
+            case .IncDecStmt: {
+                var is_inc = true;
+                var target = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .MinusMinus) { is_inc = false; }
+                        }
+                        case .Node(idx: sub): { target = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .IncDec(is_inc: is_inc, target: target));
+            }
+            case .ExprStmt: {
+                var expr = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { expr = self.lower_expr(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .ExprStmt(expr: expr));
+            }
+            case .StaticIfStmt: {
+                var cond = NO_IDX;
+                var then_blk = NO_IDX;
+                var else_st = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .Block) {
+                            if (then_blk == NO_IDX) { then_blk = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                            else { else_st = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                        } else if (sk is .StaticIfStmt) {
+                            else_st = self.lower_stmt(alloc: alloc, node_idx: sub)?;
+                        } else if (cond == NO_IDX) {
+                            cond = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .StaticIf(cond: cond, then_blk: then_blk, else_stmt: else_st));
+            }
+            case .StaticForStmt: {
+                var vname = tmz_core.intern.STR_EMPTY;
+                var iter_e = NO_IDX;
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (vname == tmz_core.intern.STR_EMPTY && (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident)) {
+                                vname = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                            if (sk is .Block) { body = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                            else if (iter_e == NO_IDX) { iter_e = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .StaticFor(var_name: vname, iter: iter_e, body: body));
+            }
+            case .StaticSwitchStmt: {
+                var target = NO_IDX;
+                var cvec = collections.vec_empty<SwitchCase>();
+                defer cvec.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .SwitchCase) { _ = cvec.push(alloc: alloc, value: self.lower_switch_case(alloc: alloc, node_idx: sub, is_expr: false)?)?; }
+                        else if (target == NO_IDX) { target = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                const cstart = UInt32.truncate(value: self.out.cases.len());
+                _ = self.out.cases.extend_from_slice(alloc: alloc, slice: cvec.as_slice())?;
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .StaticSwitch(target: target, cases: IdxRange(start: cstart, count: UInt32.truncate(value: cvec.len()))));
+            }
+            case .MetaVarStmt: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Tok(idx: ti) = kids[i] {
+                        if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                            name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                        }
+                    }
+                    i++;
+                }
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .MetaVarStmt(name: name));
+            }
+            default: {
+                return self.add_stmt(alloc: alloc, span: nd.span, kind: .Bad);
+            }
+        }
+    }
+
+    function lower_local_binding(self: *Self, alloc: mem.Allocator, node_idx: UInt32, is_const: Bool): result.Result<UInt32, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+        var name = tmz_core.intern.STR_EMPTY;
+        var pat = NO_IDX;
+        var ty = NO_IDX;
+        var init = NO_IDX;
+        var is_meta = false;
+        var saw_colon = false;
+        var saw_eq = false;
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            switch (kids[i]) {
+                case .Tok(idx: ti): {
+                    const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                    if (k is .Dollar) { is_meta = true; }
+                    else if (k is .Colon) { saw_colon = true; }
+                    else if (k is .Equal) { saw_eq = true; saw_colon = false; }
+                    else if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY && !saw_colon && !saw_eq) {
+                        name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                    }
+                }
+                case .Node(idx: sub): {
+                    const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                    if (sk is .Pattern) { pat = self.lower_pat(alloc: alloc, node_idx: sub)?; }
+                    else if (saw_colon && ty == NO_IDX) { ty = self.lower_type(alloc: alloc, node_idx: sub)?; }
+                    else if (saw_eq) { init = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                }
+            }
+            i++;
+        }
+        if (is_const) {
+            return self.add_stmt(alloc: alloc, span: nd.span, kind: .ConstDecl(name: name, pat: pat, ty: ty, init: init, is_meta: is_meta));
+        }
+        return self.add_stmt(alloc: alloc, span: nd.span, kind: .VarDecl(name: name, pat: pat, ty: ty, init: init, is_meta: is_meta));
+    }
+
+    function lower_switch_case(self: *Self, alloc: mem.Allocator, node_idx: UInt32, is_expr: Bool): result.Result<SwitchCase, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+        var is_default = false;
+        var pats = collections.vec_empty<UInt32>();
+        defer pats.deinit(alloc: alloc);
+        var guard = NO_IDX;
+        var stmts = collections.vec_empty<UInt32>();
+        defer stmts.deinit(alloc: alloc);
+        var body_expr = NO_IDX;
+        var saw_if = false;
+        var saw_colon = false;
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            switch (kids[i]) {
+                case .Tok(idx: ti): {
+                    const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                    if (k is .KwDefault) { is_default = true; }
+                    else if (k is .KwIf) { saw_if = true; }
+                    else if (k is .Colon) { saw_colon = true; }
+                }
+                case .Node(idx: sub): {
+                    const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                    if (!saw_colon) {
+                        if (sk is .Pattern) { _ = pats.push(alloc: alloc, value: self.lower_pat(alloc: alloc, node_idx: sub)?)?; }
+                        else if (saw_if) { guard = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    } else if (is_expr) {
+                        body_expr = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                    } else {
+                        _ = stmts.push(alloc: alloc, value: self.lower_stmt(alloc: alloc, node_idx: sub)?)?;
+                    }
+                }
+            }
+            i++;
+        }
+        const pr = self.push_idx_slice(alloc: alloc, vals: pats.as_slice())?;
+        const sr = self.push_idx_slice(alloc: alloc, vals: stmts.as_slice())?;
+        return .Ok(SwitchCase(
+            span: nd.span, is_default: is_default, pats: pr, guard: guard,
+            body_stmts: sr, body_expr: body_expr, body_decls: IdxRange.empty(),
+        ));
+    }
+
+    // --- Expressions ---
+
+    function add_expr(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: ExprKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.exprs.len());
+        _ = self.out.exprs.push(alloc: alloc, value: Expr(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function lower_arg_list(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<IdxRange, mem.AllocError> {
+        var list = collections.vec_empty<CallArg>();
+        defer list.deinit(alloc: alloc);
+        const kids = self.tree.node_children(idx: node_idx);
+        var i = 0usize;
+        for (i < len(value: kids)) {
+            if let .Node(idx: ani) = kids[i] {
+                const and = self.tree.nodes.as_slice()[USize(value: ani)];
+                if (and.kind is .Arg) {
+                    var label = tmz_core.intern.STR_EMPTY;
+                    var val = NO_IDX;
+                    const akids = self.tree.node_children(idx: ani);
+                    var j = 0usize;
+                    for (j < len(value: akids)) {
+                        switch (akids[j]) {
+                            case .Tok(idx: ti): {
+                                if ((self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) && label == tmz_core.intern.STR_EMPTY) {
+                                    label = self.intern_tok(alloc: alloc, tidx: ti)?;
+                                }
+                            }
+                            case .Node(idx: sub): { val = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                        j++;
+                    }
+                    _ = list.push(alloc: alloc, value: CallArg(span: and.span, label: label, value: val))?;
+                }
+            }
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.args.len());
+        _ = self.out.args.extend_from_slice(alloc: alloc, slice: list.as_slice())?;
+        return .Ok(IdxRange(start: start, count: UInt32.truncate(value: list.len())));
+    }
+
+    function lower_expr(self: *Self, alloc: mem.Allocator, node_idx: UInt32): result.Result<UInt32, mem.AllocError> {
+        const nd = self.tree.nodes.as_slice()[USize(value: node_idx)];
+        const kids = self.tree.node_children(idx: node_idx);
+
+        switch (nd.kind) {
+            case .IdentExpr: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Tok(idx: ti) = kids[i] {
+                        const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                        if ((k is .Ident) || (k is .KwMacro)) { name = self.intern_tok(alloc: alloc, tidx: ti)?; break; }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Ident(name: name));
+            }
+            case .LiteralExpr: {
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Tok(idx: ti) = kids[i] {
+                        const tok = self.tree.tokens.as_slice()[USize(value: ti)];
+                        const raw = self.tok_text(tidx: ti);
+                        switch (tok.kind) {
+                            case .Int: {
+                                const dec = decode_int_literal(raw: raw);
+                                if (dec.suffix is .None) {
+                                    _ = self.bag.error(alloc: alloc, code: "E0201", span: tok.span, message: "integer literal requires explicit type suffix")?;
+                                }
+                                return self.add_expr(alloc: alloc, span: nd.span, kind: .IntLit(val: dec.val, suffix: dec.suffix));
+                            }
+                            case .Float: {
+                                const rn = len(value: raw);
+                                var suf = FloatSuffix.F64;
+                                var num_end = rn;
+                                if (rn >= 3usize && raw[rn - 3usize:rn] == "f32") { suf = .F32; num_end = rn - 3usize; }
+                                else if (rn >= 3usize && raw[rn - 3usize:rn] == "f64") { suf = .F64; num_end = rn - 3usize; }
+                                // Strip underscores if any before parsing float
+                                var clean = collections.String.init();
+                                defer clean.deinit(alloc: alloc);
+                                var j = 0usize;
+                                for (j < num_end) {
+                                    if (raw[j] != '_') { _ = clean.push_byte(alloc: alloc, b: raw[j])?; }
+                                    j++;
+                                }
+                                const fval = parse.parse_float64(text: clean.as_bytes()).unwrap_or(fallback: 0.0f64);
+                                return self.add_expr(alloc: alloc, span: nd.span, kind: .FloatLit(val: fval, suffix: suf));
+                            }
+                            case .Byte: {
+                                return self.add_expr(alloc: alloc, span: nd.span, kind: .ByteLit(val: decode_byte_literal(raw: raw)));
+                            }
+                            case .String: {
+                                const sr = decode_string_into(alloc: alloc, raw: raw, pool: &self.out.str_pool)?;
+                                return self.add_expr(alloc: alloc, span: nd.span, kind: .StringLit(bytes: sr));
+                            }
+                            case .KwTrue: { return self.add_expr(alloc: alloc, span: nd.span, kind: .BoolLit(val: true)); }
+                            case .KwFalse: { return self.add_expr(alloc: alloc, span: nd.span, kind: .BoolLit(val: false)); }
+                            default: {}
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Bad);
+            }
+            case .ParenExpr: {
+                var inner = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { inner = self.lower_expr(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Paren(inner: inner));
+            }
+            case .TupleExpr: {
+                var elems = collections.vec_empty<UInt32>();
+                defer elems.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { _ = elems.push(alloc: alloc, value: self.lower_expr(alloc: alloc, node_idx: sub)?)?; }
+                    i++;
+                }
+                const er = self.push_idx_slice(alloc: alloc, vals: elems.as_slice())?;
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Tuple(elems: er));
+            }
+            case .UnaryExpr: {
+                var op = UnaryOp.Pos;
+                var operand = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            switch (self.tree.tokens.as_slice()[USize(value: ti)].kind) {
+                                case .Plus: { op = .Pos; }
+                                case .Minus: { op = .Neg; }
+                                case .Bang: { op = .Not; }
+                                case .Tilde: { op = .BitNot; }
+                                case .Amp: { op = .AddrOf; }
+                                default: {}
+                            }
+                        }
+                        case .Node(idx: sub): { operand = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Unary(op: op, operand: operand));
+            }
+            case .BinaryExpr, .RangeExpr: {
+                var op = BinaryOp.Add;
+                var left = NO_IDX;
+                var right = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            switch (self.tree.tokens.as_slice()[USize(value: ti)].kind) {
+                                case .Plus: { op = .Add; }
+                                case .Minus: { op = .Sub; }
+                                case .Star: { op = .Mul; }
+                                case .Slash: { op = .Div; }
+                                case .Percent: { op = .Rem; }
+                                case .Amp: { op = .BitAnd; }
+                                case .Pipe: { op = .BitOr; }
+                                case .Caret: { op = .BitXor; }
+                                case .LessLess: { op = .Shl; }
+                                case .GreaterGreater: { op = .Shr; }
+                                case .EqualEqual: { op = .Eq; }
+                                case .BangEqual: { op = .Ne; }
+                                case .Less: { op = .Lt; }
+                                case .LessEqual: { op = .Le; }
+                                case .Greater: { op = .Gt; }
+                                case .GreaterEqual: { op = .Ge; }
+                                case .AmpAmp: { op = .LogAnd; }
+                                case .PipePipe: { op = .LogOr; }
+                                case .DotDot: { op = .RangeExcl; }
+                                case .DotDotEqual: { op = .RangeIncl; }
+                                default: {}
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            if (left == NO_IDX) { left = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                            else { right = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Binary(op: op, left: left, right: right));
+            }
+            case .SelectorExpr: {
+                var base = NO_IDX;
+                var member = tmz_core.intern.STR_EMPTY;
+                var tidx = -1i32;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Node(idx: sub): { base = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        case .Tok(idx: ti): {
+                            const k = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                            if (k is .Ident) { member = self.intern_tok(alloc: alloc, tidx: ti)?; }
+                            else if (k is .Int) {
+                                const dec = decode_int_literal(raw: self.tok_text(tidx: ti));
+                                tidx = Int32.truncate(value: dec.val);
+                            } else if (k is .Float) {
+                                // Chained tuple index like `nested.0.1` lexes `0.1` as a Float token!
+                                const raw = self.tok_text(tidx: ti);
+                                var dot_pos = len(value: raw);
+                                var di = 0usize;
+                                for (di < len(value: raw)) {
+                                    if (raw[di] == '.') { dot_pos = di; break; }
+                                    di++;
+                                }
+                                if (dot_pos < len(value: raw)) {
+                                    const d1 = decode_int_literal(raw: raw[0usize:dot_pos]);
+                                    const d2 = decode_int_literal(raw: raw[dot_pos + 1usize:len(value: raw)]);
+                                    base = self.add_expr(alloc: alloc, span: nd.span, kind: .Selector(base: base, member: tmz_core.intern.STR_EMPTY, tuple_idx: Int32.truncate(value: d1.val)))?;
+                                    tidx = Int32.truncate(value: d2.val);
+                                }
+                            }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Selector(base: base, member: member, tuple_idx: tidx));
+            }
+            case .LeadingDotExpr: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Tok(idx: ti) = kids[i] {
+                        if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                            name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .LeadingDot(name: name));
+            }
+            case .DerefExpr: {
+                var op = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { op = self.lower_expr(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Deref(operand: op));
+            }
+            case .TryExpr: {
+                var op = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { op = self.lower_expr(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Try(operand: op));
+            }
+            case .IndexExpr: {
+                var base = NO_IDX;
+                var idx_e = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        if (base == NO_IDX) { base = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        else { idx_e = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Index(base: base, index: idx_e));
+            }
+            case .SliceExpr: {
+                var base = NO_IDX;
+                var low = NO_IDX;
+                var high = NO_IDX;
+                var saw_colon = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): { if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Colon) { saw_colon = true; } }
+                        case .Node(idx: sub): {
+                            if (base == NO_IDX) { base = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                            else if (!saw_colon) { low = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                            else { high = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Slice(base: base, low: low, high: high));
+            }
+            case .TypeInstExpr: {
+                var base = NO_IDX;
+                var ta_r = IdxRange.empty();
+                var dummy = collections.vec_empty<AssocBinding>();
+                defer dummy.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .TypeArgList) { ta_r = self.lower_type_args(alloc: alloc, node_idx: sub, out_assoc: &dummy)?; }
+                        else { base = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .TypeInst(base: base, type_args: ta_r));
+            }
+            case .CallExpr: {
+                var callee = NO_IDX;
+                var ta_r = IdxRange.empty();
+                var args_r = IdxRange.empty();
+                var dummy = collections.vec_empty<AssocBinding>();
+                defer dummy.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .TypeArgList) { ta_r = self.lower_type_args(alloc: alloc, node_idx: sub, out_assoc: &dummy)?; }
+                        else if (sk is .ArgList) { args_r = self.lower_arg_list(alloc: alloc, node_idx: sub)?; }
+                        else { callee = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Call(callee: callee, type_args: ta_r, args: args_r));
+            }
+            case .ArrayLitExpr: {
+                var arr_ty = NO_IDX;
+                var elems = collections.vec_empty<UInt32>();
+                defer elems.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        if (arr_ty == NO_IDX && (self.tree.nodes.as_slice()[USize(value: sub)].kind is .ArrayType)) {
+                            arr_ty = self.lower_type(alloc: alloc, node_idx: sub)?;
+                        } else {
+                            _ = elems.push(alloc: alloc, value: self.lower_expr(alloc: alloc, node_idx: sub)?)?;
+                        }
+                    }
+                    i++;
+                }
+                const er = self.push_idx_slice(alloc: alloc, vals: elems.as_slice())?;
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .ArrayLit(arr_ty: arr_ty, elems: er));
+            }
+            case .FuncLitExpr: {
+                var cap_vec = collections.vec_empty<CaptureItem>();
+                defer cap_vec.deinit(alloc: alloc);
+                var params = IdxRange.empty();
+                var ret = NO_IDX;
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .CaptureList) {
+                            const ckids = self.tree.node_children(idx: sub);
+                            var j = 0usize;
+                            for (j < len(value: ckids)) {
+                                if let .Node(idx: cni) = ckids[j] {
+                                    const cnd = self.tree.nodes.as_slice()[USize(value: cni)];
+                                    var by_ref = false;
+                                    var cname = tmz_core.intern.STR_EMPTY;
+                                    const ikids = self.tree.node_children(idx: cni);
+                                    var m = 0usize;
+                                    for (m < len(value: ikids)) {
+                                        if let .Tok(idx: ti) = ikids[m] {
+                                            const tk = self.tree.tokens.as_slice()[USize(value: ti)].kind;
+                                            if (tk is .Amp) { by_ref = true; }
+                                            else if (tk is .Ident) { cname = self.intern_tok(alloc: alloc, tidx: ti)?; }
+                                        }
+                                        m++;
+                                    }
+                                    _ = cap_vec.push(alloc: alloc, value: CaptureItem(span: cnd.span, by_ref: by_ref, name: cname))?;
+                                }
+                                j++;
+                            }
+                        } else if (sk is .ParamList) { params = self.lower_param_list(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .ReturnType) { ret = self.lower_return_type(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .Block) { body = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                const cstart = UInt32.truncate(value: self.out.captures.len());
+                _ = self.out.captures.extend_from_slice(alloc: alloc, slice: cap_vec.as_slice())?;
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .FuncLit(
+                    captures: IdxRange(start: cstart, count: UInt32.truncate(value: cap_vec.len())),
+                    params: params, ret: ret, body: body,
+                ));
+            }
+            case .IfExpr: {
+                var pat = NO_IDX;
+                var cond = NO_IDX;
+                var then_blk = NO_IDX;
+                var else_e = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .Pattern) { pat = self.lower_pat(alloc: alloc, node_idx: sub)?; }
+                        else if ((sk is .Block) && then_blk == NO_IDX) { then_blk = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .ElseClause) {
+                            const ekids = self.tree.node_children(idx: sub);
+                            var j = 0usize;
+                            for (j < len(value: ekids)) {
+                                if let .Node(idx: esub) = ekids[j] {
+                                    const esk = self.tree.nodes.as_slice()[USize(value: esub)].kind;
+                                    if (esk is .Block) {
+                                        const bstmt = self.lower_stmt(alloc: alloc, node_idx: esub)?;
+                                        else_e = self.add_expr(alloc: alloc, span: self.tree.nodes.as_slice()[USize(value: esub)].span, kind: .LabeledBlock(label: tmz_core.intern.STR_EMPTY, body: bstmt))?;
+                                    } else {
+                                        else_e = self.lower_expr(alloc: alloc, node_idx: esub)?;
+                                    }
+                                    break;
+                                }
+                                j++;
+                            }
+                        } else if (cond == NO_IDX) { cond = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .IfExpr(pat: pat, cond: cond, then_blk: then_blk, else_expr: else_e));
+            }
+            case .SwitchExpr: {
+                var target = NO_IDX;
+                var cvec = collections.vec_empty<SwitchCase>();
+                defer cvec.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .SwitchCase) { _ = cvec.push(alloc: alloc, value: self.lower_switch_case(alloc: alloc, node_idx: sub, is_expr: true)?)?; }
+                        else if (target == NO_IDX) { target = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                const cstart = UInt32.truncate(value: self.out.cases.len());
+                _ = self.out.cases.extend_from_slice(alloc: alloc, slice: cvec.as_slice())?;
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .SwitchExpr(target: target, cases: IdxRange(start: cstart, count: UInt32.truncate(value: cvec.len()))));
+            }
+            case .LabeledBlockExpr: {
+                var label = tmz_core.intern.STR_EMPTY;
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                                label = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): { body = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .LabeledBlock(label: label, body: body));
+            }
+            case .LoopExpr: {
+                var ls = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] { ls = self.lower_stmt(alloc: alloc, node_idx: sub)?; break; }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .LoopExpr(loop_stmt: ls));
+            }
+            case .IsExpr: {
+                var expr = NO_IDX;
+                var pat = NO_IDX;
+                var guard = NO_IDX;
+                var saw_pat = false;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        if (self.tree.nodes.as_slice()[USize(value: sub)].kind is .Pattern) {
+                            pat = self.lower_pat(alloc: alloc, node_idx: sub)?;
+                            saw_pat = true;
+                        } else if (!saw_pat) {
+                            expr = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                        } else {
+                            guard = self.lower_expr(alloc: alloc, node_idx: sub)?;
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .IsExpr(expr: expr, pat: pat, guard: guard));
+            }
+            case .MacroCallExpr: {
+                var callee = NO_IDX;
+                var args_r = IdxRange.empty();
+                var binders = collections.vec_empty<UInt32>();
+                defer binders.deinit(alloc: alloc);
+                var body = NO_IDX;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Node(idx: sub) = kids[i] {
+                        const sk = self.tree.nodes.as_slice()[USize(value: sub)].kind;
+                        if (sk is .ArgList) { args_r = self.lower_arg_list(alloc: alloc, node_idx: sub)?; }
+                        else if (sk is .MacroArgBinder) {
+                            const bkids = self.tree.node_children(idx: sub);
+                            var j = 0usize;
+                            for (j < len(value: bkids)) {
+                                if let .Tok(idx: ti) = bkids[j] {
+                                    if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                                        _ = binders.push(alloc: alloc, value: self.intern_tok(alloc: alloc, tidx: ti)?)?;
+                                    }
+                                }
+                                j++;
+                            }
+                        } else if (sk is .Block) { body = self.lower_stmt(alloc: alloc, node_idx: sub)?; }
+                        else { callee = self.lower_expr(alloc: alloc, node_idx: sub)?; }
+                    }
+                    i++;
+                }
+                const br = self.push_idx_slice(alloc: alloc, vals: binders.as_slice())?;
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .MacroCall(callee: callee, args: args_r, binders: br, body: body));
+            }
+            case .QuoteExpr: {
+                var qk = tmz_core.intern.STR_EMPTY;
+                var raw_r = IdxRange.empty();
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    switch (kids[i]) {
+                        case .Tok(idx: ti): {
+                            if (qk == tmz_core.intern.STR_EMPTY && (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident)) {
+                                qk = self.intern_tok(alloc: alloc, tidx: ti)?;
+                            }
+                        }
+                        case .Node(idx: sub): {
+                            const bnd = self.tree.nodes.as_slice()[USize(value: sub)];
+                            var lo = USize(value: bnd.span.start);
+                            var hi = USize(value: bnd.span.end);
+                            if (lo < hi && hi <= len(value: self.src)) {
+                                if (self.src[lo] == '{') { lo++; }
+                                if (hi > lo && self.src[hi - 1usize] == '}') { hi--; }
+                                const pstart = UInt32.truncate(value: self.out.str_pool.len());
+                                var bi = lo;
+                                for (bi < hi) {
+                                    _ = self.out.str_pool.push(alloc: alloc, value: self.src[bi])?;
+                                    bi++;
+                                }
+                                raw_r = IdxRange(start: pstart, count: UInt32.truncate(value: hi - lo));
+                            }
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Quote(kind_name: qk, raw_bytes: raw_r));
+            }
+            case .MetaVarExpr: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var i = 0usize;
+                for (i < len(value: kids)) {
+                    if let .Tok(idx: ti) = kids[i] {
+                        if (self.tree.tokens.as_slice()[USize(value: ti)].kind is .Ident) {
+                            name = self.intern_tok(alloc: alloc, tidx: ti)?;
+                        }
+                    }
+                    i++;
+                }
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .MetaVar(name: name));
+            }
+            default: {
+                return self.add_expr(alloc: alloc, span: nd.span, kind: .Bad);
+            }
+        }
+    }
+}
+
+@test
+function test_ast_lower_and_e0201(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const src = "import std.io;\nfunction main(): Int32 { const x = 42i32; return x; }\n";
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
+    defer interner.deinit(alloc: alloc);
+
+    var tree = parser.parse(alloc: alloc, file_id: 1u32, src: src, bag: &bag).expect(message: "parse");
+    defer tree.deinit(alloc: alloc);
+    var file_ast = lower_cst(alloc: alloc, tree: &tree, src: src, interner: &interner, bag: &bag).expect(message: "lower");
+    defer file_ast.deinit(alloc: alloc);
+
+    testing.expect_true(cond: !bag.has_errors(), message: "0 errors");
+    testing.expect_eq_u64(actual: UInt64(value: file_ast.top_decls.count), expected: 2u64, message: "2 decls");
+
+    // Verify E0201 on unsuffixed integer literal
+    const bad = "function f() { const x = 42; }\n";
+    var bag2 = tmz_core.diag.Bag.init();
+    defer bag2.deinit(alloc: alloc);
+    var tree2 = parser.parse(alloc: alloc, file_id: 2u32, src: bad, bag: &bag2).expect(message: "parse2");
+    defer tree2.deinit(alloc: alloc);
+    var ast2 = lower_cst(alloc: alloc, tree: &tree2, src: bad, interner: &interner, bag: &bag2).expect(message: "lower2");
+    defer ast2.deinit(alloc: alloc);
+    testing.expect_true(cond: bag2.has_errors(), message: "E0201 reported");
+}

@@ -1,0 +1,144 @@
+//! Post-regalloc x86-64 peephole optimizer:
+//! eliminates self-moves (`mov r, r`), inverse-moves (`mov a, b; mov b, a`),
+//! redundant fallthrough `jmp next_bb`, and `mov r, 0` -> `xor r32, r32`.
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_x86_64.machir;
+
+public function run_peephole(alloc: mem.Allocator, mmod: *machir.MachModule): result.Result<USize, mem.AllocError> {
+    var removed = 0usize;
+    var fi = 0usize;
+    for (fi < mmod.funcs.len()) {
+        if let .Some(mf) = mmod.funcs.get_mut_ptr(index: fi) {
+            const bcount = mf.blocks.len();
+            var bi = 0usize;
+            for (bi < bcount) {
+                var out = collections.vec_empty<machir.MachInst>();
+                errdefer out.deinit(alloc: alloc);
+
+                const ilen = mf.blocks.as_slice()[bi].insts.len();
+                var ii = 0usize;
+                for (ii < ilen) {
+                    const inst = mf.blocks.as_slice()[bi].insts.as_slice()[ii];
+                    // 1. Self-move elimination: mov r, r
+                    if let .MovRR(dst: d, src: s, size: _) = inst {
+                        if (d == s) {
+                            removed++;
+                            ii++;
+                            continue;
+                        }
+                        // 2. Inverse-move elimination: mov a, b followed by mov b, a
+                        if (out.len() > 0usize) {
+                            if let .MovRR(dst: pd, src: ps, size: _) = out.as_slice()[out.len() - 1usize] {
+                                if (pd == s && ps == d) {
+                                    removed++;
+                                    ii++;
+                                    continue;
+                                }
+                            }
+                        }
+                        // 2b. Loop-inc / back-edge copy collapse:
+                        //     `mov t, r; add/sub t, imm; mov r, t; jmp` -> `add/sub r, imm; jmp`!
+                        if (out.len() >= 2usize && ii + 1usize < ilen && (mf.blocks.as_slice()[bi].insts.as_slice()[ii + 1usize] is .Jmp(_))) {
+                            if let .MovRR(dst: t0, src: r0, size: _) = out.as_slice()[out.len() - 2usize] {
+                                if (t0 == s && r0 == d) {
+                                    const mid = out.as_slice()[out.len() - 1usize];
+                                    if let .AddImm(dst: mt, imm: imm, size: msz) = mid {
+                                        if (mt == s) {
+                                            out.truncate(new_len: out.len() - 2usize);
+                                            _ = out.push(alloc: alloc, value: .AddImm(dst: d, imm: imm, size: msz))?;
+                                            removed += 2usize;
+                                            ii++;
+                                            continue;
+                                        }
+                                    } else if let .SubImm(dst: mt, imm: imm, size: msz) = mid {
+                                        if (mt == s) {
+                                            out.truncate(new_len: out.len() - 2usize);
+                                            _ = out.push(alloc: alloc, value: .SubImm(dst: d, imm: imm, size: msz))?;
+                                            removed += 2usize;
+                                            ii++;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 3. Fallthrough jmp elimination + Jcc-to-next-block inversion:
+                    //    `jcc bi+1; jmp else_bb` -> `j(!cc) else_bb`!
+                    if (ii + 1usize == ilen && bi + 1usize < bcount) {
+                        if let .Jmp(target_bb: t) = inst {
+                            if (USize(value: t) == bi + 1usize) {
+                                removed++;
+                                ii++;
+                                continue;
+                            }
+                            if (out.len() > 0usize) {
+                                if let .Jcc(cc: cc, target_bb: jt) = out.as_slice()[out.len() - 1usize] {
+                                    if (USize(value: jt) == bi + 1usize) {
+                                        _ = out.set(index: out.len() - 1usize, value: .Jcc(cc: cc.invert(), target_bb: t));
+                                        removed++;
+                                        ii++;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 4. mov r, 0 -> xor r, r (smaller encoding + breaks dependency chain!)
+                    if let .MovImm(dst: d, imm: imm, size: sz) = inst {
+                        if (imm == 0u64 && sz >= 4u8) {
+                            _ = out.push(alloc: alloc, value: .XorRR(dst: d, src: d, size: 4u8))?;
+                            removed++;
+                            ii++;
+                            continue;
+                        }
+                    }
+                    // 5. Redundant MovZX(d, d, ssz) right after MovLoad(d, ..., size: ssz) (MovLoad already zero-extends 1/2/4-byte loads!)
+                    if let .MovZX(dst: d, src: s, src_size: ssz) = inst {
+                        if (d == s && out.len() > 0usize) {
+                            if let .MovLoad(dst: pd, base: _, disp: _, size: lsz) = out.as_slice()[out.len() - 1usize] {
+                                if (pd == d && lsz == ssz) {
+                                    removed++;
+                                    ii++;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // 6. Redundant MovLoad(d, base, disp, sz) right after MovStore(base, disp, src, sz) -> MovRR(d, src, sz) (or drop if d == src)!
+                    if let .MovLoad(dst: d, base: b, disp: disp, size: sz) = inst {
+                        if (out.len() > 0usize) {
+                            if let .MovStore(base: pb, disp: pdisp, src: ps, size: psz) = out.as_slice()[out.len() - 1usize] {
+                                if (pb == b && pdisp == disp && psz == sz) {
+                                    if (d == ps && sz == 8u8) {
+                                        removed++;
+                                        ii++;
+                                        continue;
+                                    } else if (sz >= 4u8) {
+                                        _ = out.push(alloc: alloc, value: .MovRR(dst: d, src: ps, size: sz))?;
+                                        removed++;
+                                        ii++;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ = out.push(alloc: alloc, value: inst)?;
+                    ii++;
+                }
+
+                if let .Some(blk) = mf.blocks.get_mut_ptr(index: bi) {
+                    blk.insts.deinit(alloc: alloc);
+                    blk.insts = out;
+                }
+                bi++;
+            }
+        }
+        fi++;
+    }
+    return .Ok(removed);
+}

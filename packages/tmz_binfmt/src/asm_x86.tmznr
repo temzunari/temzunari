@@ -1,0 +1,3690 @@
+//! Pure Temzunari x86-64 assembler supporting GNU AT&T and Intel (`.intel_syntax noprefix`)
+//! syntax, directives, expressions, local numeric labels, `.cfi_*` -> `.eh_frame`,
+//! CET `endbr64` detection -> `.note.gnu.property`, and outputting `elf64.Object` / `.o` bytes.
+
+import std.collections;
+import std.encoding;
+import std.mem;
+import std.option;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_binfmt.dwarf5;
+import tmz_binfmt.elf64;
+import tmz_binfmt.linker;
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+public type AsmError enum {
+    OutOfMemory,
+    Syntax,
+    Directive,
+    Operand,
+    Encode,
+    UndefinedSymbol,
+    DuplicateSymbol,
+    Relocation,
+    ElfEncode,
+}
+
+implement From<mem.AllocError> for AsmError {
+    public function from(value: mem.AllocError): AsmError {
+        _ = value;
+        return .OutOfMemory;
+    }
+}
+
+implement From<elf64.ElfError> for AsmError {
+    public function from(value: elf64.ElfError): AsmError {
+        switch (value) {
+            case .OutOfMemory: { return .OutOfMemory; }
+            default: { return .ElfEncode; }
+        }
+    }
+}
+
+// ============================================================================
+// Register Definitions
+// ============================================================================
+
+const REG_NONE: UInt8 = 0u8;
+const REG_GPR: UInt8 = 1u8;
+const REG_XMM: UInt8 = 2u8;
+const REG_RIP: UInt8 = 3u8;
+
+type RegInfo struct {
+    class: UInt8
+    num: UInt8
+    size: UInt8
+    high8: Bool
+    need_rex: Bool
+}
+
+function no_reg(): RegInfo {
+    return RegInfo(class: REG_NONE, num: 0u8, size: 0u8, high8: false, need_rex: false);
+}
+
+function gpr(num: UInt8, size: UInt8): RegInfo {
+    return RegInfo(class: REG_GPR, num: num, size: size, high8: false, need_rex: false);
+}
+
+function gpr_low_rex(num: UInt8): RegInfo {
+    return RegInfo(class: REG_GPR, num: num, size: 1u8, high8: false, need_rex: true);
+}
+
+function gpr_high8(num: UInt8): RegInfo {
+    return RegInfo(class: REG_GPR, num: num, size: 1u8, high8: true, need_rex: false);
+}
+
+function xmm_reg(num: UInt8): RegInfo {
+    return RegInfo(class: REG_XMM, num: num, size: 16u8, high8: false, need_rex: false);
+}
+
+function ascii_lower_byte(b: Byte): Byte {
+    if (b >= 'A' && b <= 'Z') { return b + 32u8; }
+    return b;
+}
+
+function lower_copy(buf: []Byte, src: []const Byte): USize {
+    const n = len(value: src);
+    const lim = if (n > len(value: buf)) { len(value: buf) } else { n };
+    var i = 0usize;
+    for (i < lim) {
+        buf[i] = ascii_lower_byte(b: src[i]);
+        i++;
+    }
+    return lim;
+}
+
+function parse_reg_digits(s: []const Byte, min_v: UInt8, max_v: UInt8): option.Option<UInt8> {
+    const n = len(value: s);
+    if (n == 0usize || n > 2usize) { return .None; }
+    if (n == 2usize && s[0usize] == '0') { return .None; }
+    var acc = 0u8;
+    var i = 0usize;
+    for (i < n) {
+        if (s[i] < '0' || s[i] > '9') { return .None; }
+        acc = acc * 10u8 + (s[i] - '0');
+        i++;
+    }
+    if (acc < min_v || acc > max_v) { return .None; }
+    return .Some(acc);
+}
+
+function lookup_reg(raw: []const Byte): option.Option<RegInfo> {
+    if (len(value: raw) == 0usize || len(value: raw) > 8usize) {
+        return .None;
+    }
+    var buf: [8usize]Byte = [8usize]Byte{0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8};
+    const n = lower_copy(buf: buf[0usize:8usize], src: raw);
+    const s: []const Byte = buf[0usize:n];
+
+    if (s == "rip") { return .Some(RegInfo(class: REG_RIP, num: 0u8, size: 8u8, high8: false, need_rex: false)); }
+    if (n >= 4usize && s[0usize:3usize] == "xmm") {
+        if let .Some(num) = parse_reg_digits(s: s[3usize:n], min_v: 0u8, max_v: 15u8) {
+            return .Some(xmm_reg(num: num));
+        }
+        return .None;
+    }
+    if (n >= 2usize && s[0usize] == 'r' && s[1usize] >= '0' && s[1usize] <= '9') {
+        var sz = 8u8;
+        var tail = s[1usize:n];
+        const last = tail[len(value: tail) - 1usize];
+        if (last == 'd') { sz = 4u8; tail = tail[0usize:len(value: tail) - 1usize]; }
+        else if (last == 'w') { sz = 2u8; tail = tail[0usize:len(value: tail) - 1usize]; }
+        else if (last == 'b') { sz = 1u8; tail = tail[0usize:len(value: tail) - 1usize]; }
+        if let .Some(num) = parse_reg_digits(s: tail, min_v: 8u8, max_v: 15u8) {
+            return .Some(gpr(num: num, size: sz));
+        }
+        return .None;
+    }
+
+    // 64-bit
+    if (s == "rax") { return .Some(gpr(num: 0u8, size: 8u8)); }
+    if (s == "rcx") { return .Some(gpr(num: 1u8, size: 8u8)); }
+    if (s == "rdx") { return .Some(gpr(num: 2u8, size: 8u8)); }
+    if (s == "rbx") { return .Some(gpr(num: 3u8, size: 8u8)); }
+    if (s == "rsp") { return .Some(gpr(num: 4u8, size: 8u8)); }
+    if (s == "rbp") { return .Some(gpr(num: 5u8, size: 8u8)); }
+    if (s == "rsi") { return .Some(gpr(num: 6u8, size: 8u8)); }
+    if (s == "rdi") { return .Some(gpr(num: 7u8, size: 8u8)); }
+    // 32-bit
+    if (s == "eax") { return .Some(gpr(num: 0u8, size: 4u8)); }
+    if (s == "ecx") { return .Some(gpr(num: 1u8, size: 4u8)); }
+    if (s == "edx") { return .Some(gpr(num: 2u8, size: 4u8)); }
+    if (s == "ebx") { return .Some(gpr(num: 3u8, size: 4u8)); }
+    if (s == "esp") { return .Some(gpr(num: 4u8, size: 4u8)); }
+    if (s == "ebp") { return .Some(gpr(num: 5u8, size: 4u8)); }
+    if (s == "esi") { return .Some(gpr(num: 6u8, size: 4u8)); }
+    if (s == "edi") { return .Some(gpr(num: 7u8, size: 4u8)); }
+    // 16-bit
+    if (s == "ax") { return .Some(gpr(num: 0u8, size: 2u8)); }
+    if (s == "cx") { return .Some(gpr(num: 1u8, size: 2u8)); }
+    if (s == "dx") { return .Some(gpr(num: 2u8, size: 2u8)); }
+    if (s == "bx") { return .Some(gpr(num: 3u8, size: 2u8)); }
+    if (s == "sp") { return .Some(gpr(num: 4u8, size: 2u8)); }
+    if (s == "bp") { return .Some(gpr(num: 5u8, size: 2u8)); }
+    if (s == "si") { return .Some(gpr(num: 6u8, size: 2u8)); }
+    if (s == "di") { return .Some(gpr(num: 7u8, size: 2u8)); }
+    // 8-bit
+    if (s == "al") { return .Some(gpr(num: 0u8, size: 1u8)); }
+    if (s == "cl") { return .Some(gpr(num: 1u8, size: 1u8)); }
+    if (s == "dl") { return .Some(gpr(num: 2u8, size: 1u8)); }
+    if (s == "bl") { return .Some(gpr(num: 3u8, size: 1u8)); }
+    if (s == "spl") { return .Some(gpr_low_rex(num: 4u8)); }
+    if (s == "bpl") { return .Some(gpr_low_rex(num: 5u8)); }
+    if (s == "sil") { return .Some(gpr_low_rex(num: 6u8)); }
+    if (s == "dil") { return .Some(gpr_low_rex(num: 7u8)); }
+    if (s == "ah") { return .Some(gpr_high8(num: 4u8)); }
+    if (s == "ch") { return .Some(gpr_high8(num: 5u8)); }
+    if (s == "dh") { return .Some(gpr_high8(num: 6u8)); }
+    if (s == "bh") { return .Some(gpr_high8(num: 7u8)); }
+
+    return .None;
+}
+
+function dwarf_reg_num(reg: RegInfo): option.Option<UInt64> {
+    if (reg.class == REG_RIP) { return .Some(16u64); }
+    if (reg.class == REG_XMM) { return .Some(UInt64(value: 17u8 + reg.num)); }
+    if (reg.class != REG_GPR) { return .None; }
+    const tbl = [16usize]UInt64{
+        0u64, 2u64, 1u64, 3u64, 7u64, 6u64, 4u64, 5u64,
+        8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64,
+    };
+    return .Some(tbl[USize(value: reg.num)]);
+}
+
+// ============================================================================
+// Statement Splitting & Expression Evaluation
+// ============================================================================
+
+type SymDef struct {
+    name: collections.String
+    sec_idx: Int32 // -1 = undefined, -2 = equ constant
+    offset: UInt64
+    equ_val: Int64
+    size: UInt64
+    global: Bool
+    local_flag: Bool
+    weak: Bool
+    is_func: Bool
+    defined: Bool
+}
+
+implement SymDef {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+    }
+}
+
+type NumLabel struct {
+    num: UInt64
+    stmt_idx: USize
+    sec_idx: Int32
+    offset: UInt64
+    sym_name: collections.String
+}
+
+implement NumLabel {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.sym_name.deinit(alloc: alloc);
+    }
+}
+
+type EvalResult struct {
+    has_sym: Bool
+    sym_name: collections.String
+    sym_sec: Int32
+    val: Int64
+}
+
+implement EvalResult {
+    function init_const(v: Int64): EvalResult {
+        return EvalResult(has_sym: false, sym_name: collections.String.init(), sym_sec: -1i32, val: v);
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.sym_name.deinit(alloc: alloc);
+    }
+}
+
+type AsmSection struct {
+    name: collections.String
+    kind: elf64.SectionKind
+    align: UInt64
+    data: collections.Vec<Byte>
+    bss_size: UInt64
+    relocs: collections.Vec<elf64.Reloc>
+}
+
+implement AsmSection {
+    function init(alloc: mem.Allocator, name: []const Byte, kind: elf64.SectionKind, align: UInt64): result.Result<AsmSection, mem.AllocError> {
+        const s = collections.String.from_bytes(alloc: alloc, bytes: name)?;
+        return .Ok(AsmSection(
+            name: s,
+            kind: kind,
+            align: align,
+            data: collections.vec_empty<Byte>(),
+            bss_size: 0u64,
+            relocs: collections.vec_empty<elf64.Reloc>(),
+        ));
+    }
+
+    function cur_off(self: *const Self): UInt64 {
+        switch (self.kind) {
+            case .Bss: { return self.bss_size; }
+            case .Tbss: { return self.bss_size; }
+            default: { return UInt64(value: self.data.len()); }
+        }
+    }
+
+    function is_nobits(self: *const Self): Bool {
+        switch (self.kind) {
+            case .Bss: { return true; }
+            case .Tbss: { return true; }
+            default: { return false; }
+        }
+    }
+
+    function is_exec(self: *const Self): Bool {
+        switch (self.kind) {
+            case .Text: { return true; }
+            default: { return false; }
+        }
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+        self.data.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.relocs.len()) {
+            if let .Some(r) = self.relocs.get_mut_ptr(index: i) { r.deinit(alloc: alloc); }
+            i++;
+        }
+        self.relocs.deinit(alloc: alloc);
+    }
+}
+
+type DeferredSize struct {
+    sym_name: collections.String
+    expr_text: collections.String
+    sec_idx: Int32
+    cur_off: UInt64
+    stmt_idx: USize
+}
+
+implement DeferredSize {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.sym_name.deinit(alloc: alloc);
+        self.expr_text.deinit(alloc: alloc);
+    }
+}
+
+const FIXUP_BRANCH_REL32: UInt8 = 0u8;
+const FIXUP_CALL_PLT32: UInt8 = 1u8;
+const FIXUP_RIP_REL32: UInt8 = 2u8;
+const FIXUP_IMM32S: UInt8 = 3u8;
+const FIXUP_IMM32U: UInt8 = 4u8;
+const FIXUP_IMM64: UInt8 = 5u8;
+const FIXUP_DATA64: UInt8 = 6u8;
+const FIXUP_DATA32: UInt8 = 7u8;
+
+type PendingFixup struct {
+    sec_idx: USize
+    offset: UInt64
+    inst_end: UInt64
+    kind: UInt8
+    expr_text: collections.String
+    stmt_idx: USize
+    pc_off: UInt64
+}
+
+implement PendingFixup {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.expr_text.deinit(alloc: alloc);
+    }
+}
+
+// ============================================================================
+// Operand Representation
+// ============================================================================
+
+const OP_NONE: UInt8 = 0u8;
+const OP_REG: UInt8 = 1u8;
+const OP_IMM: UInt8 = 2u8;
+const OP_MEM: UInt8 = 3u8;
+const OP_SYM: UInt8 = 4u8; // bare expression / branch target
+
+type Operand struct {
+    kind: UInt8
+    reg: RegInfo
+    expr: collections.String
+    // Memory fields
+    base: RegInfo
+    index: RegInfo
+    scale: UInt8
+    mem_size: UInt8 // 0 = unspecified, 1/2/4/8/16
+    indirect: Bool  // AT&T `*op`
+}
+
+implement Operand {
+    function empty(): Operand {
+        return Operand(
+            kind: OP_NONE,
+            reg: no_reg(),
+            expr: collections.String.init(),
+            base: no_reg(),
+            index: no_reg(),
+            scale: 1u8,
+            mem_size: 0u8,
+            indirect: false,
+        );
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.expr.deinit(alloc: alloc);
+    }
+}
+
+// ============================================================================
+// Assembler State
+// ============================================================================
+
+type Assembler struct {
+    sections: collections.Vec<AsmSection>
+    cur_sec: USize
+    symbols: collections.Vec<SymDef>
+    num_labels: collections.Vec<NumLabel>
+    deferred_sizes: collections.Vec<DeferredSize>
+    fixups: collections.Vec<PendingFixup>
+    cfi_procs: collections.Vec<dwarf5.CfiProc>
+    has_active_cfi: Bool
+    active_cfi: dwarf5.CfiProc
+    active_cfa_off: Int64
+    intel_mode: Bool
+}
+
+implement Assembler {
+    function init(alloc: mem.Allocator): result.Result<Assembler, AsmError> {
+        var secs = collections.vec_empty<AsmSection>();
+        errdefer {
+            var i = 0usize;
+            for (i < secs.len()) {
+                if let .Some(s) = secs.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+                i++;
+            }
+            secs.deinit(alloc: alloc);
+        }
+        // Always pre-create standard sections 0=.text, 1=.rodata, 2=.data, 3=.bss
+        const s_text = AsmSection.init(alloc: alloc, name: ".text", kind: .Text, align: 16u64)?;
+        _ = secs.push(alloc: alloc, value: s_text)?;
+        const s_ro = AsmSection.init(alloc: alloc, name: ".rodata", kind: .Rodata, align: 16u64)?;
+        _ = secs.push(alloc: alloc, value: s_ro)?;
+        const s_data = AsmSection.init(alloc: alloc, name: ".data", kind: .Data, align: 16u64)?;
+        _ = secs.push(alloc: alloc, value: s_data)?;
+        const s_bss = AsmSection.init(alloc: alloc, name: ".bss", kind: .Bss, align: 16u64)?;
+        _ = secs.push(alloc: alloc, value: s_bss)?;
+
+        return .Ok(Assembler(
+            sections: secs,
+            cur_sec: 0usize,
+            symbols: collections.vec_empty<SymDef>(),
+            num_labels: collections.vec_empty<NumLabel>(),
+            deferred_sizes: collections.vec_empty<DeferredSize>(),
+            fixups: collections.vec_empty<PendingFixup>(),
+            cfi_procs: collections.vec_empty<dwarf5.CfiProc>(),
+            has_active_cfi: false,
+            active_cfi: dwarf5.CfiProc.init(sec_idx: 1u32, start_off: 0u64, end_off: 0u64),
+            active_cfa_off: 8i64,
+            intel_mode: false,
+        ));
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        var i = 0usize;
+        for (i < self.sections.len()) {
+            if let .Some(s) = self.sections.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        self.sections.deinit(alloc: alloc);
+
+        i = 0usize;
+        for (i < self.symbols.len()) {
+            if let .Some(s) = self.symbols.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        self.symbols.deinit(alloc: alloc);
+
+        i = 0usize;
+        for (i < self.num_labels.len()) {
+            if let .Some(l) = self.num_labels.get_mut_ptr(index: i) { l.deinit(alloc: alloc); }
+            i++;
+        }
+        self.num_labels.deinit(alloc: alloc);
+
+        i = 0usize;
+        for (i < self.deferred_sizes.len()) {
+            if let .Some(d) = self.deferred_sizes.get_mut_ptr(index: i) { d.deinit(alloc: alloc); }
+            i++;
+        }
+        self.deferred_sizes.deinit(alloc: alloc);
+
+        i = 0usize;
+        for (i < self.fixups.len()) {
+            if let .Some(f) = self.fixups.get_mut_ptr(index: i) { f.deinit(alloc: alloc); }
+            i++;
+        }
+        self.fixups.deinit(alloc: alloc);
+
+        i = 0usize;
+        for (i < self.cfi_procs.len()) {
+            if let .Some(p) = self.cfi_procs.get_mut_ptr(index: i) { p.deinit(alloc: alloc); }
+            i++;
+        }
+        self.cfi_procs.deinit(alloc: alloc);
+        self.active_cfi.deinit(alloc: alloc);
+    }
+
+    function find_sym(self: *const Self, name: []const Byte): option.Option<USize> {
+        const ss = self.symbols.as_slice();
+        var i = 0usize;
+        for (i < len(value: ss)) {
+            if (ss[i].name.eq_bytes(other: name)) {
+                return .Some(i);
+            }
+            i++;
+        }
+        return .None;
+    }
+
+    function get_or_create_sym(self: *Self, alloc: mem.Allocator, name: []const Byte): result.Result<USize, mem.AllocError> {
+        if let .Some(idx) = self.find_sym(name: name) {
+            return .Ok(idx);
+        }
+        const idx = self.symbols.len();
+        const s = collections.String.from_bytes(alloc: alloc, bytes: name)?;
+        _ = self.symbols.push(alloc: alloc, value: SymDef(
+            name: s,
+            sec_idx: -1i32,
+            offset: 0u64,
+            equ_val: 0i64,
+            size: 0u64,
+            global: false,
+            local_flag: false,
+            weak: false,
+            is_func: false,
+            defined: false,
+        ))?;
+        return .Ok(idx);
+    }
+
+    function select_section(self: *Self, alloc: mem.Allocator, name: []const Byte, kind: elf64.SectionKind): result.Result<Void, mem.AllocError> {
+        const ss = self.sections.as_slice();
+        var i = 0usize;
+        for (i < len(value: ss)) {
+            if (ss[i].name.eq_bytes(other: name)) {
+                self.cur_sec = i;
+                return .Ok(());
+            }
+            i++;
+        }
+        const idx = self.sections.len();
+        const a = switch (kind) {
+            case .Text: { 16u64 }
+            case .NoteProperty: { 8u64 }
+            default: { 1u64 }
+        };
+        const ns = AsmSection.init(alloc: alloc, name: name, kind: kind, align: a)?;
+        _ = self.sections.push(alloc: alloc, value: ns)?;
+        self.cur_sec = idx;
+        return .Ok(());
+    }
+
+    function cur_section_mut(self: *Self): *AsmSection^{self} {
+        return self.sections.get_mut_ptr(index: self.cur_sec).expect(message: "cur_sec");
+    }
+
+    function cur_offset(self: *const Self): UInt64 {
+        return self.sections.as_slice()[self.cur_sec].cur_off();
+    }
+}
+
+// ============================================================================
+// Comment Stripping & Statement Splitting
+// ============================================================================
+
+function strip_comments_and_split(alloc: mem.Allocator, src: []const Byte): result.Result<collections.Vec<collections.String>, AsmError> {
+    var stmts = collections.vec_empty<collections.String>();
+    errdefer {
+        var i = 0usize;
+        for (i < stmts.len()) {
+            if let .Some(s) = stmts.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        stmts.deinit(alloc: alloc);
+    }
+
+    var cur = collections.String.init();
+    defer cur.deinit(alloc: alloc);
+
+    const n = len(value: src);
+    var i = 0usize;
+    var in_str = false;
+    for (i < n) {
+        const c = src[i];
+        if (in_str) {
+            if (c == '\n') {
+                return .Err(.Syntax);
+            }
+            _ = cur.push_byte(alloc: alloc, b: c)?;
+            if (c == '\\' && i + 1usize < n) {
+                i++;
+                _ = cur.push_byte(alloc: alloc, b: src[i])?;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            _ = cur.push_byte(alloc: alloc, b: c)?;
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1usize < n && src[i + 1usize] == '*') {
+            i += 2usize;
+            var closed = false;
+            for (i + 1usize < n) {
+                if (src[i] == '*' && src[i + 1usize] == '/') {
+                    i += 2usize;
+                    closed = true;
+                    break;
+                }
+                i++;
+            }
+            if (!closed) {
+                return .Err(.Syntax);
+            }
+            _ = cur.push_byte(alloc: alloc, b: ' ')?;
+            continue;
+        }
+        if (c == '#' || (c == '/' && i + 1usize < n && src[i + 1usize] == '/')) {
+            for (i < n && src[i] != '\n') {
+                i++;
+            }
+            continue;
+        }
+        if (c == '\n' || c == ';') {
+            const trimmed = slices.trim(s: cur.as_bytes());
+            if (len(value: trimmed) > 0usize) {
+                const s = collections.String.from_bytes(alloc: alloc, bytes: trimmed)?;
+                _ = stmts.push(alloc: alloc, value: s)?;
+            }
+            cur.clear();
+            i++;
+            continue;
+        }
+        _ = cur.push_byte(alloc: alloc, b: c)?;
+        i++;
+    }
+    if (in_str) {
+        return .Err(.Syntax);
+    }
+    const trimmed = slices.trim(s: cur.as_bytes());
+    if (len(value: trimmed) > 0usize) {
+        const s = collections.String.from_bytes(alloc: alloc, bytes: trimmed)?;
+        _ = stmts.push(alloc: alloc, value: s)?;
+    }
+    return .Ok(stmts);
+}
+
+// ============================================================================
+// Expression Parser & Evaluator (Recursive Descent)
+// ============================================================================
+
+type ExprParser struct {
+    src: []const Byte
+    pos: USize
+    asm_ref: *const Assembler
+    cur_sec: Int32
+    cur_off: UInt64
+    stmt_idx: USize
+    allow_undef: Bool
+    allow_undef_num: Bool
+}
+
+function is_ident_start(b: Byte): Bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '.' || b == '$';
+}
+
+function is_ident_cont(b: Byte): Bool {
+    return is_ident_start(b: b) || (b >= '0' && b <= '9');
+}
+
+function is_digit(b: Byte): Bool {
+    return b >= '0' && b <= '9';
+}
+
+function is_hex_digit(b: Byte): Bool {
+    return is_digit(b: b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+}
+
+function hex_val(b: Byte): UInt64 {
+    if (b >= '0' && b <= '9') { return UInt64(value: b - '0'); }
+    if (b >= 'a' && b <= 'f') { return UInt64(value: b - 'a') + 10u64; }
+    return UInt64(value: b - 'A') + 10u64;
+}
+
+implement ExprParser {
+    function skip_ws(self: *Self) {
+        const n = len(value: self.src);
+        for (self.pos < n && (self.src[self.pos] == ' ' || self.src[self.pos] == '\t' || self.src[self.pos] == '\r')) {
+            self.pos++;
+        }
+    }
+
+    function parse_expr(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        return self.parse_bitor(alloc: alloc);
+    }
+
+    function parse_bitor(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        var lhs = self.parse_bitxor(alloc: alloc)?;
+        errdefer lhs.deinit(alloc: alloc);
+        for (true) {
+            self.skip_ws();
+            if (self.pos < len(value: self.src) && self.src[self.pos] == '|') {
+                self.pos++;
+                var rhs = self.parse_bitxor(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym || rhs.has_sym) { return .Err(.Relocation); }
+                lhs.val = lhs.val | rhs.val;
+            } else {
+                break;
+            }
+        }
+        return .Ok(lhs);
+    }
+
+    function parse_bitxor(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        var lhs = self.parse_bitand(alloc: alloc)?;
+        errdefer lhs.deinit(alloc: alloc);
+        for (true) {
+            self.skip_ws();
+            if (self.pos < len(value: self.src) && self.src[self.pos] == '^') {
+                self.pos++;
+                var rhs = self.parse_bitand(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym || rhs.has_sym) { return .Err(.Relocation); }
+                lhs.val = lhs.val ^ rhs.val;
+            } else {
+                break;
+            }
+        }
+        return .Ok(lhs);
+    }
+
+    function parse_bitand(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        var lhs = self.parse_shift(alloc: alloc)?;
+        errdefer lhs.deinit(alloc: alloc);
+        for (true) {
+            self.skip_ws();
+            if (self.pos < len(value: self.src) && self.src[self.pos] == '&') {
+                self.pos++;
+                var rhs = self.parse_shift(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym || rhs.has_sym) { return .Err(.Relocation); }
+                lhs.val = lhs.val & rhs.val;
+            } else {
+                break;
+            }
+        }
+        return .Ok(lhs);
+    }
+
+    function parse_shift(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        var lhs = self.parse_add(alloc: alloc)?;
+        errdefer lhs.deinit(alloc: alloc);
+        for (true) {
+            self.skip_ws();
+            if (self.pos + 1usize < len(value: self.src) && self.src[self.pos] == '<' && self.src[self.pos + 1usize] == '<') {
+                self.pos += 2usize;
+                var rhs = self.parse_add(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym || rhs.has_sym) { return .Err(.Relocation); }
+                lhs.val = Int64.bit_cast(value: UInt64.bit_cast(value: lhs.val) << (UInt64.bit_cast(value: rhs.val) & 63u64));
+            } else if (self.pos + 1usize < len(value: self.src) && self.src[self.pos] == '>' && self.src[self.pos + 1usize] == '>') {
+                self.pos += 2usize;
+                var rhs = self.parse_add(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym || rhs.has_sym) { return .Err(.Relocation); }
+                lhs.val = lhs.val >> (rhs.val & 63i64);
+            } else {
+                break;
+            }
+        }
+        return .Ok(lhs);
+    }
+
+    function parse_add(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        var lhs = self.parse_mul(alloc: alloc)?;
+        errdefer lhs.deinit(alloc: alloc);
+        for (true) {
+            self.skip_ws();
+            if (self.pos >= len(value: self.src)) { break; }
+            const c = self.src[self.pos];
+            if (c == '+') {
+                self.pos++;
+                var rhs = self.parse_mul(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym && rhs.has_sym) { return .Err(.Relocation); }
+                if (rhs.has_sym) {
+                    lhs.has_sym = true;
+                    lhs.sym_sec = rhs.sym_sec;
+                    lhs.sym_name.clear();
+                    _ = lhs.sym_name.push_str(alloc: alloc, text: rhs.sym_name.as_bytes())?;
+                }
+                lhs.val = lhs.val.wrapping_add(other: rhs.val);
+            } else if (c == '-') {
+                self.pos++;
+                var rhs = self.parse_mul(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym && rhs.has_sym) {
+                    if (lhs.sym_sec >= 0i32 && lhs.sym_sec == rhs.sym_sec) {
+                        lhs.has_sym = false;
+                        lhs.sym_sec = -1i32;
+                        lhs.sym_name.clear();
+                        lhs.val = lhs.val.wrapping_sub(other: rhs.val);
+                    } else {
+                        return .Err(.Relocation);
+                    }
+                } else if (rhs.has_sym) {
+                    return .Err(.Relocation);
+                } else {
+                    lhs.val = lhs.val.wrapping_sub(other: rhs.val);
+                }
+            } else {
+                break;
+            }
+        }
+        return .Ok(lhs);
+    }
+
+    function parse_mul(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        var lhs = self.parse_unary(alloc: alloc)?;
+        errdefer lhs.deinit(alloc: alloc);
+        for (true) {
+            self.skip_ws();
+            if (self.pos >= len(value: self.src)) { break; }
+            const c = self.src[self.pos];
+            if (c == '*' || c == '/' || c == '%') {
+                self.pos++;
+                var rhs = self.parse_unary(alloc: alloc)?;
+                defer rhs.deinit(alloc: alloc);
+                if (lhs.has_sym || rhs.has_sym) { return .Err(.Relocation); }
+                if (c == '*') {
+                    lhs.val = lhs.val.wrapping_mul(other: rhs.val);
+                } else {
+                    if (rhs.val == 0i64) { return .Err(.Syntax); }
+                    if (c == '/') { lhs.val = lhs.val / rhs.val; }
+                    else { lhs.val = lhs.val % rhs.val; }
+                }
+            } else {
+                break;
+            }
+        }
+        return .Ok(lhs);
+    }
+
+    function parse_unary(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        self.skip_ws();
+        if (self.pos >= len(value: self.src)) { return .Err(.Syntax); }
+        const c = self.src[self.pos];
+        if (c == '+') {
+            self.pos++;
+            return self.parse_unary(alloc: alloc);
+        }
+        if (c == '-') {
+            self.pos++;
+            var inner = self.parse_unary(alloc: alloc)?;
+            errdefer inner.deinit(alloc: alloc);
+            if (inner.has_sym) { return .Err(.Relocation); }
+            inner.val = 0i64.wrapping_sub(other: inner.val);
+            return .Ok(inner);
+        }
+        if (c == '~') {
+            self.pos++;
+            var inner = self.parse_unary(alloc: alloc)?;
+            errdefer inner.deinit(alloc: alloc);
+            if (inner.has_sym) { return .Err(.Relocation); }
+            inner.val = ~inner.val;
+            return .Ok(inner);
+        }
+        return self.parse_primary(alloc: alloc);
+    }
+
+    function parse_primary(self: *Self, alloc: mem.Allocator): result.Result<EvalResult, AsmError> {
+        self.skip_ws();
+        const n = len(value: self.src);
+        if (self.pos >= n) { return .Err(.Syntax); }
+        const c = self.src[self.pos];
+
+        if (c == '(') {
+            self.pos++;
+            var inner = self.parse_expr(alloc: alloc)?;
+            errdefer inner.deinit(alloc: alloc);
+            self.skip_ws();
+            if (self.pos >= n || self.src[self.pos] != ')') { return .Err(.Syntax); }
+            self.pos++;
+            return .Ok(inner);
+        }
+
+        if (c == '\'') {
+            if (self.pos + 2usize >= n) { return .Err(.Syntax); }
+            var ch = self.src[self.pos + 1usize];
+            if (ch == '\\' && self.pos + 3usize < n) {
+                const esc = self.src[self.pos + 2usize];
+                if (esc == 'n') { ch = '\n'; }
+                else if (esc == 't') { ch = '\t'; }
+                else if (esc == 'r') { ch = '\r'; }
+                else if (esc == '0') { ch = 0u8; }
+                else { ch = esc; }
+                if (self.src[self.pos + 3usize] != '\'') { return .Err(.Syntax); }
+                self.pos += 4usize;
+            } else {
+                if (self.src[self.pos + 2usize] != '\'') { return .Err(.Syntax); }
+                self.pos += 3usize;
+            }
+            return .Ok(EvalResult.init_const(v: Int64(value: ch)));
+        }
+
+        if (is_digit(b: c)) {
+            const start = self.pos;
+            if (c == '0' && self.pos + 1usize < n && (self.src[self.pos + 1usize] == 'x' || self.src[self.pos + 1usize] == 'X')) {
+                self.pos += 2usize;
+                var acc = 0u64;
+                if (self.pos >= n || !is_hex_digit(b: self.src[self.pos])) { return .Err(.Syntax); }
+                for (self.pos < n && is_hex_digit(b: self.src[self.pos])) {
+                    acc = (acc << 4u64) | hex_val(b: self.src[self.pos]);
+                    self.pos++;
+                }
+                return .Ok(EvalResult.init_const(v: Int64.bit_cast(value: acc)));
+            }
+            if (c == '0' && self.pos + 1usize < n && (self.src[self.pos + 1usize] == 'b' || self.src[self.pos + 1usize] == 'B')) {
+                self.pos += 2usize;
+                var acc = 0u64;
+                for (self.pos < n && (self.src[self.pos] == '0' || self.src[self.pos] == '1')) {
+                    acc = (acc << 1u64) | UInt64(value: self.src[self.pos] - '0');
+                    self.pos++;
+                }
+                return .Ok(EvalResult.init_const(v: Int64.bit_cast(value: acc)));
+            }
+            for (self.pos < n && is_digit(b: self.src[self.pos])) {
+                self.pos++;
+            }
+            // Check local numeric label ref like `1f` or `1b`
+            if (self.pos < n && (self.src[self.pos] == 'f' || self.src[self.pos] == 'b' || self.src[self.pos] == 'F' || self.src[self.pos] == 'B')) {
+                const dir = ascii_lower_byte(b: self.src[self.pos]);
+                const num = parse_u64_dec(s: self.src[start:self.pos]);
+                self.pos++;
+                return self.resolve_num_label(alloc: alloc, num: num, forward: dir == 'f');
+            }
+            const num = parse_u64_dec(s: self.src[start:self.pos]);
+            return .Ok(EvalResult.init_const(v: Int64.bit_cast(value: num)));
+        }
+
+        if (is_ident_start(b: c)) {
+            const start = self.pos;
+            self.pos++;
+            for (self.pos < n && is_ident_cont(b: self.src[self.pos])) {
+                self.pos++;
+            }
+            const ident = self.src[start:self.pos];
+            if (ident == ".") {
+                return .Ok(EvalResult(
+                    has_sym: true,
+                    sym_name: collections.String.init(),
+                    sym_sec: self.cur_sec,
+                    val: Int64.bit_cast(value: self.cur_off),
+                ));
+            }
+            if let .Some(sidx) = self.asm_ref.find_sym(name: ident) {
+                const sd = &self.asm_ref.symbols.as_slice()[sidx];
+                if (sd.sec_idx == -2i32) {
+                    return .Ok(EvalResult.init_const(v: sd.equ_val));
+                }
+                if (sd.defined) {
+                    const s = collections.String.from_bytes(alloc: alloc, bytes: ident)?;
+                    return .Ok(EvalResult(
+                        has_sym: true,
+                        sym_name: s,
+                        sym_sec: sd.sec_idx,
+                        val: Int64.bit_cast(value: sd.offset),
+                    ));
+                }
+            }
+            if (self.allow_undef) {
+                const s = collections.String.from_bytes(alloc: alloc, bytes: ident)?;
+                return .Ok(EvalResult(has_sym: true, sym_name: s, sym_sec: -1i32, val: 0i64));
+            }
+            return .Err(.UndefinedSymbol);
+        }
+
+        return .Err(.Syntax);
+    }
+
+    function resolve_num_label(self: *Self, alloc: mem.Allocator, num: UInt64, forward: Bool): result.Result<EvalResult, AsmError> {
+        const lbls = self.asm_ref.num_labels.as_slice();
+        var best_idx = option.Option<USize>.None;
+        var i = 0usize;
+        for (i < len(value: lbls)) {
+            if (lbls[i].num == num) {
+                if (forward) {
+                    if (lbls[i].stmt_idx > self.stmt_idx) {
+                        best_idx = .Some(i);
+                        break;
+                    }
+                } else {
+                    if (lbls[i].stmt_idx <= self.stmt_idx) {
+                        best_idx = .Some(i);
+                    }
+                }
+            }
+            i++;
+        }
+        switch (best_idx) {
+            case .Some(value: idx): {
+                const nl = &lbls[idx];
+                const s = collections.String.from_bytes(alloc: alloc, bytes: nl.sym_name.as_bytes())?;
+                return .Ok(EvalResult(
+                    has_sym: true,
+                    sym_name: s,
+                    sym_sec: nl.sec_idx,
+                    val: Int64.bit_cast(value: nl.offset),
+                ));
+            }
+            case .None: {
+                if (self.allow_undef_num) {
+                    return .Ok(EvalResult.init_const(v: 0i64));
+                }
+                return .Err(.UndefinedSymbol);
+            }
+        }
+    }
+}
+
+function parse_u64_dec(s: []const Byte): UInt64 {
+    var acc = 0u64;
+    var i = 0usize;
+    for (i < len(value: s)) {
+        acc = acc * 10u64 + UInt64(value: s[i] - '0');
+        i++;
+    }
+    return acc;
+}
+
+function eval_expr_str(
+    alloc: mem.Allocator,
+    asm_ref: *const Assembler,
+    text: []const Byte,
+    cur_sec: Int32,
+    cur_off: UInt64,
+    stmt_idx: USize,
+    allow_undef: Bool,
+): result.Result<EvalResult, AsmError> {
+    return eval_expr_str_ex(
+        alloc: alloc, asm_ref: asm_ref, text: text,
+        cur_sec: cur_sec, cur_off: cur_off, stmt_idx: stmt_idx,
+        allow_undef: allow_undef, allow_undef_num: allow_undef,
+    );
+}
+
+function eval_expr_str_ex(
+    alloc: mem.Allocator,
+    asm_ref: *const Assembler,
+    text: []const Byte,
+    cur_sec: Int32,
+    cur_off: UInt64,
+    stmt_idx: USize,
+    allow_undef: Bool,
+    allow_undef_num: Bool,
+): result.Result<EvalResult, AsmError> {
+    var p = ExprParser(
+        src: text,
+        pos: 0usize,
+        asm_ref: asm_ref,
+        cur_sec: cur_sec,
+        cur_off: cur_off,
+        stmt_idx: stmt_idx,
+        allow_undef: allow_undef,
+        allow_undef_num: allow_undef_num,
+    );
+    var res = p.parse_expr(alloc: alloc)?;
+    errdefer res.deinit(alloc: alloc);
+    p.skip_ws();
+    if (p.pos < len(value: p.src)) {
+        return .Err(.Syntax);
+    }
+    return .Ok(res);
+}
+
+// ============================================================================
+// Comma-aware Argument Splitter & Quoted String Decoder
+// ============================================================================
+
+function split_top_level(alloc: mem.Allocator, raw: []const Byte, sep: Byte): result.Result<collections.Vec<collections.String>, AsmError> {
+    var out = collections.vec_empty<collections.String>();
+    errdefer {
+        var i = 0usize;
+        for (i < out.len()) {
+            if let .Some(s) = out.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        out.deinit(alloc: alloc);
+    }
+    const n = len(value: raw);
+    var start = 0usize;
+    var depth_paren = 0i32;
+    var depth_brack = 0i32;
+    var in_str = false;
+    var i = 0usize;
+    for (i < n) {
+        const c = raw[i];
+        if (in_str) {
+            if (c == '\\' && i + 1usize < n) { i += 2usize; continue; }
+            if (c == '"') { in_str = false; }
+            i++;
+            continue;
+        }
+        if (c == '"') { in_str = true; i++; continue; }
+        if (c == '(') { depth_paren++; }
+        else if (c == ')') { depth_paren--; }
+        else if (c == '[') { depth_brack++; }
+        else if (c == ']') { depth_brack--; }
+        else if (c == sep && depth_paren == 0i32 && depth_brack == 0i32) {
+            const part = slices.trim(s: raw[start:i]);
+            const s = collections.String.from_bytes(alloc: alloc, bytes: part)?;
+            _ = out.push(alloc: alloc, value: s)?;
+            start = i + 1usize;
+        }
+        i++;
+    }
+    const tail = slices.trim(s: raw[start:n]);
+    if (len(value: tail) > 0usize || !out.is_empty()) {
+        const s = collections.String.from_bytes(alloc: alloc, bytes: tail)?;
+        _ = out.push(alloc: alloc, value: s)?;
+    }
+    return .Ok(out);
+}
+
+function unquote_asm_string(alloc: mem.Allocator, raw: []const Byte): result.Result<collections.Vec<Byte>, AsmError> {
+    const t = slices.trim(s: raw);
+    const n = len(value: t);
+    if (n < 2usize || t[0usize] != '"' || t[n - 1usize] != '"') {
+        return .Err(.Syntax);
+    }
+    var out = collections.vec_empty<Byte>();
+    errdefer out.deinit(alloc: alloc);
+    var i = 1usize;
+    for (i < n - 1usize) {
+        const c = t[i];
+        if (c == '\\' && i + 1usize < n - 1usize) {
+            i++;
+            const e = t[i];
+            if (e == 'n') { _ = out.push(alloc: alloc, value: '\n')?; }
+            else if (e == 'r') { _ = out.push(alloc: alloc, value: '\r')?; }
+            else if (e == 't') { _ = out.push(alloc: alloc, value: '\t')?; }
+            else if (e == '0') { _ = out.push(alloc: alloc, value: 0u8)?; }
+            else if (e == '\\') { _ = out.push(alloc: alloc, value: '\\')?; }
+            else if (e == '"') { _ = out.push(alloc: alloc, value: '"')?; }
+            else if (e == 'x' && i + 2usize < n - 1usize && is_hex_digit(b: t[i + 1usize]) && is_hex_digit(b: t[i + 2usize])) {
+                const b = Byte.truncate(value: (hex_val(b: t[i + 1usize]) << 4u64) | hex_val(b: t[i + 2usize]));
+                _ = out.push(alloc: alloc, value: b)?;
+                i += 2usize;
+            } else {
+                _ = out.push(alloc: alloc, value: e)?;
+            }
+        } else {
+            _ = out.push(alloc: alloc, value: c)?;
+        }
+        i++;
+    }
+    return .Ok(out);
+}
+
+// ============================================================================
+// Operand Parsers (AT&T and Intel)
+// ============================================================================
+
+function parse_att_reg(raw: []const Byte): result.Result<RegInfo, AsmError> {
+    const t = slices.trim(s: raw);
+    if (len(value: t) < 2usize || t[0usize] != '%') {
+        return .Err(.Operand);
+    }
+    if let .Some(r) = lookup_reg(raw: t[1usize:len(value: t)]) {
+        return .Ok(r);
+    }
+    return .Err(.Operand);
+}
+
+function parse_att_operand(alloc: mem.Allocator, raw_in: []const Byte): result.Result<Operand, AsmError> {
+    var s = slices.trim(s: raw_in);
+    var op = Operand.empty();
+    errdefer op.deinit(alloc: alloc);
+
+    if (len(value: s) == 0usize) {
+        return .Err(.Operand);
+    }
+    if (s[0usize] == '*') {
+        op.indirect = true;
+        s = slices.trim(s: s[1usize:len(value: s)]);
+        if (len(value: s) == 0usize) { return .Err(.Operand); }
+    }
+    if (s[0usize] == '$') {
+        op.kind = OP_IMM;
+        _ = op.expr.push_str(alloc: alloc, text: slices.trim(s: s[1usize:len(value: s)]))?;
+        return .Ok(op);
+    }
+    if (s[0usize] == '%') {
+        op.kind = OP_REG;
+        op.reg = parse_att_reg(raw: s)?;
+        return .Ok(op);
+    }
+    // Check memory operand: `disp(base,index,scale)`
+    if let .Some(lp) = slices.last_index_of(haystack: s, needle: "(") {
+        if (s[len(value: s) - 1usize] == ')') {
+            const inside = s[lp + 1usize:len(value: s) - 1usize];
+            if (slices.contains(haystack: inside, needle: "%")) {
+                op.kind = OP_MEM;
+                const disp = slices.trim(s: s[0usize:lp]);
+                if (len(value: disp) > 0usize) {
+                    _ = op.expr.push_str(alloc: alloc, text: disp)?;
+                }
+                var parts = split_top_level(alloc: alloc, raw: inside, sep: ',')?;
+                defer {
+                    var pi = 0usize;
+                    for (pi < parts.len()) {
+                        if let .Some(p) = parts.get_mut_ptr(index: pi) { p.deinit(alloc: alloc); }
+                        pi++;
+                    }
+                    parts.deinit(alloc: alloc);
+                }
+                if (parts.len() > 3usize) { return .Err(.Operand); }
+                if (parts.len() >= 1usize && !parts.as_slice()[0usize].is_empty()) {
+                    op.base = parse_att_reg(raw: parts.as_slice()[0usize].as_bytes())?;
+                }
+                if (parts.len() >= 2usize && !parts.as_slice()[1usize].is_empty()) {
+                    op.index = parse_att_reg(raw: parts.as_slice()[1usize].as_bytes())?;
+                    if (op.index.class != REG_GPR || op.index.num == 4u8) {
+                        return .Err(.Operand); // RSP cannot be SIB index
+                    }
+                }
+                if (parts.len() >= 3usize && !parts.as_slice()[2usize].is_empty()) {
+                    const sc = parse_u64_dec(s: parts.as_slice()[2usize].as_bytes());
+                    if (sc != 1u64 && sc != 2u64 && sc != 4u64 && sc != 8u64) { return .Err(.Operand); }
+                    op.scale = Byte.truncate(value: sc);
+                }
+                return .Ok(op);
+            }
+        }
+    }
+    // Bare symbol / expression
+    op.kind = OP_SYM;
+    _ = op.expr.push_str(alloc: alloc, text: s)?;
+    return .Ok(op);
+}
+
+function strip_intel_size_prefix(raw: []const Byte, out_size: *UInt8): []const Byte {
+    var s = slices.trim(s: raw);
+    var lw: [16usize]Byte = [16usize]Byte{
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    };
+    const n = lower_copy(buf: lw[0usize:16usize], src: s);
+    const low = lw[0usize:n];
+    var skip = 0usize;
+    if (slices.starts_with(haystack: low, prefix: "byte ptr")) { out_size.* = 1u8; skip = 8usize; }
+    else if (slices.starts_with(haystack: low, prefix: "word ptr")) { out_size.* = 2u8; skip = 8usize; }
+    else if (slices.starts_with(haystack: low, prefix: "dword ptr")) { out_size.* = 4u8; skip = 9usize; }
+    else if (slices.starts_with(haystack: low, prefix: "qword ptr")) { out_size.* = 8u8; skip = 9usize; }
+    else if (slices.starts_with(haystack: low, prefix: "xmmword ptr")) { out_size.* = 16u8; skip = 11usize; }
+    if (skip > 0usize) {
+        return slices.trim(s: s[skip:len(value: s)]);
+    }
+    return s;
+}
+
+function parse_intel_operand(alloc: mem.Allocator, raw_in: []const Byte): result.Result<Operand, AsmError> {
+    var op = Operand.empty();
+    errdefer op.deinit(alloc: alloc);
+
+    var msize = 0u8;
+    const s = strip_intel_size_prefix(raw: raw_in, out_size: &msize);
+    const n = len(value: s);
+    if (n == 0usize) { return .Err(.Operand); }
+
+    if (s[0usize] == '[' && s[n - 1usize] == ']') {
+        op.kind = OP_MEM;
+        op.mem_size = msize;
+        const inner = slices.trim(s: s[1usize:n - 1usize]);
+        parse_intel_mem_expr(alloc: alloc, inner: inner, op: &op)?;
+        return .Ok(op);
+    }
+
+    if let .Some(r) = lookup_reg(raw: s) {
+        op.kind = OP_REG;
+        op.reg = r;
+        return .Ok(op);
+    }
+
+    // Immediate or symbol expression
+    const first = s[0usize];
+    if (is_digit(b: first) || first == '-' || first == '+' || first == '(' || first == '\'') {
+        op.kind = OP_IMM;
+        _ = op.expr.push_str(alloc: alloc, text: s)?;
+        return .Ok(op);
+    }
+    op.kind = OP_SYM;
+    _ = op.expr.push_str(alloc: alloc, text: s)?;
+    return .Ok(op);
+}
+
+function parse_intel_mem_expr(alloc: mem.Allocator, inner: []const Byte, op: *Operand): result.Result<Void, AsmError> {
+    // Split by top-level '+' and '-' keeping signs on terms.
+    const n = len(value: inner);
+    var pos = 0usize;
+    var sign = 1i32;
+    for (pos < n) {
+        for (pos < n && (inner[pos] == ' ' || inner[pos] == '\t')) { pos++; }
+        if (pos >= n) { break; }
+        if (inner[pos] == '+') { sign = 1i32; pos++; continue; }
+        if (inner[pos] == '-') { sign = -1i32; pos++; continue; }
+
+        const start = pos;
+        for (pos < n && inner[pos] != '+' && inner[pos] != '-') { pos++; }
+        const term = slices.trim(s: inner[start:pos]);
+        if (len(value: term) == 0usize) { continue; }
+
+        // Check `reg*scale` or `scale*reg`
+        if let .Some(star) = slices.index_of(haystack: term, needle: "*") {
+            const lhs = slices.trim(s: term[0usize:star]);
+            const rhs = slices.trim(s: term[star + 1usize:len(value: term)]);
+            if let .Some(r) = lookup_reg(raw: lhs) {
+                const sc = parse_u64_dec(s: rhs);
+                if (r.class != REG_GPR || r.num == 4u8 || (sc != 1u64 && sc != 2u64 && sc != 4u64 && sc != 8u64)) {
+                    return .Err(.Operand);
+                }
+                op.index = r;
+                op.scale = Byte.truncate(value: sc);
+                continue;
+            }
+            if let .Some(r) = lookup_reg(raw: rhs) {
+                const sc = parse_u64_dec(s: lhs);
+                if (r.class != REG_GPR || r.num == 4u8 || (sc != 1u64 && sc != 2u64 && sc != 4u64 && sc != 8u64)) {
+                    return .Err(.Operand);
+                }
+                op.index = r;
+                op.scale = Byte.truncate(value: sc);
+                continue;
+            }
+        }
+
+        if (sign == 1i32) {
+            if let .Some(r) = lookup_reg(raw: term) {
+                if (op.base.class == REG_NONE) {
+                    op.base = r;
+                } else if (op.index.class == REG_NONE) {
+                    if (r.class != REG_GPR || r.num == 4u8) { return .Err(.Operand); }
+                    op.index = r;
+                    op.scale = 1u8;
+                } else {
+                    return .Err(.Operand);
+                }
+                continue;
+            }
+        }
+
+        if (!op.expr.is_empty()) {
+            _ = op.expr.push_byte(alloc: alloc, b: if (sign < 0i32) { '-' } else { '+' })?;
+        } else if (sign < 0i32) {
+            _ = op.expr.push_byte(alloc: alloc, b: '-')?;
+        }
+        _ = op.expr.push_str(alloc: alloc, text: term)?;
+    }
+    return .Ok(());
+}
+
+// ============================================================================
+// x86-64 Instruction Encoding Helpers
+// ============================================================================
+
+type EncBuf struct {
+    bytes: collections.Vec<Byte>
+    fixups: collections.Vec<PendingFixup>
+}
+
+implement EncBuf {
+    function init(): EncBuf {
+        return EncBuf(
+            bytes: collections.vec_empty<Byte>(),
+            fixups: collections.vec_empty<PendingFixup>(),
+        );
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.bytes.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.fixups.len()) {
+            if let .Some(f) = self.fixups.get_mut_ptr(index: i) { f.deinit(alloc: alloc); }
+            i++;
+        }
+        self.fixups.deinit(alloc: alloc);
+    }
+
+    function push(self: *Self, alloc: mem.Allocator, b: Byte): result.Result<Void, mem.AllocError> {
+        _ = self.bytes.push(alloc: alloc, value: b)?;
+        return .Ok(());
+    }
+
+    function push_u32(self: *Self, alloc: mem.Allocator, v: UInt32): result.Result<Void, mem.AllocError> {
+        return elf64.append_u32_le(out: &self.bytes, alloc: alloc, v: v);
+    }
+
+    function push_u64(self: *Self, alloc: mem.Allocator, v: UInt64): result.Result<Void, mem.AllocError> {
+        return elf64.append_u64_le(out: &self.bytes, alloc: alloc, v: v);
+    }
+
+    function add_fixup(
+        self: *Self,
+        alloc: mem.Allocator,
+        sec_idx: USize,
+        base_off: UInt64,
+        kind: UInt8,
+        expr: []const Byte,
+        stmt_idx: USize,
+    ): result.Result<Void, mem.AllocError> {
+        const s = collections.String.from_bytes(alloc: alloc, bytes: expr)?;
+        _ = self.fixups.push(alloc: alloc, value: PendingFixup(
+            sec_idx: sec_idx,
+            offset: base_off + UInt64(value: self.bytes.len()),
+            inst_end: 0u64,
+            kind: kind,
+            expr_text: s,
+            stmt_idx: stmt_idx,
+            pc_off: base_off,
+        ))?;
+        return .Ok(());
+    }
+}
+
+function emit_rex(
+    enc: *EncBuf,
+    alloc: mem.Allocator,
+    w: Bool,
+    r: Bool,
+    x: Bool,
+    b: Bool,
+    force_rex: Bool,
+    forbid_high8: Bool,
+): result.Result<Void, AsmError> {
+    var rex = 0x40u8;
+    if (w) { rex = rex | 0x08u8; }
+    if (r) { rex = rex | 0x04u8; }
+    if (x) { rex = rex | 0x02u8; }
+    if (b) { rex = rex | 0x01u8; }
+    const need = w || r || x || b || force_rex;
+    if (need) {
+        if (forbid_high8) { return .Err(.Encode); }
+        enc.push(alloc: alloc, b: rex)?;
+    }
+    return .Ok(());
+}
+
+function scale_bits(scale: UInt8): UInt8 {
+    if (scale == 2u8) { return 1u8; }
+    if (scale == 4u8) { return 2u8; }
+    if (scale == 8u8) { return 3u8; }
+    return 0u8;
+}
+
+function emit_modrm_mem(
+    enc: *EncBuf,
+    alloc: mem.Allocator,
+    asm_ref: *const Assembler,
+    sec_idx: USize,
+    base_off: UInt64,
+    stmt_idx: USize,
+    reg_field: UInt8,
+    mem_op: *const Operand,
+): result.Result<Void, AsmError> {
+    const rf = (reg_field & 7u8) << 3u8;
+
+    // RIP-relative: [rip + sym + disp]
+    if (mem_op.base.class == REG_RIP) {
+        if (mem_op.index.class != REG_NONE) { return .Err(.Operand); }
+        enc.push(alloc: alloc, b: rf | 5u8)?; // mod=0, rm=5
+        if (!mem_op.expr.is_empty()) {
+            enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_RIP_REL32, expr: mem_op.expr.as_bytes(), stmt_idx: stmt_idx)?;
+        }
+        enc.push_u32(alloc: alloc, v: 0u32)?;
+        return .Ok(());
+    }
+
+    // Evaluate displacement if constant
+    var has_sym_disp = false;
+    var disp = 0i64;
+    if (!mem_op.expr.is_empty()) {
+        var ev = eval_expr_str(
+            alloc: alloc, asm_ref: asm_ref, text: mem_op.expr.as_bytes(),
+            cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))),
+            cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true,
+        )?;
+        defer ev.deinit(alloc: alloc);
+        if (ev.has_sym) {
+            has_sym_disp = true;
+        } else {
+            disp = ev.val;
+        }
+    }
+
+    // Pure displacement (no base, no index): SIB 0x25 + disp32
+    if (mem_op.base.class == REG_NONE && mem_op.index.class == REG_NONE) {
+        enc.push(alloc: alloc, b: rf | 4u8)?;
+        enc.push(alloc: alloc, b: 0x25u8)?;
+        if (has_sym_disp) {
+            enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM32S, expr: mem_op.expr.as_bytes(), stmt_idx: stmt_idx)?;
+            enc.push_u32(alloc: alloc, v: 0u32)?;
+        } else {
+            enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: disp)))?;
+        }
+        return .Ok(());
+    }
+
+    // Index without base: mod=0, rm=4, SIB(scale, index, 5) + disp32
+    if (mem_op.base.class == REG_NONE && mem_op.index.class != REG_NONE) {
+        enc.push(alloc: alloc, b: rf | 4u8)?;
+        const sib = (scale_bits(scale: mem_op.scale) << 6u8) | ((mem_op.index.num & 7u8) << 3u8) | 5u8;
+        enc.push(alloc: alloc, b: sib)?;
+        if (has_sym_disp) {
+            enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM32S, expr: mem_op.expr.as_bytes(), stmt_idx: stmt_idx)?;
+            enc.push_u32(alloc: alloc, v: 0u32)?;
+        } else {
+            enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: disp)))?;
+        }
+        return .Ok(());
+    }
+
+    // Has base register
+    const base_low = mem_op.base.num & 7u8;
+    const need_sib = (mem_op.index.class != REG_NONE) || (base_low == 4u8);
+    var mod = 0u8;
+    if (has_sym_disp || disp < -128i64 || disp > 127i64) {
+        mod = 2u8;
+    } else if (disp != 0i64 || base_low == 5u8) {
+        mod = 1u8;
+    }
+
+    const rm = if (need_sib) { 4u8 } else { base_low };
+    enc.push(alloc: alloc, b: (mod << 6u8) | rf | rm)?;
+    if (need_sib) {
+        const idx_bits = if (mem_op.index.class != REG_NONE) { mem_op.index.num & 7u8 } else { 4u8 };
+        const sib = (scale_bits(scale: mem_op.scale) << 6u8) | (idx_bits << 3u8) | base_low;
+        enc.push(alloc: alloc, b: sib)?;
+    }
+
+    if (mod == 1u8) {
+        enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: disp)))?;
+    } else if (mod == 2u8) {
+        if (has_sym_disp) {
+            enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM32S, expr: mem_op.expr.as_bytes(), stmt_idx: stmt_idx)?;
+            enc.push_u32(alloc: alloc, v: 0u32)?;
+        } else {
+            enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: disp)))?;
+        }
+    }
+    return .Ok(());
+}
+
+function mem_rex_b(mem_op: *const Operand): Bool {
+    return mem_op.base.class == REG_GPR && mem_op.base.num >= 8u8;
+}
+
+function mem_rex_x(mem_op: *const Operand): Bool {
+    return mem_op.index.class == REG_GPR && mem_op.index.num >= 8u8;
+}
+
+function lookup_cc(suffix: []const Byte): option.Option<UInt8> {
+    if (suffix == "o") { return .Some(0x0u8); }
+    if (suffix == "no") { return .Some(0x1u8); }
+    if (suffix == "b" || suffix == "c" || suffix == "nae") { return .Some(0x2u8); }
+    if (suffix == "ae" || suffix == "nb" || suffix == "nc") { return .Some(0x3u8); }
+    if (suffix == "e" || suffix == "z") { return .Some(0x4u8); }
+    if (suffix == "ne" || suffix == "nz") { return .Some(0x5u8); }
+    if (suffix == "be" || suffix == "na") { return .Some(0x6u8); }
+    if (suffix == "a" || suffix == "nbe") { return .Some(0x7u8); }
+    if (suffix == "s") { return .Some(0x8u8); }
+    if (suffix == "ns") { return .Some(0x9u8); }
+    if (suffix == "p" || suffix == "pe") { return .Some(0xau8); }
+    if (suffix == "np" || suffix == "po") { return .Some(0xbu8); }
+    if (suffix == "l" || suffix == "nge") { return .Some(0xcu8); }
+    if (suffix == "ge" || suffix == "nl") { return .Some(0xdu8); }
+    if (suffix == "le" || suffix == "ng") { return .Some(0xeu8); }
+    if (suffix == "g" || suffix == "nle") { return .Some(0xfu8); }
+    return .None;
+}
+
+function split_mnem_size(mnem: []const Byte, base_out: []Byte, out_len: *USize): UInt8 {
+    // Strip trailing b/w/l/q for standard GP instructions where applicable.
+    const n = len(value: mnem);
+    if (n == 0usize) { out_len.* = 0usize; return 0u8; }
+
+    // Exact mnemonics that must NOT strip last char
+    if (mnem == "call" || mnem == "jmp" || mnem == "ret" || mnem == "nop"
+        || mnem == "syscall" || mnem == "sub" || mnem == "add" || mnem == "and"
+        || mnem == "or" || mnem == "xor" || mnem == "cmp" || mnem == "test"
+        || mnem == "mov" || mnem == "lea" || mnem == "push" || mnem == "pop"
+        || mnem == "inc" || mnem == "dec" || mnem == "neg" || mnem == "not"
+        || mnem == "mul" || mnem == "imul" || mnem == "div" || mnem == "idiv"
+        || mnem == "shl" || mnem == "sal" || mnem == "shr" || mnem == "sar"
+        || mnem == "rol" || mnem == "ror" || mnem == "xchg" || mnem == "bswap"
+        || mnem == "popcnt" || mnem == "tzcnt" || mnem == "lzcnt"
+        || mnem == "xadd" || mnem == "cmpxchg" || mnem == "movabs"
+        || mnem == "bt" || mnem == "bts" || mnem == "btr" || mnem == "btc"
+        || mnem == "bsf" || mnem == "bsr"
+        || mnem == "movzx" || mnem == "movsx" || mnem == "movsxd"
+        || mnem == "movss" || mnem == "movsd" || mnem == "movaps" || mnem == "movups"
+        || mnem == "movdqa" || mnem == "movdqu" || mnem == "movd"
+        || mnem == "addss" || mnem == "addsd" || mnem == "subss" || mnem == "subsd"
+        || mnem == "mulss" || mnem == "mulsd" || mnem == "divss" || mnem == "divsd"
+        || mnem == "sqrtss" || mnem == "sqrtsd" || mnem == "minss" || mnem == "minsd"
+        || mnem == "maxss" || mnem == "maxsd" || mnem == "ucomiss" || mnem == "ucomisd"
+        || mnem == "comiss" || mnem == "comisd" || mnem == "xorps" || mnem == "xorpd"
+        || mnem == "pxor" || mnem == "andps" || mnem == "andpd" || mnem == "orps" || mnem == "orpd"
+        || mnem == "pand" || mnem == "por"
+        || mnem == "paddb" || mnem == "paddw" || mnem == "paddd" || mnem == "paddq"
+        || mnem == "psubb" || mnem == "psubw" || mnem == "psubd" || mnem == "psubq"
+        || mnem == "cvtss2sd" || mnem == "cvtsd2ss") {
+        out_len.* = lower_copy(buf: base_out, src: mnem);
+        return 0u8;
+    }
+
+    const last = mnem[n - 1usize];
+    if (n >= 3usize && (last == 'b' || last == 'w' || last == 'l' || last == 'q')) {
+        const stem = mnem[0usize:n - 1usize];
+        if (stem == "mov" || stem == "add" || stem == "sub" || stem == "and" || stem == "or"
+            || stem == "xor" || stem == "adc" || stem == "sbb" || stem == "cmp" || stem == "test"
+            || stem == "lea" || stem == "push" || stem == "pop" || stem == "inc" || stem == "dec"
+            || stem == "neg" || stem == "not" || stem == "mul" || stem == "imul" || stem == "div"
+            || stem == "idiv" || stem == "shl" || stem == "sal" || stem == "shr" || stem == "sar"
+            || stem == "rol" || stem == "ror" || stem == "xchg" || stem == "bswap"
+            || stem == "popcnt" || stem == "tzcnt" || stem == "lzcnt"
+            || stem == "xadd" || stem == "cmpxchg" || stem == "movabs"
+            || stem == "bt" || stem == "bts" || stem == "btr" || stem == "btc"
+            || stem == "bsf" || stem == "bsr"
+            || stem == "cvtsi2ss" || stem == "cvtsi2sd" || stem == "cvttss2si" || stem == "cvttsd2si"
+            || slices.starts_with(haystack: stem, prefix: "cmov")) {
+            out_len.* = lower_copy(buf: base_out, src: stem);
+            if (last == 'b') { return 1u8; }
+            if (last == 'w') { return 2u8; }
+            if (last == 'l') { return 4u8; }
+            return 8u8;
+        }
+    }
+
+    out_len.* = lower_copy(buf: base_out, src: mnem);
+    return 0u8;
+}
+
+function infer_size(hint: UInt8, a: *const Operand, b: *const Operand): UInt8 {
+    if (hint != 0u8) { return hint; }
+    if (a.kind == OP_REG && a.reg.class == REG_GPR) { return a.reg.size; }
+    if (b.kind == OP_REG && b.reg.class == REG_GPR) { return b.reg.size; }
+    if (a.kind == OP_MEM && a.mem_size != 0u8) { return a.mem_size; }
+    if (b.kind == OP_MEM && b.mem_size != 0u8) { return b.mem_size; }
+    return 0u8;
+}
+
+function alu_ext_code(stem: []const Byte): option.Option<UInt8> {
+    if (stem == "add") { return .Some(0u8); }
+    if (stem == "or") { return .Some(1u8); }
+    if (stem == "adc") { return .Some(2u8); }
+    if (stem == "sbb") { return .Some(3u8); }
+    if (stem == "and") { return .Some(4u8); }
+    if (stem == "sub") { return .Some(5u8); }
+    if (stem == "xor") { return .Some(6u8); }
+    if (stem == "cmp") { return .Some(7u8); }
+    return .None;
+}
+
+function shift_ext_code(stem: []const Byte): option.Option<UInt8> {
+    if (stem == "rol") { return .Some(0u8); }
+    if (stem == "ror") { return .Some(1u8); }
+    if (stem == "shl" || stem == "sal") { return .Some(4u8); }
+    if (stem == "shr") { return .Some(5u8); }
+    if (stem == "sar") { return .Some(7u8); }
+    return .None;
+}
+
+function encode_zero_op(enc: *EncBuf, alloc: mem.Allocator, mnem: []const Byte): result.Result<Bool, mem.AllocError> {
+    if (mnem == "nop") { enc.push(alloc: alloc, b: 0x90u8)?; return .Ok(true); }
+    if (mnem == "ret" || mnem == "retq") { enc.push(alloc: alloc, b: 0xc3u8)?; return .Ok(true); }
+    if (mnem == "int3") { enc.push(alloc: alloc, b: 0xccu8)?; return .Ok(true); }
+    if (mnem == "hlt") { enc.push(alloc: alloc, b: 0xf4u8)?; return .Ok(true); }
+    if (mnem == "cld") { enc.push(alloc: alloc, b: 0xfcu8)?; return .Ok(true); }
+    if (mnem == "std") { enc.push(alloc: alloc, b: 0xfdu8)?; return .Ok(true); }
+    if (mnem == "clc") { enc.push(alloc: alloc, b: 0xf8u8)?; return .Ok(true); }
+    if (mnem == "stc") { enc.push(alloc: alloc, b: 0xf9u8)?; return .Ok(true); }
+    if (mnem == "cmc") { enc.push(alloc: alloc, b: 0xf5u8)?; return .Ok(true); }
+    if (mnem == "cwde" || mnem == "cwtl") { enc.push(alloc: alloc, b: 0x98u8)?; return .Ok(true); }
+    if (mnem == "cdq" || mnem == "cltd") { enc.push(alloc: alloc, b: 0x99u8)?; return .Ok(true); }
+    if (mnem == "movsb") { enc.push(alloc: alloc, b: 0xa4u8)?; return .Ok(true); }
+    if (mnem == "movsw") { enc.push(alloc: alloc, b: 0x66u8)?; enc.push(alloc: alloc, b: 0xa5u8)?; return .Ok(true); }
+    if (mnem == "movsl" || mnem == "movsd") { enc.push(alloc: alloc, b: 0xa5u8)?; return .Ok(true); }
+    if (mnem == "movsq") { enc.push(alloc: alloc, b: 0x48u8)?; enc.push(alloc: alloc, b: 0xa5u8)?; return .Ok(true); }
+    if (mnem == "stosb") { enc.push(alloc: alloc, b: 0xaau8)?; return .Ok(true); }
+    if (mnem == "stosw") { enc.push(alloc: alloc, b: 0x66u8)?; enc.push(alloc: alloc, b: 0xabu8)?; return .Ok(true); }
+    if (mnem == "stosl" || mnem == "stosd") { enc.push(alloc: alloc, b: 0xabu8)?; return .Ok(true); }
+    if (mnem == "stosq") { enc.push(alloc: alloc, b: 0x48u8)?; enc.push(alloc: alloc, b: 0xabu8)?; return .Ok(true); }
+    if (mnem == "cmpsb") { enc.push(alloc: alloc, b: 0xa6u8)?; return .Ok(true); }
+    if (mnem == "scasb") { enc.push(alloc: alloc, b: 0xaeu8)?; return .Ok(true); }
+    if (mnem == "ud2") { enc.push(alloc: alloc, b: 0x0fu8)?; enc.push(alloc: alloc, b: 0x0bu8)?; return .Ok(true); }
+    if (mnem == "syscall") { enc.push(alloc: alloc, b: 0x0fu8)?; enc.push(alloc: alloc, b: 0x05u8)?; return .Ok(true); }
+    if (mnem == "pause") { enc.push(alloc: alloc, b: 0xf3u8)?; enc.push(alloc: alloc, b: 0x90u8)?; return .Ok(true); }
+    if (mnem == "cpuid") { enc.push(alloc: alloc, b: 0x0fu8)?; enc.push(alloc: alloc, b: 0xa2u8)?; return .Ok(true); }
+    if (mnem == "rdtsc") { enc.push(alloc: alloc, b: 0x0fu8)?; enc.push(alloc: alloc, b: 0x31u8)?; return .Ok(true); }
+    if (mnem == "cbw" || mnem == "cbtw") { enc.push(alloc: alloc, b: 0x66u8)?; enc.push(alloc: alloc, b: 0x98u8)?; return .Ok(true); }
+    if (mnem == "cdqe" || mnem == "cltq") { enc.push(alloc: alloc, b: 0x48u8)?; enc.push(alloc: alloc, b: 0x98u8)?; return .Ok(true); }
+    if (mnem == "cwd" || mnem == "cwtd") { enc.push(alloc: alloc, b: 0x66u8)?; enc.push(alloc: alloc, b: 0x99u8)?; return .Ok(true); }
+    if (mnem == "cqo" || mnem == "cqto") { enc.push(alloc: alloc, b: 0x48u8)?; enc.push(alloc: alloc, b: 0x99u8)?; return .Ok(true); }
+    if (mnem == "lfence") { enc.push(alloc: alloc, b: 0x0fu8)?; enc.push(alloc: alloc, b: 0xaeu8)?; enc.push(alloc: alloc, b: 0xe8u8)?; return .Ok(true); }
+    if (mnem == "mfence") { enc.push(alloc: alloc, b: 0x0fu8)?; enc.push(alloc: alloc, b: 0xaeu8)?; enc.push(alloc: alloc, b: 0xf0u8)?; return .Ok(true); }
+    if (mnem == "sfence") { enc.push(alloc: alloc, b: 0x0fu8)?; enc.push(alloc: alloc, b: 0xaeu8)?; enc.push(alloc: alloc, b: 0xf8u8)?; return .Ok(true); }
+    if (mnem == "vzeroupper") { enc.push(alloc: alloc, b: 0xc5u8)?; enc.push(alloc: alloc, b: 0xf8u8)?; enc.push(alloc: alloc, b: 0x77u8)?; return .Ok(true); }
+    if (mnem == "vzeroall") { enc.push(alloc: alloc, b: 0xc5u8)?; enc.push(alloc: alloc, b: 0xfcu8)?; enc.push(alloc: alloc, b: 0x77u8)?; return .Ok(true); }
+    if (mnem == "endbr64") {
+        enc.push(alloc: alloc, b: 0xf3u8)?; enc.push(alloc: alloc, b: 0x0fu8)?;
+        enc.push(alloc: alloc, b: 0x1eu8)?; enc.push(alloc: alloc, b: 0xfau8)?;
+        return .Ok(true);
+    }
+    if (mnem == "endbr32") {
+        enc.push(alloc: alloc, b: 0xf3u8)?; enc.push(alloc: alloc, b: 0x0fu8)?;
+        enc.push(alloc: alloc, b: 0x1eu8)?; enc.push(alloc: alloc, b: 0xfbu8)?;
+        return .Ok(true);
+    }
+    return .Ok(false);
+}
+
+// ============================================================================
+// Instruction Dispatcher (normalized Intel operand order: dst = op0, src = op1, [src2 = op2])
+// ============================================================================
+
+function encode_instruction(
+    alloc: mem.Allocator,
+    asm_ref: *const Assembler,
+    sec_idx: USize,
+    base_off: UInt64,
+    stmt_idx: USize,
+    mnem: []const Byte,
+    prefixes: UInt8,
+    ops: []const Operand,
+): result.Result<EncBuf, AsmError> {
+    var enc = EncBuf.init();
+    errdefer enc.deinit(alloc: alloc);
+
+    if ((prefixes & 1u8) != 0u8) { enc.push(alloc: alloc, b: 0xf0u8)?; } // lock
+    if ((prefixes & 2u8) != 0u8) { enc.push(alloc: alloc, b: 0xf3u8)?; } // rep
+    if ((prefixes & 4u8) != 0u8) { enc.push(alloc: alloc, b: 0xf2u8)?; } // repne
+
+    const nop = len(value: ops);
+    if (nop == 0usize) {
+        const ok = encode_zero_op(enc: &enc, alloc: alloc, mnem: mnem)?;
+        if (ok) { return .Ok(enc); }
+        return .Err(.Encode);
+    }
+
+    // Branch / Call / Jcc (1 operand)
+    if (nop == 1usize) {
+        const op0 = &ops[0usize];
+        if (mnem == "call" || mnem == "callq") {
+            if (op0.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: op0.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xffu8)?;
+                enc.push(alloc: alloc, b: 0xd0u8 | (op0.reg.num & 7u8))?;
+                return .Ok(enc);
+            }
+            if (op0.kind == OP_MEM) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: mem_rex_x(mem_op: op0), b: mem_rex_b(mem_op: op0), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xffu8)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: 2u8, mem_op: op0)?;
+                return .Ok(enc);
+            }
+            enc.push(alloc: alloc, b: 0xe8u8)?;
+            enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_CALL_PLT32, expr: op0.expr.as_bytes(), stmt_idx: stmt_idx)?;
+            enc.push_u32(alloc: alloc, v: 0u32)?;
+            return .Ok(enc);
+        }
+        if (mnem == "jmp" || mnem == "jmpq") {
+            if (op0.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: op0.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xffu8)?;
+                enc.push(alloc: alloc, b: 0xe0u8 | (op0.reg.num & 7u8))?;
+                return .Ok(enc);
+            }
+            if (op0.kind == OP_MEM) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: mem_rex_x(mem_op: op0), b: mem_rex_b(mem_op: op0), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xffu8)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: 4u8, mem_op: op0)?;
+                return .Ok(enc);
+            }
+            enc.push(alloc: alloc, b: 0xe9u8)?;
+            enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_BRANCH_REL32, expr: op0.expr.as_bytes(), stmt_idx: stmt_idx)?;
+            enc.push_u32(alloc: alloc, v: 0u32)?;
+            return .Ok(enc);
+        }
+        if (len(value: mnem) >= 2usize && mnem[0usize] == 'j') {
+            if let .Some(cc) = lookup_cc(suffix: mnem[1usize:len(value: mnem)]) {
+                enc.push(alloc: alloc, b: 0x0fu8)?;
+                enc.push(alloc: alloc, b: 0x80u8 | cc)?;
+                enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_BRANCH_REL32, expr: op0.expr.as_bytes(), stmt_idx: stmt_idx)?;
+                enc.push_u32(alloc: alloc, v: 0u32)?;
+                return .Ok(enc);
+            }
+        }
+        if (len(value: mnem) >= 4usize && slices.starts_with(haystack: mnem, prefix: "set")) {
+            if let .Some(cc) = lookup_cc(suffix: mnem[3usize:len(value: mnem)]) {
+                if (op0.kind == OP_REG) {
+                    emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: op0.reg.num >= 8u8, force_rex: op0.reg.need_rex, forbid_high8: op0.reg.high8)?;
+                    enc.push(alloc: alloc, b: 0x0fu8)?;
+                    enc.push(alloc: alloc, b: 0x90u8 | cc)?;
+                    enc.push(alloc: alloc, b: 0xc0u8 | (op0.reg.num & 7u8))?;
+                    return .Ok(enc);
+                }
+                if (op0.kind == OP_MEM) {
+                    emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: mem_rex_x(mem_op: op0), b: mem_rex_b(mem_op: op0), force_rex: false, forbid_high8: false)?;
+                    enc.push(alloc: alloc, b: 0x0fu8)?;
+                    enc.push(alloc: alloc, b: 0x90u8 | cc)?;
+                    emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: 0u8, mem_op: op0)?;
+                    return .Ok(enc);
+                }
+            }
+        }
+    }
+
+    var stem_buf: [24usize]Byte = [24usize]Byte{
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    };
+    var stem_len = 0usize;
+    const size_hint = split_mnem_size(mnem: mnem, base_out: stem_buf[0usize:24usize], out_len: &stem_len);
+    const stem: []const Byte = stem_buf[0usize:stem_len];
+
+    // 1-operand GP instructions: push, pop, inc, dec, neg, not, mul, imul, div, idiv, bswap
+    if (nop == 1usize) {
+        const op0 = &ops[0usize];
+        if (stem == "push") {
+            if (op0.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: op0.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x50u8 | (op0.reg.num & 7u8))?;
+                return .Ok(enc);
+            }
+            if (op0.kind == OP_IMM) {
+                var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: op0.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+                defer ev.deinit(alloc: alloc);
+                if (!ev.has_sym && ev.val >= -128i64 && ev.val <= 127i64) {
+                    enc.push(alloc: alloc, b: 0x6au8)?;
+                    enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                } else {
+                    enc.push(alloc: alloc, b: 0x68u8)?;
+                    if (ev.has_sym) {
+                        enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM32S, expr: op0.expr.as_bytes(), stmt_idx: stmt_idx)?;
+                        enc.push_u32(alloc: alloc, v: 0u32)?;
+                    } else {
+                        enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                    }
+                }
+                return .Ok(enc);
+            }
+            if (op0.kind == OP_MEM) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: mem_rex_x(mem_op: op0), b: mem_rex_b(mem_op: op0), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xffu8)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: 6u8, mem_op: op0)?;
+                return .Ok(enc);
+            }
+            return .Err(.Operand);
+        }
+        if (stem == "pop") {
+            if (op0.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: op0.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x58u8 | (op0.reg.num & 7u8))?;
+                return .Ok(enc);
+            }
+            if (op0.kind == OP_MEM) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: mem_rex_x(mem_op: op0), b: mem_rex_b(mem_op: op0), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x8fu8)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: 0u8, mem_op: op0)?;
+                return .Ok(enc);
+            }
+            return .Err(.Operand);
+        }
+        if (stem == "bswap") {
+            if (op0.kind != OP_REG || (op0.reg.size != 4u8 && op0.reg.size != 8u8)) { return .Err(.Operand); }
+            emit_rex(enc: &enc, alloc: alloc, w: op0.reg.size == 8u8, r: false, x: false, b: op0.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0xc8u8 | (op0.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        // Unary group FE/FF (inc=0, dec=1) and F6/F7 (not=2, neg=3, mul=4, imul=5, div=6, idiv=7)
+        const empty_op = Operand.empty();
+        const sz = infer_size(hint: size_hint, a: op0, b: &empty_op);
+        if (sz == 0u8) { return .Err(.Operand); }
+        var grp_op = 0u8;
+        var ext = 0u8;
+        if (stem == "inc") { grp_op = if (sz == 1u8) { 0xfeu8 } else { 0xffu8 }; ext = 0u8; }
+        else if (stem == "dec") { grp_op = if (sz == 1u8) { 0xfeu8 } else { 0xffu8 }; ext = 1u8; }
+        else if (stem == "not") { grp_op = if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 }; ext = 2u8; }
+        else if (stem == "neg") { grp_op = if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 }; ext = 3u8; }
+        else if (stem == "mul") { grp_op = if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 }; ext = 4u8; }
+        else if (stem == "imul") { grp_op = if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 }; ext = 5u8; }
+        else if (stem == "div") { grp_op = if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 }; ext = 6u8; }
+        else if (stem == "idiv") { grp_op = if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 }; ext = 7u8; }
+        else { return .Err(.Encode); }
+
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (op0.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: false, b: op0.reg.num >= 8u8, force_rex: op0.reg.need_rex, forbid_high8: op0.reg.high8)?;
+            enc.push(alloc: alloc, b: grp_op)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | (ext << 3u8) | (op0.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (op0.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: mem_rex_x(mem_op: op0), b: mem_rex_b(mem_op: op0), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: grp_op)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: ext, mem_op: op0)?;
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    // 3-operand imul: dst_reg, src_rm, imm
+    if (nop == 3usize && stem == "imul") {
+        const dst = &ops[0usize];
+        const src = &ops[1usize];
+        const imm_op = &ops[2usize];
+        if (dst.kind != OP_REG || imm_op.kind != OP_IMM) { return .Err(.Operand); }
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: imm_op.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+        defer ev.deinit(alloc: alloc);
+        const is_i8 = !ev.has_sym && ev.val >= -128i64 && ev.val <= 127i64;
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        const op_b = if (is_i8) { 0x6bu8 } else { 0x69u8 };
+        if (src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: op_b)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+        } else if (src.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: op_b)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+        } else {
+            return .Err(.Operand);
+        }
+        if (is_i8) {
+            enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+        } else if (sz == 2u8) {
+            enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+            enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val) >> 8u64))?;
+        } else {
+            enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+        }
+        return .Ok(enc);
+    }
+
+    if (nop != 2usize) {
+        return .Err(.Operand);
+    }
+
+    const dst = &ops[0usize];
+    const src = &ops[1usize];
+
+    // SSE2 & XMM instructions
+    if (try_encode_sse(
+        enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off,
+        stmt_idx: stmt_idx, mnem: mnem, stem: stem, size_hint: size_hint, dst: dst, src: src,
+    )?) {
+        return .Ok(enc);
+    }
+
+    // MOV / MOVABS
+    if (stem == "mov" || stem == "movabs") {
+        // XMM <-> GPR/mem via movq/movd handled above in try_encode_sse
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        if (sz == 0u8) { return .Err(.Operand); }
+        if (dst.kind == OP_REG && src.kind == OP_REG) {
+            if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+            const f_h8 = dst.reg.high8 || src.reg.high8;
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex || src.reg.need_rex, forbid_high8: f_h8)?;
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0x88u8 } else { 0x89u8 })?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((src.reg.num & 7u8) << 3u8) | (dst.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (dst.kind == OP_MEM && src.kind == OP_REG) {
+            if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: src.reg.need_rex, forbid_high8: src.reg.high8)?;
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0x88u8 } else { 0x89u8 })?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: src.reg.num, mem_op: dst)?;
+            return .Ok(enc);
+        }
+        if (dst.kind == OP_REG && src.kind == OP_MEM) {
+            if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: dst.reg.need_rex, forbid_high8: dst.reg.high8)?;
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0x8au8 } else { 0x8bu8 })?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(enc);
+        }
+        if (dst.kind == OP_REG && (src.kind == OP_IMM || src.kind == OP_SYM)) {
+            var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: src.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+            defer ev.deinit(alloc: alloc);
+            if (sz == 1u8) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex, forbid_high8: dst.reg.high8)?;
+                enc.push(alloc: alloc, b: 0xb0u8 | (dst.reg.num & 7u8))?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                return .Ok(enc);
+            }
+            if (sz == 2u8) {
+                enc.push(alloc: alloc, b: 0x66u8)?;
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xb8u8 | (dst.reg.num & 7u8))?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val) >> 8u64))?;
+                return .Ok(enc);
+            }
+            if (sz == 4u8) {
+                emit_rex(enc: &enc, alloc: alloc, w: false, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xb8u8 | (dst.reg.num & 7u8))?;
+                if (ev.has_sym) {
+                    enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM32U, expr: src.expr.as_bytes(), stmt_idx: stmt_idx)?;
+                    enc.push_u32(alloc: alloc, v: 0u32)?;
+                } else {
+                    enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                }
+                return .Ok(enc);
+            }
+            // sz == 8: use C7 /0 imm32s if fits signed 32-bit and not movabs, else REX.W B8+rd imm64
+            const fits_s32 = !ev.has_sym && ev.val >= -2147483648i64 && ev.val <= 2147483647i64;
+            if (stem != "movabs" && fits_s32) {
+                emit_rex(enc: &enc, alloc: alloc, w: true, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xc7u8)?;
+                enc.push(alloc: alloc, b: 0xc0u8 | (dst.reg.num & 7u8))?;
+                enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+            } else {
+                emit_rex(enc: &enc, alloc: alloc, w: true, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0xb8u8 | (dst.reg.num & 7u8))?;
+                if (ev.has_sym) {
+                    enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM64, expr: src.expr.as_bytes(), stmt_idx: stmt_idx)?;
+                    enc.push_u64(alloc: alloc, v: 0u64)?;
+                } else {
+                    enc.push_u64(alloc: alloc, v: UInt64.bit_cast(value: ev.val))?;
+                }
+            }
+            return .Ok(enc);
+        }
+        if (dst.kind == OP_MEM && (src.kind == OP_IMM || src.kind == OP_SYM)) {
+            var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: src.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+            defer ev.deinit(alloc: alloc);
+            if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0xc6u8 } else { 0xc7u8 })?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: 0u8, mem_op: dst)?;
+            if (sz == 1u8) {
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+            } else if (sz == 2u8) {
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val) >> 8u64))?;
+            } else {
+                if (ev.has_sym) {
+                    enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM32S, expr: src.expr.as_bytes(), stmt_idx: stmt_idx)?;
+                    enc.push_u32(alloc: alloc, v: 0u32)?;
+                } else {
+                    enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                }
+            }
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    // LEA
+    if (stem == "lea") {
+        if (dst.kind != OP_REG || src.kind != OP_MEM) { return .Err(.Operand); }
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+        enc.push(alloc: alloc, b: 0x8du8)?;
+        emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+        return .Ok(enc);
+    }
+
+    // MOVZX / MOVSX / MOVSXD / MOVZBL / MOVZWL / MOVSBL / MOVSWL / MOVSLQ etc.
+    if (mnem == "movsxd" || mnem == "movslq") {
+        if (dst.kind != OP_REG) { return .Err(.Operand); }
+        if (src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: true, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x63u8)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: true, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x63u8)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    if (mnem == "movzx" || mnem == "movzbl" || mnem == "movzbq" || mnem == "movzbw" || mnem == "movzwl" || mnem == "movzwq"
+        || mnem == "movsx" || mnem == "movsbl" || mnem == "movsbq" || mnem == "movsbw" || mnem == "movswl" || mnem == "movswq") {
+        if (dst.kind != OP_REG) { return .Err(.Operand); }
+        const is_sx = slices.starts_with(haystack: mnem, prefix: "movs");
+        var src_sz = 1u8;
+        if (mnem == "movzwl" || mnem == "movzwq" || mnem == "movswl" || mnem == "movswq") {
+            src_sz = 2u8;
+        } else if (src.kind == OP_REG) {
+            src_sz = src.reg.size;
+        } else if (src.kind == OP_MEM && src.mem_size != 0u8) {
+            src_sz = src.mem_size;
+        }
+        var op2 = 0xb6u8;
+        if (is_sx) {
+            op2 = if (src_sz == 2u8) { 0xbfu8 } else { 0xbeu8 };
+        } else {
+            op2 = if (src_sz == 2u8) { 0xb7u8 } else { 0xb6u8 };
+        }
+        const dst_sz = dst.reg.size;
+        if (dst_sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: dst_sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: src.reg.need_rex, forbid_high8: src.reg.high8)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: dst_sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    // CMOVcc
+    if (len(value: stem) >= 5usize && slices.starts_with(haystack: stem, prefix: "cmov")) {
+        if let .Some(cc) = lookup_cc(suffix: stem[4usize:len(value: stem)]) {
+            if (dst.kind != OP_REG) { return .Err(.Operand); }
+            const sz = infer_size(hint: size_hint, a: dst, b: src);
+            if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+            if (src.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x0fu8)?;
+                enc.push(alloc: alloc, b: 0x40u8 | cc)?;
+                enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+                return .Ok(enc);
+            }
+            if (src.kind == OP_MEM) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x0fu8)?;
+                enc.push(alloc: alloc, b: 0x40u8 | cc)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+                return .Ok(enc);
+            }
+            return .Err(.Operand);
+        }
+    }
+
+    // 2-operand IMUL (dst_reg, src_rm)
+    if (stem == "imul") {
+        if (dst.kind != OP_REG) { return .Err(.Operand); }
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0xafu8)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0xafu8)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    // ALU 8-op family (add, or, adc, sbb, and, sub, xor, cmp)
+    if let .Some(ext) = alu_ext_code(stem: stem) {
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        if (sz == 0u8) { return .Err(.Operand); }
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (dst.kind == OP_REG && src.kind == OP_REG) {
+            const f_h8 = dst.reg.high8 || src.reg.high8;
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex || src.reg.need_rex, forbid_high8: f_h8)?;
+            enc.push(alloc: alloc, b: (ext << 3u8) | (if (sz == 1u8) { 0u8 } else { 1u8 }))?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((src.reg.num & 7u8) << 3u8) | (dst.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (dst.kind == OP_MEM && src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: src.reg.need_rex, forbid_high8: src.reg.high8)?;
+            enc.push(alloc: alloc, b: (ext << 3u8) | (if (sz == 1u8) { 0u8 } else { 1u8 }))?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: src.reg.num, mem_op: dst)?;
+            return .Ok(enc);
+        }
+        if (dst.kind == OP_REG && src.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: dst.reg.need_rex, forbid_high8: dst.reg.high8)?;
+            enc.push(alloc: alloc, b: (ext << 3u8) | (if (sz == 1u8) { 2u8 } else { 3u8 }))?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(enc);
+        }
+        if ((dst.kind == OP_REG || dst.kind == OP_MEM) && (src.kind == OP_IMM || src.kind == OP_SYM)) {
+            var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: src.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+            defer ev.deinit(alloc: alloc);
+            const is_i8 = sz != 1u8 && !ev.has_sym && ev.val >= -128i64 && ev.val <= 127i64;
+            const op_b = if (sz == 1u8) { 0x80u8 } else if (is_i8) { 0x83u8 } else { 0x81u8 };
+            if (dst.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex, forbid_high8: dst.reg.high8)?;
+                enc.push(alloc: alloc, b: op_b)?;
+                enc.push(alloc: alloc, b: 0xc0u8 | (ext << 3u8) | (dst.reg.num & 7u8))?;
+            } else {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: op_b)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: ext, mem_op: dst)?;
+            }
+            if (sz == 1u8 || is_i8) {
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+            } else if (sz == 2u8) {
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val) >> 8u64))?;
+            } else {
+                if (ev.has_sym) {
+                    enc.add_fixup(alloc: alloc, sec_idx: sec_idx, base_off: base_off, kind: FIXUP_IMM32S, expr: src.expr.as_bytes(), stmt_idx: stmt_idx)?;
+                    enc.push_u32(alloc: alloc, v: 0u32)?;
+                } else {
+                    enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                }
+            }
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    // TEST
+    if (stem == "test") {
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        if (sz == 0u8) { return .Err(.Operand); }
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (dst.kind == OP_REG && src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex || src.reg.need_rex, forbid_high8: dst.reg.high8 || src.reg.high8)?;
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0x84u8 } else { 0x85u8 })?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((src.reg.num & 7u8) << 3u8) | (dst.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if ((dst.kind == OP_REG || dst.kind == OP_MEM) && src.kind == OP_IMM) {
+            var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: src.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+            defer ev.deinit(alloc: alloc);
+            if (dst.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex, forbid_high8: dst.reg.high8)?;
+                enc.push(alloc: alloc, b: if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 })?;
+                enc.push(alloc: alloc, b: 0xc0u8 | (dst.reg.num & 7u8))?;
+            } else {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: if (sz == 1u8) { 0xf6u8 } else { 0xf7u8 })?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: 0u8, mem_op: dst)?;
+            }
+            if (sz == 1u8) { enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?; }
+            else if (sz == 2u8) {
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val) >> 8u64))?;
+            } else {
+                enc.push_u32(alloc: alloc, v: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+            }
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    // Shifts & rotates (shl/sal/shr/sar/rol/ror)
+    if let .Some(ext) = shift_ext_code(stem: stem) {
+        const empty_op = Operand.empty();
+        const sz = infer_size(hint: size_hint, a: dst, b: &empty_op);
+        if (sz == 0u8) { return .Err(.Operand); }
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        const by_cl = src.kind == OP_REG && src.reg.class == REG_GPR && src.reg.num == 1u8 && src.reg.size == 1u8;
+        var imm_cnt = 0u8;
+        if (!by_cl) {
+            if (src.kind != OP_IMM) { return .Err(.Operand); }
+            var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: src.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+            defer ev.deinit(alloc: alloc);
+            imm_cnt = Byte.truncate(value: UInt64.bit_cast(value: ev.val));
+        }
+        var op_b = 0xc1u8;
+        if (by_cl) {
+            op_b = if (sz == 1u8) { 0xd2u8 } else { 0xd3u8 };
+        } else if (imm_cnt == 1u8) {
+            op_b = if (sz == 1u8) { 0xd0u8 } else { 0xd1u8 };
+        } else {
+            op_b = if (sz == 1u8) { 0xc0u8 } else { 0xc1u8 };
+        }
+        if (dst.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex, forbid_high8: dst.reg.high8)?;
+            enc.push(alloc: alloc, b: op_b)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | (ext << 3u8) | (dst.reg.num & 7u8))?;
+        } else if (dst.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: op_b)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: ext, mem_op: dst)?;
+        } else {
+            return .Err(.Operand);
+        }
+        if (!by_cl && imm_cnt != 1u8) {
+            enc.push(alloc: alloc, b: imm_cnt)?;
+        }
+        return .Ok(enc);
+    }
+
+    // POPCNT, TZCNT, LZCNT (F3 [REX] 0F B8 / BC / BD)
+    if (stem == "popcnt" || stem == "tzcnt" || stem == "lzcnt") {
+        if (dst.kind != OP_REG) { return .Err(.Operand); }
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        const op2 = if (stem == "popcnt") { 0xb8u8 } else if (stem == "tzcnt") { 0xbcu8 } else { 0xbdu8 };
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        enc.push(alloc: alloc, b: 0xf3u8)?;
+        if (src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    // XCHG, XADD, CMPXCHG
+    if (stem == "xchg" || stem == "xadd" || stem == "cmpxchg") {
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        if (sz == 0u8 || src.kind != OP_REG) { return .Err(.Operand); }
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (dst.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: false, b: dst.reg.num >= 8u8, force_rex: dst.reg.need_rex || src.reg.need_rex, forbid_high8: dst.reg.high8 || src.reg.high8)?;
+        } else if (dst.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: src.reg.need_rex, forbid_high8: src.reg.high8)?;
+        } else {
+            return .Err(.Operand);
+        }
+        if (stem == "xchg") {
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0x86u8 } else { 0x87u8 })?;
+        } else if (stem == "xadd") {
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0xc0u8 } else { 0xc1u8 })?;
+        } else {
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: if (sz == 1u8) { 0xb0u8 } else { 0xb1u8 })?;
+        }
+        if (dst.kind == OP_REG) {
+            enc.push(alloc: alloc, b: 0xc0u8 | ((src.reg.num & 7u8) << 3u8) | (dst.reg.num & 7u8))?;
+        } else {
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: src.reg.num, mem_op: dst)?;
+        }
+        return .Ok(enc);
+    }
+
+    // BT / BTS / BTR / BTC
+    if (stem == "bt" || stem == "bts" || stem == "btr" || stem == "btc") {
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        if (sz < 2u8) { return .Err(.Operand); }
+        const op2 = if (stem == "bt") { 0xa3u8 } else if (stem == "bts") { 0xabu8 } else if (stem == "btr") { 0xb3u8 } else { 0xbbu8 };
+        const ext = if (stem == "bt") { 4u8 } else if (stem == "bts") { 5u8 } else if (stem == "btr") { 6u8 } else { 7u8 };
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (src.kind == OP_REG) {
+            if (dst.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: false, b: dst.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x0fu8)?;
+                enc.push(alloc: alloc, b: op2)?;
+                enc.push(alloc: alloc, b: 0xc0u8 | ((src.reg.num & 7u8) << 3u8) | (dst.reg.num & 7u8))?;
+                return .Ok(enc);
+            }
+            if (dst.kind == OP_MEM) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: src.reg.num >= 8u8, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x0fu8)?;
+                enc.push(alloc: alloc, b: op2)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: src.reg.num, mem_op: dst)?;
+                return .Ok(enc);
+            }
+        }
+        if (src.kind == OP_IMM) {
+            var ev = eval_expr_str(alloc: alloc, asm_ref: asm_ref, text: src.expr.as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: sec_idx))), cur_off: base_off, stmt_idx: stmt_idx, allow_undef: true)?;
+            defer ev.deinit(alloc: alloc);
+            if (dst.kind == OP_REG) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: false, b: dst.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x0fu8)?;
+                enc.push(alloc: alloc, b: 0xbau8)?;
+                enc.push(alloc: alloc, b: 0xc0u8 | (ext << 3u8) | (dst.reg.num & 7u8))?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                return .Ok(enc);
+            }
+            if (dst.kind == OP_MEM) {
+                emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: false, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+                enc.push(alloc: alloc, b: 0x0fu8)?;
+                enc.push(alloc: alloc, b: 0xbau8)?;
+                emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: ext, mem_op: dst)?;
+                enc.push(alloc: alloc, b: Byte.truncate(value: UInt64.bit_cast(value: ev.val)))?;
+                return .Ok(enc);
+            }
+        }
+        return .Err(.Operand);
+    }
+
+    // BSF / BSR
+    if (stem == "bsf" || stem == "bsr") {
+        if (dst.kind != OP_REG) { return .Err(.Operand); }
+        const sz = infer_size(hint: size_hint, a: dst, b: src);
+        const op2 = if (stem == "bsf") { 0xbcu8 } else { 0xbdu8 };
+        if (sz == 2u8) { enc.push(alloc: alloc, b: 0x66u8)?; }
+        if (src.kind == OP_REG) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(enc);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: &enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            emit_modrm_mem(enc: &enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(enc);
+        }
+        return .Err(.Operand);
+    }
+
+    return .Err(.Encode);
+}
+
+function try_encode_sse(
+    enc: *EncBuf,
+    alloc: mem.Allocator,
+    asm_ref: *const Assembler,
+    sec_idx: USize,
+    base_off: UInt64,
+    stmt_idx: USize,
+    mnem: []const Byte,
+    stem: []const Byte,
+    size_hint: UInt8,
+    dst: *const Operand,
+    src: *const Operand,
+): result.Result<Bool, AsmError> {
+    // movq / movd with XMM register
+    if ((mnem == "movq" || mnem == "movd") && ((dst.kind == OP_REG && dst.reg.class == REG_XMM) || (src.kind == OP_REG && src.reg.class == REG_XMM))) {
+        const is_q = mnem == "movq";
+        if (dst.kind == OP_REG && dst.reg.class == REG_XMM && src.kind == OP_REG && src.reg.class == REG_XMM) {
+            enc.push(alloc: alloc, b: 0xf3u8)?;
+            emit_rex(enc: enc, alloc: alloc, w: false, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0x7eu8)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(true);
+        }
+        if (dst.kind == OP_REG && dst.reg.class == REG_XMM && src.kind == OP_REG && src.reg.class == REG_GPR) {
+            enc.push(alloc: alloc, b: 0x66u8)?;
+            emit_rex(enc: enc, alloc: alloc, w: is_q, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0x6eu8)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(true);
+        }
+        if (dst.kind == OP_REG && dst.reg.class == REG_GPR && src.kind == OP_REG && src.reg.class == REG_XMM) {
+            enc.push(alloc: alloc, b: 0x66u8)?;
+            emit_rex(enc: enc, alloc: alloc, w: is_q, r: src.reg.num >= 8u8, x: false, b: dst.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0x7eu8)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((src.reg.num & 7u8) << 3u8) | (dst.reg.num & 7u8))?;
+            return .Ok(true);
+        }
+        if (dst.kind == OP_REG && dst.reg.class == REG_XMM && src.kind == OP_MEM) {
+            enc.push(alloc: alloc, b: if (is_q) { 0xf3u8 } else { 0x66u8 })?;
+            emit_rex(enc: enc, alloc: alloc, w: false, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: if (is_q) { 0x7eu8 } else { 0x6eu8 })?;
+            emit_modrm_mem(enc: enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(true);
+        }
+        if (dst.kind == OP_MEM && src.kind == OP_REG && src.reg.class == REG_XMM) {
+            enc.push(alloc: alloc, b: 0x66u8)?;
+            emit_rex(enc: enc, alloc: alloc, w: false, r: src.reg.num >= 8u8, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: if (is_q) { 0xd6u8 } else { 0x7eu8 })?;
+            emit_modrm_mem(enc: enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: src.reg.num, mem_op: dst)?;
+            return .Ok(true);
+        }
+    }
+
+    // Conversion ops: cvtsi2ss/sd, cvttss2si/sd2si, cvtss2sd, cvtsd2ss
+    if (stem == "cvtsi2ss" || stem == "cvtsi2sd") {
+        if (dst.kind != OP_REG || dst.reg.class != REG_XMM) { return .Err(.Operand); }
+        const sz = if (size_hint != 0u8) { size_hint } else if (src.kind == OP_REG) { src.reg.size } else { 4u8 };
+        enc.push(alloc: alloc, b: if (stem == "cvtsi2ss") { 0xf3u8 } else { 0xf2u8 })?;
+        if (src.kind == OP_REG) {
+            emit_rex(enc: enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0x2au8)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(true);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0x2au8)?;
+            emit_modrm_mem(enc: enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(true);
+        }
+        return .Err(.Operand);
+    }
+    if (stem == "cvttss2si" || stem == "cvttsd2si") {
+        if (dst.kind != OP_REG || dst.reg.class != REG_GPR) { return .Err(.Operand); }
+        const sz = if (size_hint != 0u8) { size_hint } else { dst.reg.size };
+        enc.push(alloc: alloc, b: if (stem == "cvttss2si") { 0xf3u8 } else { 0xf2u8 })?;
+        if (src.kind == OP_REG) {
+            emit_rex(enc: enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0x2cu8)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(true);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: enc, alloc: alloc, w: sz == 8u8, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: 0x2cu8)?;
+            emit_modrm_mem(enc: enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(true);
+        }
+        return .Err(.Operand);
+    }
+
+    // Generic SSE2 table: pfx (0 = none, 0x66, 0xF2, 0xF3) + 0F + op2 (+ store_op if mem dst)
+    var pfx = 0u8;
+    var op2 = 0u8;
+    var store_op = 0u8;
+    var matched = true;
+
+    if (mnem == "movss") { pfx = 0xf3u8; op2 = 0x10u8; store_op = 0x11u8; }
+    else if (mnem == "movsd") { pfx = 0xf2u8; op2 = 0x10u8; store_op = 0x11u8; }
+    else if (mnem == "movups") { pfx = 0u8; op2 = 0x10u8; store_op = 0x11u8; }
+    else if (mnem == "movaps") { pfx = 0u8; op2 = 0x28u8; store_op = 0x29u8; }
+    else if (mnem == "movdqa") { pfx = 0x66u8; op2 = 0x6fu8; store_op = 0x7fu8; }
+    else if (mnem == "movdqu") { pfx = 0xf3u8; op2 = 0x6fu8; store_op = 0x7fu8; }
+    else if (mnem == "addss") { pfx = 0xf3u8; op2 = 0x58u8; }
+    else if (mnem == "addsd") { pfx = 0xf2u8; op2 = 0x58u8; }
+    else if (mnem == "subss") { pfx = 0xf3u8; op2 = 0x5cu8; }
+    else if (mnem == "subsd") { pfx = 0xf2u8; op2 = 0x5cu8; }
+    else if (mnem == "mulss") { pfx = 0xf3u8; op2 = 0x59u8; }
+    else if (mnem == "mulsd") { pfx = 0xf2u8; op2 = 0x59u8; }
+    else if (mnem == "divss") { pfx = 0xf3u8; op2 = 0x5eu8; }
+    else if (mnem == "divsd") { pfx = 0xf2u8; op2 = 0x5eu8; }
+    else if (mnem == "sqrtss") { pfx = 0xf3u8; op2 = 0x51u8; }
+    else if (mnem == "sqrtsd") { pfx = 0xf2u8; op2 = 0x51u8; }
+    else if (mnem == "minss") { pfx = 0xf3u8; op2 = 0x5du8; }
+    else if (mnem == "minsd") { pfx = 0xf2u8; op2 = 0x5du8; }
+    else if (mnem == "maxss") { pfx = 0xf3u8; op2 = 0x5fu8; }
+    else if (mnem == "maxsd") { pfx = 0xf2u8; op2 = 0x5fu8; }
+    else if (mnem == "ucomiss") { pfx = 0u8; op2 = 0x2eu8; }
+    else if (mnem == "ucomisd") { pfx = 0x66u8; op2 = 0x2eu8; }
+    else if (mnem == "comiss") { pfx = 0u8; op2 = 0x2fu8; }
+    else if (mnem == "comisd") { pfx = 0x66u8; op2 = 0x2fu8; }
+    else if (mnem == "xorps") { pfx = 0u8; op2 = 0x57u8; }
+    else if (mnem == "xorpd") { pfx = 0x66u8; op2 = 0x57u8; }
+    else if (mnem == "pxor") { pfx = 0x66u8; op2 = 0xefu8; }
+    else if (mnem == "andps") { pfx = 0u8; op2 = 0x54u8; }
+    else if (mnem == "andpd") { pfx = 0x66u8; op2 = 0x54u8; }
+    else if (mnem == "orps") { pfx = 0u8; op2 = 0x56u8; }
+    else if (mnem == "orpd") { pfx = 0x66u8; op2 = 0x56u8; }
+    else if (mnem == "pand") { pfx = 0x66u8; op2 = 0xdbu8; }
+    else if (mnem == "por") { pfx = 0x66u8; op2 = 0xebu8; }
+    else if (mnem == "paddb") { pfx = 0x66u8; op2 = 0xfcu8; }
+    else if (mnem == "paddw") { pfx = 0x66u8; op2 = 0xfdu8; }
+    else if (mnem == "paddd") { pfx = 0x66u8; op2 = 0xfeu8; }
+    else if (mnem == "paddq") { pfx = 0x66u8; op2 = 0xd4u8; }
+    else if (mnem == "psubb") { pfx = 0x66u8; op2 = 0xf8u8; }
+    else if (mnem == "psubw") { pfx = 0x66u8; op2 = 0xf9u8; }
+    else if (mnem == "psubd") { pfx = 0x66u8; op2 = 0xfau8; }
+    else if (mnem == "psubq") { pfx = 0x66u8; op2 = 0xfbu8; }
+    else if (mnem == "cvtss2sd") { pfx = 0xf3u8; op2 = 0x5au8; }
+    else if (mnem == "cvtsd2ss") { pfx = 0xf2u8; op2 = 0x5au8; }
+    else { matched = false; }
+
+    if (!matched) { return .Ok(false); }
+
+    if (dst.kind == OP_MEM && src.kind == OP_REG && store_op != 0u8) {
+        if (pfx != 0u8) { enc.push(alloc: alloc, b: pfx)?; }
+        emit_rex(enc: enc, alloc: alloc, w: false, r: src.reg.num >= 8u8, x: mem_rex_x(mem_op: dst), b: mem_rex_b(mem_op: dst), force_rex: false, forbid_high8: false)?;
+        enc.push(alloc: alloc, b: 0x0fu8)?;
+        enc.push(alloc: alloc, b: store_op)?;
+        emit_modrm_mem(enc: enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: src.reg.num, mem_op: dst)?;
+        return .Ok(true);
+    }
+    if (dst.kind == OP_REG && dst.reg.class == REG_XMM) {
+        if (pfx != 0u8) { enc.push(alloc: alloc, b: pfx)?; }
+        if (src.kind == OP_REG && src.reg.class == REG_XMM) {
+            emit_rex(enc: enc, alloc: alloc, w: false, r: dst.reg.num >= 8u8, x: false, b: src.reg.num >= 8u8, force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            enc.push(alloc: alloc, b: 0xc0u8 | ((dst.reg.num & 7u8) << 3u8) | (src.reg.num & 7u8))?;
+            return .Ok(true);
+        }
+        if (src.kind == OP_MEM) {
+            emit_rex(enc: enc, alloc: alloc, w: false, r: dst.reg.num >= 8u8, x: mem_rex_x(mem_op: src), b: mem_rex_b(mem_op: src), force_rex: false, forbid_high8: false)?;
+            enc.push(alloc: alloc, b: 0x0fu8)?;
+            enc.push(alloc: alloc, b: op2)?;
+            emit_modrm_mem(enc: enc, alloc: alloc, asm_ref: asm_ref, sec_idx: sec_idx, base_off: base_off, stmt_idx: stmt_idx, reg_field: dst.reg.num, mem_op: src)?;
+            return .Ok(true);
+        }
+    }
+    return .Err(.Operand);
+}
+
+// ============================================================================
+// Directive & Statement Processing
+// ============================================================================
+
+function section_kind_for_name(name: []const Byte): elf64.SectionKind {
+    if (name == ".text" || slices.starts_with(haystack: name, prefix: ".text.")) { return .Text; }
+    if (name == ".rodata" || slices.starts_with(haystack: name, prefix: ".rodata.")) { return .Rodata; }
+    if (name == ".data.rel.ro" || slices.starts_with(haystack: name, prefix: ".data.rel.ro.")) { return .DataRelRo; }
+    if (name == ".data" || slices.starts_with(haystack: name, prefix: ".data.")) { return .Data; }
+    if (name == ".bss" || slices.starts_with(haystack: name, prefix: ".bss.")) { return .Bss; }
+    if (name == ".tdata" || slices.starts_with(haystack: name, prefix: ".tdata.")) { return .Tdata; }
+    if (name == ".tbss" || slices.starts_with(haystack: name, prefix: ".tbss.")) { return .Tbss; }
+    if (name == ".init_array" || slices.starts_with(haystack: name, prefix: ".init_array.")) { return .InitArray; }
+    if (name == ".fini_array" || slices.starts_with(haystack: name, prefix: ".fini_array.")) { return .FiniArray; }
+    if (name == ".eh_frame") { return .EhFrame; }
+    if (name == ".note.gnu.property") { return .NoteProperty; }
+    if (name == ".sframe") { return .SFrame; }
+    return .Debug;
+}
+
+function first_token(s: []const Byte): USize {
+    const n = len(value: s);
+    var i = 0usize;
+    for (i < n && s[i] != ' ' && s[i] != '\t') {
+        i++;
+    }
+    return i;
+}
+
+function is_all_digits(s: []const Byte): Bool {
+    if (len(value: s) == 0usize) { return false; }
+    var i = 0usize;
+    for (i < len(value: s)) {
+        if (!is_digit(b: s[i])) { return false; }
+        i++;
+    }
+    return true;
+}
+
+function format_num_label_name(alloc: mem.Allocator, num: UInt64, ord: USize): result.Result<collections.String, mem.AllocError> {
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: ".Lnum_")?;
+    append_dec_u64(out: &out, alloc: alloc, v: num)?;
+    _ = out.push_byte(alloc: alloc, b: '_')?;
+    append_dec_u64(out: &out, alloc: alloc, v: UInt64(value: ord))?;
+    return .Ok(out);
+}
+
+function append_dec_u64(out: *collections.String, alloc: mem.Allocator, v: UInt64): result.Result<Void, mem.AllocError> {
+    if (v == 0u64) {
+        _ = out.push_byte(alloc: alloc, b: '0')?;
+        return .Ok(());
+    }
+    var buf: [24usize]Byte = [24usize]Byte{
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    };
+    var n = 0usize;
+    var cur = v;
+    for (cur > 0u64) {
+        buf[n] = Byte.truncate(value: (cur % 10u64) + 48u64);
+        cur = cur / 10u64;
+        n++;
+    }
+    for (n > 0usize) {
+        n--;
+        _ = out.push_byte(alloc: alloc, b: buf[n])?;
+    }
+    return .Ok(());
+}
+
+function resolve_cfi_reg_arg(raw: []const Byte): result.Result<UInt64, AsmError> {
+    var s = slices.trim(s: raw);
+    if (len(value: s) > 0usize && s[0usize] == '%') {
+        s = s[1usize:len(value: s)];
+    }
+    if let .Some(r) = lookup_reg(raw: s) {
+        if let .Some(d) = dwarf_reg_num(reg: r) {
+            return .Ok(d);
+        }
+    }
+    if (is_all_digits(s: s)) {
+        return .Ok(parse_u64_dec(s: s));
+    }
+    return .Err(.Directive);
+}
+
+function process_directive(
+    alloc: mem.Allocator,
+    a: *Assembler,
+    stmt_idx: USize,
+    dir: []const Byte,
+    rest: []const Byte,
+): result.Result<Void, AsmError> {
+    if (dir == ".text") { a.select_section(alloc: alloc, name: ".text", kind: .Text)?; return .Ok(()); }
+    if (dir == ".rodata") { a.select_section(alloc: alloc, name: ".rodata", kind: .Rodata)?; return .Ok(()); }
+    if (dir == ".data") { a.select_section(alloc: alloc, name: ".data", kind: .Data)?; return .Ok(()); }
+    if (dir == ".bss") { a.select_section(alloc: alloc, name: ".bss", kind: .Bss)?; return .Ok(()); }
+
+    if (dir == ".intel_syntax") { a.intel_mode = true; return .Ok(()); }
+    if (dir == ".att_syntax") { a.intel_mode = false; return .Ok(()); }
+
+    if (dir == ".section") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        if (parts.is_empty()) { return .Err(.Directive); }
+        const sname = parts.as_slice()[0usize].as_bytes();
+        if (sname == ".note.GNU-stack") {
+            return .Ok(()); // automatically emitted by elf64 writer
+        }
+        const kind = section_kind_for_name(name: sname);
+        a.select_section(alloc: alloc, name: sname, kind: kind)?;
+        return .Ok(());
+    }
+
+    if (dir == ".globl" || dir == ".global" || dir == ".local" || dir == ".weak") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        var i = 0usize;
+        for (i < parts.len()) {
+            const sname = parts.as_slice()[i].as_bytes();
+            if (len(value: sname) == 0usize) { return .Err(.Directive); }
+            const idx = a.get_or_create_sym(alloc: alloc, name: sname)?;
+            const sp = a.symbols.get_mut_ptr(index: idx).expect(message: "sp");
+            if (dir == ".globl" || dir == ".global") { sp.global = true; sp.local_flag = false; }
+            else if (dir == ".weak") { sp.weak = true; }
+            else { sp.local_flag = true; sp.global = false; }
+            i++;
+        }
+        return .Ok(());
+    }
+
+    if (dir == ".type") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        if (parts.len() < 2usize) { return .Err(.Directive); }
+        const idx = a.get_or_create_sym(alloc: alloc, name: parts.as_slice()[0usize].as_bytes())?;
+        const kind_str = parts.as_slice()[1usize].as_bytes();
+        const sp = a.symbols.get_mut_ptr(index: idx).expect(message: "sp");
+        if (slices.contains(haystack: kind_str, needle: "function")) {
+            sp.is_func = true;
+        }
+        return .Ok(());
+    }
+
+    if (dir == ".size") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        if (parts.len() < 2usize) { return .Err(.Directive); }
+        var sn = collections.String.from_bytes(alloc: alloc, bytes: parts.as_slice()[0usize].as_bytes())?;
+        errdefer sn.deinit(alloc: alloc);
+        const ex = collections.String.from_bytes(alloc: alloc, bytes: parts.as_slice()[1usize].as_bytes())?;
+        _ = a.deferred_sizes.push(alloc: alloc, value: DeferredSize(
+            sym_name: sn,
+            expr_text: ex,
+            sec_idx: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))),
+            cur_off: a.cur_offset(),
+            stmt_idx: stmt_idx,
+        ))?;
+        return .Ok(());
+    }
+
+    if (dir == ".equ" || dir == ".set") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        if (parts.len() < 2usize) { return .Err(.Directive); }
+        var ev = eval_expr_str(
+            alloc: alloc, asm_ref: a, text: parts.as_slice()[1usize].as_bytes(),
+            cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))),
+            cur_off: a.cur_offset(), stmt_idx: stmt_idx, allow_undef: false,
+        )?;
+        defer ev.deinit(alloc: alloc);
+        if (ev.has_sym) { return .Err(.Directive); }
+        const idx = a.get_or_create_sym(alloc: alloc, name: parts.as_slice()[0usize].as_bytes())?;
+        const sp = a.symbols.get_mut_ptr(index: idx).expect(message: "sp");
+        sp.sec_idx = -2i32;
+        sp.equ_val = ev.val;
+        sp.defined = true;
+        return .Ok(());
+    }
+
+    if (dir == ".align" || dir == ".balign" || dir == ".p2align") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        if (parts.is_empty()) { return .Err(.Directive); }
+        var ev = eval_expr_str(
+            alloc: alloc, asm_ref: a, text: parts.as_slice()[0usize].as_bytes(),
+            cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))),
+            cur_off: a.cur_offset(), stmt_idx: stmt_idx, allow_undef: false,
+        )?;
+        defer ev.deinit(alloc: alloc);
+        if (ev.has_sym || ev.val < 0i64) { return .Err(.Directive); }
+        var align_val = UInt64.bit_cast(value: ev.val);
+        if (dir == ".p2align") {
+            if (align_val > 20u64) { return .Err(.Directive); }
+            align_val = 1u64 << align_val;
+        }
+        if (align_val <= 1u64) { return .Ok(()); }
+        const sec = a.cur_section_mut();
+        if (align_val > sec.align) { sec.align = align_val; }
+        const cur = sec.cur_off();
+        const rem = cur % align_val;
+        if (rem != 0u64) {
+            const pad = align_val - rem;
+            if (sec.is_nobits()) {
+                sec.bss_size += pad;
+            } else {
+                const fill = if (sec.is_exec()) { 0x90u8 } else { 0x00u8 };
+                _ = sec.data.resize(alloc: alloc, new_len: sec.data.len() + USize(value: pad), fill: fill)?;
+            }
+        }
+        return .Ok(());
+    }
+
+    if (dir == ".zero" || dir == ".space" || dir == ".skip") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        if (parts.is_empty()) { return .Err(.Directive); }
+        var ev = eval_expr_str(
+            alloc: alloc, asm_ref: a, text: parts.as_slice()[0usize].as_bytes(),
+            cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))),
+            cur_off: a.cur_offset(), stmt_idx: stmt_idx, allow_undef: false,
+        )?;
+        defer ev.deinit(alloc: alloc);
+        if (ev.has_sym || ev.val < 0i64) { return .Err(.Directive); }
+        var fill = 0u8;
+        if (parts.len() >= 2usize) {
+            var fev = eval_expr_str(
+                alloc: alloc, asm_ref: a, text: parts.as_slice()[1usize].as_bytes(),
+                cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))),
+                cur_off: a.cur_offset(), stmt_idx: stmt_idx, allow_undef: false,
+            )?;
+            defer fev.deinit(alloc: alloc);
+            fill = Byte.truncate(value: UInt64.bit_cast(value: fev.val));
+        }
+        const cnt = UInt64.bit_cast(value: ev.val);
+        const sec = a.cur_section_mut();
+        if (sec.is_nobits()) {
+            if (fill != 0u8) { return .Err(.Directive); }
+            sec.bss_size += cnt;
+        } else {
+            _ = sec.data.resize(alloc: alloc, new_len: sec.data.len() + USize(value: cnt), fill: fill)?;
+        }
+        return .Ok(());
+    }
+
+    if (dir == ".ascii" || dir == ".asciz" || dir == ".string") {
+        const sec_nobits = a.sections.as_slice()[a.cur_sec].is_nobits();
+        if (sec_nobits) { return .Err(.Directive); }
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        const nul = dir == ".asciz" || dir == ".string";
+        var i = 0usize;
+        for (i < parts.len()) {
+            var bytes = unquote_asm_string(alloc: alloc, raw: parts.as_slice()[i].as_bytes())?;
+            defer bytes.deinit(alloc: alloc);
+            const sec = a.cur_section_mut();
+            _ = sec.data.extend_from_slice(alloc: alloc, slice: bytes.as_slice())?;
+            if (nul) { _ = sec.data.push(alloc: alloc, value: 0u8)?; }
+            i++;
+        }
+        return .Ok(());
+    }
+
+    if (dir == ".byte" || dir == ".word" || dir == ".short" || dir == ".2byte"
+        || dir == ".long" || dir == ".int" || dir == ".4byte" || dir == ".quad" || dir == ".8byte") {
+        const width = if (dir == ".byte") { 1usize }
+            else if (dir == ".word" || dir == ".short" || dir == ".2byte") { 2usize }
+            else if (dir == ".long" || dir == ".int" || dir == ".4byte") { 4usize }
+            else { 8usize };
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        const is_nobits = a.sections.as_slice()[a.cur_sec].is_nobits();
+        var i = 0usize;
+        for (i < parts.len()) {
+            const pstr = parts.as_slice()[i].as_bytes();
+            var ev = eval_expr_str(
+                alloc: alloc, asm_ref: a, text: pstr,
+                cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))),
+                cur_off: a.cur_offset(), stmt_idx: stmt_idx, allow_undef: true,
+            )?;
+            defer ev.deinit(alloc: alloc);
+            if (is_nobits) {
+                if (ev.has_sym || ev.val != 0i64) { return .Err(.Directive); }
+                const sec = a.cur_section_mut();
+                sec.bss_size += UInt64(value: width);
+            } else {
+                const cur_off = a.cur_offset();
+                if (ev.has_sym) {
+                    if (width != 4usize && width != 8usize) { return .Err(.Relocation); }
+                    const fk = if (width == 8usize) { FIXUP_DATA64 } else { FIXUP_DATA32 };
+                    const ex_copy = collections.String.from_bytes(alloc: alloc, bytes: pstr)?;
+                    _ = a.fixups.push(alloc: alloc, value: PendingFixup(
+                        sec_idx: a.cur_sec,
+                        offset: cur_off,
+                        inst_end: cur_off + UInt64(value: width),
+                        kind: fk,
+                        expr_text: ex_copy,
+                        stmt_idx: stmt_idx,
+                        pc_off: cur_off,
+                    ))?;
+                    const sec = a.cur_section_mut();
+                    _ = sec.data.resize(alloc: alloc, new_len: sec.data.len() + width, fill: 0u8)?;
+                } else {
+                    const sec = a.cur_section_mut();
+                    const v = UInt64.bit_cast(value: ev.val);
+                    if (width == 1usize) { _ = sec.data.push(alloc: alloc, value: Byte.truncate(value: v))?; }
+                    else if (width == 2usize) { elf64.append_u16_le(out: &sec.data, alloc: alloc, v: UInt16.truncate(value: v))?; }
+                    else if (width == 4usize) { elf64.append_u32_le(out: &sec.data, alloc: alloc, v: UInt32.truncate(value: v))?; }
+                    else { elf64.append_u64_le(out: &sec.data, alloc: alloc, v: v)?; }
+                }
+            }
+            i++;
+        }
+        return .Ok(());
+    }
+
+    // CFI directives -> .eh_frame
+    if (slices.starts_with(haystack: dir, prefix: ".cfi_")) {
+        return process_cfi_directive(alloc: alloc, a: a, stmt_idx: stmt_idx, dir: dir, rest: rest);
+    }
+
+    if (dir == ".file" || dir == ".loc" || dir == ".ident") {
+        return .Ok(());
+    }
+
+    return .Err(.Directive);
+}
+
+function process_cfi_directive(
+    alloc: mem.Allocator,
+    a: *Assembler,
+    stmt_idx: USize,
+    dir: []const Byte,
+    rest: []const Byte,
+): result.Result<Void, AsmError> {
+    if (dir == ".cfi_startproc") {
+        if (a.has_active_cfi) { return .Err(.Directive); }
+        a.active_cfi.deinit(alloc: alloc);
+        a.active_cfi = dwarf5.CfiProc.init(sec_idx: UInt32.truncate(value: a.cur_sec + 1usize), start_off: a.cur_offset(), end_off: a.cur_offset());
+        a.active_cfa_off = 8i64;
+        a.has_active_cfi = true;
+        return .Ok(());
+    }
+    if (dir == ".cfi_endproc") {
+        if (!a.has_active_cfi) { return .Err(.Directive); }
+        a.active_cfi.end_off = a.cur_offset();
+        _ = a.cfi_procs.push(alloc: alloc, value: a.active_cfi)?;
+        a.active_cfi = dwarf5.CfiProc.init(sec_idx: 1u32, start_off: 0u64, end_off: 0u64);
+        a.has_active_cfi = false;
+        return .Ok(());
+    }
+    if (!a.has_active_cfi) { return .Err(.Directive); }
+
+    const off = a.cur_offset();
+    if (dir == ".cfi_remember_state") {
+        _ = a.active_cfi.events.push(alloc: alloc, value: dwarf5.CfiEvent(offset: off, kind: .RememberState, reg: 0u64, val: 0i64))?;
+        return .Ok(());
+    }
+    if (dir == ".cfi_restore_state") {
+        _ = a.active_cfi.events.push(alloc: alloc, value: dwarf5.CfiEvent(offset: off, kind: .RestoreState, reg: 0u64, val: 0i64))?;
+        return .Ok(());
+    }
+    if (dir == ".cfi_def_cfa_offset" || dir == ".cfi_adjust_cfa_offset") {
+        var ev = eval_expr_str(alloc: alloc, asm_ref: a, text: rest, cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))), cur_off: off, stmt_idx: stmt_idx, allow_undef: false)?;
+        defer ev.deinit(alloc: alloc);
+        if (ev.has_sym) { return .Err(.Directive); }
+        const new_off = if (dir == ".cfi_adjust_cfa_offset") { a.active_cfa_off + ev.val } else { ev.val };
+        if (new_off < 0i64) { return .Err(.Directive); }
+        a.active_cfa_off = new_off;
+        _ = a.active_cfi.events.push(alloc: alloc, value: dwarf5.CfiEvent(offset: off, kind: .DefCfaOffset, reg: 0u64, val: new_off))?;
+        return .Ok(());
+    }
+    if (dir == ".cfi_def_cfa_register" || dir == ".cfi_restore" || dir == ".cfi_same_value" || dir == ".cfi_undefined") {
+        const reg = resolve_cfi_reg_arg(raw: rest)?;
+        const kind: dwarf5.CfiOpKind = if (dir == ".cfi_def_cfa_register") { .DefCfaRegister }
+            else if (dir == ".cfi_restore") { .Restore }
+            else if (dir == ".cfi_same_value") { .SameValue }
+            else { .Undefined };
+        _ = a.active_cfi.events.push(alloc: alloc, value: dwarf5.CfiEvent(offset: off, kind: kind, reg: reg, val: 0i64))?;
+        return .Ok(());
+    }
+    if (dir == ".cfi_def_cfa" || dir == ".cfi_offset" || dir == ".cfi_rel_offset") {
+        var parts = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        defer {
+            var i = 0usize;
+            for (i < parts.len()) { if let .Some(p) = parts.get_mut_ptr(index: i) { p.deinit(alloc: alloc); } i++; }
+            parts.deinit(alloc: alloc);
+        }
+        if (parts.len() < 2usize) { return .Err(.Directive); }
+        const reg = resolve_cfi_reg_arg(raw: parts.as_slice()[0usize].as_bytes())?;
+        var ev = eval_expr_str(alloc: alloc, asm_ref: a, text: parts.as_slice()[1usize].as_bytes(), cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))), cur_off: off, stmt_idx: stmt_idx, allow_undef: false)?;
+        defer ev.deinit(alloc: alloc);
+        if (ev.has_sym) { return .Err(.Directive); }
+        if (dir == ".cfi_def_cfa") {
+            if (ev.val < 0i64) { return .Err(.Directive); }
+            a.active_cfa_off = ev.val;
+            _ = a.active_cfi.events.push(alloc: alloc, value: dwarf5.CfiEvent(offset: off, kind: .DefCfa, reg: reg, val: ev.val))?;
+        } else {
+            const abs_off = if (dir == ".cfi_rel_offset") { ev.val - a.active_cfa_off } else { ev.val };
+            if (abs_off > 0i64 || (abs_off % 8i64) != 0i64) { return .Err(.Directive); }
+            _ = a.active_cfi.events.push(alloc: alloc, value: dwarf5.CfiEvent(offset: off, kind: .Offset, reg: reg, val: abs_off))?;
+        }
+        return .Ok(());
+    }
+    return .Ok(());
+}
+
+// ============================================================================
+// Fixup Resolution & CET `endbr64` Detection
+// ============================================================================
+
+function resolve_all_fixups(alloc: mem.Allocator, a: *Assembler): result.Result<Void, AsmError> {
+    // 1. Evaluate deferred .size directives
+    const ds = a.deferred_sizes.as_slice();
+    var di = 0usize;
+    for (di < len(value: ds)) {
+        const d = &ds[di];
+        var ev = eval_expr_str(
+            alloc: alloc, asm_ref: a, text: d.expr_text.as_bytes(),
+            cur_sec: d.sec_idx, cur_off: d.cur_off, stmt_idx: d.stmt_idx, allow_undef: false,
+        )?;
+        defer ev.deinit(alloc: alloc);
+        if (ev.has_sym || ev.val < 0i64) { return .Err(.Directive); }
+        if let .Some(sidx) = a.find_sym(name: d.sym_name.as_bytes()) {
+            const sp = a.symbols.get_mut_ptr(index: sidx).expect(message: "sp");
+            sp.size = UInt64.bit_cast(value: ev.val);
+        }
+        di++;
+    }
+
+    // 2. Patch all pending fixups
+    const fxs = a.fixups.as_slice();
+    var fi = 0usize;
+    for (fi < len(value: fxs)) {
+        const fx = &fxs[fi];
+        var ev = eval_expr_str_ex(
+            alloc: alloc, asm_ref: a, text: fx.expr_text.as_bytes(),
+            cur_sec: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: fx.sec_idx))),
+            cur_off: fx.pc_off, stmt_idx: fx.stmt_idx, allow_undef: true, allow_undef_num: false,
+        )?;
+        defer ev.deinit(alloc: alloc);
+
+        const sec = a.sections.get_mut_ptr(index: fx.sec_idx).expect(message: "sec");
+        const off = USize(value: fx.offset);
+        const dmut = sec.data.as_mut_slice();
+
+        if (fx.kind == FIXUP_BRANCH_REL32 || fx.kind == FIXUP_CALL_PLT32 || fx.kind == FIXUP_RIP_REL32) {
+            // Check if local numeric label or same-section non-weak symbol for direct PC-rel branch
+            if (ev.has_sym && ev.sym_sec >= 0i32 && USize(value: UInt32.bit_cast(value: ev.sym_sec)) == fx.sec_idx
+                && (fx.kind == FIXUP_BRANCH_REL32 || fx.kind == FIXUP_RIP_REL32)
+                && slices.starts_with(haystack: ev.sym_name.as_bytes(), prefix: ".Lnum_")) {
+                const target = UInt64.bit_cast(value: ev.val);
+                const disp = target.wrapping_sub(other: fx.inst_end);
+                encoding.write_u32_le(dst: dmut[off:off + 4usize], value: UInt32.truncate(value: disp));
+            } else if (ev.has_sym) {
+                // Compute symbol-relative addend: ev.val already includes sym.offset if defined!
+                var sym_addend = ev.val;
+                if let .Some(sidx) = a.find_sym(name: ev.sym_name.as_bytes()) {
+                    const sd = &a.symbols.as_slice()[sidx];
+                    if (sd.defined) {
+                        sym_addend = ev.val.wrapping_sub(other: Int64.bit_cast(value: sd.offset));
+                    }
+                }
+                const pc_bias = Int64.bit_cast(value: fx.inst_end - fx.offset);
+                const final_addend = sym_addend.wrapping_sub(other: pc_bias);
+                const rtype = if (fx.kind == FIXUP_CALL_PLT32) { elf64.R_X86_64_PLT32 } else { elf64.R_X86_64_PC32 };
+                const rel = elf64.Reloc.init(alloc: alloc, offset: fx.offset, symbol: ev.sym_name.as_bytes(), rel_type: rtype, addend: final_addend)?;
+                _ = sec.relocs.push(alloc: alloc, value: rel)?;
+            } else {
+                const disp = UInt64.bit_cast(value: ev.val).wrapping_sub(other: fx.inst_end);
+                encoding.write_u32_le(dst: dmut[off:off + 4usize], value: UInt32.truncate(value: disp));
+            }
+        } else if (fx.kind == FIXUP_IMM64 || fx.kind == FIXUP_DATA64) {
+            if (ev.has_sym) {
+                var sym_addend = ev.val;
+                if let .Some(sidx) = a.find_sym(name: ev.sym_name.as_bytes()) {
+                    const sd = &a.symbols.as_slice()[sidx];
+                    if (sd.defined) { sym_addend = ev.val.wrapping_sub(other: Int64.bit_cast(value: sd.offset)); }
+                }
+                const rel = elf64.Reloc.init(alloc: alloc, offset: fx.offset, symbol: ev.sym_name.as_bytes(), rel_type: elf64.R_X86_64_64, addend: sym_addend)?;
+                _ = sec.relocs.push(alloc: alloc, value: rel)?;
+            } else {
+                encoding.write_u64_le(dst: dmut[off:off + 8usize], value: UInt64.bit_cast(value: ev.val));
+            }
+        } else {
+            // FIXUP_IMM32S, FIXUP_IMM32U, FIXUP_DATA32
+            if (ev.has_sym) {
+                var sym_addend = ev.val;
+                if let .Some(sidx) = a.find_sym(name: ev.sym_name.as_bytes()) {
+                    const sd = &a.symbols.as_slice()[sidx];
+                    if (sd.defined) { sym_addend = ev.val.wrapping_sub(other: Int64.bit_cast(value: sd.offset)); }
+                }
+                const rtype = if (fx.kind == FIXUP_IMM32S) { elf64.R_X86_64_32S } else { elf64.R_X86_64_32 };
+                const rel = elf64.Reloc.init(alloc: alloc, offset: fx.offset, symbol: ev.sym_name.as_bytes(), rel_type: rtype, addend: sym_addend)?;
+                _ = sec.relocs.push(alloc: alloc, value: rel)?;
+            } else {
+                encoding.write_u32_le(dst: dmut[off:off + 4usize], value: UInt32.truncate(value: UInt64.bit_cast(value: ev.val)));
+            }
+        }
+        fi++;
+    }
+    return .Ok(());
+}
+
+function has_endbr64_at(data: []const Byte, offset: UInt64): Bool {
+    const off = USize(value: offset);
+    if (off + 4usize > len(value: data)) { return false; }
+    return data[off] == 0xf3u8 && data[off + 1usize] == 0x0fu8 && data[off + 2usize] == 0x1eu8 && data[off + 3usize] == 0xfau8;
+}
+
+function all_exec_entries_have_endbr64(a: *const Assembler): Bool {
+    var checked = false;
+    const syms = a.symbols.as_slice();
+    const secs = a.sections.as_slice();
+    var i = 0usize;
+    for (i < len(value: syms)) {
+        const s = &syms[i];
+        if (s.defined && (s.global || s.is_func) && s.sec_idx >= 0i32) {
+            const si = USize(value: UInt32.bit_cast(value: s.sec_idx));
+            if (si < len(value: secs) && secs[si].is_exec()) {
+                checked = true;
+                if (!has_endbr64_at(data: secs[si].data.as_slice(), offset: s.offset)) {
+                    return false;
+                }
+            }
+        }
+        i++;
+    }
+    if (checked) { return true; }
+    // Fallback: check start of non-empty executable sections
+    var si = 0usize;
+    for (si < len(value: secs)) {
+        if (secs[si].is_exec() && !secs[si].data.is_empty()) {
+            checked = true;
+            if (!has_endbr64_at(data: secs[si].data.as_slice(), offset: 0u64)) {
+                return false;
+            }
+        }
+        si++;
+    }
+    return checked;
+}
+
+// ============================================================================
+// Core Assembly Driver
+// ============================================================================
+
+function run_assembler(alloc: mem.Allocator, src: []const Byte): result.Result<Assembler, AsmError> {
+    var stmts = strip_comments_and_split(alloc: alloc, src: src)?;
+    defer {
+        var i = 0usize;
+        for (i < stmts.len()) { if let .Some(s) = stmts.get_mut_ptr(index: i) { s.deinit(alloc: alloc); } i++; }
+        stmts.deinit(alloc: alloc);
+    }
+
+    var a = Assembler.init(alloc: alloc)?;
+    errdefer a.deinit(alloc: alloc);
+
+    const nstmts = stmts.len();
+    var stmt_idx = 0usize;
+    for (stmt_idx < nstmts) {
+        var line = stmts.as_slice()[stmt_idx].as_bytes();
+
+        // Strip leading labels (`foo:` or `1:`)
+        for (true) {
+            line = slices.trim(s: line);
+            if (len(value: line) == 0usize) { break; }
+            if let .Some(colon) = slices.index_of(haystack: line, needle: ":") {
+                const candidate = slices.trim(s: line[0usize:colon]);
+                // Make sure there is no whitespace or quote before the colon
+                if (len(value: candidate) > 0usize
+                    && !slices.contains(haystack: candidate, needle: " ")
+                    && !slices.contains(haystack: candidate, needle: "\t")
+                    && !slices.contains(haystack: candidate, needle: "\"")) {
+                    if (is_all_digits(s: candidate)) {
+                        const num = parse_u64_dec(s: candidate);
+                        const ord = a.num_labels.len();
+                        const uname = format_num_label_name(alloc: alloc, num: num, ord: ord)?;
+                        _ = a.num_labels.push(alloc: alloc, value: NumLabel(
+                            num: num,
+                            stmt_idx: stmt_idx,
+                            sec_idx: Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec))),
+                            offset: a.cur_offset(),
+                            sym_name: uname,
+                        ))?;
+                    } else {
+                        const sidx = a.get_or_create_sym(alloc: alloc, name: candidate)?;
+                        const sp = a.symbols.get_mut_ptr(index: sidx).expect(message: "sp");
+                        if (sp.defined && sp.sec_idx != -2i32) {
+                            return .Err(.DuplicateSymbol);
+                        }
+                        sp.sec_idx = Int32.truncate(value: Int64.bit_cast(value: UInt64(value: a.cur_sec)));
+                        sp.offset = a.cur_offset();
+                        sp.defined = true;
+                    }
+                    line = slices.trim(s: line[colon + 1usize:len(value: line)]);
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if (len(value: line) == 0usize) {
+            stmt_idx++;
+            continue;
+        }
+
+        // Directive?
+        if (line[0usize] == '.') {
+            const tend = first_token(s: line);
+            var dir_buf: [32usize]Byte = [32usize]Byte{
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            };
+            const dlen = lower_copy(buf: dir_buf[0usize:32usize], src: line[0usize:tend]);
+            const rest = slices.trim(s: line[tend:len(value: line)]);
+            process_directive(alloc: alloc, a: &a, stmt_idx: stmt_idx, dir: dir_buf[0usize:dlen], rest: rest)?;
+            stmt_idx++;
+            continue;
+        }
+
+        // Instruction (with optional prefixes: lock, rep, repe, repz, repne, repnz)
+        var prefixes = 0u8;
+        var rest = line;
+        var mnem_buf: [24usize]Byte = [24usize]Byte{
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        };
+        var mnem_len = 0usize;
+        for (true) {
+            rest = slices.trim(s: rest);
+            if (len(value: rest) == 0usize) { break; }
+            const tend = first_token(s: rest);
+            mnem_len = lower_copy(buf: mnem_buf[0usize:24usize], src: rest[0usize:tend]);
+            const tok: []const Byte = mnem_buf[0usize:mnem_len];
+            rest = slices.trim(s: rest[tend:len(value: rest)]);
+            if (tok == "lock") { prefixes = prefixes | 1u8; continue; }
+            if (tok == "rep" || tok == "repe" || tok == "repz") { prefixes = prefixes | 2u8; continue; }
+            if (tok == "repne" || tok == "repnz") { prefixes = prefixes | 4u8; continue; }
+            break;
+        }
+        const mnem: []const Byte = mnem_buf[0usize:mnem_len];
+
+        var raw_ops = collections.vec_empty<collections.String>();
+        defer {
+            var oi = 0usize;
+            for (oi < raw_ops.len()) { if let .Some(s) = raw_ops.get_mut_ptr(index: oi) { s.deinit(alloc: alloc); } oi++; }
+            raw_ops.deinit(alloc: alloc);
+        }
+        if (len(value: rest) > 0usize) {
+            raw_ops.deinit(alloc: alloc);
+            raw_ops = split_top_level(alloc: alloc, raw: rest, sep: ',')?;
+        }
+
+        var ops = collections.vec_empty<Operand>();
+        defer {
+            var oi = 0usize;
+            for (oi < ops.len()) { if let .Some(o) = ops.get_mut_ptr(index: oi) { o.deinit(alloc: alloc); } oi++; }
+            ops.deinit(alloc: alloc);
+        }
+
+        const nraw = raw_ops.len();
+        if (a.intel_mode) {
+            var oi = 0usize;
+            for (oi < nraw) {
+                const parsed = parse_intel_operand(alloc: alloc, raw_in: raw_ops.as_slice()[oi].as_bytes())?;
+                _ = ops.push(alloc: alloc, value: parsed)?;
+                oi++;
+            }
+        } else {
+            // AT&T order is reversed relative to Intel (`src, dst` -> `dst, src`; `imm, src, dst` -> `dst, src, imm`)
+            var oi = nraw;
+            for (oi > 0usize) {
+                oi--;
+                const parsed = parse_att_operand(alloc: alloc, raw_in: raw_ops.as_slice()[oi].as_bytes())?;
+                _ = ops.push(alloc: alloc, value: parsed)?;
+            }
+        }
+
+        const base_off = a.cur_offset();
+        var enc = encode_instruction(
+            alloc: alloc, asm_ref: &a, sec_idx: a.cur_sec, base_off: base_off,
+            stmt_idx: stmt_idx, mnem: mnem, prefixes: prefixes, ops: ops.as_slice(),
+        )?;
+        defer enc.deinit(alloc: alloc);
+
+        const inst_end = base_off + UInt64(value: enc.bytes.len());
+        const sec = a.cur_section_mut();
+        _ = sec.data.extend_from_slice(alloc: alloc, slice: enc.bytes.as_slice())?;
+
+        var fi = 0usize;
+        for (fi < enc.fixups.len()) {
+            const fx = &enc.fixups.as_slice()[fi];
+            const ex = collections.String.from_bytes(alloc: alloc, bytes: fx.expr_text.as_bytes())?;
+            _ = a.fixups.push(alloc: alloc, value: PendingFixup(
+                sec_idx: fx.sec_idx,
+                offset: fx.offset,
+                inst_end: inst_end,
+                kind: fx.kind,
+                expr_text: ex,
+                stmt_idx: fx.stmt_idx,
+                pc_off: fx.pc_off,
+            ))?;
+            fi++;
+        }
+
+        stmt_idx++;
+    }
+
+    if (a.has_active_cfi) {
+        return .Err(.Directive);
+    }
+
+    resolve_all_fixups(alloc: alloc, a: &a)?;
+    return .Ok(a);
+}
+
+// ============================================================================
+// Public Entrypoints: `assemble` -> `elf64.Object` and `assemble_elf64` -> `.o` bytes
+// ============================================================================
+
+public function assemble(
+    alloc: mem.Allocator,
+    filename: []const Byte,
+    src: []const Byte,
+): result.Result<elf64.Object, AsmError> {
+    _ = filename;
+    var a = run_assembler(alloc: alloc, src: src)?;
+    defer a.deinit(alloc: alloc);
+
+    var obj = elf64.Object.init();
+    errdefer obj.deinit(alloc: alloc);
+
+    const secs = a.sections.as_slice();
+    // Copy standard sections 0=.text, 1=.rodata, 2=.data, 3=.bss
+    _ = obj.text.extend_from_slice(alloc: alloc, slice: secs[0usize].data.as_slice())?;
+    obj.text_align = secs[0usize].align;
+    _ = obj.rodata.extend_from_slice(alloc: alloc, slice: secs[1usize].data.as_slice())?;
+    obj.rodata_align = secs[1usize].align;
+    _ = obj.data.extend_from_slice(alloc: alloc, slice: secs[2usize].data.as_slice())?;
+    obj.data_align = secs[2usize].align;
+    obj.bss_size = secs[3usize].bss_size;
+    obj.bss_align = secs[3usize].align;
+
+    // Copy relocations for .text, .rodata, .data
+    copy_relocs_into(alloc: alloc, dst: &obj.relocs, src: secs[0usize].relocs.as_slice())?;
+    copy_relocs_into(alloc: alloc, dst: &obj.rodata_relocs, src: secs[1usize].relocs.as_slice())?;
+    copy_relocs_into(alloc: alloc, dst: &obj.data_relocs, src: secs[2usize].relocs.as_slice())?;
+
+    // Copy symbols
+    const syms = a.symbols.as_slice();
+    var si = 0usize;
+    for (si < len(value: syms)) {
+        const s = &syms[si];
+        if (s.sec_idx == -2i32) { si++; continue; } // .equ constant
+        if (s.defined && s.sec_idx >= 0i32 && s.sec_idx <= 3i32) {
+            const skind: elf64.SectionKind = if (s.sec_idx == 0i32) { .Text }
+                else if (s.sec_idx == 1i32) { .Rodata }
+                else if (s.sec_idx == 2i32) { .Data }
+                else { .Bss };
+            const esym = elf64.Symbol.init(
+                alloc: alloc, name: s.name.as_bytes(), section: skind,
+                offset: s.offset, size: s.size, global: s.global, weak: s.weak, is_func: s.is_func,
+            )?;
+            _ = obj.symbols.push(alloc: alloc, value: esym)?;
+        }
+        si++;
+    }
+
+    // Build .eh_frame if .cfi_* directives were used
+    if (!a.cfi_procs.is_empty()) {
+        var eh = dwarf5.build_eh_frame(alloc: alloc, procs: a.cfi_procs.as_slice())?;
+        defer eh.deinit(alloc: alloc);
+        _ = obj.eh_frame.extend_from_slice(alloc: alloc, slice: eh.bytes.as_slice())?;
+        const erels = eh.relocs.as_slice();
+        var ri = 0usize;
+        for (ri < len(value: erels)) {
+            var r = elf64.Reloc.init(alloc: alloc, offset: erels[ri].offset, symbol: "", rel_type: elf64.R_X86_64_PC32, addend: erels[ri].addend)?;
+            r.target_sec_idx = erels[ri].target_sec_idx;
+            _ = obj.eh_frame_relocs.push(alloc: alloc, value: r)?;
+            ri++;
+        }
+    }
+
+    // CET endbr64 detection -> .note.gnu.property
+    if (all_exec_entries_have_endbr64(a: &a)) {
+        obj.has_cet_note = true;
+        obj.cet_feature_bits = elf64.GNU_PROPERTY_X86_FEATURE_1_IBT | elf64.GNU_PROPERTY_X86_FEATURE_1_SHSTK;
+    }
+
+    return .Ok(obj);
+}
+
+public function assemble_elf64(
+    alloc: mem.Allocator,
+    filename: []const Byte,
+    src: []const Byte,
+): result.Result<collections.Vec<Byte>, AsmError> {
+    _ = filename;
+    var a = run_assembler(alloc: alloc, src: src)?;
+    defer a.deinit(alloc: alloc);
+
+    var out_secs = collections.vec_empty<elf64.OutputSection>();
+    defer {
+        var i = 0usize;
+        for (i < out_secs.len()) {
+            if let .Some(s) = out_secs.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        out_secs.deinit(alloc: alloc);
+    }
+
+    const secs = a.sections.as_slice();
+    var si = 0usize;
+    for (si < len(value: secs)) {
+        var os = elf64.OutputSection.init(alloc: alloc, name: secs[si].name.as_bytes(), kind: secs[si].kind, align: secs[si].align)?;
+        errdefer os.deinit(alloc: alloc);
+        if (secs[si].is_nobits()) {
+            os.size = secs[si].bss_size;
+        } else {
+            _ = os.data.extend_from_slice(alloc: alloc, slice: secs[si].data.as_slice())?;
+        }
+        copy_relocs_into(alloc: alloc, dst: &os.relocs, src: secs[si].relocs.as_slice())?;
+        _ = out_secs.push(alloc: alloc, value: os)?;
+        si++;
+    }
+
+    // Attach defined symbols to their owning section
+    const syms = a.symbols.as_slice();
+    var sym_i = 0usize;
+    for (sym_i < len(value: syms)) {
+        const s = &syms[sym_i];
+        if (s.defined && s.sec_idx >= 0i32) {
+            const idx = USize(value: UInt32.bit_cast(value: s.sec_idx));
+            if (idx < out_secs.len()) {
+                const ss = elf64.SectionSymbol.init(
+                    alloc: alloc, name: s.name.as_bytes(), offset: s.offset, size: s.size,
+                    global: s.global, weak: s.weak, is_func: s.is_func,
+                )?;
+                const target_sec = out_secs.get_mut_ptr(index: idx).expect(message: "sec");
+                _ = target_sec.symbols.push(alloc: alloc, value: ss)?;
+            }
+        }
+        sym_i++;
+    }
+
+    // Emit .eh_frame if .cfi_* directives were used
+    if (!a.cfi_procs.is_empty()) {
+        var eh = dwarf5.build_eh_frame(alloc: alloc, procs: a.cfi_procs.as_slice())?;
+        defer eh.deinit(alloc: alloc);
+        var eh_sec = elf64.OutputSection.init(alloc: alloc, name: ".eh_frame", kind: .EhFrame, align: 8u64)?;
+        errdefer eh_sec.deinit(alloc: alloc);
+        _ = eh_sec.data.extend_from_slice(alloc: alloc, slice: eh.bytes.as_slice())?;
+        const erels = eh.relocs.as_slice();
+        var ri = 0usize;
+        for (ri < len(value: erels)) {
+            var r = elf64.Reloc.init(alloc: alloc, offset: erels[ri].offset, symbol: "", rel_type: elf64.R_X86_64_PC32, addend: erels[ri].addend)?;
+            r.target_sec_idx = erels[ri].target_sec_idx;
+            _ = eh_sec.relocs.push(alloc: alloc, value: r)?;
+            ri++;
+        }
+        _ = out_secs.push(alloc: alloc, value: eh_sec)?;
+    }
+
+    // CET endbr64 detection -> .note.gnu.property
+    if (all_exec_entries_have_endbr64(a: &a)) {
+        var cet_sec = elf64.OutputSection.init(alloc: alloc, name: ".note.gnu.property", kind: .NoteProperty, align: 8u64)?;
+        errdefer cet_sec.deinit(alloc: alloc);
+        var payload = elf64.build_gnu_property_cet_note(
+            alloc: alloc,
+            feature_bits: elf64.GNU_PROPERTY_X86_FEATURE_1_IBT | elf64.GNU_PROPERTY_X86_FEATURE_1_SHSTK,
+        )?;
+        defer payload.deinit(alloc: alloc);
+        _ = cet_sec.data.extend_from_slice(alloc: alloc, slice: payload.as_slice())?;
+        _ = out_secs.push(alloc: alloc, value: cet_sec)?;
+    }
+
+    const raw = elf64.write_segmented_object(alloc: alloc, sections: out_secs.as_slice())?;
+    return .Ok(raw);
+}
+
+function copy_relocs_into(alloc: mem.Allocator, dst: *collections.Vec<elf64.Reloc>, src: []const elf64.Reloc): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < len(value: src)) {
+        var r = elf64.Reloc.init(
+            alloc: alloc, offset: src[i].offset, symbol: src[i].symbol.as_bytes(),
+            rel_type: src[i].rel_type, addend: src[i].addend,
+        )?;
+        r.target_sec_idx = src[i].target_sec_idx;
+        const p = dst.push(alloc: alloc, value: r);
+        if (p.is_err()) { r.deinit(alloc: alloc); return .Err(.OutOfMemory); }
+        i++;
+    }
+    return .Ok(());
+}
+
+// ============================================================================
+// Unit & End-to-End Tests (Assemble -> Link Static-PIE -> Verify Headers)
+// ============================================================================
+
+@test
+function test_asm_att_and_intel_syntax(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Verify AT&T add sample (matches e2e/asm/add_x86_64.s)
+    const add_src = ".text\n.globl tmznr_add\n.type tmznr_add, @function\ntmznr_add:\n\tmovl %edi, %eax\n\taddl %esi, %eax\n\tret\n.size tmznr_add, .-tmznr_add\n.section .rodata\n.align 4\n.globl tmznr_bias\ntmznr_bias:\n\t.long 2\n.size tmznr_bias, .-tmznr_bias\n.section .note.GNU-stack,\"\",@progbits\n";
+    var obj = assemble(alloc: alloc, filename: "add.s", src: add_src).expect(message: "assemble add");
+    defer obj.deinit(alloc: alloc);
+
+    testing.expect_eq_usize(actual: obj.text.len(), expected: 5usize, message: "5 bytes text");
+    testing.expect_eq_usize(actual: obj.rodata.len(), expected: 4usize, message: "4 bytes rodata");
+    testing.expect_eq_u64(actual: UInt64(value: encoding.read_u32_le(src: obj.rodata.as_slice())), expected: 2u64, message: "bias = 2");
+
+    // Verify Intel syntax sample with local numeric labels & memory addressing
+    const intel_src = ".intel_syntax noprefix\n.section .data\n.align 4\nbase_val:\n\t.long 20\n.section .text\n.globl _start\n_start:\n\tsub rsp, 16\n\tmov dword ptr [rsp + 4], 11\n\tmov ecx, dword ptr [rsp + 4]\n\timul eax, ecx, 2\n\tadd eax, dword ptr [rip + base_val]\n\tmov edi, eax\n\tadd rsp, 16\n\tmov eax, 231\n\tsyscall\n";
+    var iobj = assemble(alloc: alloc, filename: "intel.s", src: intel_src).expect(message: "assemble intel");
+    defer iobj.deinit(alloc: alloc);
+    testing.expect_true(cond: iobj.text.len() > 20usize, message: "intel text encoded");
+    testing.expect_eq_usize(actual: iobj.relocs.len(), expected: 1usize, message: "1 RIP-reloc to base_val");
+}
+
+@test
+function test_asm_e2e_assemble_and_link_static_pie_exit42(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Full Linux x86-64 write("ok\n") + exit_group(42) with CET endbr64 + CFI .eh_frame!
+    const prog_src = ".equ SYS_WRITE, 1\n.equ SYS_EXIT_GROUP, 231\n.section .rodata\nmsg:\n\t.ascii \"ok\\n\"\n.text\n.globl _start\n.type _start, @function\n_start:\n\t.cfi_startproc\n\tendbr64\n\tmovl $SYS_WRITE, %eax\n\tmovl $1, %edi\n\tleaq msg(%rip), %rsi\n\tmovl $3, %edx\n\tsyscall\n\tmovl $42, %edi\n\tmovl $SYS_EXIT_GROUP, %eax\n\tsyscall\n\t.cfi_endproc\n.size _start, .-_start\n";
+
+    var obj_bytes = assemble_elf64(alloc: alloc, filename: "exit42.s", src: prog_src).expect(message: "assemble_elf64");
+    defer obj_bytes.deinit(alloc: alloc);
+
+    // Verify assembled .o has CET note + .eh_frame
+    var parsed_o = elf64.parse_object(alloc: alloc, name: "exit42.o", raw: obj_bytes.as_slice()).expect(message: "parse_o");
+    defer parsed_o.deinit(alloc: alloc);
+    testing.expect_true(cond: parsed_o.has_cet_prop, message: "endbr64 detected -> CET note");
+    testing.expect_eq_u64(
+        actual: UInt64(value: parsed_o.cet_feature_bits),
+        expected: UInt64(value: elf64.GNU_PROPERTY_X86_FEATURE_1_IBT | elf64.GNU_PROPERTY_X86_FEATURE_1_SHSTK),
+        message: "IBT|SHSTK",
+    );
+
+    // Link into a Static-PIE ELF64 executable
+    var inputs = collections.vec_empty<linker.NamedInput>();
+    defer {
+        var i = 0usize;
+        for (i < inputs.len()) {
+            if let .Some(inp) = inputs.get_mut_ptr(index: i) { inp.deinit(alloc: alloc); }
+            i++;
+        }
+        inputs.deinit(alloc: alloc);
+    }
+    const ni = linker.NamedInput.init(alloc: alloc, name: "exit42.o", bytes: obj_bytes.as_slice()).expect(message: "ni");
+    _ = inputs.push(alloc: alloc, value: ni).expect(message: "pni");
+
+    var opts = linker.LinkOptions.init();
+    defer opts.deinit(alloc: alloc);
+    opts.pie = true;
+    opts.relro = true;
+    opts.cet = true;
+    opts.gc_sections = true;
+
+    var linked = linker.link_inputs(alloc: alloc, inputs: inputs.as_slice(), opts: &opts).expect(message: "link static-pie");
+    defer linked.deinit(alloc: alloc);
+
+    const exe = linked.executable.as_slice();
+    // Check ELF64 header: magic + ET_DYN + EM_X86_64
+    testing.expect_eq_u64(actual: UInt64(value: exe[0usize]), expected: 0x7fu64, message: "ELF magic 0");
+    testing.expect_eq_u64(actual: UInt64(value: exe[1usize]), expected: UInt64(value: 'E'), message: "ELF magic 1");
+    testing.expect_eq_u64(actual: UInt64(value: encoding.read_u16_le(src: exe[16usize:18usize])), expected: UInt64(value: elf64.ET_DYN), message: "ET_DYN");
+    testing.expect_eq_u64(actual: UInt64(value: encoding.read_u16_le(src: exe[18usize:20usize])), expected: UInt64(value: elf64.EM_X86_64), message: "EM_X86_64");
+
+    // Verify Program Headers: PT_PHDR, PT_DYNAMIC, PT_GNU_RELRO, PT_GNU_STACK (NX), PT_GNU_PROPERTY (CET), PT_NOTE (NT_GNU_BUILD_ID)
+    const phnum = USize(value: encoding.read_u16_le(src: exe[56usize:58usize]));
+    var saw_phdr = false;
+    var saw_dyn = false;
+    var saw_relro = false;
+    var saw_nx = false;
+    var saw_cet = false;
+    var saw_build_id = false;
+
+    var pi = 0usize;
+    for (pi < phnum) {
+        const off = elf64.ELF_HEADER_SIZE + pi * elf64.ELF_PHDR_SIZE;
+        const ptype = encoding.read_u32_le(src: exe[off:off + 4usize]);
+        const pflags = encoding.read_u32_le(src: exe[off + 4usize:off + 8usize]);
+        const poff = USize(value: encoding.read_u64_le(src: exe[off + 8usize:off + 16usize]));
+        if (ptype == elf64.PT_PHDR) { saw_phdr = true; }
+        if (ptype == elf64.PT_DYNAMIC) { saw_dyn = true; }
+        if (ptype == elf64.PT_GNU_RELRO) { saw_relro = true; }
+        if (ptype == elf64.PT_GNU_STACK) {
+            testing.expect_eq_u64(actual: UInt64(value: pflags), expected: UInt64(value: elf64.PF_R | elf64.PF_W), message: "PT_GNU_STACK NX");
+            saw_nx = true;
+        }
+        if (ptype == elf64.PT_GNU_PROPERTY) {
+            const bits = elf64.parse_gnu_property_cet(data: exe[poff:poff + 32usize]).expect(message: "cet parse");
+            testing.expect_eq_u64(
+                actual: UInt64(value: bits),
+                expected: UInt64(value: elf64.GNU_PROPERTY_X86_FEATURE_1_IBT | elf64.GNU_PROPERTY_X86_FEATURE_1_SHSTK),
+                message: "CET bits in linked exe",
+            );
+            saw_cet = true;
+        }
+        if (ptype == elf64.PT_NOTE) {
+            const ntype = encoding.read_u32_le(src: exe[poff + 8usize:poff + 12usize]);
+            testing.expect_eq_u64(actual: UInt64(value: ntype), expected: UInt64(value: elf64.NT_GNU_BUILD_ID), message: "NT_GNU_BUILD_ID");
+            saw_build_id = true;
+        }
+        pi++;
+    }
+
+    testing.expect_true(cond: saw_phdr, message: "PT_PHDR");
+    testing.expect_true(cond: saw_dyn, message: "PT_DYNAMIC");
+    testing.expect_true(cond: saw_relro, message: "PT_GNU_RELRO");
+    testing.expect_true(cond: saw_nx, message: "PT_GNU_STACK NX");
+    testing.expect_true(cond: saw_cet, message: "PT_GNU_PROPERTY CET");
+    testing.expect_true(cond: saw_build_id, message: "NT_GNU_BUILD_ID");
+}
+
+@test
+function test_asm_comprehensive_instructions_and_errors(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Test comprehensive x86-64 GP + SSE2 + atomics + bit ops + shifts + numeric labels + Intel/AT&T switch
+    const probe = ".section .rodata\n.align 8\nfn_table:\n\t.quad probe_fn\n\t.quad probe_fn + 4\nmsg_str:\n\t.asciz \"hello\\n\"\n.section .data\n.align 4\n.weak weak_counter\nweak_counter:\n\t.long 1\n.text\n.globl probe_fn\n.type probe_fn, @function\nprobe_fn:\n\tpushq %rbp\n\tmovq %rsp, %rbp\n\tpushq %r12\n\tmovq $0x1122334455667788, %r12\n\tmovl $1, weak_counter(%rip)\n\tleaq msg_str(%rip), %rdi\n\tmovq (%rsp), %rax\n\tmovq (%rbp), %r13\n\tmovl 8(%rdi,%rsi,4), %ecx\n\tmovzbl (%r12), %edx\n\tmovslq %edx, %rdx\n\taddq %r12, %rax\n\tsubq $16, %rsp\n\timulq $3, %rax, %rbx\n\tcqo\n\tidivq %rcx\n\tshlq $2, %rax\n\tshrq %cl, %rax\n\tsarq $1, %rax\n\tbswapq %rax\n\tpopcntq %rax, %r8\n\ttzcntq %rax, %r9\n\tlzcntq %rax, %r10\n\tcmpl %esi, %edi\n\tsetl %sil\n\tcmovgq %rax, %r11\n\tlock xaddl %ecx, weak_counter(%rip)\n\tlock cmpxchgl %edx, weak_counter(%rip)\n\tmovq %rax, %xmm0\n\tmovq %rbx, %xmm1\n\taddsd %xmm1, %xmm0\n\tsubsd %xmm1, %xmm0\n\tmulsd %xmm1, %xmm0\n\tdivsd %xmm1, %xmm0\n\tucomisd %xmm1, %xmm0\n\tpxor %xmm2, %xmm2\n\tcvtsi2sdq %rax, %xmm3\n\tcvttsd2siq %xmm3, %rax\n\trep movsb\n\trep stosb\n\tcall ext_helper\n\tje 1f\n\tjmp 1f\n1:\n\taddq $16, %rsp\n\tpopq %r12\n\tpopq %rbp\n\tret\n.size probe_fn, .-probe_fn\n";
+    var raw = assemble_elf64(alloc: alloc, filename: "probe.s", src: probe).expect(message: "probe assemble");
+    defer raw.deinit(alloc: alloc);
+
+    var parsed = elf64.parse_object(alloc: alloc, name: "probe.o", raw: raw.as_slice()).expect(message: "probe parse");
+    defer parsed.deinit(alloc: alloc);
+    testing.expect_true(cond: parsed.relocs.len() >= 6usize, message: "probe relocs");
+
+    // Verify error handling (0 leaks on all error paths!)
+    _ = assemble(alloc: alloc, filename: "e1.s", src: ".rodata\n.ascii \"unterminated\n").expect_err(message: "unterminated str");
+    _ = assemble(alloc: alloc, filename: "e2.s", src: "/* unclosed").expect_err(message: "unclosed comment");
+    _ = assemble(alloc: alloc, filename: "e3.s", src: ".bogus_dir 1\n").expect_err(message: "unknown dir");
+    _ = assemble(alloc: alloc, filename: "e4.s", src: ".text\nfoobar %rax, %rbx\n").expect_err(message: "unknown inst");
+    _ = assemble(alloc: alloc, filename: "e5.s", src: ".text\nmovq %r99, %rax\n").expect_err(message: "unknown reg");
+    _ = assemble(alloc: alloc, filename: "e6.s", src: ".text\nmovq (%rax,%rsp,4), %rbx\n").expect_err(message: "rsp index");
+    _ = assemble(alloc: alloc, filename: "e7.s", src: ".text\nmovb %ah, %r8b\n").expect_err(message: "high8 + REX");
+    _ = assemble(alloc: alloc, filename: "e8.s", src: ".text\nfoo:\nnop\nfoo:\nret\n").expect_err(message: "dup label");
+    _ = assemble(alloc: alloc, filename: "e9.s", src: ".text\njmp 9f\n").expect_err(message: "undef num label");
+    _ = assemble(alloc: alloc, filename: "e10.s", src: ".rodata\n.long 1 / 0\n").expect_err(message: "div by zero");
+    _ = assemble(alloc: alloc, filename: "e11.s", src: ".bss\n.long 1\n").expect_err(message: "nonzero bss");
+}

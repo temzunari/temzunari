@@ -1,0 +1,495 @@
+//! Braun SSA IR with block arguments, verifier, and `--emit=ir` pretty-printer.
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_front;
+
+public const NO_VAL: UInt32 = 0xffffffffu32;
+public const NO_SLOT: UInt32 = 0xffffffffu32;
+
+public type IrTy enum {
+    Void,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Ptr,
+    V128,
+}
+
+implement IrTy {
+    public function size_bytes(self: Self): UInt64 {
+        switch (self) {
+            case .Void: { return 0u64; }
+            case .I8: { return 1u64; }
+            case .I16: { return 2u64; }
+            case .I32, .F32: { return 4u64; }
+            case .I64, .F64, .Ptr: { return 8u64; }
+            case .V128: { return 16u64; }
+        }
+    }
+
+    public function as_str(self: Self): []const Byte {
+        switch (self) {
+            case .Void: { return "void"; }
+            case .I8: { return "i8"; }
+            case .I16: { return "i16"; }
+            case .I32: { return "i32"; }
+            case .I64: { return "i64"; }
+            case .F32: { return "f32"; }
+            case .F64: { return "f64"; }
+            case .Ptr: { return "ptr"; }
+            case .V128: { return "v128"; }
+        }
+    }
+}
+
+public type CmpPred enum {
+    Eq,
+    Ne,
+    SLt,
+    SLe,
+    SGt,
+    SGe,
+    ULt,
+    ULe,
+    UGt,
+    UGe,
+}
+
+public type IrOp enum {
+    // Constants & addresses
+    ConstInt(val: UInt64),
+    ConstFloat(bits: UInt64),
+    ConstSym(sym_name: UInt32), // StrId
+    TlsAddr(sym_name: UInt32),  // StrId of @thread_local symbol (fs:[0] + tpoff)
+    ConstData(rodata_idx: UInt32),
+    StackAddr(slot: UInt32, offset: Int32),
+    BlockParam(block_id: UInt32, param_idx: UInt32),
+    FuncParam(param_idx: UInt32),
+    // Memory
+    Load(addr: UInt32, is_volatile: Bool),
+    Store(addr: UInt32, val: UInt32, val_ty: IrTy, is_volatile: Bool),
+    MemCopy(dst: UInt32, src: UInt32, size: UInt64),
+    MemSet(dst: UInt32, fill_byte: UInt32, size: UInt64),
+    // Integer arithmetic & bitwise
+    Add(a: UInt32, b: UInt32),
+    Sub(a: UInt32, b: UInt32),
+    Mul(a: UInt32, b: UInt32),
+    SDiv(a: UInt32, b: UInt32),
+    UDiv(a: UInt32, b: UInt32),
+    SRem(a: UInt32, b: UInt32),
+    URem(a: UInt32, b: UInt32),
+    CheckedAdd(a: UInt32, b: UInt32, signed: Bool),
+    CheckedSub(a: UInt32, b: UInt32, signed: Bool),
+    CheckedMul(a: UInt32, b: UInt32, signed: Bool),
+    And(a: UInt32, b: UInt32),
+    Or(a: UInt32, b: UInt32),
+    Xor(a: UInt32, b: UInt32),
+    Shl(a: UInt32, b: UInt32),
+    LShr(a: UInt32, b: UInt32),
+    AShr(a: UInt32, b: UInt32),
+    Neg(a: UInt32),
+    BitNot(a: UInt32),
+    // Float arithmetic
+    FAdd(a: UInt32, b: UInt32),
+    FSub(a: UInt32, b: UInt32),
+    FMul(a: UInt32, b: UInt32),
+    FDiv(a: UInt32, b: UInt32),
+    FNeg(a: UInt32),
+    // Comparisons
+    ICmp(pred: CmpPred, a: UInt32, b: UInt32),
+    FCmp(pred: CmpPred, a: UInt32, b: UInt32),
+    // Conversions
+    ZExt(a: UInt32),
+    SExt(a: UInt32),
+    Trunc(a: UInt32),
+    IntToFloat(a: UInt32, signed: Bool),
+    FloatToInt(a: UInt32, signed: Bool),
+    FloatConv(a: UInt32),
+    BitCast(a: UInt32),
+    Select(cond: UInt32, tval: UInt32, fval: UInt32),
+    // Atomics
+    AtomicLoad(addr: UInt32, order: UInt8),
+    AtomicStore(addr: UInt32, val: UInt32, order: UInt8),
+    AtomicRmw(rmw_op: UInt8, addr: UInt32, val: UInt32, order: UInt8),
+    AtomicCmpXchg(addr: UInt32, expected: UInt32, desired: UInt32, order: UInt8),
+    AtomicFence(order: UInt8),
+    // Calls & syscalls & traps
+    Call(callee_sym: UInt32, args: tmz_front.ast.IdxRange), // args in IrFunc.arg_pool
+    IndirectCall(callee_ptr: UInt32, args: tmz_front.ast.IdxRange),
+    ExtractRet2(call_val: UInt32), // extracts RDX second eightbyte immediately after Call/IndirectCall
+    Syscall(args: tmz_front.ast.IdxRange),
+    Trap(code: UInt32),
+    Copy(val: UInt32),
+    Nop,
+}
+
+public type IrInst struct {
+    public id: UInt32
+    public ty: IrTy
+    public op: IrOp
+    public dead: Bool
+}
+
+public type IrTerm enum {
+    Jmp(target: UInt32, args: tmz_front.ast.IdxRange),
+    Br(cond: UInt32, then_bb: UInt32, then_args: tmz_front.ast.IdxRange, else_bb: UInt32, else_args: tmz_front.ast.IdxRange),
+    Ret(val: UInt32, val2: UInt32), // up to 2 register return values (RAX, RDX)
+    Unreachable,
+}
+
+public type IrBlock struct {
+    public id: UInt32
+    public params: collections.Vec<UInt32> // ValIds of BlockParam insts
+    public insts: collections.Vec<UInt32>  // ValIds in execution order
+    public term: IrTerm
+}
+
+implement IrBlock {
+    public function init(id: UInt32): IrBlock {
+        return IrBlock(
+            id: id,
+            params: collections.vec_empty<UInt32>(),
+            insts: collections.vec_empty<UInt32>(),
+            term: .Unreachable,
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.params.deinit(alloc: alloc);
+        self.insts.deinit(alloc: alloc);
+    }
+}
+
+public type StackSlot struct {
+    public id: UInt32
+    public size: UInt64
+    public align: UInt64
+    public is_dead: Bool
+    public is_sret: Bool
+}
+
+public type IrFunc struct {
+    public link_name: collections.String
+    public param_tys: collections.Vec<IrTy>
+    public ret_ty: IrTy
+    public ret_ty2: IrTy // second eightbyte for 9..16B aggregates
+    public has_sret: Bool
+    public is_extern: Bool
+    public is_inline: Bool
+    public slots: collections.Vec<StackSlot>
+    public insts: collections.Vec<IrInst>
+    public blocks: collections.Vec<IrBlock>
+    public arg_pool: collections.Vec<UInt32>
+}
+
+implement IrFunc {
+    public function init(alloc: mem.Allocator, link_name: []const Byte, ret_ty: IrTy): result.Result<IrFunc, mem.AllocError> {
+        var ln = collections.String.from_bytes(alloc: alloc, bytes: link_name)?;
+        errdefer ln.deinit(alloc: alloc);
+        return .Ok(IrFunc(
+            link_name: ln,
+            param_tys: collections.vec_empty<IrTy>(),
+            ret_ty: ret_ty,
+            ret_ty2: .Void,
+            has_sret: false,
+            is_extern: false,
+            is_inline: false,
+            slots: collections.vec_empty<StackSlot>(),
+            insts: collections.vec_empty<IrInst>(),
+            blocks: collections.vec_empty<IrBlock>(),
+            arg_pool: collections.vec_empty<UInt32>(),
+        ));
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.link_name.deinit(alloc: alloc);
+        self.param_tys.deinit(alloc: alloc);
+        self.slots.deinit(alloc: alloc);
+        self.insts.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.blocks.len()) {
+            if let .Some(b) = self.blocks.get_mut_ptr(index: i) { b.deinit(alloc: alloc); }
+            i++;
+        }
+        self.blocks.deinit(alloc: alloc);
+        self.arg_pool.deinit(alloc: alloc);
+    }
+
+    public function add_slot(self: *Self, alloc: mem.Allocator, size: UInt64, align: UInt64, is_sret: Bool): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.slots.len());
+        _ = self.slots.push(alloc: alloc, value: StackSlot(id: id, size: size, align: align, is_dead: false, is_sret: is_sret))?;
+        return .Ok(id);
+    }
+
+    public function add_block(self: *Self, alloc: mem.Allocator): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.blocks.len());
+        _ = self.blocks.push(alloc: alloc, value: IrBlock.init(id: id))?;
+        return .Ok(id);
+    }
+
+    public function emit(self: *Self, alloc: mem.Allocator, bb: UInt32, ty: IrTy, op: IrOp): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.insts.len());
+        _ = self.insts.push(alloc: alloc, value: IrInst(id: id, ty: ty, op: op, dead: false))?;
+        if let .Some(b) = self.blocks.get_mut_ptr(index: USize(value: bb)) {
+            _ = b.insts.push(alloc: alloc, value: id)?;
+        }
+        return .Ok(id);
+    }
+
+    public function push_args(self: *Self, alloc: mem.Allocator, vals: []const UInt32): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+        const start = UInt32.truncate(value: self.arg_pool.len());
+        _ = self.arg_pool.extend_from_slice(alloc: alloc, slice: vals)?;
+        return .Ok(tmz_front.ast.IdxRange(start: start, count: UInt32.truncate(value: len(value: vals))));
+    }
+
+    public function live_inst_count(self: *const Self): USize {
+        var count = 0usize;
+        var bi = 0usize;
+        for (bi < self.blocks.len()) {
+            const blk = &self.blocks.as_slice()[bi];
+            var ii = 0usize;
+            for (ii < blk.insts.len()) {
+                const vid = blk.insts.as_slice()[ii];
+                if (!self.insts.as_slice()[USize(value: vid)].dead) { count++; }
+                ii++;
+            }
+            bi++;
+        }
+        return count;
+    }
+}
+
+public type RodataItem struct {
+    public sym_name: collections.String
+    public data: collections.Vec<Byte>
+}
+
+implement RodataItem {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.sym_name.deinit(alloc: alloc);
+        self.data.deinit(alloc: alloc);
+    }
+}
+
+public type GlobalReloc struct {
+    public offset: UInt64
+    public target_sym: collections.String
+    public addend: Int64
+}
+
+implement GlobalReloc {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.target_sym.deinit(alloc: alloc);
+    }
+}
+
+public type GlobalData struct {
+    public sym_name: collections.String
+    public size: UInt64
+    public align: UInt64
+    public is_mut: Bool
+    public is_relro: Bool
+    public is_thread_local: Bool
+    public init_bytes: collections.Vec<Byte>
+    public relocs: collections.Vec<GlobalReloc>
+}
+
+implement GlobalData {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.sym_name.deinit(alloc: alloc);
+        self.init_bytes.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.relocs.len()) {
+            if let .Some(r) = self.relocs.get_mut_ptr(index: i) { r.deinit(alloc: alloc); }
+            i++;
+        }
+        self.relocs.deinit(alloc: alloc);
+    }
+}
+
+public type EntryKind enum {
+    Void,
+    Int32,
+    InitVoid,
+    InitInt32,
+    ResultReg,
+    ResultSRet(err_size: UInt64),
+}
+
+public type IrModule struct {
+    public entry_sym: collections.String
+    public entry_kind: EntryKind
+    public funcs: collections.Vec<IrFunc>
+    public rodata: collections.Vec<RodataItem>
+    public globals: collections.Vec<GlobalData>
+}
+
+implement IrModule {
+    public function init(): IrModule {
+        return IrModule(
+            entry_sym: collections.String.init(),
+            entry_kind: .Void,
+            funcs: collections.vec_empty<IrFunc>(),
+            rodata: collections.vec_empty<RodataItem>(),
+            globals: collections.vec_empty<GlobalData>(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.entry_sym.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.funcs.len()) {
+            if let .Some(f) = self.funcs.get_mut_ptr(index: i) { f.deinit(alloc: alloc); }
+            i++;
+        }
+        self.funcs.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.rodata.len()) {
+            if let .Some(r) = self.rodata.get_mut_ptr(index: i) { r.deinit(alloc: alloc); }
+            i++;
+        }
+        self.rodata.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.globals.len()) {
+            if let .Some(g) = self.globals.get_mut_ptr(index: i) { g.deinit(alloc: alloc); }
+            i++;
+        }
+        self.globals.deinit(alloc: alloc);
+    }
+
+    public function add_rodata(self: *Self, alloc: mem.Allocator, bytes: []const Byte): result.Result<UInt32, mem.AllocError> {
+        const idx = UInt32.truncate(value: self.rodata.len());
+        var name = collections.String.init();
+        errdefer name.deinit(alloc: alloc);
+        _ = name.push_str(alloc: alloc, text: ".Ltmz_ro_")?;
+        append_u32_ir(out: &name, alloc: alloc, v: idx)?;
+        var d = collections.vec_empty<Byte>();
+        errdefer d.deinit(alloc: alloc);
+        _ = d.extend_from_slice(alloc: alloc, slice: bytes)?;
+        _ = self.rodata.push(alloc: alloc, value: RodataItem(sym_name: name, data: d))?;
+        return .Ok(idx);
+    }
+
+    public function format(self: *const Self, alloc: mem.Allocator): result.Result<collections.String, mem.AllocError> {
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        var fi = 0usize;
+        for (fi < self.funcs.len()) {
+            const f = &self.funcs.as_slice()[fi];
+            _ = out.push_str(alloc: alloc, text: "func ")?;
+            _ = out.push_str(alloc: alloc, text: f.link_name.as_bytes())?;
+            _ = out.push_str(alloc: alloc, text: "() -> ")?;
+            _ = out.push_str(alloc: alloc, text: f.ret_ty.as_str())?;
+            _ = out.push_str(alloc: alloc, text: " {\n")?;
+            var bi = 0usize;
+            for (bi < f.blocks.len()) {
+                const blk = &f.blocks.as_slice()[bi];
+                _ = out.push_str(alloc: alloc, text: "  b")?;
+                append_u32_ir(out: &out, alloc: alloc, v: blk.id)?;
+                _ = out.push_str(alloc: alloc, text: ":\n")?;
+                var ii = 0usize;
+                for (ii < blk.insts.len()) {
+                    const inst = f.insts.as_slice()[USize(value: blk.insts.as_slice()[ii])];
+                    if (!inst.dead) {
+                        _ = out.push_str(alloc: alloc, text: "    v")?;
+                        append_u32_ir(out: &out, alloc: alloc, v: inst.id)?;
+                        _ = out.push_str(alloc: alloc, text: " : ")?;
+                        _ = out.push_str(alloc: alloc, text: inst.ty.as_str())?;
+                        _ = out.push_str(alloc: alloc, text: " = ")?;
+                        _ = out.push_str(alloc: alloc, text: op_name(op: inst.op))?;
+                        _ = out.push_byte(alloc: alloc, b: '\n')?;
+                    }
+                    ii++;
+                }
+                bi++;
+            }
+            _ = out.push_str(alloc: alloc, text: "}\n")?;
+            fi++;
+        }
+        return .Ok(out);
+    }
+}
+
+function op_name(op: IrOp): []const Byte {
+    switch (op) {
+        case .ConstInt(_): { return "const_int"; }
+        case .ConstFloat(_): { return "const_float"; }
+        case .ConstSym(_): { return "const_sym"; }
+        case .TlsAddr(_): { return "tls_addr"; }
+        case .ConstData(_): { return "const_data"; }
+        case .StackAddr(_, _): { return "stack_addr"; }
+        case .BlockParam(_, _): { return "block_param"; }
+        case .FuncParam(_): { return "func_param"; }
+        case .Load(_, _): { return "load"; }
+        case .Store(_, _, _, _): { return "store"; }
+        case .MemCopy(_, _, _): { return "memcopy"; }
+        case .MemSet(_, _, _): { return "memset"; }
+        case .Add(_, _): { return "add"; }
+        case .Sub(_, _): { return "sub"; }
+        case .Mul(_, _): { return "mul"; }
+        case .SDiv(_, _): { return "sdiv"; }
+        case .UDiv(_, _): { return "udiv"; }
+        case .SRem(_, _): { return "srem"; }
+        case .URem(_, _): { return "urem"; }
+        case .CheckedAdd(_, _, _): { return "checked_add"; }
+        case .CheckedSub(_, _, _): { return "checked_sub"; }
+        case .CheckedMul(_, _, _): { return "checked_mul"; }
+        case .And(_, _): { return "and"; }
+        case .Or(_, _): { return "or"; }
+        case .Xor(_, _): { return "xor"; }
+        case .Shl(_, _): { return "shl"; }
+        case .LShr(_, _): { return "lshr"; }
+        case .AShr(_, _): { return "ashr"; }
+        case .Neg(_): { return "neg"; }
+        case .BitNot(_): { return "bitnot"; }
+        case .FAdd(_, _): { return "fadd"; }
+        case .FSub(_, _): { return "fsub"; }
+        case .FMul(_, _): { return "fmul"; }
+        case .FDiv(_, _): { return "fdiv"; }
+        case .FNeg(_): { return "fneg"; }
+        case .ICmp(_, _, _): { return "icmp"; }
+        case .FCmp(_, _, _): { return "fcmp"; }
+        case .ZExt(_): { return "zext"; }
+        case .SExt(_): { return "sext"; }
+        case .Trunc(_): { return "trunc"; }
+        case .IntToFloat(_, _): { return "itof"; }
+        case .FloatToInt(_, _): { return "ftoi"; }
+        case .FloatConv(_): { return "fconv"; }
+        case .BitCast(_): { return "bitcast"; }
+        case .Select(_, _, _): { return "select"; }
+        case .AtomicLoad(_, _): { return "atomic_load"; }
+        case .AtomicStore(_, _, _): { return "atomic_store"; }
+        case .AtomicRmw(_, _, _, _): { return "atomic_rmw"; }
+        case .AtomicCmpXchg(_, _, _, _): { return "atomic_cmpxchg"; }
+        case .AtomicFence(_): { return "atomic_fence"; }
+        case .Call(_, _): { return "call"; }
+        case .IndirectCall(_, _): { return "indirect_call"; }
+        case .ExtractRet2(_): { return "extract_ret2"; }
+        case .Syscall(_): { return "syscall"; }
+        case .Trap(_): { return "trap"; }
+        case .Copy(_): { return "copy"; }
+        case .Nop: { return "nop"; }
+    }
+}
+
+function append_u32_ir(out: *collections.String, alloc: mem.Allocator, v: UInt32): result.Result<Void, mem.AllocError> {
+    if (v == 0u32) { _ = out.push_byte(alloc: alloc, b: '0')?; return .Ok(()); }
+    var buf: [16usize]Byte = [16usize]Byte{0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8};
+    var n = 0usize;
+    var x = v;
+    for (x > 0u32) {
+        buf[n] = Byte.truncate(value: (x % 10u32) + 48u32);
+        x = x / 10u32;
+        n++;
+    }
+    for (n > 0usize) {
+        n--;
+        _ = out.push_byte(alloc: alloc, b: buf[n])?;
+    }
+    return .Ok(());
+}

@@ -1,0 +1,1046 @@
+//! Content-addressed SHA-256 build cache, deterministic directory hashing, and `vendor` copy helper.
+
+import builtin;
+import std.collections;
+import std.fs;
+import std.hash;
+import std.io;
+import std.mem;
+import std.option;
+import std.os;
+import std.path;
+import std.result;
+import std.slices;
+import std.start;
+import std.testing;
+import tmz_project.manifest;
+
+public const MIN_CACHE_KEY_LEN: USize = 2usize;
+public const CACHE_EXEC_PERM: USize = 0o755usize;
+public const COPIED_FILE_PERM: USize = 0o644usize;
+
+public type CacheError enum {
+    InvalidKey
+    IoError(err: os.OsError)
+    PathEscape
+    InvalidDepName
+    HashMismatch
+    OutOfMemory
+}
+
+public type FileHashEntry struct {
+    public path: collections.String
+    public sha256_hex: collections.String
+}
+
+implement FileHashEntry {
+    public function create(
+        alloc: mem.Allocator,
+        rel_path: []const Byte,
+        digest_hex: []const Byte,
+    ): result.Result<FileHashEntry, mem.AllocError> {
+        var p = collections.String.from_bytes(alloc: alloc, bytes: rel_path)?;
+        errdefer p.deinit(alloc: alloc);
+        var h = collections.String.from_bytes(alloc: alloc, bytes: digest_hex)?;
+        return .Ok(FileHashEntry(path: p, sha256_hex: h));
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.path.deinit(alloc: alloc);
+        self.sha256_hex.deinit(alloc: alloc);
+    }
+}
+
+public type CacheInfo struct {
+    public dir: collections.String
+    public artifact_count: USize
+    public total_bytes: UInt64
+    public hits: UInt64
+    public misses: UInt64
+}
+
+implement CacheInfo {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.dir.deinit(alloc: alloc);
+    }
+}
+
+public type BuildCache struct {
+    public dir: collections.String
+    public hits: UInt64
+    public misses: UInt64
+}
+
+const HEX_CHARS: []const Byte = "0123456789abcdef";
+
+public function hex_encode_sha256(digest: hash.Sha256Digest, dst: []Byte) {
+    for (var i = 0usize; i < 32usize; i++) {
+        const b = digest.bytes[i];
+        dst[i * 2usize] = HEX_CHARS[USize(value: (b >> 4u8) & 0x0fu8)];
+        dst[i * 2usize + 1usize] = HEX_CHARS[USize(value: b & 0x0fu8)];
+    }
+}
+
+public function sha256_hex(alloc: mem.Allocator, data: []const Byte): result.Result<collections.String, mem.AllocError> {
+    const digest = hash.sha256(data: data);
+    var hex_buf: [64usize]Byte;
+    hex_encode_sha256(digest: digest, dst: hex_buf[0usize:64usize]);
+    return collections.String.from_bytes(alloc: alloc, bytes: hex_buf[0usize:64usize]);
+}
+
+function cmp_bytes(a: []const Byte, b: []const Byte): Int32 {
+    switch (slices.compare<Byte>(a: a, b: b)) {
+        case Ordering.Less: { return -1i32; }
+        case Ordering.Equal: { return 0i32; }
+        case Ordering.Greater: { return 1i32; }
+    }
+}
+
+function push_u64_dec(out: *collections.String, alloc: mem.Allocator, val: UInt64): result.Result<Bool, mem.AllocError> {
+    var v = val;
+    var buf: [24usize]Byte;
+    var pos = 24usize;
+    if (v == 0u64) {
+        pos--;
+        buf[pos] = '0';
+    } else {
+        for (v > 0u64) {
+            pos--;
+            buf[pos] = Byte.truncate(value: (v % 10u64) + 48u64);
+            v = v / 10u64;
+        }
+    }
+    _ = out.push_str(alloc: alloc, text: buf[pos:24usize])?;
+    return .Ok(true);
+}
+
+var atomic_tmp_counter: UInt64 = 0u64;
+
+/// Atomically writes `data` to `file_path` via a temp file in the same directory + `rename(2)`.
+public function write_file_atomic(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    file_path: []const Byte,
+    data: []const Byte,
+    mode: USize,
+): result.Result<Bool, os.OsError> {
+    const dir = path.dirname(p: file_path);
+    _ = fs.create_dir_all(ctx: ctx, path: dir)?;
+
+    atomic_tmp_counter = atomic_tmp_counter.wrapping_add(other: 1u64);
+    var tmp_name = collections.String.init();
+    defer tmp_name.deinit(alloc: alloc);
+    if (tmp_name.push_str(alloc: alloc, text: ".tmznr-tmp-").is_err()) {
+        return .Err(os.OsError.NoMem);
+    }
+    if (push_u64_dec(out: &tmp_name, alloc: alloc, val: UInt64(value: UInt32.bit_cast(value: os.getpid()))).is_err()) {
+        return .Err(os.OsError.NoMem);
+    }
+    if (tmp_name.push_byte(alloc: alloc, b: '-').is_err()) {
+        return .Err(os.OsError.NoMem);
+    }
+    if (push_u64_dec(out: &tmp_name, alloc: alloc, val: atomic_tmp_counter).is_err()) {
+        return .Err(os.OsError.NoMem);
+    }
+
+    var tmp_path_buf = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+    switch (path.join(alloc: alloc, a: dir, b: tmp_name.as_bytes())) {
+        case .Ok(value: b): { tmp_path_buf = b; }
+        case .Err(error: _): { return .Err(os.OsError.NoMem); }
+    }
+    defer alloc.free<Byte>(slice: tmp_path_buf);
+
+    switch (fs.write_file_with_mode(ctx: ctx, path: tmp_path_buf, data: data, mode: mode)) {
+        case .Ok(value: _): {}
+        case .Err(error: e): {
+            _ = fs.remove_file(ctx: ctx, path: tmp_path_buf);
+            return .Err(e);
+        }
+    }
+
+    switch (fs.rename(ctx: ctx, old_path: tmp_path_buf, new_path: file_path)) {
+        case .Ok(value: _): { return .Ok(true); }
+        case .Err(error: e): {
+            _ = fs.remove_file(ctx: ctx, path: tmp_path_buf);
+            return .Err(e);
+        }
+    }
+}
+
+/// Resolves the default disk cache directory:
+/// `TEMZUNARI_CACHE_DIR` -> `$XDG_CACHE_HOME/temzunari` -> `$HOME/.cache/temzunari` -> `/tmp/temzunari-cache`.
+public function cache_dir(alloc: mem.Allocator): result.Result<collections.String, CacheError> {
+    const init = start.get_init();
+    if let .Some(env_dir) = init.getenv(name: "TEMZUNARI_CACHE_DIR") {
+        if (len(value: env_dir) > 0usize) {
+            switch (collections.String.from_bytes(alloc: alloc, bytes: env_dir)) {
+                case .Ok(value: s): { return .Ok(s); }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+        }
+    }
+    if let .Some(xdg) = init.getenv(name: "XDG_CACHE_HOME") {
+        if (len(value: xdg) > 0usize) {
+            switch (path.join(alloc: alloc, a: xdg, b: "temzunari")) {
+                case .Ok(value: b): {
+                    defer alloc.free<Byte>(slice: b);
+                    switch (collections.String.from_bytes(alloc: alloc, bytes: b)) {
+                        case .Ok(value: s): { return .Ok(s); }
+                        case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+                    }
+                }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+        }
+    }
+    if let .Some(home) = init.getenv(name: "HOME") {
+        if (len(value: home) > 0usize) {
+            switch (path.join(alloc: alloc, a: home, b: ".cache/temzunari")) {
+                case .Ok(value: b): {
+                    defer alloc.free<Byte>(slice: b);
+                    switch (collections.String.from_bytes(alloc: alloc, bytes: b)) {
+                        case .Ok(value: s): { return .Ok(s); }
+                        case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+                    }
+                }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+        }
+    }
+    switch (collections.String.from_bytes(alloc: alloc, bytes: "/tmp/temzunari-cache")) {
+        case .Ok(value: s): { return .Ok(s); }
+        case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+    }
+}
+
+public function is_valid_cache_key(key: []const Byte): Bool {
+    const n = len(value: key);
+    if (n < MIN_CACHE_KEY_LEN) {
+        return false;
+    }
+    if (key == "..") {
+        return false;
+    }
+    for (var i = 0usize; i < n; i++) {
+        const ch = key[i];
+        if (ch == '/' || ch == '\\' || ch == 0u8) {
+            return false;
+        }
+        if (ch == '.' && i + 1usize < n && key[i + 1usize] == '.') {
+            return false;
+        }
+    }
+    return path.basename(p: key) == key;
+}
+
+/// Computes a deterministic SHA-256 hex cache key matching Go's `ComputeArtifactKey`.
+public function compute_key(
+    alloc: mem.Allocator,
+    compiler_ver: []const Byte,
+    target_str: []const Byte,
+    mode_str: []const Byte,
+    extra_flags: []const Byte,
+    file_hashes: []const FileHashEntry,
+): result.Result<collections.String, CacheError> {
+    var hasher = hash.Sha256.init();
+    const nul: [1usize]Byte = [1usize]Byte{0u8};
+    const eq: [1usize]Byte = [1usize]Byte{'='};
+
+    hasher.update(data: "temzunari-cache-v1");
+    hasher.update(data: nul[0usize:1usize]);
+    hasher.update(data: compiler_ver);
+    hasher.update(data: nul[0usize:1usize]);
+    hasher.update(data: target_str);
+    hasher.update(data: nul[0usize:1usize]);
+    hasher.update(data: mode_str);
+    hasher.update(data: nul[0usize:1usize]);
+    hasher.update(data: extra_flags);
+    hasher.update(data: nul[0usize:1usize]);
+
+    const count = len(value: file_hashes);
+    var order = collections.vec_empty<USize>();
+    defer order.deinit(alloc: alloc);
+    for (var i = 0usize; i < count; i++) {
+        if (order.push(alloc: alloc, value: i).is_err()) {
+            return .Err(CacheError.OutOfMemory);
+        }
+    }
+    const ord_sl = order.as_mut_slice();
+    for (var i = 1usize; i < count; i++) {
+        var j = i;
+        for (j > 0usize && cmp_bytes(a: file_hashes[ord_sl[j - 1usize]].path.as_bytes(), b: file_hashes[ord_sl[j]].path.as_bytes()) > 0i32) {
+            const tmp = ord_sl[j - 1usize];
+            ord_sl[j - 1usize] = ord_sl[j];
+            ord_sl[j] = tmp;
+            j--;
+        }
+    }
+
+    for (var i = 0usize; i < count; i++) {
+        const entry = &file_hashes[ord_sl[i]];
+        hasher.update(data: entry.path.as_bytes());
+        hasher.update(data: eq[0usize:1usize]);
+        hasher.update(data: entry.sha256_hex.as_bytes());
+        hasher.update(data: nul[0usize:1usize]);
+    }
+
+    const digest = hasher.finalize();
+    var hex_buf: [64usize]Byte;
+    hex_encode_sha256(digest: digest, dst: hex_buf[0usize:64usize]);
+    switch (collections.String.from_bytes(alloc: alloc, bytes: hex_buf[0usize:64usize])) {
+        case .Ok(value: s): { return .Ok(s); }
+        case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+    }
+}
+
+function artifact_path_for_key(
+    alloc: mem.Allocator,
+    base_dir: []const Byte,
+    key: []const Byte,
+): result.Result<collections.String, CacheError> {
+    if (!is_valid_cache_key(key: key)) {
+        return .Err(CacheError.InvalidKey);
+    }
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    if (out.push_str(alloc: alloc, text: base_dir).is_err()) { return .Err(CacheError.OutOfMemory); }
+    if (len(value: base_dir) > 0usize && base_dir[len(value: base_dir) - 1usize] != '/') {
+        if (out.push_byte(alloc: alloc, b: '/').is_err()) { return .Err(CacheError.OutOfMemory); }
+    }
+    if (out.push_str(alloc: alloc, text: "artifacts/").is_err()) { return .Err(CacheError.OutOfMemory); }
+    if (out.push_str(alloc: alloc, text: key[0usize:MIN_CACHE_KEY_LEN]).is_err()) { return .Err(CacheError.OutOfMemory); }
+    if (out.push_byte(alloc: alloc, b: '/').is_err()) { return .Err(CacheError.OutOfMemory); }
+    if (out.push_str(alloc: alloc, text: key).is_err()) { return .Err(CacheError.OutOfMemory); }
+    return .Ok(out);
+}
+
+function deinit_dir_entries(entries: *collections.Vec<fs.DirEntry>, alloc: mem.Allocator) {
+    var i = 0usize;
+    for (i < entries.len()) {
+        if let .Some(e) = entries.get_mut_ptr(index: i) {
+            e.deinit(alloc: alloc);
+        }
+        i++;
+    }
+    entries.deinit(alloc: alloc);
+}
+
+implement BuildCache {
+    public function open(alloc: mem.Allocator, dir: []const Byte): result.Result<BuildCache, CacheError> {
+        var resolved = collections.String.init();
+        if (len(value: dir) == 0usize) {
+            resolved = cache_dir(alloc: alloc)?;
+        } else {
+            switch (collections.String.from_bytes(alloc: alloc, bytes: dir)) {
+                case .Ok(value: s): { resolved = s; }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+        }
+        return .Ok(BuildCache(dir: resolved, hits: 0u64, misses: 0u64));
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.dir.deinit(alloc: alloc);
+    }
+
+    /// Looks up a cached artifact by `key`. Returns `Some(path)` on hit and `None` on miss.
+    public function lookup(
+        self: *Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        key: []const Byte,
+    ): result.Result<option.Option<collections.String>, CacheError> {
+        if (!is_valid_cache_key(key: key)) {
+            return .Err(CacheError.InvalidKey);
+        }
+        var p = artifact_path_for_key(alloc: alloc, base_dir: self.dir.as_bytes(), key: key)?;
+        switch (fs.stat(ctx: ctx, path: p.as_bytes())) {
+            case .Ok(value: meta): {
+                if (!meta.is_dir()) {
+                    self.hits += 1u64;
+                    return .Ok(.Some(p));
+                }
+            }
+            case .Err(error: _): {}
+        }
+        p.deinit(alloc: alloc);
+        self.misses += 1u64;
+        return .Ok(.None);
+    }
+
+    /// Atomically stores raw `data` under `key` with executable permissions (`0755`).
+    public function store_bytes(
+        self: *const Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        key: []const Byte,
+        data: []const Byte,
+    ): result.Result<collections.String, CacheError> {
+        var dest = artifact_path_for_key(alloc: alloc, base_dir: self.dir.as_bytes(), key: key)?;
+        errdefer dest.deinit(alloc: alloc);
+        switch (write_file_atomic(ctx: ctx, alloc: alloc, file_path: dest.as_bytes(), data: data, mode: CACHE_EXEC_PERM)) {
+            case .Ok(value: _): { return .Ok(dest); }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+    }
+
+    /// Atomically copies `built_binary_path` into the cache under `key` and returns the cached path.
+    public function store(
+        self: *const Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        key: []const Byte,
+        built_binary_path: []const Byte,
+    ): result.Result<collections.String, CacheError> {
+        var data = collections.vec_empty<Byte>();
+        switch (fs.read_file(ctx: ctx, alloc: alloc, path: built_binary_path)) {
+            case .Ok(value: v): { data = v; }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+        defer data.deinit(alloc: alloc);
+        return self.store_bytes(ctx: ctx, alloc: alloc, key: key, data: data.as_slice());
+    }
+
+    /// Atomically installs a cached artifact to `dst_path` with executable permissions (`0755`).
+    public function copy_from_cache(
+        self: *const Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        cached_path: []const Byte,
+        dst_path: []const Byte,
+    ): result.Result<Bool, CacheError> {
+        _ = self;
+        var data = collections.vec_empty<Byte>();
+        switch (fs.read_file(ctx: ctx, alloc: alloc, path: cached_path)) {
+            case .Ok(value: v): { data = v; }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+        defer data.deinit(alloc: alloc);
+        switch (write_file_atomic(ctx: ctx, alloc: alloc, file_path: dst_path, data: data.as_slice(), mode: CACHE_EXEC_PERM)) {
+            case .Ok(value: _): { return .Ok(true); }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+    }
+
+    /// Computes artifact count and total cached bytes under `<dir>/artifacts`.
+    public function info(
+        self: *const Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+    ): result.Result<CacheInfo, CacheError> {
+        var dir_copy = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: self.dir.as_bytes())) {
+            case .Ok(value: s): { dir_copy = s; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        errdefer dir_copy.deinit(alloc: alloc);
+
+        var artifacts_dir = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: self.dir.as_bytes(), b: "artifacts")) {
+            case .Ok(value: b): { artifacts_dir = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: artifacts_dir);
+
+        var count = 0usize;
+        var total = 0u64;
+        if (fs.exists(ctx: ctx, path: artifacts_dir)) {
+            _ = stat_dir_recursive(ctx: ctx, alloc: alloc, dir: artifacts_dir, count_out: &count, bytes_out: &total)?;
+        }
+
+        return .Ok(CacheInfo(
+            dir: dir_copy,
+            artifact_count: count,
+            total_bytes: total,
+            hits: self.hits,
+            misses: self.misses,
+        ));
+    }
+
+    /// Removes all cached artifacts under `<dir>/artifacts` and returns the number of removed files.
+    public function clean(
+        self: *Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+    ): result.Result<USize, CacheError> {
+        var artifacts_dir = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: self.dir.as_bytes(), b: "artifacts")) {
+            case .Ok(value: b): { artifacts_dir = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: artifacts_dir);
+
+        if (!fs.exists(ctx: ctx, path: artifacts_dir)) {
+            return .Ok(0usize);
+        }
+
+        var count = 0usize;
+        var total = 0u64;
+        _ = stat_dir_recursive(ctx: ctx, alloc: alloc, dir: artifacts_dir, count_out: &count, bytes_out: &total)?;
+
+        switch (fs.remove_dir_all(ctx: ctx, alloc: alloc, path: artifacts_dir)) {
+            case .Ok(value: _): { return .Ok(count); }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+    }
+}
+
+function stat_dir_recursive(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    dir: []const Byte,
+    count_out: *USize,
+    bytes_out: *UInt64,
+): result.Result<Bool, CacheError> {
+    var entries = collections.vec_empty<fs.DirEntry>();
+    switch (fs.read_dir(ctx: ctx, alloc: alloc, path: dir)) {
+        case .Ok(value: v): { entries = v; }
+        case .Err(error: os.OsError.NoEnt): { return .Ok(true); }
+        case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+    }
+    defer deinit_dir_entries(entries: &entries, alloc: alloc);
+
+    const sl = entries.as_slice();
+    for (var i = 0usize; i < len(value: sl); i++) {
+        var child = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: dir, b: sl[i].name.as_bytes())) {
+            case .Ok(value: b): { child = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: child);
+
+        var is_dir = sl[i].is_dir();
+        if (!is_dir && sl[i].d_type == fs.DT_UNKNOWN) {
+            switch (fs.lstat(ctx: ctx, path: child)) {
+                case .Ok(value: m): { is_dir = m.is_dir(); }
+                case .Err(error: _): {}
+            }
+        }
+        if (is_dir) {
+            _ = stat_dir_recursive(ctx: ctx, alloc: alloc, dir: child, count_out: count_out, bytes_out: bytes_out)?;
+        } else {
+            switch (fs.lstat(ctx: ctx, path: child)) {
+                case .Ok(value: m): {
+                    count_out.* += 1usize;
+                    bytes_out.* += m.size;
+                }
+                case .Err(error: _): {}
+            }
+        }
+    }
+    return .Ok(true);
+}
+
+// =============================================================================
+// Directory SHA-256 & Vendoring with Symlink/Path Escape Guards
+// =============================================================================
+
+function is_skipped_dir_name(name: []const Byte): Bool {
+    return name == ".git" || name == "vendor" || name == "target";
+}
+
+function is_valid_dep_name_bytes(name: []const Byte): Bool {
+    const n = len(value: name);
+    if (n == 0usize || name == "." || name == "..") {
+        return false;
+    }
+    const c0 = name[0usize];
+    const lead_ok = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9') || c0 == '_';
+    if (!lead_ok) {
+        return false;
+    }
+    for (var i = 0usize; i < n; i++) {
+        const ch = name[i];
+        const ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+        if (!ok) {
+            return false;
+        }
+        if (ch == '.' && i + 1usize < n && name[i + 1usize] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+function collect_dir_files_recursive(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    rel_prefix: []const Byte,
+    out_rels: *collections.Vec<collections.String>,
+): result.Result<Bool, CacheError> {
+    var cur_dir = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+    if (len(value: rel_prefix) == 0usize) {
+        switch (path.clean(alloc: alloc, p: root_dir)) {
+            case .Ok(value: b): { cur_dir = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+    } else {
+        switch (path.join(alloc: alloc, a: root_dir, b: rel_prefix)) {
+            case .Ok(value: b): { cur_dir = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+    }
+    defer alloc.free<Byte>(slice: cur_dir);
+
+    var entries = collections.vec_empty<fs.DirEntry>();
+    switch (fs.read_dir(ctx: ctx, alloc: alloc, path: cur_dir)) {
+        case .Ok(value: v): { entries = v; }
+        case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+    }
+    defer deinit_dir_entries(entries: &entries, alloc: alloc);
+
+    const sl = entries.as_slice();
+    for (var i = 0usize; i < len(value: sl); i++) {
+        const ename = sl[i].name.as_bytes();
+        var next_rel = collections.String.init();
+        defer next_rel.deinit(alloc: alloc);
+        if (len(value: rel_prefix) > 0usize) {
+            if (next_rel.push_str(alloc: alloc, text: rel_prefix).is_err()) { return .Err(CacheError.OutOfMemory); }
+            if (next_rel.push_byte(alloc: alloc, b: '/').is_err()) { return .Err(CacheError.OutOfMemory); }
+        }
+        if (next_rel.push_str(alloc: alloc, text: ename).is_err()) { return .Err(CacheError.OutOfMemory); }
+
+        var full_child = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: cur_dir, b: ename)) {
+            case .Ok(value: b): { full_child = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: full_child);
+
+        var lm = fs.FileMeta(size: 0u64, mode: 0u32, mtime_sec: 0i64, mtime_nsec: 0i64);
+        switch (fs.lstat(ctx: ctx, path: full_child)) {
+            case .Ok(value: m): { lm = m; }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+
+        // Reject symlinks inside dependency trees that point outside `root_dir`.
+        if (lm.is_symlink()) {
+            var link_buf: [4096usize]Byte;
+            var link_len = 0usize;
+            switch (fs.read_link(ctx: ctx, path: full_child, dst: link_buf[0usize:4096usize])) {
+                case .Ok(value: n): { link_len = n; }
+                case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+            }
+            const target = link_buf[0usize:link_len];
+            var resolved = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            if (path.is_absolute(p: target)) {
+                switch (path.clean(alloc: alloc, p: target)) {
+                    case .Ok(value: b): { resolved = b; }
+                    case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+                }
+            } else {
+                var joined = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+                switch (path.join(alloc: alloc, a: cur_dir, b: target)) {
+                    case .Ok(value: b): { joined = b; }
+                    case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+                }
+                defer alloc.free<Byte>(slice: joined);
+                switch (path.clean(alloc: alloc, p: joined)) {
+                    case .Ok(value: b): { resolved = b; }
+                    case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+                }
+            }
+            defer alloc.free<Byte>(slice: resolved);
+
+            var rel_chk = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            switch (path.relative(alloc: alloc, base: root_dir, target: resolved)) {
+                case .Ok(value: b): { rel_chk = b; }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+            defer alloc.free<Byte>(slice: rel_chk);
+            const rel_chk_c: []const Byte = rel_chk;
+            if (rel_chk_c == ".." || (len(value: rel_chk_c) >= 3usize && rel_chk_c[0usize:3usize] == "../")) {
+                return .Err(CacheError.PathEscape);
+            }
+            continue;
+        }
+
+        if (lm.is_dir()) {
+            if (is_skipped_dir_name(name: ename)) {
+                continue;
+            }
+            _ = collect_dir_files_recursive(
+                ctx: ctx,
+                alloc: alloc,
+                root_dir: root_dir,
+                rel_prefix: next_rel.as_bytes(),
+                out_rels: out_rels,
+            )?;
+        } else {
+            var copy_rel = collections.String.init();
+            switch (collections.String.from_bytes(alloc: alloc, bytes: next_rel.as_bytes())) {
+                case .Ok(value: s): { copy_rel = s; }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+            if (out_rels.push(alloc: alloc, value: copy_rel).is_err()) {
+                copy_rel.deinit(alloc: alloc);
+                return .Err(CacheError.OutOfMemory);
+            }
+        }
+    }
+    return .Ok(true);
+}
+
+/// Computes a deterministic recursive SHA-256 hex digest over all files in `dir`
+/// (skipping `.git`, `vendor`, `target`, and rejecting escaping symlinks).
+public function compute_dir_sha256(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    dir: []const Byte,
+): result.Result<collections.String, CacheError> {
+    var rels = collections.vec_empty<collections.String>();
+    defer manifest.deinit_string_vec(vec: &rels, alloc: alloc);
+
+    _ = collect_dir_files_recursive(ctx: ctx, alloc: alloc, root_dir: dir, rel_prefix: "", out_rels: &rels)?;
+
+    // Sort relative paths lexicographically.
+    const sl = rels.as_mut_slice();
+    const n = len(value: sl);
+    for (var i = 1usize; i < n; i++) {
+        var j = i;
+        for (j > 0usize && cmp_bytes(a: sl[j - 1usize].as_bytes(), b: sl[j].as_bytes()) > 0i32) {
+            const tmp = sl[j - 1usize];
+            sl[j - 1usize] = sl[j];
+            sl[j] = tmp;
+            j--;
+        }
+    }
+
+    var hasher = hash.Sha256.init();
+    const nul: [1usize]Byte = [1usize]Byte{0u8};
+    for (var i = 0usize; i < n; i++) {
+        const rel = sl[i].as_bytes();
+        var full = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: dir, b: rel)) {
+            case .Ok(value: b): { full = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: full);
+
+        var data = collections.vec_empty<Byte>();
+        switch (fs.read_file(ctx: ctx, alloc: alloc, path: full)) {
+            case .Ok(value: v): { data = v; }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+        defer data.deinit(alloc: alloc);
+
+        hasher.update(data: rel);
+        hasher.update(data: nul[0usize:1usize]);
+        hasher.update(data: data.as_slice());
+        hasher.update(data: nul[0usize:1usize]);
+    }
+
+    const digest = hasher.finalize();
+    var hex_buf: [64usize]Byte;
+    hex_encode_sha256(digest: digest, dst: hex_buf[0usize:64usize]);
+    switch (collections.String.from_bytes(alloc: alloc, bytes: hex_buf[0usize:64usize])) {
+        case .Ok(value: s): { return .Ok(s); }
+        case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+    }
+}
+
+/// Recursively copies `src_dir` to `dst_dir` skipping `.git`, `vendor`, `target`, and rejecting escaping symlinks.
+public function copy_dir_recursive(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    src_dir: []const Byte,
+    dst_dir: []const Byte,
+): result.Result<Bool, CacheError> {
+    var rels = collections.vec_empty<collections.String>();
+    defer manifest.deinit_string_vec(vec: &rels, alloc: alloc);
+
+    _ = collect_dir_files_recursive(ctx: ctx, alloc: alloc, root_dir: src_dir, rel_prefix: "", out_rels: &rels)?;
+
+    switch (fs.create_dir_all(ctx: ctx, path: dst_dir)) {
+        case .Ok(value: _): {}
+        case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+    }
+
+    const sl = rels.as_slice();
+    for (var i = 0usize; i < len(value: sl); i++) {
+        const rel = sl[i].as_bytes();
+        var src_file = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: src_dir, b: rel)) {
+            case .Ok(value: b): { src_file = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: src_file);
+
+        var dst_file = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: dst_dir, b: rel)) {
+            case .Ok(value: b): { dst_file = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: dst_file);
+
+        var data = collections.vec_empty<Byte>();
+        switch (fs.read_file(ctx: ctx, alloc: alloc, path: src_file)) {
+            case .Ok(value: v): { data = v; }
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+        defer data.deinit(alloc: alloc);
+
+        switch (write_file_atomic(ctx: ctx, alloc: alloc, file_path: dst_file, data: data.as_slice(), mode: COPIED_FILE_PERM)) {
+            case .Ok(value: _): {}
+            case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+        }
+    }
+
+    return .Ok(true);
+}
+
+/// Copies all local `path` dependencies of `m` deterministically into `<root_dir>/vendor/<name>`.
+public function vendor_path_deps(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    m: *const manifest.Manifest,
+): result.Result<USize, CacheError> {
+    var vendor_root = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+    switch (path.join(alloc: alloc, a: m.root_dir.as_bytes(), b: "vendor")) {
+        case .Ok(value: b): { vendor_root = b; }
+        case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+    }
+    defer alloc.free<Byte>(slice: vendor_root);
+
+    switch (fs.create_dir_all(ctx: ctx, path: vendor_root)) {
+        case .Ok(value: _): {}
+        case .Err(error: e): { return .Err(CacheError.IoError(err: e)); }
+    }
+
+    var vendored_count = 0usize;
+    const deps = m.dependencies.as_slice();
+    for (var i = 0usize; i < len(value: deps); i++) {
+        const dep = &deps[i];
+        if (!is_valid_dep_name_bytes(name: dep.name.as_bytes())) {
+            return .Err(CacheError.InvalidDepName);
+        }
+        if (dep.path.is_empty()) {
+            continue;
+        }
+        var src_joined = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        if (path.is_absolute(p: dep.path.as_bytes())) {
+            switch (path.clean(alloc: alloc, p: dep.path.as_bytes())) {
+                case .Ok(value: b): { src_joined = b; }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+        } else {
+            var tmp_j = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            switch (path.join(alloc: alloc, a: m.root_dir.as_bytes(), b: dep.path.as_bytes())) {
+                case .Ok(value: b): { tmp_j = b; }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+            defer alloc.free<Byte>(slice: tmp_j);
+            switch (path.clean(alloc: alloc, p: tmp_j)) {
+                case .Ok(value: b): { src_joined = b; }
+                case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+            }
+        }
+        defer alloc.free<Byte>(slice: src_joined);
+
+        var dst_dir = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: vendor_root, b: dep.name.as_bytes())) {
+            case .Ok(value: b): { dst_dir = b; }
+            case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: dst_dir);
+
+        const src_c: []const Byte = src_joined;
+        const dst_c: []const Byte = dst_dir;
+        if (src_c == dst_c) {
+            continue;
+        }
+        if (fs.exists(ctx: ctx, path: dst_dir)) {
+            _ = fs.remove_dir_all(ctx: ctx, alloc: alloc, path: dst_dir);
+        }
+        _ = copy_dir_recursive(ctx: ctx, alloc: alloc, src_dir: src_joined, dst_dir: dst_dir)?;
+        vendored_count++;
+    }
+    return .Ok(vendored_count);
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+@test
+function test_cache_key_determinism_and_validation(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    var e1 = FileHashEntry.create(alloc: alloc, rel_path: "src/b.tmznr", digest_hex: "2222").expect(message: "e1");
+    defer e1.deinit(alloc: alloc);
+    var e2 = FileHashEntry.create(alloc: alloc, rel_path: "src/a.tmznr", digest_hex: "1111").expect(message: "e2");
+    defer e2.deinit(alloc: alloc);
+
+    const arr1: [2usize]FileHashEntry = [2usize]FileHashEntry{e1, e2};
+    const arr2: [2usize]FileHashEntry = [2usize]FileHashEntry{e2, e1};
+
+    var k1 = compute_key(
+        alloc: alloc,
+        compiler_ver: "1.0.0",
+        target_str: "x86_64-linux",
+        mode_str: "debug",
+        extra_flags: "",
+        file_hashes: arr1[0usize:2usize],
+    ).expect(message: "k1");
+    defer k1.deinit(alloc: alloc);
+
+    var k2 = compute_key(
+        alloc: alloc,
+        compiler_ver: "1.0.0",
+        target_str: "x86_64-linux",
+        mode_str: "debug",
+        extra_flags: "",
+        file_hashes: arr2[0usize:2usize],
+    ).expect(message: "k2");
+    defer k2.deinit(alloc: alloc);
+
+    var k3 = compute_key(
+        alloc: alloc,
+        compiler_ver: "1.0.0",
+        target_str: "x86_64-linux",
+        mode_str: "release-safe",
+        extra_flags: "",
+        file_hashes: arr1[0usize:2usize],
+    ).expect(message: "k3");
+    defer k3.deinit(alloc: alloc);
+
+    testing.expect_eq_usize(actual: k1.len(), expected: 64usize, message: "sha256 hex len 64");
+    testing.expect_bytes_eq(actual: k1.as_bytes(), expected: k2.as_bytes(), message: "order-independent cache key");
+    testing.expect_true(cond: k1.as_bytes() != k3.as_bytes(), message: "different mode -> different key");
+
+    testing.expect_true(cond: is_valid_cache_key(key: k1.as_bytes()), message: "valid sha256 key");
+    testing.expect_true(cond: !is_valid_cache_key(key: "a"), message: "too short");
+    testing.expect_true(cond: !is_valid_cache_key(key: "../escape"), message: "traversal rejected");
+    testing.expect_true(cond: !is_valid_cache_key(key: "ab/cd"), message: "slash rejected");
+}
+
+@test
+function test_cache_store_lookup_info_clean(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const sys_io = io.Io.system();
+
+    var root = collections.String.init();
+    defer root.deinit(alloc: alloc);
+    _ = root.push_str(alloc: alloc, text: "/tmp/tmz_project_test_cache_").expect(message: "root");
+    _ = push_u64_dec(out: &root, alloc: alloc, val: UInt64(value: UInt32.bit_cast(value: os.getpid()))).expect(message: "pid");
+    _ = fs.create_dir_all(ctx: sys_io, path: root.as_bytes()).expect(message: "mkdir");
+    defer _ = fs.remove_dir_all(ctx: sys_io, alloc: alloc, path: root.as_bytes());
+
+    var cache = BuildCache.open(alloc: alloc, dir: root.as_bytes()).expect(message: "open cache");
+    defer cache.deinit(alloc: alloc);
+
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Miss before store.
+    const miss = cache.lookup(ctx: sys_io, alloc: alloc, key: key).expect(message: "lookup miss");
+    testing.expect_true(cond: miss.is_none(), message: "expected miss");
+    testing.expect_eq_u64(actual: cache.misses, expected: 1u64, message: "misses == 1");
+
+    // Store bytes & lookup hit.
+    var stored_path = cache.store_bytes(ctx: sys_io, alloc: alloc, key: key, data: "ELF_DUMMY_PAYLOAD").expect(message: "store");
+    defer stored_path.deinit(alloc: alloc);
+
+    const hit_opt = cache.lookup(ctx: sys_io, alloc: alloc, key: key).expect(message: "lookup hit");
+    var hit_path = hit_opt.expect(message: "expected hit");
+    defer hit_path.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: hit_path.as_bytes(), expected: stored_path.as_bytes(), message: "hit path");
+    testing.expect_eq_u64(actual: cache.hits, expected: 1u64, message: "hits == 1");
+
+    // Info reports 1 artifact, 17 bytes.
+    var ci = cache.info(ctx: sys_io, alloc: alloc).expect(message: "cache info");
+    defer ci.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: ci.artifact_count, expected: 1usize, message: "artifact_count == 1");
+    testing.expect_eq_u64(actual: ci.total_bytes, expected: 17u64, message: "total_bytes == 17");
+
+    // Clean removes the artifact.
+    const removed = cache.clean(ctx: sys_io, alloc: alloc).expect(message: "cache clean");
+    testing.expect_eq_usize(actual: removed, expected: 1usize, message: "removed == 1");
+
+    const after = cache.lookup(ctx: sys_io, alloc: alloc, key: key).expect(message: "lookup after clean");
+    testing.expect_true(cond: after.is_none(), message: "miss after clean");
+}
+
+@test
+function test_vendor_and_dir_sha256(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const sys_io = io.Io.system();
+
+    var root = collections.String.init();
+    defer root.deinit(alloc: alloc);
+    _ = root.push_str(alloc: alloc, text: "/tmp/tmz_project_test_vendor_").expect(message: "root");
+    _ = push_u64_dec(out: &root, alloc: alloc, val: UInt64(value: UInt32.bit_cast(value: os.getpid()))).expect(message: "pid");
+    _ = fs.create_dir_all(ctx: sys_io, path: root.as_bytes()).expect(message: "mkdir");
+    defer _ = fs.remove_dir_all(ctx: sys_io, alloc: alloc, path: root.as_bytes());
+
+    // Create dep_a and app directories.
+    var dep_src = collections.String.init();
+    defer dep_src.deinit(alloc: alloc);
+    _ = dep_src.push_str(alloc: alloc, text: root.as_bytes()).expect(message: "p");
+    _ = dep_src.push_str(alloc: alloc, text: "/dep_a/src").expect(message: "p");
+    _ = fs.create_dir_all(ctx: sys_io, path: dep_src.as_bytes()).expect(message: "mkdir dep_a");
+
+    var dep_file = collections.String.init();
+    defer dep_file.deinit(alloc: alloc);
+    _ = dep_file.push_str(alloc: alloc, text: dep_src.as_bytes()).expect(message: "f");
+    _ = dep_file.push_str(alloc: alloc, text: "/lib.tmznr").expect(message: "f");
+    _ = fs.write_file(ctx: sys_io, path: dep_file.as_bytes(), data: "public const X: UInt32 = 42u32;\n").expect(message: "write lib");
+
+    var app_dir = collections.String.init();
+    defer app_dir.deinit(alloc: alloc);
+    _ = app_dir.push_str(alloc: alloc, text: root.as_bytes()).expect(message: "app");
+    _ = app_dir.push_str(alloc: alloc, text: "/app").expect(message: "app");
+    _ = fs.create_dir_all(ctx: sys_io, path: app_dir.as_bytes()).expect(message: "mkdir app");
+
+    const app_toml = "[package]\nname = \"app\"\n\n[dependencies]\ndep_a = { path = \"../dep_a\" }\n";
+    var m = manifest.parse_manifest(alloc: alloc, root_dir: app_dir.as_bytes(), content: app_toml).expect(message: "parse");
+    defer m.deinit(alloc: alloc);
+
+    const cnt = vendor_path_deps(ctx: sys_io, alloc: alloc, m: &m).expect(message: "vendor");
+    testing.expect_eq_usize(actual: cnt, expected: 1usize, message: "vendored 1 dep");
+
+    var dep_dir = collections.String.init();
+    defer dep_dir.deinit(alloc: alloc);
+    _ = dep_dir.push_str(alloc: alloc, text: root.as_bytes()).expect(message: "d");
+    _ = dep_dir.push_str(alloc: alloc, text: "/dep_a").expect(message: "d");
+
+    var vendored_dir = collections.String.init();
+    defer vendored_dir.deinit(alloc: alloc);
+    _ = vendored_dir.push_str(alloc: alloc, text: app_dir.as_bytes()).expect(message: "v");
+    _ = vendored_dir.push_str(alloc: alloc, text: "/vendor/dep_a").expect(message: "v");
+
+    var h_orig = compute_dir_sha256(ctx: sys_io, alloc: alloc, dir: dep_dir.as_bytes()).expect(message: "h orig");
+    defer h_orig.deinit(alloc: alloc);
+    var h_vend = compute_dir_sha256(ctx: sys_io, alloc: alloc, dir: vendored_dir.as_bytes()).expect(message: "h vend");
+    defer h_vend.deinit(alloc: alloc);
+
+    testing.expect_bytes_eq(actual: h_orig.as_bytes(), expected: h_vend.as_bytes(), message: "vendored dir hash matches");
+
+    // Verify cache_dir resolution and symlink-escape rejection in compute_dir_sha256.
+    var def_dir = cache_dir(alloc: alloc).expect(message: "cache_dir");
+    defer def_dir.deinit(alloc: alloc);
+    testing.expect_true(cond: !def_dir.is_empty(), message: "default cache_dir non-empty");
+
+    var bad_link = collections.String.init();
+    defer bad_link.deinit(alloc: alloc);
+    _ = bad_link.push_str(alloc: alloc, text: dep_dir.as_bytes()).expect(message: "bl");
+    _ = bad_link.push_str(alloc: alloc, text: "/evil_link").expect(message: "bl");
+
+    var tbuf: [32usize]Byte;
+    const tstr = "/etc/passwd";
+    for (var i = 0usize; i < len(value: tstr); i++) { tbuf[i] = tstr[i]; }
+    tbuf[len(value: tstr)] = 0u8;
+    var lbuf: [4096usize]Byte;
+    const blb = bad_link.as_bytes();
+    for (var i = 0usize; i < len(value: blb); i++) { lbuf[i] = blb[i]; }
+    lbuf[len(value: blb)] = 0u8;
+
+    _ = os.symlinkat_cstr(
+        target_addr: builtin.slice_ptr<Byte>(slice: tbuf[0usize:32usize]),
+        newdirfd: os.AT_FDCWD,
+        linkpath_addr: builtin.slice_ptr<Byte>(slice: lbuf[0usize:4096usize]),
+    ).expect(message: "symlink");
+
+    const esc_hash = compute_dir_sha256(ctx: sys_io, alloc: alloc, dir: dep_dir.as_bytes());
+    testing.expect_true(cond: esc_hash.is_err(), message: "escaping symlink rejected in dir sha256");
+}

@@ -1,0 +1,114 @@
+#!/bin/sh
+# Pure self-hosted 3-stage bootstrap & bit-for-bit fixed-point verifier for Temzunari.
+# Uses a pinned stage0 seed compiler (via --seed, TEMZUNARI_BOOTSTRAP, local target/temzunari,
+# or automatic verified fetch via scripts/fetch-bootstrap.sh).
+set -eu
+
+SEED="${TEMZUNARI_BOOTSTRAP:-}"
+FROM_LOCK="0"
+OUT_DIR="target"
+MODE="release-safe"
+
+usage() {
+	cat <<'EOF'
+Usage: scripts/bootstrap.sh [--seed <path/to/temzunari>] [--from-lock] [--out-dir <dir>] [--mode <mode>]
+
+Runs a full 3-stage self-hosting bootstrap:
+  Stage 1: seed   -> stage1/temzunari
+  Stage 2: stage1 -> stage2/temzunari  + stage2/temzunari-lsp
+  Stage 3: stage2 -> stage3/temzunari  + stage3/temzunari-lsp
+Verifies sha256(stage2) == sha256(stage3) bit-for-bit for both binaries,
+then installs the verified fixed-point binaries into <out-dir> (default: target/).
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--seed)
+			SEED="${2:-}"
+			shift 2
+			;;
+		--from-lock)
+			FROM_LOCK="1"
+			shift
+			;;
+		--out-dir)
+			OUT_DIR="${2:-}"
+			shift 2
+			;;
+		--mode)
+			MODE="${2:-}"
+			shift 2
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			printf 'error: unknown argument: %s\n' "$1" >&2
+			usage >&2
+			exit 2
+			;;
+	esac
+done
+
+REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+if [ "${FROM_LOCK}" = "1" ]; then
+	SEED="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
+elif [ -z "${SEED}" ]; then
+	if [ -x "${OUT_DIR}/temzunari" ]; then
+		SEED="${OUT_DIR}/temzunari"
+	elif command -v temzunari >/dev/null 2>&1; then
+		SEED="$(command -v temzunari)"
+	else
+		SEED="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
+	fi
+fi
+
+if [ ! -x "${SEED}" ]; then
+	printf 'error: seed compiler is not executable: %s\n' "${SEED}" >&2
+	exit 1
+fi
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/temzunari-bootstrap-XXXXXX")"
+trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
+
+mkdir -p "${WORK_DIR}/stage1" "${WORK_DIR}/stage2" "${WORK_DIR}/stage3" "${OUT_DIR}"
+
+printf '==> [Stage 1] Building temzunari with seed (%s)\n' "${SEED}"
+"${SEED}" build packages/tmz_cli -o "${WORK_DIR}/stage1/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+
+printf '==> [Stage 2] Building temzunari & temzunari-lsp with Stage 1\n'
+"${WORK_DIR}/stage1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage2/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+"${WORK_DIR}/stage1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage2/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+
+printf '==> [Stage 3] Building temzunari & temzunari-lsp with Stage 2\n'
+"${WORK_DIR}/stage2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage3/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+"${WORK_DIR}/stage2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage3/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+
+H2_CLI="$(sha256sum "${WORK_DIR}/stage2/temzunari" | awk '{print $1}')"
+H3_CLI="$(sha256sum "${WORK_DIR}/stage3/temzunari" | awk '{print $1}')"
+H2_LSP="$(sha256sum "${WORK_DIR}/stage2/temzunari-lsp" | awk '{print $1}')"
+H3_LSP="$(sha256sum "${WORK_DIR}/stage3/temzunari-lsp" | awk '{print $1}')"
+
+printf '  stage2 temzunari:     %s\n' "${H2_CLI}"
+printf '  stage3 temzunari:     %s\n' "${H3_CLI}"
+printf '  stage2 temzunari-lsp: %s\n' "${H2_LSP}"
+printf '  stage3 temzunari-lsp: %s\n' "${H3_LSP}"
+
+if [ "${H2_CLI}" != "${H3_CLI}" ]; then
+	printf 'ERROR: temzunari fixed-point mismatch (stage2 != stage3)!\n' >&2
+	exit 1
+fi
+if [ "${H2_LSP}" != "${H3_LSP}" ]; then
+	printf 'ERROR: temzunari-lsp fixed-point mismatch (stage2 != stage3)!\n' >&2
+	exit 1
+fi
+
+cp "${WORK_DIR}/stage3/temzunari" "${OUT_DIR}/temzunari"
+cp "${WORK_DIR}/stage3/temzunari-lsp" "${OUT_DIR}/temzunari-lsp"
+chmod 0755 "${OUT_DIR}/temzunari" "${OUT_DIR}/temzunari-lsp"
+
+printf '==> Bootstrap fixed-point verified & installed to %s/{temzunari,temzunari-lsp}\n' "${OUT_DIR}"

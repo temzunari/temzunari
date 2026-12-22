@@ -1,0 +1,747 @@
+//! Deterministic GNU `ar` (`.a`) static archive writer and reader.
+//! Supports `/` (32-bit big-endian symtab), `/SYM64/` (64-bit big-endian symtab),
+//! `//` (GNU extended filename table), and fallback ELF64 symbol indexing.
+
+import std.collections;
+import std.encoding;
+import std.mem;
+import std.option;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_binfmt.elf64;
+
+public const AR_MAGIC: []const Byte = "!<arch>\n";
+public const AR_HEADER_SIZE: USize = 60usize;
+public const AR_END_MAGIC: []const Byte = "`\n";
+
+const AR_NAME_FIELD_WIDTH: USize = 16usize;
+const AR_SIZE_FIELD_WIDTH: USize = 10usize;
+const AR_MTIME_FIELD: []const Byte = "0           "; // 12 bytes (deterministic epoch 0)
+const AR_UID_FIELD: []const Byte = "0     ";         // 6 bytes
+const AR_GID_FIELD: []const Byte = "0     ";         // 6 bytes
+const AR_MODE_FIELD: []const Byte = "100644  ";      // 8 bytes
+
+public type ArchiveError enum {
+    OutOfMemory,
+    InvalidMagic,
+    InvalidHeader,
+    InvalidSize,
+    Truncated,
+    InvalidElfMember,
+}
+
+implement From<mem.AllocError> for ArchiveError {
+    public function from(value: mem.AllocError): ArchiveError {
+        _ = value;
+        return .OutOfMemory;
+    }
+}
+
+implement From<elf64.ElfError> for ArchiveError {
+    public function from(value: elf64.ElfError): ArchiveError {
+        switch (value) {
+            case .OutOfMemory: { return .OutOfMemory; }
+            default: { return .InvalidElfMember; }
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic Archive Writer
+// ============================================================================
+
+public type WriterMember struct {
+    public name: collections.String
+    public bytes: collections.Vec<Byte>
+    public global_syms: collections.Vec<collections.String>
+}
+
+implement WriterMember {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+        self.bytes.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.global_syms.len()) {
+            if let .Some(s) = self.global_syms.get_mut_ptr(index: i) {
+                s.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.global_syms.deinit(alloc: alloc);
+    }
+}
+
+public type ArchiveWriter struct {
+    members: collections.Vec<WriterMember>
+}
+
+type FlatSymRef struct {
+    member_idx: USize
+    sym_idx: USize
+}
+
+implement ArchiveWriter {
+    public function init(): ArchiveWriter {
+        return ArchiveWriter(members: collections.vec_empty<WriterMember>());
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        var i = 0usize;
+        for (i < self.members.len()) {
+            if let .Some(m) = self.members.get_mut_ptr(index: i) {
+                m.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.members.deinit(alloc: alloc);
+    }
+
+    public function add_member(
+        self: *Self,
+        alloc: mem.Allocator,
+        name: []const Byte,
+        bytes: []const Byte,
+        global_syms: []const []const Byte,
+    ): result.Result<Void, ArchiveError> {
+        var m = WriterMember(
+            name: collections.String.init(),
+            bytes: collections.vec_empty<Byte>(),
+            global_syms: collections.vec_empty<collections.String>(),
+        );
+        errdefer m.deinit(alloc: alloc);
+        _ = m.name.push_str(alloc: alloc, text: name)?;
+        _ = m.bytes.extend_from_slice(alloc: alloc, slice: bytes)?;
+        var i = 0usize;
+        for (i < len(value: global_syms)) {
+            if (len(value: global_syms[i]) > 0usize) {
+                const s = collections.String.from_bytes(alloc: alloc, bytes: global_syms[i])?;
+                _ = m.global_syms.push(alloc: alloc, value: s)?;
+            }
+            i++;
+        }
+        _ = self.members.push(alloc: alloc, value: m)?;
+        return .Ok(());
+    }
+
+    // Adds an ELF64 `.o` object member and automatically extracts its defined global/weak symbols.
+    public function add_elf_member(
+        self: *Self,
+        alloc: mem.Allocator,
+        name: []const Byte,
+        obj_bytes: []const Byte,
+    ): result.Result<Void, ArchiveError> {
+        var parsed = elf64.parse_object(alloc: alloc, name: name, raw: obj_bytes)?;
+        defer parsed.deinit(alloc: alloc);
+
+        var m = WriterMember(
+            name: collections.String.init(),
+            bytes: collections.vec_empty<Byte>(),
+            global_syms: collections.vec_empty<collections.String>(),
+        );
+        errdefer m.deinit(alloc: alloc);
+        _ = m.name.push_str(alloc: alloc, text: name)?;
+        _ = m.bytes.extend_from_slice(alloc: alloc, slice: obj_bytes)?;
+
+        const syms = parsed.symbols.as_slice();
+        var i = 0usize;
+        for (i < len(value: syms)) {
+            const sym = syms[i];
+            if ((sym.bind == elf64.STB_GLOBAL || sym.bind == elf64.STB_WEAK) && !sym.is_undef() && !sym.name.is_empty()) {
+                const s = collections.String.from_bytes(alloc: alloc, bytes: sym.name.as_bytes())?;
+                _ = m.global_syms.push(alloc: alloc, value: s)?;
+            }
+            i++;
+        }
+        _ = self.members.push(alloc: alloc, value: m)?;
+        return .Ok(());
+    }
+
+    public function build(self: *const Self, alloc: mem.Allocator): result.Result<collections.Vec<Byte>, ArchiveError> {
+        const ms = self.members.as_slice();
+        const nm = len(value: ms);
+
+        var flat_syms = collections.vec_empty<FlatSymRef>();
+        defer flat_syms.deinit(alloc: alloc);
+
+        var symtab_size = 0usize;
+        var mi = 0usize;
+        for (mi < nm) {
+            const gsyms = ms[mi].global_syms.as_slice();
+            var si = 0usize;
+            for (si < len(value: gsyms)) {
+                if (!gsyms[si].is_empty()) {
+                    _ = flat_syms.push(alloc: alloc, value: FlatSymRef(member_idx: mi, sym_idx: si))?;
+                }
+                si++;
+            }
+            mi++;
+        }
+
+        const nsyms = flat_syms.len();
+        if (nsyms > 0usize) {
+            symtab_size = 4usize + nsyms * 4usize;
+            var k = 0usize;
+            for (k < nsyms) {
+                const ref_item = flat_syms.as_slice()[k];
+                const sname = ms[ref_item.member_idx].global_syms.as_slice()[ref_item.sym_idx].as_bytes();
+                symtab_size += len(value: sname) + 1usize;
+                k++;
+            }
+        }
+
+        var cur_off = len(value: AR_MAGIC);
+        if (symtab_size > 0usize) {
+            cur_off += AR_HEADER_SIZE + symtab_size;
+            if (cur_off % 2usize != 0usize) {
+                cur_off++;
+            }
+        }
+
+        var member_offsets = collections.vec_with_capacity<UInt32>(alloc: alloc, capacity: nm)?;
+        defer member_offsets.deinit(alloc: alloc);
+
+        mi = 0usize;
+        for (mi < nm) {
+            _ = member_offsets.push(alloc: alloc, value: UInt32.truncate(value: cur_off))?;
+            cur_off += AR_HEADER_SIZE + ms[mi].bytes.len();
+            if (cur_off % 2usize != 0usize) {
+                cur_off++;
+            }
+            mi++;
+        }
+
+        var out = collections.vec_with_capacity<Byte>(alloc: alloc, capacity: cur_off)?;
+        errdefer out.deinit(alloc: alloc);
+        _ = out.extend_from_slice(alloc: alloc, slice: AR_MAGIC)?;
+
+        if (symtab_size > 0usize) {
+            var sym_buf = collections.vec_with_capacity<Byte>(alloc: alloc, capacity: symtab_size)?;
+            defer sym_buf.deinit(alloc: alloc);
+
+            append_u32_be(out: &sym_buf, alloc: alloc, v: UInt32.truncate(value: nsyms))?;
+            var k = 0usize;
+            for (k < nsyms) {
+                const ref_item = flat_syms.as_slice()[k];
+                append_u32_be(out: &sym_buf, alloc: alloc, v: member_offsets.as_slice()[ref_item.member_idx])?;
+                k++;
+            }
+            k = 0usize;
+            for (k < nsyms) {
+                const ref_item = flat_syms.as_slice()[k];
+                const sname = ms[ref_item.member_idx].global_syms.as_slice()[ref_item.sym_idx].as_bytes();
+                _ = sym_buf.extend_from_slice(alloc: alloc, slice: sname)?;
+                _ = sym_buf.push(alloc: alloc, value: 0u8)?;
+                k++;
+            }
+            append_archive_entry(out: &out, alloc: alloc, name: "/", payload: sym_buf.as_slice())?;
+        }
+
+        mi = 0usize;
+        for (mi < nm) {
+            var clean_name = sanitize_member_name(alloc: alloc, raw: ms[mi].name.as_bytes())?;
+            defer clean_name.deinit(alloc: alloc);
+            append_archive_entry(out: &out, alloc: alloc, name: clean_name.as_bytes(), payload: ms[mi].bytes.as_slice())?;
+            mi++;
+        }
+
+        return .Ok(out);
+    }
+}
+
+function append_u32_be(out: *collections.Vec<Byte>, alloc: mem.Allocator, v: UInt32): result.Result<Void, mem.AllocError> {
+    var b: [4usize]Byte = [4usize]Byte{0u8, 0u8, 0u8, 0u8};
+    encoding.write_u32_be(dst: b[0usize:4usize], value: v);
+    _ = out.extend_from_slice(alloc: alloc, slice: b[0usize:4usize])?;
+    return .Ok(());
+}
+
+function append_archive_entry(
+    out: *collections.Vec<Byte>,
+    alloc: mem.Allocator,
+    name: []const Byte,
+    payload: []const Byte,
+): result.Result<Void, mem.AllocError> {
+    var hdr: [60usize]Byte = [60usize]Byte{
+        ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+        ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+        ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+        ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', '`', '\n',
+    };
+
+    const nlen = if (len(value: name) > AR_NAME_FIELD_WIDTH) { AR_NAME_FIELD_WIDTH } else { len(value: name) };
+    var i = 0usize;
+    for (i < nlen) {
+        hdr[i] = name[i];
+        i++;
+    }
+    copy_into(dst: hdr[16usize:28usize], src: AR_MTIME_FIELD);
+    copy_into(dst: hdr[28usize:34usize], src: AR_UID_FIELD);
+    copy_into(dst: hdr[34usize:40usize], src: AR_GID_FIELD);
+    copy_into(dst: hdr[40usize:48usize], src: AR_MODE_FIELD);
+    write_decimal_padded(dst: hdr[48usize:58usize], val: UInt64(value: len(value: payload)));
+
+    _ = out.extend_from_slice(alloc: alloc, slice: hdr[0usize:60usize])?;
+    _ = out.extend_from_slice(alloc: alloc, slice: payload)?;
+    if (out.len() % 2usize != 0usize) {
+        _ = out.push(alloc: alloc, value: '\n')?;
+    }
+    return .Ok(());
+}
+
+function copy_into(dst: []Byte, src: []const Byte) {
+    const n = len(value: src);
+    var i = 0usize;
+    for (i < n) {
+        dst[i] = src[i];
+        i++;
+    }
+}
+
+function write_decimal_padded(dst: []Byte, val: UInt64) {
+    var tmp: [24usize]Byte = [24usize]Byte{
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    };
+    var n = 0usize;
+    if (val == 0u64) {
+        tmp[0usize] = '0';
+        n = 1usize;
+    } else {
+        var v = val;
+        for (v > 0u64) {
+            tmp[n] = Byte.truncate(value: (v % 10u64) + 48u64);
+            v = v / 10u64;
+            n++;
+        }
+    }
+    var pos = 0usize;
+    for (n > 0usize && pos < len(value: dst)) {
+        n--;
+        dst[pos] = tmp[n];
+        pos++;
+    }
+    for (pos < len(value: dst)) {
+        dst[pos] = ' ';
+        pos++;
+    }
+}
+
+function sanitize_member_name(alloc: mem.Allocator, raw: []const Byte): result.Result<collections.String, mem.AllocError> {
+    var base = raw;
+    if let .Some(slash) = slices.last_index_of(haystack: raw, needle: "/") {
+        base = raw[slash + 1usize:len(value: raw)];
+    }
+    if (len(value: base) == 0usize) {
+        base = "module.o";
+    }
+    const max_base = AR_NAME_FIELD_WIDTH - 1usize;
+    if (len(value: base) > max_base) {
+        base = base[0usize:max_base];
+    }
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: base)?;
+    _ = out.push_byte(alloc: alloc, b: '/')?;
+    return .Ok(out);
+}
+
+// ============================================================================
+// Archive Reader (`/` 32-bit, `/SYM64/`, `//` long names, fallback ELF scan)
+// ============================================================================
+
+public function is_static_archive(raw: []const Byte): Bool {
+    if (len(value: raw) < len(value: AR_MAGIC)) {
+        return false;
+    }
+    return raw[0usize:len(value: AR_MAGIC)] == AR_MAGIC;
+}
+
+public type ArchiveMember struct {
+    public name: collections.String
+    public offset: UInt64
+    public data: collections.Vec<Byte>
+    public loaded: Bool
+}
+
+implement ArchiveMember {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+        self.data.deinit(alloc: alloc);
+    }
+}
+
+public type ArchiveSymbol struct {
+    public name: collections.String
+    public member_idx: USize
+}
+
+implement ArchiveSymbol {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+    }
+}
+
+public type ParsedArchive struct {
+    public path: collections.String
+    public members: collections.Vec<ArchiveMember>
+    public symbols: collections.Vec<ArchiveSymbol>
+}
+
+implement ParsedArchive {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.path.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.members.len()) {
+            if let .Some(m) = self.members.get_mut_ptr(index: i) {
+                m.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.members.deinit(alloc: alloc);
+
+        i = 0usize;
+        for (i < self.symbols.len()) {
+            if let .Some(s) = self.symbols.get_mut_ptr(index: i) {
+                s.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.symbols.deinit(alloc: alloc);
+    }
+
+    public function find_unloaded_member(self: *const Self, sym_name: []const Byte): option.Option<USize> {
+        const syms = self.symbols.as_slice();
+        const ms = self.members.as_slice();
+        var i = 0usize;
+        for (i < len(value: syms)) {
+            if (syms[i].name.eq_bytes(other: sym_name)) {
+                const midx = syms[i].member_idx;
+                if (midx < len(value: ms) && !ms[midx].loaded) {
+                    return .Some(midx);
+                }
+            }
+            i++;
+        }
+        return .None;
+    }
+}
+
+function parse_decimal_u64(raw: []const Byte): option.Option<UInt64> {
+    const trimmed = slices.trim(s: raw);
+    if (len(value: trimmed) == 0usize) {
+        return .None;
+    }
+    var acc = 0u64;
+    var i = 0usize;
+    for (i < len(value: trimmed)) {
+        const b = trimmed[i];
+        if (b < '0' || b > '9') {
+            return .None;
+        }
+        const digit = UInt64(value: b - '0');
+        acc = acc * 10u64 + digit;
+        i++;
+    }
+    return .Some(acc);
+}
+
+function trim_trailing_spaces(s: []const Byte): []const Byte {
+    var end = len(value: s);
+    for (end > 0usize && s[end - 1usize] == ' ') {
+        end--;
+    }
+    return s[0usize:end];
+}
+
+function resolve_member_name(raw_name: []const Byte, strtab: []const Byte): []const Byte {
+    const n = len(value: raw_name);
+    if (n > 1usize && raw_name[0usize] == '/') {
+        var digits = raw_name[1usize:n];
+        if (len(value: digits) > 0usize && digits[len(value: digits) - 1usize] == '/') {
+            digits = digits[0usize:len(value: digits) - 1usize];
+        }
+        if let .Some(off_u64) = parse_decimal_u64(raw: digits) {
+            const off = USize(value: off_u64);
+            const slen = len(value: strtab);
+            if (off < slen) {
+                var end = off;
+                for (end < slen && strtab[end] != '/' && strtab[end] != '\n' && strtab[end] != 0u8) {
+                    end++;
+                }
+                return strtab[off:end];
+            }
+        }
+    }
+    if (n > 0usize && raw_name[n - 1usize] == '/') {
+        return raw_name[0usize:n - 1usize];
+    }
+    return raw_name;
+}
+
+public function parse_archive(
+    alloc: mem.Allocator,
+    path: []const Byte,
+    raw: []const Byte,
+): result.Result<ParsedArchive, ArchiveError> {
+    if (!is_static_archive(raw: raw)) {
+        return .Err(.InvalidMagic);
+    }
+
+    var arch = ParsedArchive(
+        path: collections.String.init(),
+        members: collections.vec_empty<ArchiveMember>(),
+        symbols: collections.vec_empty<ArchiveSymbol>(),
+    );
+    errdefer arch.deinit(alloc: alloc);
+    _ = arch.path.push_str(alloc: alloc, text: path)?;
+
+    var symtab32: []const Byte = "";
+    var symtab64: []const Byte = "";
+    var long_names: []const Byte = "";
+
+    var off_to_idx = collections.hashmap_with_seed<UInt64, USize>(seed: 0x41525f4f4646u64);
+    defer off_to_idx.deinit(alloc: alloc);
+
+    var pos = len(value: AR_MAGIC);
+    const total = len(value: raw);
+
+    for (pos + AR_HEADER_SIZE <= total) {
+        const hdr = raw[pos:pos + AR_HEADER_SIZE];
+        if (hdr[58usize:60usize] != AR_END_MAGIC) {
+            return .Err(.InvalidHeader);
+        }
+        const raw_name = trim_trailing_spaces(s: hdr[0usize:16usize]);
+        const size_opt = parse_decimal_u64(raw: hdr[48usize:58usize]);
+        var msize = 0usize;
+        switch (size_opt) {
+            case .Some(value: v): { msize = USize(value: v); }
+            case .None: { return .Err(.InvalidSize); }
+        }
+        const data_start = pos + AR_HEADER_SIZE;
+        if (data_start > total || msize > total - data_start) {
+            return .Err(.Truncated);
+        }
+        const mdata = raw[data_start:data_start + msize];
+        var next_pos = data_start + msize;
+        if (next_pos % 2usize != 0usize) {
+            next_pos++;
+        }
+
+        if (raw_name == "/") {
+            symtab32 = mdata;
+        } else if (raw_name == "/SYM64/") {
+            symtab64 = mdata;
+        } else if (raw_name == "//") {
+            long_names = mdata;
+        } else {
+            const mname = resolve_member_name(raw_name: raw_name, strtab: long_names);
+            var full_name = collections.String.init();
+            errdefer full_name.deinit(alloc: alloc);
+            _ = full_name.push_str(alloc: alloc, text: path)?;
+            _ = full_name.push_byte(alloc: alloc, b: '(')?;
+            _ = full_name.push_str(alloc: alloc, text: mname)?;
+            _ = full_name.push_byte(alloc: alloc, b: ')')?;
+
+            var copied = collections.vec_empty<Byte>();
+            errdefer copied.deinit(alloc: alloc);
+            _ = copied.extend_from_slice(alloc: alloc, slice: mdata)?;
+
+            const midx = arch.members.len();
+            _ = arch.members.push(alloc: alloc, value: ArchiveMember(
+                name: full_name,
+                offset: UInt64(value: pos),
+                data: copied,
+                loaded: false,
+            ))?;
+            _ = off_to_idx.insert(alloc: alloc, key: UInt64(value: pos), value: midx)?;
+        }
+
+        pos = next_pos;
+    }
+
+    if (len(value: symtab64) > 0usize) {
+        parse_symtab64(alloc: alloc, arch: &arch, off_to_idx: &off_to_idx, data: symtab64)?;
+    } else if (len(value: symtab32) > 0usize) {
+        parse_symtab32(alloc: alloc, arch: &arch, off_to_idx: &off_to_idx, data: symtab32)?;
+    } else {
+        index_members_fallback(alloc: alloc, arch: &arch)?;
+    }
+
+    return .Ok(arch);
+}
+
+function read_null_term(data: []const Byte, start: USize): []const Byte {
+    const n = len(value: data);
+    if (start >= n) {
+        return "";
+    }
+    var end = start;
+    for (end < n && data[end] != 0u8) {
+        end++;
+    }
+    return data[start:end];
+}
+
+function parse_symtab32(
+    alloc: mem.Allocator,
+    arch: *ParsedArchive,
+    off_to_idx: *const collections.HashMap<UInt64, USize>,
+    data: []const Byte,
+): result.Result<Void, ArchiveError> {
+    if (len(value: data) < 4usize) {
+        return .Ok(());
+    }
+    const count = USize(value: encoding.read_u32_be(src: data[0usize:4usize]));
+    const off_table_end = 4usize + count * 4usize;
+    if (off_table_end > len(value: data)) {
+        return .Ok(());
+    }
+    var str_pos = off_table_end;
+    var i = 0usize;
+    for (i < count) {
+        const entry_start = 4usize + i * 4usize;
+        const moff = UInt64(value: encoding.read_u32_be(src: data[entry_start:entry_start + 4usize]));
+        const sname = read_null_term(data: data, start: str_pos);
+        str_pos += len(value: sname);
+        if (str_pos < len(value: data) && data[str_pos] == 0u8) {
+            str_pos++;
+        }
+        if (len(value: sname) > 0usize) {
+            if let .Some(midx) = off_to_idx.get(key: moff) {
+                const owned = collections.String.from_bytes(alloc: alloc, bytes: sname)?;
+                _ = arch.symbols.push(alloc: alloc, value: ArchiveSymbol(name: owned, member_idx: midx))?;
+            }
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function parse_symtab64(
+    alloc: mem.Allocator,
+    arch: *ParsedArchive,
+    off_to_idx: *const collections.HashMap<UInt64, USize>,
+    data: []const Byte,
+): result.Result<Void, ArchiveError> {
+    if (len(value: data) < 8usize) {
+        return .Ok(());
+    }
+    const count_u64 = encoding.read_u64_be(src: data[0usize:8usize]);
+    const avail = len(value: data) - 8usize;
+    if (count_u64 > UInt64(value: avail / 8usize)) {
+        return .Ok(());
+    }
+    const count = USize(value: count_u64);
+    const off_table_end = 8usize + count * 8usize;
+    var str_pos = off_table_end;
+    var i = 0usize;
+    for (i < count) {
+        const entry_start = 8usize + i * 8usize;
+        const moff = encoding.read_u64_be(src: data[entry_start:entry_start + 8usize]);
+        const sname = read_null_term(data: data, start: str_pos);
+        str_pos += len(value: sname);
+        if (str_pos < len(value: data) && data[str_pos] == 0u8) {
+            str_pos++;
+        }
+        if (len(value: sname) > 0usize) {
+            if let .Some(midx) = off_to_idx.get(key: moff) {
+                const owned = collections.String.from_bytes(alloc: alloc, bytes: sname)?;
+                _ = arch.symbols.push(alloc: alloc, value: ArchiveSymbol(name: owned, member_idx: midx))?;
+            }
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function index_members_fallback(alloc: mem.Allocator, arch: *ParsedArchive): result.Result<Void, ArchiveError> {
+    const nm = arch.members.len();
+    var mi = 0usize;
+    for (mi < nm) {
+        const m = arch.members.as_slice()[mi];
+        const mbytes = m.data.as_slice();
+        if (len(value: mbytes) >= 4usize
+            && mbytes[0usize] == elf64.ELF_MAGIC_0
+            && mbytes[1usize] == elf64.ELF_MAGIC_1
+            && mbytes[2usize] == elf64.ELF_MAGIC_2
+            && mbytes[3usize] == elf64.ELF_MAGIC_3) {
+            var parsed = elf64.parse_object(alloc: alloc, name: m.name.as_bytes(), raw: mbytes)?;
+            defer parsed.deinit(alloc: alloc);
+            const syms = parsed.symbols.as_slice();
+            var si = 0usize;
+            for (si < len(value: syms)) {
+                const sym = syms[si];
+                if ((sym.bind == elf64.STB_GLOBAL || sym.bind == elf64.STB_WEAK) && !sym.is_undef() && !sym.name.is_empty()) {
+                    const owned = collections.String.from_bytes(alloc: alloc, bytes: sym.name.as_bytes())?;
+                    _ = arch.symbols.push(alloc: alloc, value: ArchiveSymbol(name: owned, member_idx: mi))?;
+                }
+                si++;
+            }
+        }
+        mi++;
+    }
+    return .Ok(());
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+@test
+function test_archive_deterministic_roundtrip(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Build two minimal ELF64 objects.
+    var obj1 = elf64.Object.init();
+    defer obj1.deinit(alloc: alloc);
+    const code1 = [1usize]Byte{0xc3u8};
+    _ = obj1.text.extend_from_slice(alloc: alloc, slice: code1[0usize:1usize]).expect(message: "t1");
+    const sym1 = elf64.Symbol.init(
+        alloc: alloc, name: "helper_a", section: .Text, offset: 0u64, size: 1u64, global: true, weak: false, is_func: true,
+    ).expect(message: "s1");
+    _ = obj1.symbols.push(alloc: alloc, value: sym1).expect(message: "ps1");
+    var raw1 = elf64.write_object(alloc: alloc, obj: &obj1).expect(message: "w1");
+    defer raw1.deinit(alloc: alloc);
+
+    var obj2 = elf64.Object.init();
+    defer obj2.deinit(alloc: alloc);
+    const code2 = [3usize]Byte{0x90u8, 0x90u8, 0xc3u8};
+    _ = obj2.text.extend_from_slice(alloc: alloc, slice: code2[0usize:3usize]).expect(message: "t2");
+    const sym2 = elf64.Symbol.init(
+        alloc: alloc, name: "helper_b", section: .Text, offset: 0u64, size: 3u64, global: true, weak: false, is_func: true,
+    ).expect(message: "s2");
+    _ = obj2.symbols.push(alloc: alloc, value: sym2).expect(message: "ps2");
+    var raw2 = elf64.write_object(alloc: alloc, obj: &obj2).expect(message: "w2");
+    defer raw2.deinit(alloc: alloc);
+
+    var writer = ArchiveWriter.init();
+    defer writer.deinit(alloc: alloc);
+    writer.add_elf_member(alloc: alloc, name: "a.o", obj_bytes: raw1.as_slice()).expect(message: "add1");
+    writer.add_elf_member(alloc: alloc, name: "dir/b.o", obj_bytes: raw2.as_slice()).expect(message: "add2");
+
+    var ar1 = writer.build(alloc: alloc).expect(message: "build1");
+    defer ar1.deinit(alloc: alloc);
+    var ar2 = writer.build(alloc: alloc).expect(message: "build2");
+    defer ar2.deinit(alloc: alloc);
+
+    testing.expect_bytes_eq(actual: ar1.as_slice(), expected: ar2.as_slice(), message: "deterministic bytes");
+    testing.expect_true(cond: is_static_archive(raw: ar1.as_slice()), message: "magic");
+
+    var parsed = parse_archive(alloc: alloc, path: "libtest.a", raw: ar1.as_slice()).expect(message: "parse");
+    defer parsed.deinit(alloc: alloc);
+
+    testing.expect_eq_usize(actual: parsed.members.len(), expected: 2usize, message: "2 members");
+    testing.expect_eq_usize(actual: parsed.symbols.len(), expected: 2usize, message: "2 symbols");
+
+    const found_a = parsed.find_unloaded_member(sym_name: "helper_a").expect(message: "find a");
+    const found_b = parsed.find_unloaded_member(sym_name: "helper_b").expect(message: "find b");
+    testing.expect_eq_usize(actual: found_a, expected: 0usize, message: "member 0");
+    testing.expect_eq_usize(actual: found_b, expected: 1usize, message: "member 1");
+    testing.expect_bytes_eq(
+        actual: parsed.members.as_slice()[0usize].data.as_slice(),
+        expected: raw1.as_slice(),
+        message: "member 0 payload intact",
+    );
+}

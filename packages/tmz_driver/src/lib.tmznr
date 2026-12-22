@@ -1,0 +1,731 @@
+//! End-to-end Temzunari compiler driver orchestrating frontend, sema, mono,
+//! MIR, Capless escape analysis, Braun SSA IR, optimization, x86-64 codegen,
+//! pure-Temzunari ELF64/archive/DWARF5/SFrame emission, and Static-PIE linking.
+
+import std.collections;
+import std.fs;
+import std.io;
+import std.mem;
+import std.option;
+import std.path;
+import std.process;
+import std.result;
+import std.slices;
+import std.testing;
+import std.time;
+import tmz_binfmt;
+import tmz_core;
+import tmz_middle;
+import tmz_sema;
+import tmz_x86_64;
+public import tmz_driver.dump as dump;
+
+public type DriverError enum {
+    OutOfMemory,
+    IoError,
+    DiagnosticsFailed,
+    LinkFailed,
+    InvalidOption,
+    UnsupportedTarget,
+}
+
+implement From<mem.AllocError> for DriverError {
+    public function from(value: mem.AllocError): DriverError {
+        _ = value;
+        return .OutOfMemory;
+    }
+}
+
+public type PathRemap struct {
+    public from: collections.String
+    public to: collections.String
+}
+
+implement PathRemap {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.from.deinit(alloc: alloc);
+        self.to.deinit(alloc: alloc);
+    }
+}
+
+public type PackageDep struct {
+    public name: collections.String
+    public src_dir: collections.String
+    public entry_file: collections.String
+}
+
+implement PackageDep {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+        self.src_dir.deinit(alloc: alloc);
+        self.entry_file.deinit(alloc: alloc);
+    }
+}
+
+public type CompileOptions struct {
+    public output_path: collections.String
+    public mode: tmz_core.target.BuildMode
+    public emit: tmz_core.target.EmitKind
+    public target: tmz_core.target.Target
+    public no_pie: Bool
+    public no_cet: Bool
+    public no_relro: Bool
+    public no_stack_clash: Bool
+    public stack_protector: option.Option<Bool>
+    public extra_link_paths: collections.Vec<collections.String>
+    public diag_json: Bool
+    public strip: tmz_binfmt.linker.StripMode
+    public split_debug_path: collections.String
+    public emit_sframe: Bool
+    public gc_sections: Bool
+    public debug_level: UInt8 // 0=none, 1=line, 2=full
+    public remap_prefixes: collections.Vec<PathRemap>
+    public check_only: Bool
+    public no_require_main: Bool
+    public test_mode: Bool
+    public show_timings: Bool
+    public show_stats: Bool
+    public show_size_report: Bool
+    public json_output: Bool
+    public package_name: collections.String
+    public package_root_dir: collections.String
+    public package_deps: collections.Vec<PackageDep>
+}
+
+implement CompileOptions {
+    public function init(): CompileOptions {
+        return CompileOptions(
+            output_path: collections.String.init(),
+            mode: .Debug,
+            emit: .Binary,
+            target: tmz_core.target.Target.linux_x86_64(),
+            no_pie: false,
+            no_cet: false,
+            no_relro: false,
+            no_stack_clash: false,
+            stack_protector: .None,
+            extra_link_paths: collections.vec_empty<collections.String>(),
+            diag_json: false,
+            strip: .None,
+            split_debug_path: collections.String.init(),
+            emit_sframe: false,
+            gc_sections: false,
+            debug_level: 1u8,
+            remap_prefixes: collections.vec_empty<PathRemap>(),
+            check_only: false,
+            no_require_main: false,
+            test_mode: false,
+            show_timings: false,
+            show_stats: false,
+            show_size_report: false,
+            json_output: false,
+            package_name: collections.String.init(),
+            package_root_dir: collections.String.init(),
+            package_deps: collections.vec_empty<PackageDep>(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.output_path.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.extra_link_paths.len()) {
+            if let .Some(p) = self.extra_link_paths.get_mut_ptr(index: i) { p.deinit(alloc: alloc); }
+            i++;
+        }
+        self.extra_link_paths.deinit(alloc: alloc);
+        self.split_debug_path.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.remap_prefixes.len()) {
+            if let .Some(r) = self.remap_prefixes.get_mut_ptr(index: i) { r.deinit(alloc: alloc); }
+            i++;
+        }
+        self.remap_prefixes.deinit(alloc: alloc);
+        self.package_name.deinit(alloc: alloc);
+        self.package_root_dir.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.package_deps.len()) {
+            if let .Some(cd) = self.package_deps.get_mut_ptr(index: i) { cd.deinit(alloc: alloc); }
+            i++;
+        }
+        self.package_deps.deinit(alloc: alloc);
+    }
+
+    public function effective_stack_protector(self: *const Self): Bool {
+        switch (self.stack_protector) {
+            case .Some(value: v): { return v; }
+            case .None: { return !(self.mode is .ReleaseFast); }
+        }
+    }
+}
+
+public type CompileTimings struct {
+    public frontend_ns: UInt64
+    public middle_ns: UInt64
+    public codegen_ns: UInt64
+    public link_ns: UInt64
+}
+
+public type CompileStats struct {
+    public modules: USize
+    public mono_instances: USize
+    public mir_funcs: USize
+    public ir_funcs: USize
+    public output_bytes: USize
+}
+
+public type CompileResult struct {
+    public ok: Bool
+    public output_bytes: collections.Vec<Byte>
+    public text_output: collections.String
+    public diagnostics: collections.String
+    public size_report: collections.String
+    public timings: CompileTimings
+    public stats: CompileStats
+}
+
+implement CompileResult {
+    public function init(): CompileResult {
+        return CompileResult(
+            ok: false,
+            output_bytes: collections.vec_empty<Byte>(),
+            text_output: collections.String.init(),
+            diagnostics: collections.String.init(),
+            size_report: collections.String.init(),
+            timings: CompileTimings(frontend_ns: 0u64, middle_ns: 0u64, codegen_ns: 0u64, link_ns: 0u64),
+            stats: CompileStats(modules: 0usize, mono_instances: 0usize, mir_funcs: 0usize, ir_funcs: 0usize, output_bytes: 0usize),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.output_bytes.deinit(alloc: alloc);
+        self.text_output.deinit(alloc: alloc);
+        self.diagnostics.deinit(alloc: alloc);
+        self.size_report.deinit(alloc: alloc);
+    }
+}
+
+function elapsed_ns(start: time.Instant): UInt64 {
+    return start.elapsed().as_nanos();
+}
+
+public function compile_file(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    file_path: []const Byte,
+    opts: *const CompileOptions,
+): result.Result<CompileResult, DriverError> {
+    var src_bytes = collections.vec_empty<Byte>();
+    switch (fs.read_file(ctx: ctx, alloc: alloc, path: file_path)) {
+        case .Ok(value: b): { src_bytes = b; }
+        case .Err(error: _): { return .Err(.IoError); }
+    }
+    defer src_bytes.deinit(alloc: alloc);
+    return compile_source(ctx: ctx, alloc: alloc, file_path: file_path, source_bytes: src_bytes.as_slice(), opts: opts);
+}
+
+public function compile_source(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    file_path: []const Byte,
+    source_bytes: []const Byte,
+    opts: *const CompileOptions,
+): result.Result<CompileResult, DriverError> {
+    var res = CompileResult.init();
+    errdefer res.deinit(alloc: alloc);
+
+    if (!(opts.target.arch is .X86_64) || !(opts.target.os is .Linux)) {
+        return .Err(.UnsupportedTarget);
+    }
+
+    const t0 = time.Instant.now();
+    const package_dir = if (opts.package_root_dir.is_empty()) { path.dirname(p: file_path) } else { opts.package_root_dir.as_bytes() };
+    const cname = if (opts.package_name.is_empty()) { "main" } else { opts.package_name.as_bytes() };
+
+    var loader = tmz_sema.loader.ModuleLoader.init(alloc: alloc, io_ctx: ctx, root_dir: package_dir, package_name: cname)?;
+    defer loader.deinit(alloc: alloc);
+    var di = 0usize;
+    for (di < opts.package_deps.len()) {
+        const cd = &opts.package_deps.as_slice()[di];
+        loader.add_package_root(alloc: alloc, name: cd.name.as_bytes(), src_dir: cd.src_dir.as_bytes(), entry_file: cd.entry_file.as_bytes())?;
+        di++;
+    }
+
+    var chk = tmz_sema.checker.Checker.init(alloc: alloc)?;
+    defer chk.deinit(alloc: alloc);
+    _ = chk.check_source(
+        alloc: alloc,
+        mod_loader: &loader,
+        entry_mod_name: cname,
+        entry_path: file_path,
+        entry_src: source_bytes,
+        entry_package_dir: package_dir,
+    )?;
+    const t1 = time.Instant.now();
+    res.timings.frontend_ns = t1.duration_since(earlier: t0).as_nanos();
+    res.stats.modules = chk.prog.modules.len();
+
+    if (chk.bag.has_errors()) {
+        if (opts.diag_json) {
+            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
+        } else {
+            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
+        }
+        res.ok = false;
+        return .Ok(res);
+    }
+
+    if (opts.emit is .Layout) {
+        res.text_output = dump.format_layout(alloc: alloc, prog: &chk.prog, lay: &chk.lay, interner: &chk.interner)?;
+        res.ok = true;
+        return .Ok(res);
+    }
+
+    // Monomorphize
+    var unit = if (opts.check_only || opts.no_require_main || opts.emit is .Obj || opts.emit is .Archive) {
+        tmz_sema.mono.collect_library(alloc: alloc, prog: &chk.prog, interner: &chk.interner)?
+    } else {
+        tmz_sema.mono.collect_program(alloc: alloc, prog: &chk.prog, interner: &chk.interner)?
+    };
+    defer unit.deinit(alloc: alloc);
+    res.stats.mono_instances = unit.instances.len();
+
+    // MIR build + verify + Capless escape analysis
+    var mir_prog = tmz_middle.mir_build.build_mir(
+        alloc: alloc, prog: &chk.prog, lay: &chk.lay, unit: &unit, interner: &chk.interner, mode: opts.mode,
+    )?;
+    defer mir_prog.deinit(alloc: alloc);
+    res.stats.mir_funcs = mir_prog.funcs.len();
+
+    _ = tmz_middle.mir_verify.verify_program(alloc: alloc, prog: &mir_prog, bag: &chk.bag)?;
+    _ = tmz_middle.mir_escape.check_escapes(alloc: alloc, sema_prog: &chk.prog, prog: &mir_prog, bag: &chk.bag)?;
+    if (chk.bag.has_errors() || opts.check_only) {
+        if (opts.diag_json) {
+            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
+        } else {
+            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
+        }
+        res.ok = !chk.bag.has_errors();
+        return .Ok(res);
+    }
+
+    if (opts.emit is .Mir) {
+        res.text_output = dump.format_mir(alloc: alloc, prog: &mir_prog)?;
+        res.ok = true;
+        return .Ok(res);
+    }
+
+    // Lower to Braun SSA IR + Optimize
+    var ir_mod = tmz_middle.ir_lower.lower_mir_to_ir(
+        alloc: alloc, prog: &chk.prog, lay: &chk.lay, unit: &unit, mir_prog: &mir_prog, interner: &chk.interner,
+    )?;
+    defer ir_mod.deinit(alloc: alloc);
+    _ = tmz_middle.ir_opt.optimize_module(alloc: alloc, ir_mod: &ir_mod, interner: &chk.interner, mode: opts.mode)?;
+    res.stats.ir_funcs = ir_mod.funcs.len();
+    const t2 = time.Instant.now();
+    res.timings.middle_ns = t2.duration_since(earlier: t1).as_nanos();
+
+    if (opts.emit is .Ir) {
+        res.text_output = dump.format_ir(alloc: alloc, ir_mod: &ir_mod)?;
+        res.ok = true;
+        return .Ok(res);
+    }
+
+    // x86-64 Codegen: ISel -> RegAlloc -> Peephole
+    const emit_cet = !opts.no_cet;
+    const emit_stack_clash = !opts.no_stack_clash;
+    const emit_canary = opts.effective_stack_protector();
+
+    var mmod = tmz_x86_64.isel.select_module(
+        alloc: alloc, ir_mod: &ir_mod, interner: &chk.interner,
+        emit_cet: emit_cet, emit_stack_clash: emit_stack_clash, emit_canary: emit_canary,
+    )?;
+    defer mmod.deinit(alloc: alloc);
+    tmz_x86_64.regalloc.allocate_module(alloc: alloc, mmod: &mmod)?;
+    _ = tmz_x86_64.peephole.run_peephole(alloc: alloc, mmod: &mmod)?;
+    const t3 = time.Instant.now();
+    res.timings.codegen_ns = t3.duration_since(earlier: t2).as_nanos();
+
+    if (opts.emit is .Asm) {
+        res.text_output = dump.format_asm(alloc: alloc, mmod: &mmod, interner: &chk.interner)?;
+        res.ok = true;
+        return .Ok(res);
+    }
+
+    // Encode ELF64 .o object (segmented per-function/per-rodata when --gc-sections is enabled!)
+    var obj = tmz_x86_64.encode.encode_to_elf_object(alloc: alloc, mmod: &mmod, ir_mod: &ir_mod, interner: &chk.interner)?;
+    defer obj.deinit(alloc: alloc);
+    var obj_bytes = collections.vec_empty<Byte>();
+    if (opts.gc_sections) {
+        switch (tmz_x86_64.encode.encode_to_segmented_elf_bytes(alloc: alloc, mmod: &mmod, ir_mod: &ir_mod, interner: &chk.interner)) {
+            case .Ok(value: b): { obj_bytes = b; }
+            case .Err(error: _): { return .Err(.LinkFailed); }
+        }
+    } else {
+        switch (tmz_binfmt.elf64.write_object(alloc: alloc, obj: &obj)) {
+            case .Ok(value: b): { obj_bytes = b; }
+            case .Err(error: _): { return .Err(.LinkFailed); }
+        }
+    }
+
+    if (opts.emit is .Obj) {
+        res.stats.output_bytes = obj_bytes.len();
+        if (!opts.output_path.is_empty()) {
+            switch (fs.write_file_with_mode(ctx: ctx, path: opts.output_path.as_bytes(), data: obj_bytes.as_slice(), mode: 0o644usize)) {
+                case .Ok(value: _): {}
+                case .Err(error: _): { obj_bytes.deinit(alloc: alloc); return .Err(.IoError); }
+            }
+        }
+        res.output_bytes = obj_bytes;
+        res.ok = true;
+        return .Ok(res);
+    }
+    defer obj_bytes.deinit(alloc: alloc);
+
+    if (opts.emit is .Archive) {
+        var aw = tmz_binfmt.archive.ArchiveWriter.init();
+        defer aw.deinit(alloc: alloc);
+        switch (aw.add_elf_member(alloc: alloc, name: "module.o", obj_bytes: obj_bytes.as_slice())) {
+            case .Ok(value: _): {}
+            case .Err(error: _): { return .Err(.LinkFailed); }
+        }
+        var ar_bytes = collections.vec_empty<Byte>();
+        switch (aw.build(alloc: alloc)) {
+            case .Ok(value: b): { ar_bytes = b; }
+            case .Err(error: _): { return .Err(.LinkFailed); }
+        }
+        res.stats.output_bytes = ar_bytes.len();
+        if (!opts.output_path.is_empty()) {
+            switch (fs.write_file_with_mode(ctx: ctx, path: opts.output_path.as_bytes(), data: ar_bytes.as_slice(), mode: 0o644usize)) {
+                case .Ok(value: _): {}
+                case .Err(error: _): { ar_bytes.deinit(alloc: alloc); return .Err(.IoError); }
+            }
+        }
+        res.output_bytes = ar_bytes;
+        res.ok = true;
+        return .Ok(res);
+    }
+
+    // Link Static-PIE Linux x86-64 executable (plus any extra .o/.a inputs)
+    var inputs = collections.vec_empty<tmz_binfmt.linker.NamedInput>();
+    defer {
+        var idx = 0usize;
+        for (idx < inputs.len()) {
+            if let .Some(inp) = inputs.get_mut_ptr(index: idx) { inp.deinit(alloc: alloc); }
+            idx++;
+        }
+        inputs.deinit(alloc: alloc);
+    }
+    const main_inp = tmz_binfmt.linker.NamedInput.init(alloc: alloc, name: "main.o", bytes: obj_bytes.as_slice())?;
+    _ = inputs.push(alloc: alloc, value: main_inp)?;
+
+    // Assemble any `import asm "*.s"` declarations across all loaded modules via pure-Temzunari `asm_x86`!
+    var ami = 1usize;
+    for (ami < chk.prog.modules.len()) {
+        const am = &chk.prog.modules.as_slice()[ami];
+        if (am.has_ast) {
+            const mfile_dir = if let .Some(sf) = chk.sm.get(id: am.file_id) {
+                path.dirname(p: sf.path_bytes())
+            } else {
+                path.dirname(p: file_path)
+            };
+            const tds = am.ast.idx_slice(r: am.ast.top_decls);
+            var adi = 0usize;
+            for (adi < len(value: tds)) {
+                const ad = am.ast.decls.as_slice()[USize(value: tds[adi])];
+                if let .ImportAsm(path_bytes: pb, alias: _, items: _) = ad.kind {
+                    const rel = am.ast.str_bytes(r: pb);
+                    const full_p = path.join(alloc: alloc, a: mfile_dir, b: rel)?;
+                    defer alloc.free<Byte>(slice: full_p);
+                    var asm_src = collections.vec_empty<Byte>();
+                    switch (fs.read_file(ctx: ctx, alloc: alloc, path: full_p)) {
+                        case .Ok(value: b): { asm_src = b; }
+                        case .Err(error: _): {
+                            _ = res.diagnostics.push_str(alloc: alloc, text: "error: cannot read imported asm file\n")?;
+                            res.ok = false;
+                            return .Ok(res);
+                        }
+                    }
+                    defer asm_src.deinit(alloc: alloc);
+                    var asm_obj = collections.vec_empty<Byte>();
+                    switch (tmz_binfmt.asm_x86.assemble_elf64(alloc: alloc, filename: full_p, src: asm_src.as_slice())) {
+                        case .Ok(value: b): { asm_obj = b; }
+                        case .Err(error: _): {
+                            _ = res.diagnostics.push_str(alloc: alloc, text: "error: failed to assemble imported asm file\n")?;
+                            res.ok = false;
+                            return .Ok(res);
+                        }
+                    }
+                    defer asm_obj.deinit(alloc: alloc);
+                    const ainp = tmz_binfmt.linker.NamedInput.init(alloc: alloc, name: full_p, bytes: asm_obj.as_slice())?;
+                    _ = inputs.push(alloc: alloc, value: ainp)?;
+                }
+                adi++;
+            }
+        }
+        ami++;
+    }
+
+    var ei = 0usize;
+    for (ei < opts.extra_link_paths.len()) {
+        const ep = opts.extra_link_paths.as_slice()[ei].as_bytes();
+        var eb = collections.vec_empty<Byte>();
+        switch (fs.read_file(ctx: ctx, alloc: alloc, path: ep)) {
+            case .Ok(value: b): { eb = b; }
+            case .Err(error: _): { return .Err(.IoError); }
+        }
+        defer eb.deinit(alloc: alloc);
+        const einp = tmz_binfmt.linker.NamedInput.init(alloc: alloc, name: ep, bytes: eb.as_slice())?;
+        _ = inputs.push(alloc: alloc, value: einp)?;
+        ei++;
+    }
+
+    var lopts = tmz_binfmt.linker.LinkOptions.init();
+    defer lopts.deinit(alloc: alloc);
+    lopts.pie = !opts.no_pie;
+    lopts.relro = !opts.no_relro;
+    lopts.cet = !opts.no_cet;
+    lopts.gc_sections = opts.gc_sections;
+    lopts.emit_sframe = opts.emit_sframe;
+    lopts.strip = opts.strip;
+    if (!opts.split_debug_path.is_empty()) {
+        lopts.split_debug_path = collections.String.from_bytes(alloc: alloc, bytes: opts.split_debug_path.as_bytes())?;
+    }
+
+    // Build DWARF 5 debug sections (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`, etc.)
+    const want_dwarf = opts.debug_level > 0u8 && (!(opts.strip is .All)) && ((!(opts.strip is .Debug)) || !opts.split_debug_path.is_empty());
+    if (want_dwarf) {
+        var unit = tmz_binfmt.dwarf5.Unit.init();
+        defer unit.deinit(alloc: alloc);
+        var prod = collections.String.from_bytes(alloc: alloc, bytes: "temzunari ")?;
+        errdefer prod.deinit(alloc: alloc);
+        _ = prod.push_str(alloc: alloc, text: tmz_core.buildinfo.VERSION)?;
+        unit.producer = prod;
+        unit.comp_dir = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: ".", remaps: opts.remap_prefixes.as_slice())?;
+        unit.main_file = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice())?;
+        const f0 = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice())?;
+        _ = unit.files.push(alloc: alloc, value: f0)?;
+        unit.low_pc = 0u64;
+        unit.high_pc = UInt64(value: obj.text.len());
+        var syi = 0usize;
+        for (syi < obj.symbols.len()) {
+            const sym = &obj.symbols.as_slice()[syi];
+            if (sym.is_func && sym.size > 0u64) {
+                var finfo = tmz_binfmt.dwarf5.FuncInfo.init(
+                    alloc: alloc,
+                    name: sym.name.as_bytes(),
+                    linkage_name: sym.name.as_bytes(),
+                    file_idx: 0u64,
+                    line: 1u64,
+                    low_pc: sym.offset,
+                    high_pc: sym.offset + sym.size,
+                    ret_type_idx: -1i32,
+                )?;
+                errdefer finfo.deinit(alloc: alloc);
+                _ = finfo.lines.push(alloc: alloc, value: tmz_binfmt.dwarf5.LineRow(
+                    address: sym.offset, file_idx: 0u64, line: 1u64, column: 1u64, is_stmt: true,
+                ))?;
+                _ = unit.funcs.push(alloc: alloc, value: finfo)?;
+            }
+            syi++;
+        }
+        const dlevel: tmz_binfmt.dwarf5.DebugLevel = if (opts.debug_level >= 2u8) { .Full } else { .Line };
+        var dsecs = tmz_binfmt.dwarf5.build_dwarf5(alloc: alloc, unit: &unit, level: dlevel)?;
+        defer dsecs.deinit(alloc: alloc);
+        if (!dsecs.debug_info.is_empty()) {
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_info", data: dsecs.debug_info.as_slice(), align: 1u64)?)?;
+        }
+        if (!dsecs.debug_abbrev.is_empty()) {
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_abbrev", data: dsecs.debug_abbrev.as_slice(), align: 1u64)?)?;
+        }
+        if (!dsecs.debug_line.is_empty()) {
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_line", data: dsecs.debug_line.as_slice(), align: 1u64)?)?;
+        }
+        if (!dsecs.debug_line_str.is_empty()) {
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_line_str", data: dsecs.debug_line_str.as_slice(), align: 1u64)?)?;
+        }
+        if (!dsecs.debug_str.is_empty()) {
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_str", data: dsecs.debug_str.as_slice(), align: 1u64)?)?;
+        }
+        if (!dsecs.debug_loclists.is_empty()) {
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_loclists", data: dsecs.debug_loclists.as_slice(), align: 1u64)?)?;
+        }
+        if (!dsecs.debug_names.is_empty()) {
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_names", data: dsecs.debug_names.as_slice(), align: 1u64)?)?;
+        }
+    }
+
+    // Build Linux `.sframe` V3 unwind table when `--sframe` is requested
+    if (opts.emit_sframe) {
+        var sfuncs = collections.vec_empty<tmz_binfmt.dwarf5.SFrameV3Func>();
+        defer {
+            var sfi = 0usize;
+            for (sfi < sfuncs.len()) {
+                if let .Some(sf) = sfuncs.get_mut_ptr(index: sfi) { sf.deinit(alloc: alloc); }
+                sfi++;
+            }
+            sfuncs.deinit(alloc: alloc);
+        }
+        var syi = 0usize;
+        for (syi < obj.symbols.len()) {
+            const sym = &obj.symbols.as_slice()[syi];
+            if (sym.is_func && sym.size > 0u64) {
+                var sf = tmz_binfmt.dwarf5.SFrameV3Func.init(start_off: sym.offset, func_size: UInt32.truncate(value: sym.size));
+                errdefer sf.deinit(alloc: alloc);
+                // Minimal 1-FRE frame-pointer entry: start_off=0 (1B), info=0x03 (1B), cfa_off=16 (1B)
+                _ = sf.fre_bytes.push(alloc: alloc, value: 0u8)?;
+                _ = sf.fre_bytes.push(alloc: alloc, value: 0x03u8)?;
+                _ = sf.fre_bytes.push(alloc: alloc, value: 16u8)?;
+                sf.fre_count = 1u32;
+                _ = sfuncs.push(alloc: alloc, value: sf)?;
+            }
+            syi++;
+        }
+        if (!sfuncs.is_empty()) {
+            var sfb = tmz_binfmt.dwarf5.build_sframe_v3(alloc: alloc, funcs: sfuncs.as_slice(), use_frame_pointer: true)?;
+            defer sfb.deinit(alloc: alloc);
+            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".sframe", data: sfb.as_slice(), align: 8u64)?)?;
+        }
+    }
+
+    var linked = tmz_binfmt.linker.LinkOutput(
+        executable: collections.vec_empty<Byte>(),
+        split_debug: .None,
+        build_id: [20usize]Byte{0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8},
+        entry_vaddr: 0u64, text_vaddr: 0u64, text_size: 0u64,
+        sections: collections.vec_empty<tmz_binfmt.linker.SectionSize>(),
+        symbols: collections.vec_empty<tmz_binfmt.linker.SymbolSize>(),
+    );
+    switch (tmz_binfmt.linker.link_inputs(alloc: alloc, inputs: inputs.as_slice(), opts: &lopts)) {
+        case .Ok(value: out): { linked = out; }
+        case .Err(error: lerr): {
+            const emsg: []const Byte = switch (lerr) {
+                case .OutOfMemory: "linker error: out of memory\n"
+                case .InvalidOptions: "linker error: invalid options\n"
+                case .InvalidObject: "linker error: invalid object file\n"
+                case .InvalidArchive: "linker error: invalid archive\n"
+                case .UndefinedSymbol: "linker error: undefined symbol\n"
+                case .DuplicateSymbol: "linker error: duplicate symbol\n"
+                case .RelocationOverflow: "linker error: relocation overflow\n"
+                case .PieRelocationForbidden: "linker error: non-PIE relocation forbidden in Static-PIE mode\n"
+            };
+            _ = res.diagnostics.push_str(alloc: alloc, text: emsg)?;
+            res.ok = false;
+            return .Ok(res);
+        }
+    }
+    defer linked.deinit(alloc: alloc);
+    const t4 = time.Instant.now();
+    res.timings.link_ns = t4.duration_since(earlier: t3).as_nanos();
+
+    res.stats.output_bytes = linked.executable.len();
+    if (opts.show_size_report) {
+        res.size_report = dump.format_size_report(
+            alloc: alloc, sections: linked.sections.as_slice(),
+            total_bytes: linked.executable.len(), as_json: opts.json_output,
+        )?;
+    }
+
+    if (!opts.output_path.is_empty()) {
+        switch (fs.write_file_with_mode(ctx: ctx, path: opts.output_path.as_bytes(), data: linked.executable.as_slice(), mode: 0o755usize)) {
+            case .Ok(value: _): {}
+            case .Err(error: _): { return .Err(.IoError); }
+        }
+    }
+    if (!opts.split_debug_path.is_empty()) {
+        if let .Some(sd) = linked.split_debug {
+            switch (fs.write_file_with_mode(ctx: ctx, path: opts.split_debug_path.as_bytes(), data: sd.as_slice(), mode: 0o644usize)) {
+                case .Ok(value: _): {}
+                case .Err(error: _): { return .Err(.IoError); }
+            }
+        }
+    }
+
+    _ = res.output_bytes.extend_from_slice(alloc: alloc, slice: linked.executable.as_slice())?;
+    res.ok = true;
+    return .Ok(res);
+}
+
+function apply_path_remaps(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    raw_path: []const Byte,
+    remaps: []const PathRemap,
+): result.Result<collections.String, mem.AllocError> {
+    var ri = 0usize;
+    for (ri < len(value: remaps)) {
+        const from = remaps[ri].from.as_bytes();
+        const to = remaps[ri].to.as_bytes();
+        if (len(value: from) > 0usize && slices.starts_with(haystack: raw_path, prefix: from)) {
+            var out = collections.String.init();
+            errdefer out.deinit(alloc: alloc);
+            _ = out.push_str(alloc: alloc, text: to)?;
+            _ = out.push_str(alloc: alloc, text: raw_path[len(value: from):len(value: raw_path)])?;
+            return .Ok(out);
+        }
+        ri++;
+    }
+    // Check reproducible-builds.org BUILD_PATH_PREFIX_MAP (`dst=src:dst2=src2`)
+    if let .Ok(env_raw) = fs.read_file(ctx: ctx, alloc: alloc, path: "/proc/self/environ") {
+        var er = env_raw;
+        defer er.deinit(alloc: alloc);
+        const bytes = er.as_slice();
+        var pos = 0usize;
+        for (pos < len(value: bytes)) {
+            var end = pos;
+            for (end < len(value: bytes) && bytes[end] != 0u8) { end++; }
+            const entry = bytes[pos:end];
+            if (slices.starts_with(haystack: entry, prefix: "BUILD_PATH_PREFIX_MAP=")) {
+                const val = entry[22usize:len(value: entry)];
+                var seg_start = 0usize;
+                for (seg_start <= len(value: val)) {
+                    var seg_end = seg_start;
+                    for (seg_end < len(value: val) && val[seg_end] != ':') { seg_end++; }
+                    const seg = val[seg_start:seg_end];
+                    var eq = len(value: seg);
+                    var k = 0usize;
+                    for (k < len(value: seg)) { if (seg[k] == '=') { eq = k; break; } k++; }
+                    if (eq < len(value: seg)) {
+                        const dst = seg[0usize:eq];
+                        const src = seg[eq + 1usize:len(value: seg)];
+                        if (len(value: src) > 0usize && slices.starts_with(haystack: raw_path, prefix: src)) {
+                            var out = collections.String.init();
+                            errdefer out.deinit(alloc: alloc);
+                            _ = out.push_str(alloc: alloc, text: dst)?;
+                            _ = out.push_str(alloc: alloc, text: raw_path[len(value: src):len(value: raw_path)])?;
+                            return .Ok(out);
+                        }
+                    }
+                    if (seg_end >= len(value: val)) { break; }
+                    seg_start = seg_end + 1usize;
+                }
+            }
+            pos = end + 1usize;
+        }
+    }
+    return collections.String.from_bytes(alloc: alloc, bytes: raw_path);
+}
+
+@test
+function test_driver_full_source_to_native_exe_live_42(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+
+    const src = "function add(a: Int32, b: Int32): Int32 { return a + b; }\nfunction main(): Int32 { return add(a: 20i32, b: 22i32); }\n";
+    var opts = CompileOptions.init();
+    defer opts.deinit(alloc: alloc);
+    opts.mode = .ReleaseSafe;
+    const out_path = "/tmp/tmz_driver_live_test_42";
+    opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: out_path).expect(message: "out");
+
+    var res = compile_source(ctx: real_io, alloc: alloc, file_path: "test_main.tmznr", source_bytes: src, opts: &opts).expect(message: "compile_source");
+    defer res.deinit(alloc: alloc);
+    defer { _ = fs.remove_file(ctx: real_io, path: out_path); }
+
+    testing.expect_true(cond: res.ok, message: "compile ok");
+    testing.expect_true(cond: res.output_bytes.len() > 256usize, message: "non-empty ELF");
+
+    const st = process.run_simple(ctx: real_io, program_path: out_path).expect(message: "run binary");
+    testing.expect_true(cond: st.exited(), message: "exited cleanly");
+    testing.expect_eq_i64(actual: Int64(value: st.code()), expected: 42i64, message: "add(20, 22) == 42");
+}

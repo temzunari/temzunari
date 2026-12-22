@@ -1,0 +1,2399 @@
+//! Lossless recursive-descent + Pratt parser for Temzunari v1 with error recovery.
+//! Reconstructing CST leaves reproduces the original source byte-for-byte, even on errors.
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import std.testing;
+import tmz_core;
+import tmz_front.cst;
+import tmz_front.lexer;
+import tmz_front.token;
+
+const MAX_PARSE_DEPTH: USize = 256usize;
+
+const BP_LOWEST: Int32 = 0i32;
+const BP_RANGE: Int32 = 5i32;
+const BP_LOGICAL_OR: Int32 = 10i32;
+const BP_LOGICAL_AND: Int32 = 20i32;
+const BP_COMPARE: Int32 = 30i32;
+const BP_BIT_OR: Int32 = 40i32;
+const BP_BIT_XOR: Int32 = 50i32;
+const BP_BIT_AND: Int32 = 60i32;
+const BP_SHIFT: Int32 = 70i32;
+const BP_ADD: Int32 = 80i32;
+const BP_MUL: Int32 = 90i32;
+const BP_PREFIX: Int32 = 100i32;
+
+public type Parser struct {
+    file_id: UInt32
+    src: []const Byte
+    orig_tok_count: USize
+    sig_indices: collections.Vec<UInt32>
+    pos: USize
+    sig_pos: USize
+    pending_tok_idx: UInt32 // 0xffffffff = none
+    builder: cst.CstBuilder
+    last_expr_ended_with_block: Bool
+    depth: USize
+    depth_reported: Bool
+}
+
+const NO_PENDING: UInt32 = 0xffffffffu32;
+
+public function parse(
+    alloc: mem.Allocator,
+    file_id: UInt32,
+    src: []const Byte,
+    bag: *tmz_core.diag.Bag,
+): result.Result<cst.CstTree, mem.AllocError> {
+    var toks = lexer.tokenize(alloc: alloc, file_id: file_id, src: src, bag: bag)?;
+    errdefer toks.deinit(alloc: alloc);
+
+    var sig = collections.vec_with_capacity<UInt32>(alloc: alloc, capacity: toks.len() / 2usize + 2usize)?;
+    errdefer sig.deinit(alloc: alloc);
+
+    const tslice = toks.as_slice();
+    var i = 0usize;
+    for (i < len(value: tslice)) {
+        if (!tslice[i].kind.is_trivia()) {
+            _ = sig.push(alloc: alloc, value: UInt32.truncate(value: i))?;
+            if (tslice[i].kind is .EOF) {
+                break;
+            }
+        }
+        i++;
+    }
+
+    const orig_count = toks.len();
+    var p = Parser(
+        file_id: file_id,
+        src: src,
+        orig_tok_count: orig_count,
+        sig_indices: sig,
+        pos: 0usize,
+        sig_pos: 0usize,
+        pending_tok_idx: NO_PENDING,
+        builder: cst.CstBuilder.init(file_id: file_id, tokens: toks),
+        last_expr_ended_with_block: false,
+        depth: 0usize,
+        depth_reported: false,
+    );
+    p.parse_source_file(alloc: alloc, bag: bag)?;
+    p.sig_indices.deinit(alloc: alloc);
+    return .Ok(p.builder.finish(alloc: alloc));
+}
+
+function is_open_delim(k: token.TokenKind): Bool {
+    return (k is .LParen) || (k is .LBracket) || (k is .LBrace);
+}
+
+function is_close_delim(k: token.TokenKind): Bool {
+    return (k is .RParen) || (k is .RBracket) || (k is .RBrace);
+}
+
+function is_assign_op(k: token.TokenKind): Bool {
+    switch (k) {
+        case .Equal: { return true; }
+        case .PlusEqual: { return true; }
+        case .MinusEqual: { return true; }
+        case .StarEqual: { return true; }
+        case .SlashEqual: { return true; }
+        case .PercentEqual: { return true; }
+        case .LessLessEqual: { return true; }
+        case .GreaterGreaterEqual: { return true; }
+        case .AmpEqual: { return true; }
+        case .PipeEqual: { return true; }
+        case .CaretEqual: { return true; }
+        default: { return false; }
+    }
+}
+
+function is_unary_op(k: token.TokenKind): Bool {
+    switch (k) {
+        case .Plus: { return true; }
+        case .Minus: { return true; }
+        case .Bang: { return true; }
+        case .Tilde: { return true; }
+        case .Amp: { return true; }
+        default: { return false; }
+    }
+}
+
+function infix_bp(k: token.TokenKind): Int32 {
+    switch (k) {
+        case .DotDot: { return BP_RANGE; }
+        case .DotDotEqual: { return BP_RANGE; }
+        case .PipePipe: { return BP_LOGICAL_OR; }
+        case .AmpAmp: { return BP_LOGICAL_AND; }
+        case .EqualEqual: { return BP_COMPARE; }
+        case .BangEqual: { return BP_COMPARE; }
+        case .Less: { return BP_COMPARE; }
+        case .LessEqual: { return BP_COMPARE; }
+        case .Greater: { return BP_COMPARE; }
+        case .GreaterEqual: { return BP_COMPARE; }
+        case .Pipe: { return BP_BIT_OR; }
+        case .Caret: { return BP_BIT_XOR; }
+        case .Amp: { return BP_BIT_AND; }
+        case .LessLess: { return BP_SHIFT; }
+        case .GreaterGreater: { return BP_SHIFT; }
+        case .Plus: { return BP_ADD; }
+        case .Minus: { return BP_ADD; }
+        case .Star: { return BP_MUL; }
+        case .Slash: { return BP_MUL; }
+        case .Percent: { return BP_MUL; }
+        default: { return -1i32; }
+    }
+}
+
+function is_top_sync(k: token.TokenKind): Bool {
+    switch (k) {
+        case .EOF: { return true; }
+        case .KwImport: { return true; }
+        case .KwPublic: { return true; }
+        case .KwPackage: { return true; }
+        case .KwFunction: { return true; }
+        case .KwType: { return true; }
+        case .KwTrait: { return true; }
+        case .KwImplement: { return true; }
+        case .KwMacro: { return true; }
+        case .KwStatic: { return true; }
+        case .KwExtern: { return true; }
+        case .KwVar: { return true; }
+        case .KwConst: { return true; }
+        case .At: { return true; }
+        case .RBrace: { return true; }
+        default: { return false; }
+    }
+}
+
+function is_stmt_sync(k: token.TokenKind): Bool {
+    if (is_top_sync(k: k)) {
+        return true;
+    }
+    switch (k) {
+        case .Semicolon: { return true; }
+        case .KwReturn: { return true; }
+        case .KwIf: { return true; }
+        case .KwFor: { return true; }
+        case .KwSwitch: { return true; }
+        case .KwCase: { return true; }
+        case .KwDefault: { return true; }
+        case .KwDefer: { return true; }
+        case .KwErrdefer: { return true; }
+        case .KwBreak: { return true; }
+        case .KwContinue: { return true; }
+        default: { return false; }
+    }
+}
+
+implement Parser {
+    function tok_at(self: *const Self, idx: UInt32): token.Token {
+        return self.builder.tree.tokens.as_slice()[USize(value: idx)];
+    }
+
+    function tok_count(self: *const Self): USize {
+        return self.orig_tok_count;
+    }
+
+    function eof_tok(self: *const Self): token.Token {
+        const n = UInt32.truncate(value: len(value: self.src));
+        return token.Token(kind: .EOF, span: tmz_core.source.Span.new(file: self.file_id, start: n, end: n));
+    }
+
+    function peek_nth_tok(self: *const Self, offset: USize): token.Token {
+        var rem = offset;
+        if (self.pending_tok_idx != NO_PENDING) {
+            if (rem == 0usize) {
+                return self.tok_at(idx: self.pending_tok_idx);
+            }
+            rem--;
+        }
+        const target = self.sig_pos + rem;
+        const sigs = self.sig_indices.as_slice();
+        if (target >= len(value: sigs)) {
+            return self.eof_tok();
+        }
+        return self.tok_at(idx: sigs[target]);
+    }
+
+    function peek_tok(self: *const Self): token.Token {
+        return self.peek_nth_tok(offset: 0usize);
+    }
+
+    function peek_kind(self: *const Self): token.TokenKind {
+        return self.peek_tok().kind;
+    }
+
+    function peek_nth_kind(self: *const Self, offset: USize): token.TokenKind {
+        return self.peek_nth_tok(offset: offset).kind;
+    }
+
+    function tok_text(self: *const Self, tok: token.Token): []const Byte {
+        const s = USize(value: tok.span.start);
+        const e = USize(value: tok.span.end);
+        if (s > len(value: self.src) || e > len(value: self.src) || e < s) {
+            return "";
+        }
+        return self.src[s:e];
+    }
+
+    function at(self: *const Self, k: token.TokenKind): Bool {
+        return self.peek_kind() == k;
+    }
+
+    function at_eof(self: *const Self): Bool {
+        return self.peek_kind() is .EOF;
+    }
+
+    function at_ctx_ident(self: *const Self, word: []const Byte): Bool {
+        const tok = self.peek_tok();
+        if (!(tok.kind is .Ident)) {
+            return false;
+        }
+        return self.tok_text(tok: tok) == word;
+    }
+
+    function peek_nth_ctx_ident(self: *const Self, offset: USize, word: []const Byte): Bool {
+        const tok = self.peek_nth_tok(offset: offset);
+        if (!(tok.kind is .Ident)) {
+            return false;
+        }
+        return self.tok_text(tok: tok) == word;
+    }
+
+    function mark(self: *const Self): UInt64 {
+        return (UInt64(value: self.pos) << 32u64) | UInt64(value: self.pending_tok_idx);
+    }
+
+    function skip_trivia(self: *Self, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+        if (self.pending_tok_idx != NO_PENDING) {
+            return .Ok(());
+        }
+        const n = self.tok_count();
+        for (self.pos < n && self.tok_at(idx: UInt32.truncate(value: self.pos)).kind.is_trivia()) {
+            self.builder.push_token(alloc: alloc, tok_idx: UInt32.truncate(value: self.pos))?;
+            self.pos++;
+        }
+        return .Ok(());
+    }
+
+    function checkpoint(self: *Self, alloc: mem.Allocator): result.Result<USize, mem.AllocError> {
+        self.skip_trivia(alloc: alloc)?;
+        return .Ok(self.builder.checkpoint());
+    }
+
+    function start_node(self: *Self, alloc: mem.Allocator, kind: cst.NodeKind): result.Result<Void, mem.AllocError> {
+        self.skip_trivia(alloc: alloc)?;
+        self.builder.start_node(alloc: alloc, kind: kind)?;
+        return .Ok(());
+    }
+
+    function bump(self: *Self, alloc: mem.Allocator): result.Result<token.Token, mem.AllocError> {
+        if (self.pending_tok_idx != NO_PENDING) {
+            const tidx = self.pending_tok_idx;
+            self.pending_tok_idx = NO_PENDING;
+            self.builder.push_token(alloc: alloc, tok_idx: tidx)?;
+            return .Ok(self.tok_at(idx: tidx));
+        }
+        self.skip_trivia(alloc: alloc)?;
+        if (self.pos >= self.tok_count()) {
+            return .Ok(self.eof_tok());
+        }
+        const tidx = UInt32.truncate(value: self.pos);
+        const tok = self.tok_at(idx: tidx);
+        if (tok.kind is .EOF) {
+            return .Ok(tok);
+        }
+        self.pos++;
+        if (self.sig_pos < self.sig_indices.len() && self.sig_indices.as_slice()[self.sig_pos] == tidx) {
+            self.sig_pos++;
+        }
+        self.builder.push_token(alloc: alloc, tok_idx: tidx)?;
+        return .Ok(tok);
+    }
+
+    function eat(self: *Self, alloc: mem.Allocator, k: token.TokenKind): result.Result<Bool, mem.AllocError> {
+        if (self.at(k: k)) {
+            _ = self.bump(alloc: alloc)?;
+            return .Ok(true);
+        }
+        return .Ok(false);
+    }
+
+    function expect(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+        k: token.TokenKind,
+        msg: []const Byte,
+    ): result.Result<Bool, mem.AllocError> {
+        if (self.at(k: k)) {
+            _ = self.bump(alloc: alloc)?;
+            return .Ok(true);
+        }
+        const tok = self.peek_tok();
+        _ = bag.error(alloc: alloc, code: "E0101", span: tok.span, message: msg)?;
+        return .Ok(false);
+    }
+
+    function at_right_angle(self: *const Self): Bool {
+        const k = self.peek_kind();
+        return (k is .Greater) || (k is .GreaterGreater) || (k is .GreaterEqual) || (k is .GreaterGreaterEqual);
+    }
+
+    function consume_right_angle(self: *Self, alloc: mem.Allocator): result.Result<Bool, mem.AllocError> {
+        if (self.at(k: .Greater)) {
+            _ = self.bump(alloc: alloc)?;
+            return .Ok(true);
+        }
+        if (self.pending_tok_idx == NO_PENDING) {
+            self.skip_trivia(alloc: alloc)?;
+        }
+        const tok = self.peek_tok();
+        const k = tok.kind;
+        if (!(k is .GreaterGreater) && !(k is .GreaterEqual) && !(k is .GreaterGreaterEqual)) {
+            return .Ok(false);
+        }
+        // Split the first '>' byte into a synthetic Greater token and keep the remainder as pending!
+        const first_span = tmz_core.source.Span.new(file: tok.span.file, start: tok.span.start, end: tok.span.start + 1u32);
+        const rem_span = tmz_core.source.Span.new(file: tok.span.file, start: tok.span.start + 1u32, end: tok.span.end);
+        const rem_kind = switch (k) {
+            case .GreaterGreater: token.TokenKind.Greater
+            case .GreaterEqual: token.TokenKind.Equal
+            default: token.TokenKind.GreaterEqual
+        };
+        // Advance past the original compound token.
+        if (self.pending_tok_idx != NO_PENDING) {
+            self.pending_tok_idx = NO_PENDING;
+        } else if (self.pos < self.tok_count()) {
+            const orig_idx = UInt32.truncate(value: self.pos);
+            self.pos++;
+            if (self.sig_pos < self.sig_indices.len() && self.sig_indices.as_slice()[self.sig_pos] == orig_idx) {
+                self.sig_pos++;
+            }
+        }
+        // Append the two split tokens to tree.tokens and emit the first '>' now!
+        const first_idx = UInt32.truncate(value: self.builder.tree.tokens.len());
+        _ = self.builder.tree.tokens.push(alloc: alloc, value: token.Token(kind: .Greater, span: first_span))?;
+        const rem_idx = UInt32.truncate(value: self.builder.tree.tokens.len());
+        _ = self.builder.tree.tokens.push(alloc: alloc, value: token.Token(kind: rem_kind, span: rem_span))?;
+        self.builder.push_token(alloc: alloc, tok_idx: first_idx)?;
+        self.pending_tok_idx = rem_idx;
+        return .Ok(true);
+    }
+
+    function expect_right_angle(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+    ): result.Result<Bool, mem.AllocError> {
+        if (self.consume_right_angle(alloc: alloc)?) {
+            return .Ok(true);
+        }
+        _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected `>`")?;
+        return .Ok(false);
+    }
+
+    function skip_error_top(self: *Self, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+        if (self.at_eof()) { return .Ok(()); }
+        self.start_node(alloc: alloc, kind: .Error)?;
+        _ = self.bump(alloc: alloc)?;
+        for (!self.at_eof() && !is_top_sync(k: self.peek_kind())) {
+            _ = self.bump(alloc: alloc)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function skip_error_stmt(self: *Self, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+        if (self.at_eof()) { return .Ok(()); }
+        self.start_node(alloc: alloc, kind: .Error)?;
+        _ = self.bump(alloc: alloc)?;
+        for (!self.at_eof() && !is_stmt_sync(k: self.peek_kind())) {
+            _ = self.bump(alloc: alloc)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function bump_error(self: *Self, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+        if (self.at_eof()) { return .Ok(()); }
+        self.start_node(alloc: alloc, kind: .Error)?;
+        _ = self.bump(alloc: alloc)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_source_file(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.builder.start_node(alloc: alloc, kind: .SourceFile)?;
+        for (!self.at_eof()) {
+            const before = self.mark();
+            self.parse_top_level_decl(alloc: alloc, bag: bag)?;
+            if (self.mark() == before) {
+                self.skip_error_top(alloc: alloc)?;
+            }
+        }
+        // Emit trailing trivia & EOF
+        if (self.pending_tok_idx != NO_PENDING) {
+            self.builder.push_token(alloc: alloc, tok_idx: self.pending_tok_idx)?;
+            self.pending_tok_idx = NO_PENDING;
+        }
+        const n = self.tok_count();
+        for (self.pos < n) {
+            const tidx = UInt32.truncate(value: self.pos);
+            self.pos++;
+            self.builder.push_token(alloc: alloc, tok_idx: tidx)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    // --- Declarations ---
+
+    function parse_leading_attrs(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Bool, mem.AllocError> {
+        var has = false;
+        for (self.at(k: .At)) {
+            self.parse_attribute(alloc: alloc, bag: bag)?;
+            has = true;
+        }
+        return .Ok(has);
+    }
+
+    function parse_attribute(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .Attribute)?;
+        _ = self.bump(alloc: alloc)?; // @
+        _ = self.eat(alloc: alloc, k: .Bang)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected attribute name")?;
+        if (self.eat(alloc: alloc, k: .LParen)?) {
+            if (!self.at(k: .RParen) && !self.at_eof()) {
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)` after attribute argument")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function start_decl_node(self: *Self, alloc: mem.Allocator, kind: cst.NodeKind, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        if (has_attrs) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: kind)?;
+        } else {
+            self.start_node(alloc: alloc, kind: kind)?;
+        }
+        return .Ok(());
+    }
+
+    function is_const_fn_ahead(self: *const Self, has_vis: Bool): Bool {
+        if (has_vis) {
+            return self.peek_nth_kind(offset: 2usize) is .KwFunction;
+        }
+        return self.peek_nth_kind(offset: 1usize) is .KwFunction;
+    }
+
+    function looks_like_macro_call(self: *const Self): Bool {
+        if (!(self.peek_kind() is .Ident)) {
+            return false;
+        }
+        var off = 1usize;
+        for (self.peek_nth_kind(offset: off) is .Dot) {
+            off++;
+            if (!(self.peek_nth_kind(offset: off) is .Ident)) {
+                return false;
+            }
+            off++;
+        }
+        return (self.peek_nth_kind(offset: off) is .Bang) && (self.peek_nth_kind(offset: off + 1usize) is .LParen);
+    }
+
+    function parse_top_level_decl(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        const cp = self.checkpoint(alloc: alloc)?;
+        const has_attrs = self.parse_leading_attrs(alloc: alloc, bag: bag)?;
+        const kind = self.peek_kind();
+
+        if (!has_attrs && (kind is .KwImport)) {
+            if (self.peek_nth_ctx_ident(offset: 1usize, word: "asm")) {
+                self.parse_import_asm_decl(alloc: alloc, bag: bag)?;
+            } else {
+                self.parse_import_decl_at(alloc: alloc, bag: bag, has_vis: false, cp: cp, has_attrs: false)?;
+            }
+            return .Ok(());
+        }
+        if (kind is .KwStatic) {
+            self.parse_static_decl(alloc: alloc, bag: bag, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(());
+        }
+        if ((kind is .KwPublic) || (kind is .KwPackage)) {
+            const nxt = self.peek_nth_kind(offset: 1usize);
+            if (nxt is .KwImport) {
+                self.parse_import_decl_at(alloc: alloc, bag: bag, has_vis: true, cp: cp, has_attrs: has_attrs)?;
+                return .Ok(());
+            }
+            if (nxt is .KwExtern) {
+                self.parse_extern_fn_at(alloc: alloc, bag: bag, has_vis: true, cp: cp, has_attrs: has_attrs)?;
+                return .Ok(());
+            }
+            if (self.parse_item_decl(alloc: alloc, bag: bag, kind: nxt, has_vis: true, cp: cp, has_attrs: has_attrs)?) {
+                return .Ok(());
+            }
+            _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected declaration after visibility modifier")?;
+            self.skip_error_top(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (self.parse_item_decl(alloc: alloc, bag: bag, kind: kind, has_vis: false, cp: cp, has_attrs: has_attrs)?) {
+            return .Ok(());
+        }
+        if (kind is .KwExtern) {
+            self.parse_extern_fn_at(alloc: alloc, bag: bag, has_vis: false, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(());
+        }
+        if (!has_attrs && self.looks_like_macro_call()) {
+            self.start_node(alloc: alloc, kind: .MacroCallDecl)?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            if (!self.last_expr_ended_with_block) {
+                _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+
+        _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected top-level declaration")?;
+        self.skip_error_top(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_item_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+        kind: token.TokenKind,
+        has_vis: Bool,
+        cp: USize,
+        has_attrs: Bool,
+    ): result.Result<Bool, mem.AllocError> {
+        if (kind is .KwFunction) {
+            self.parse_fn_decl_at(alloc: alloc, bag: bag, has_vis: has_vis, is_const: false, allow_bodyless: false, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        if ((kind is .KwConst) && self.is_const_fn_ahead(has_vis: has_vis)) {
+            self.parse_fn_decl_at(alloc: alloc, bag: bag, has_vis: has_vis, is_const: true, allow_bodyless: false, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        if (kind is .KwType) {
+            self.parse_type_decl_at(alloc: alloc, bag: bag, has_vis: has_vis, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        if (kind is .KwTrait) {
+            self.parse_trait_decl_at(alloc: alloc, bag: bag, has_vis: has_vis, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        if ((kind is .KwImplement) && !has_vis) {
+            self.parse_impl_decl_at(alloc: alloc, bag: bag, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        if (kind is .KwMacro) {
+            self.parse_macro_decl_at(alloc: alloc, bag: bag, has_vis: has_vis, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        if (kind is .KwVar) {
+            self.parse_binding_decl_at(alloc: alloc, bag: bag, node_kind: .VarDecl, has_vis: has_vis, req_semi: true, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        if (kind is .KwConst) {
+            self.parse_binding_decl_at(alloc: alloc, bag: bag, node_kind: .ConstDecl, has_vis: has_vis, req_semi: true, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(true);
+        }
+        return .Ok(false);
+    }
+
+    function parse_import_decl_at(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, has_vis: Bool, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: .ImportDecl, cp: cp, has_attrs: has_attrs)?;
+        if (has_vis) { _ = self.bump(alloc: alloc)?; }
+        _ = self.bump(alloc: alloc)?; // import
+        self.parse_path(alloc: alloc, bag: bag)?;
+        if (self.at(k: .Dot) && (self.peek_nth_kind(offset: 1usize) is .LBrace)) {
+            _ = self.bump(alloc: alloc)?; // .
+            self.start_node(alloc: alloc, kind: .ImportList)?;
+            _ = self.bump(alloc: alloc)?; // {
+            for (!self.at(k: .RBrace) && !self.at_eof() && !self.at(k: .Semicolon)) {
+                self.start_node(alloc: alloc, kind: .ImportItem)?;
+                _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected imported item name")?;
+                if (self.eat(alloc: alloc, k: .KwAs)?) {
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected alias after `as`")?;
+                }
+                _ = self.builder.finish_node(alloc: alloc)?;
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+        } else if (self.eat(alloc: alloc, k: .KwAs)?) {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected alias identifier")?;
+        }
+        _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` after import")?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_import_asm_decl(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .ImportAsmDecl)?;
+        _ = self.bump(alloc: alloc)?; // import
+        _ = self.bump(alloc: alloc)?; // asm
+        _ = self.expect(alloc: alloc, bag: bag, k: .String, msg: "expected assembly path string")?;
+        if (self.expect(alloc: alloc, bag: bag, k: .KwAs, msg: "expected `as`")?) {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected alias identifier")?;
+        }
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                self.start_node(alloc: alloc, kind: .AsmItem)?;
+                if (self.at(k: .KwFunction)) {
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected asm function name")?;
+                    self.parse_param_list(alloc: alloc, bag: bag)?;
+                    if (self.at(k: .Colon)) { self.parse_return_type(alloc: alloc, bag: bag)?; }
+                } else if (self.at(k: .KwConst) || self.at(k: .KwVar)) {
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected asm symbol name")?;
+                    if (self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:`")?) {
+                        _ = self.parse_type(alloc: alloc, bag: bag)?;
+                    }
+                } else {
+                    _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected `function`, `const`, or `var` in `import asm`")?;
+                    self.skip_error_top(alloc: alloc)?;
+                }
+                if (self.at_ctx_ident(word: "from")) {
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.expect(alloc: alloc, bag: bag, k: .String, msg: "expected symbol name string after `from`")?;
+                }
+                _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+                if (self.mark() == before) { self.skip_error_top(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_path(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .Path)?;
+        if (self.at(k: .Ident) || self.at(k: .KwMacro)) {
+            _ = self.bump(alloc: alloc)?;
+        } else {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected identifier in path")?;
+        }
+        for (self.at(k: .Dot) && ((self.peek_nth_kind(offset: 1usize) is .Ident) || (self.peek_nth_kind(offset: 1usize) is .KwMacro))) {
+            _ = self.bump(alloc: alloc)?; // .
+            _ = self.bump(alloc: alloc)?; // ident
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_extern_fn_at(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, has_vis: Bool, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: .FunctionDecl, cp: cp, has_attrs: has_attrs)?;
+        if (has_vis) { _ = self.bump(alloc: alloc)?; }
+        _ = self.bump(alloc: alloc)?; // extern
+        _ = self.eat(alloc: alloc, k: .String)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .KwFunction, msg: "expected `function` after `extern`")?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected function name")?;
+        if (self.at(k: .Less)) { self.parse_type_param_list(alloc: alloc, bag: bag)?; }
+        self.parse_param_list(alloc: alloc, bag: bag)?;
+        if (self.at(k: .Colon)) { self.parse_return_type(alloc: alloc, bag: bag)?; }
+        if (self.at(k: .KwWhere)) { self.parse_where_clause(alloc: alloc, bag: bag)?; }
+        if (self.at(k: .LBrace)) {
+            self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+        } else {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` or `{`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_fn_decl_at(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+        has_vis: Bool,
+        is_const: Bool,
+        allow_bodyless: Bool,
+        cp: USize,
+        has_attrs: Bool,
+    ): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: .FunctionDecl, cp: cp, has_attrs: has_attrs)?;
+        if (has_vis) { _ = self.bump(alloc: alloc)?; }
+        if (is_const) { _ = self.bump(alloc: alloc)?; }
+        _ = self.bump(alloc: alloc)?; // function
+        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected function name")?;
+        if (self.at(k: .Less)) { self.parse_type_param_list(alloc: alloc, bag: bag)?; }
+        self.parse_param_list(alloc: alloc, bag: bag)?;
+        if (self.at(k: .Colon)) { self.parse_return_type(alloc: alloc, bag: bag)?; }
+        if (self.at(k: .KwWhere)) { self.parse_where_clause(alloc: alloc, bag: bag)?; }
+        if (self.at(k: .LBrace)) {
+            self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+        } else if (allow_bodyless) {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` or `{`")?;
+        } else {
+            _ = self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{` for function body")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_type_param_list(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .TypeParamList)?;
+        _ = self.bump(alloc: alloc)?; // <
+        for (!self.at_right_angle() && !self.at_eof() && !self.at(k: .LBrace) && !self.at(k: .LParen)) {
+            self.start_node(alloc: alloc, kind: .TypeParam)?;
+            if (self.eat(alloc: alloc, k: .KwConst)?) {
+                _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected const generic param name")?;
+                if (self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:`")?) {
+                    _ = self.parse_type(alloc: alloc, bag: bag)?;
+                }
+            } else {
+                _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected type param name")?;
+                if (self.eat(alloc: alloc, k: .Colon)?) {
+                    self.parse_trait_bound_list(alloc: alloc, bag: bag)?;
+                }
+                if (self.eat(alloc: alloc, k: .Equal)?) {
+                    _ = self.parse_type(alloc: alloc, bag: bag)?;
+                }
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+        }
+        _ = self.expect_right_angle(alloc: alloc, bag: bag)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_param_list(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .ParamList)?;
+        if (!self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?) {
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        for (!self.at(k: .RParen) && !self.at_eof() && !self.at(k: .LBrace)) {
+            const before = self.mark();
+            if (self.eat(alloc: alloc, k: .DotDotDot)?) {
+                _ = self.eat(alloc: alloc, k: .Comma)?;
+                break;
+            }
+            self.start_node(alloc: alloc, kind: .Param)?;
+            // Swift-style `_ name: Type`
+            if (self.at_ctx_ident(word: "_") && (self.peek_nth_kind(offset: 1usize) is .Ident)) {
+                _ = self.bump(alloc: alloc)?;
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected parameter name")?;
+            if (self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:` in parameter")?) {
+                _ = self.parse_type(alloc: alloc, bag: bag)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            if (self.mark() == before) { self.bump_error(alloc: alloc)?; }
+        }
+        _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_return_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .ReturnType)?;
+        _ = self.bump(alloc: alloc)?; // :
+        _ = self.parse_type(alloc: alloc, bag: bag)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_where_clause(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .WhereClause)?;
+        _ = self.bump(alloc: alloc)?; // where
+        for (!self.at(k: .LBrace) && !self.at(k: .Semicolon) && !self.at_eof()) {
+            const before = self.mark();
+            self.start_node(alloc: alloc, kind: .WherePredicate)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected type param in `where`")?;
+            if (self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:` in `where`")?) {
+                self.parse_trait_bound_list(alloc: alloc, bag: bag)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            if (self.mark() == before) { break; }
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_trait_bound_list(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.parse_trait_bound(alloc: alloc, bag: bag)?;
+        for (self.eat(alloc: alloc, k: .Plus)?) {
+            self.parse_trait_bound(alloc: alloc, bag: bag)?;
+        }
+        return .Ok(());
+    }
+
+    function parse_trait_bound(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .TraitBound)?;
+        if (self.at(k: .KwFunction)) {
+            self.parse_func_type(alloc: alloc, bag: bag)?;
+        } else {
+            self.parse_named_type(alloc: alloc, bag: bag)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_type_decl_at(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, has_vis: Bool, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: .TypeDecl, cp: cp, has_attrs: has_attrs)?;
+        if (has_vis) { _ = self.bump(alloc: alloc)?; }
+        _ = self.bump(alloc: alloc)?; // type
+        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected type name")?;
+        if (self.at(k: .Less)) { self.parse_type_param_list(alloc: alloc, bag: bag)?; }
+        const is_block_type = self.at(k: .KwStruct) || self.at(k: .KwEnum);
+        _ = self.parse_type(alloc: alloc, bag: bag)?;
+        if (!is_block_type) {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` after distinct type")?;
+        } else {
+            _ = self.eat(alloc: alloc, k: .Semicolon)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_trait_decl_at(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, has_vis: Bool, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: .TraitDecl, cp: cp, has_attrs: has_attrs)?;
+        if (has_vis) { _ = self.bump(alloc: alloc)?; }
+        _ = self.bump(alloc: alloc)?; // trait
+        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected trait name")?;
+        if (self.at(k: .Less)) { self.parse_type_param_list(alloc: alloc, bag: bag)?; }
+        if (self.eat(alloc: alloc, k: .Colon)?) { self.parse_trait_bound_list(alloc: alloc, bag: bag)?; }
+        if (self.at(k: .KwWhere)) { self.parse_where_clause(alloc: alloc, bag: bag)?; }
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                self.parse_trait_or_impl_item(alloc: alloc, bag: bag, allow_bodyless: true)?;
+                if (self.mark() == before) { self.skip_error_top(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_impl_decl_at(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: .ImplementDecl, cp: cp, has_attrs: has_attrs)?;
+        _ = self.bump(alloc: alloc)?; // implement
+        if (self.at(k: .Less)) { self.parse_type_param_list(alloc: alloc, bag: bag)?; }
+        _ = self.parse_type(alloc: alloc, bag: bag)?;
+        if (self.eat(alloc: alloc, k: .KwFor)?) {
+            _ = self.parse_type(alloc: alloc, bag: bag)?;
+        }
+        if (self.at(k: .KwWhere)) { self.parse_where_clause(alloc: alloc, bag: bag)?; }
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                self.parse_trait_or_impl_item(alloc: alloc, bag: bag, allow_bodyless: false)?;
+                if (self.mark() == before) { self.skip_error_top(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_trait_or_impl_item(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, allow_bodyless: Bool): result.Result<Void, mem.AllocError> {
+        const cp = self.checkpoint(alloc: alloc)?;
+        const has_attrs = self.parse_leading_attrs(alloc: alloc, bag: bag)?;
+        const has_vis = self.at(k: .KwPublic) || self.at(k: .KwPackage);
+        const nk = if (has_vis) { self.peek_nth_kind(offset: 1usize) } else { self.peek_kind() };
+
+        if ((nk is .KwType) && !has_vis) {
+            self.start_decl_node(alloc: alloc, kind: .AssocTypeDecl, cp: cp, has_attrs: has_attrs)?;
+            _ = self.bump(alloc: alloc)?; // type
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected associated type name")?;
+            if (self.eat(alloc: alloc, k: .Equal)?) { _ = self.parse_type(alloc: alloc, bag: bag)?; }
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (nk is .KwFunction) {
+            self.parse_fn_decl_at(alloc: alloc, bag: bag, has_vis: has_vis, is_const: false, allow_bodyless: allow_bodyless, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(());
+        }
+        if ((nk is .KwConst) && self.is_const_fn_ahead(has_vis: has_vis)) {
+            self.parse_fn_decl_at(alloc: alloc, bag: bag, has_vis: has_vis, is_const: true, allow_bodyless: allow_bodyless, cp: cp, has_attrs: has_attrs)?;
+            return .Ok(());
+        }
+        _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected `type` or `function` in trait/implement")?;
+        self.skip_error_top(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_macro_decl_at(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, has_vis: Bool, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: .MacroDecl, cp: cp, has_attrs: has_attrs)?;
+        if (has_vis) { _ = self.bump(alloc: alloc)?; }
+        _ = self.bump(alloc: alloc)?; // macro
+        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected macro name")?;
+        if (self.at(k: .Less)) { self.parse_type_param_list(alloc: alloc, bag: bag)?; }
+        self.start_node(alloc: alloc, kind: .ParamList)?;
+        if (self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?) {
+            for (!self.at(k: .RParen) && !self.at_eof() && !self.at(k: .LBrace)) {
+                self.parse_macro_param(alloc: alloc, bag: bag)?;
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        if (self.at(k: .Pipe)) {
+            self.start_node(alloc: alloc, kind: .MacroBinderClause)?;
+            _ = self.bump(alloc: alloc)?;
+            for (!self.at(k: .Pipe) && !self.at_eof() && !self.at(k: .LBrace)) {
+                self.parse_macro_param(alloc: alloc, bag: bag)?;
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .Pipe, msg: "expected `|`")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        if (self.at(k: .Dollar)) {
+            self.start_node(alloc: alloc, kind: .MacroBlockParam)?;
+            self.parse_macro_param(alloc: alloc, bag: bag)?;
+            if (self.at_ctx_ident(word: "binds")) {
+                _ = self.bump(alloc: alloc)?;
+                if (self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?) {
+                    for (!self.at(k: .RParen) && !self.at_eof()) {
+                        _ = self.expect(alloc: alloc, bag: bag, k: .Dollar, msg: "expected `$`")?;
+                        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected binder ident")?;
+                        if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+                    }
+                    _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+                }
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        if (self.at(k: .Colon)) { self.parse_return_type(alloc: alloc, bag: bag)?; }
+        self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_macro_param(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .MacroParam)?;
+        _ = self.eat(alloc: alloc, k: .DotDotDot)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .Dollar, msg: "expected `$`")?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected macro param name")?;
+        if (self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:`")?) {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected macro param kind")?;
+            if (self.at(k: .Less)) { self.parse_type_arg_list(alloc: alloc, bag: bag)?; }
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_static_decl(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, cp: USize, has_attrs: Bool): result.Result<Void, mem.AllocError> {
+        const nk = self.peek_nth_kind(offset: 1usize);
+        if (nk is .KwIf) {
+            self.start_decl_node(alloc: alloc, kind: .StaticIfDecl, cp: cp, has_attrs: has_attrs)?;
+            _ = self.bump(alloc: alloc)?; // static
+            _ = self.bump(alloc: alloc)?; // if
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            self.parse_decl_block(alloc: alloc, bag: bag)?;
+            if (self.eat(alloc: alloc, k: .KwElse)?) {
+                if (self.at(k: .KwStatic) && (self.peek_nth_kind(offset: 1usize) is .KwIf)) {
+                    const ecp = self.checkpoint(alloc: alloc)?;
+                    self.parse_static_decl(alloc: alloc, bag: bag, cp: ecp, has_attrs: false)?;
+                } else {
+                    self.parse_decl_block(alloc: alloc, bag: bag)?;
+                }
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (nk is .KwFor) {
+            self.start_decl_node(alloc: alloc, kind: .StaticForDecl, cp: cp, has_attrs: has_attrs)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .KwConst, msg: "expected `const`")?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected ident")?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .KwIn, msg: "expected `in`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            self.parse_decl_block(alloc: alloc, bag: bag)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (nk is .KwSwitch) {
+            self.start_decl_node(alloc: alloc, kind: .StaticSwitchDecl, cp: cp, has_attrs: has_attrs)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+                for (!self.at(k: .RBrace) && !self.at_eof()) {
+                    const before = self.mark();
+                    if (self.at(k: .KwCase) || self.at(k: .KwDefault)) {
+                        self.start_node(alloc: alloc, kind: .StaticSwitchCase)?;
+                        if (self.eat(alloc: alloc, k: .KwCase)?) {
+                            self.parse_pattern_list(alloc: alloc, bag: bag)?;
+                        } else {
+                            _ = self.bump(alloc: alloc)?;
+                        }
+                        _ = self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:`")?;
+                        for (!self.at(k: .KwCase) && !self.at(k: .KwDefault) && !self.at(k: .RBrace) && !self.at_eof()) {
+                            const b2 = self.mark();
+                            self.parse_top_level_decl(alloc: alloc, bag: bag)?;
+                            if (self.mark() == b2) { self.skip_error_top(alloc: alloc)?; }
+                        }
+                        _ = self.builder.finish_node(alloc: alloc)?;
+                    } else {
+                        self.skip_error_top(alloc: alloc)?;
+                    }
+                    if (self.mark() == before) { self.skip_error_top(alloc: alloc)?; }
+                }
+                _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected `if`, `for`, or `switch` after `static`")?;
+        self.skip_error_top(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_decl_block(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .Block)?;
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                self.parse_top_level_decl(alloc: alloc, bag: bag)?;
+                if (self.mark() == before) { self.skip_error_top(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    // --- Types ---
+
+    function parse_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Bool, mem.AllocError> {
+        const cp = self.checkpoint(alloc: alloc)?;
+        if (!self.parse_base_type(alloc: alloc, bag: bag)?) {
+            return .Ok(false);
+        }
+        if (self.at(k: .Caret)) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .CapturingType)?;
+            _ = self.bump(alloc: alloc)?; // ^
+            if (self.at(k: .LBrace)) {
+                self.start_node(alloc: alloc, kind: .CaptureSet)?;
+                _ = self.bump(alloc: alloc)?; // {
+                for (!self.at(k: .RBrace) && !self.at_eof() && !self.at(k: .Semicolon)) {
+                    if (self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected capture ident")?) {
+                        _ = self.eat(alloc: alloc, k: .Star)?;
+                    }
+                    if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+                }
+                _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        return .Ok(true);
+    }
+
+    function parse_base_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Bool, mem.AllocError> {
+        const k = self.peek_kind();
+        if (k is .KwStruct) { self.parse_struct_type(alloc: alloc, bag: bag)?; return .Ok(true); }
+        if (k is .KwEnum) { self.parse_enum_type(alloc: alloc, bag: bag)?; return .Ok(true); }
+        if (k is .KwFunction) { self.parse_func_type(alloc: alloc, bag: bag)?; return .Ok(true); }
+        if (k is .Star) {
+            self.start_node(alloc: alloc, kind: .PointerType)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.eat(alloc: alloc, k: .KwConst)?;
+            _ = self.parse_base_type(alloc: alloc, bag: bag)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(true);
+        }
+        if (k is .LBracket) {
+            if ((self.peek_nth_kind(offset: 1usize) is .Star) && (self.peek_nth_kind(offset: 2usize) is .RBracket)) {
+                self.start_node(alloc: alloc, kind: .MultiPointerType)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.eat(alloc: alloc, k: .KwConst)?;
+                _ = self.parse_base_type(alloc: alloc, bag: bag)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+            } else if (self.peek_nth_kind(offset: 1usize) is .RBracket) {
+                self.start_node(alloc: alloc, kind: .SliceType)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.eat(alloc: alloc, k: .KwConst)?;
+                _ = self.parse_base_type(alloc: alloc, bag: bag)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+            } else {
+                self.parse_array_type(alloc: alloc, bag: bag)?;
+            }
+            return .Ok(true);
+        }
+        if (k is .KwDyn) {
+            self.start_node(alloc: alloc, kind: .DynTraitType)?;
+            _ = self.bump(alloc: alloc)?;
+            self.parse_named_type(alloc: alloc, bag: bag)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(true);
+        }
+        if (k is .LParen) {
+            self.start_node(alloc: alloc, kind: .TupleType)?;
+            _ = self.bump(alloc: alloc)?;
+            for (!self.at(k: .RParen) && !self.at_eof() && !self.at(k: .Semicolon)) {
+                _ = self.parse_type(alloc: alloc, bag: bag)?;
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(true);
+        }
+        if ((k is .Ident) || (k is .KwMacro)) {
+            self.parse_named_type(alloc: alloc, bag: bag)?;
+            return .Ok(true);
+        }
+        _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected type")?;
+        return .Ok(false);
+    }
+
+    function parse_named_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .NamedType)?;
+        self.parse_path(alloc: alloc, bag: bag)?;
+        if (self.at(k: .Less)) {
+            self.parse_type_arg_list(alloc: alloc, bag: bag)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_array_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .ArrayType)?;
+        _ = self.bump(alloc: alloc)?; // [
+        _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .RBracket, msg: "expected `]`")?;
+        _ = self.parse_base_type(alloc: alloc, bag: bag)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_func_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .FuncType)?;
+        _ = self.bump(alloc: alloc)?; // function
+        self.parse_param_list(alloc: alloc, bag: bag)?;
+        if (self.at(k: .Colon)) { self.parse_return_type(alloc: alloc, bag: bag)?; }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_struct_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .StructType)?;
+        _ = self.bump(alloc: alloc)?; // struct
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                if (self.at(k: .KwPublic) || self.at(k: .KwPackage) || self.at(k: .Ident)) {
+                    self.start_node(alloc: alloc, kind: .FieldDecl)?;
+                    if (!self.eat(alloc: alloc, k: .KwPublic)?) {
+                        _ = self.eat(alloc: alloc, k: .KwPackage)?;
+                    }
+                    if (self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected field name")?) {
+                        if (self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:`")?) {
+                            _ = self.parse_type(alloc: alloc, bag: bag)?;
+                        }
+                    }
+                    _ = self.eat(alloc: alloc, k: .Comma)?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                } else {
+                    _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected struct field")?;
+                    self.bump_error(alloc: alloc)?;
+                }
+                if (self.mark() == before) { self.bump_error(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_enum_type(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .EnumType)?;
+        _ = self.bump(alloc: alloc)?; // enum
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                if (self.at(k: .Ident)) {
+                    self.start_node(alloc: alloc, kind: .EnumVariant)?;
+                    _ = self.bump(alloc: alloc)?;
+                    if (self.at(k: .LParen)) { self.parse_param_list(alloc: alloc, bag: bag)?; }
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                    _ = self.eat(alloc: alloc, k: .Comma)?;
+                } else {
+                    _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected enum variant")?;
+                    self.bump_error(alloc: alloc)?;
+                }
+                if (self.mark() == before) { self.bump_error(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_type_arg_list(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .TypeArgList)?;
+        _ = self.bump(alloc: alloc)?; // <
+        for (!self.at_right_angle() && !self.at_eof() && !self.at(k: .RBrace) && !self.at(k: .Semicolon)) {
+            const before = self.mark();
+            if (self.at(k: .Ident) && (self.peek_nth_kind(offset: 1usize) is .Equal)) {
+                self.start_node(alloc: alloc, kind: .AssocTypeBinding)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.parse_type(alloc: alloc, bag: bag)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+            } else if (self.at(k: .Int) || self.at(k: .Byte) || self.at(k: .KwTrue) || self.at(k: .KwFalse) || self.at(k: .Minus)) {
+                self.start_node(alloc: alloc, kind: .ConstArgType)?;
+                _ = self.parse_expr_bp(alloc: alloc, bag: bag, min_bp: BP_PREFIX)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+            } else {
+                _ = self.parse_type(alloc: alloc, bag: bag)?;
+            }
+            if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            if (self.mark() == before) { self.bump_error(alloc: alloc)?; }
+        }
+        _ = self.expect_right_angle(alloc: alloc, bag: bag)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    // --- Statements ---
+
+    function parse_block(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, allow_tail: Bool): result.Result<Void, mem.AllocError> {
+        self.depth++;
+        if (self.depth > MAX_PARSE_DEPTH) {
+            self.depth--;
+            self.bump_error(alloc: alloc)?;
+            return .Ok(());
+        }
+        defer self.depth--;
+
+        self.start_node(alloc: alloc, kind: .Block)?;
+        if (!self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        for (!self.at(k: .RBrace) && !self.at_eof()) {
+            const before = self.mark();
+            self.parse_stmt_mode(alloc: alloc, bag: bag, allow_tail: allow_tail)?;
+            if (self.mark() == before) { self.skip_error_stmt(alloc: alloc)?; }
+        }
+        _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function is_while_let_ahead(self: *const Self): Bool {
+        if (!self.at_ctx_ident(word: "while")) { return false; }
+        if (self.peek_nth_ctx_ident(offset: 1usize, word: "let")) { return true; }
+        return (self.peek_nth_kind(offset: 1usize) is .LParen) && self.peek_nth_ctx_ident(offset: 2usize, word: "let");
+    }
+
+    function is_labeled_while_let_ahead(self: *const Self): Bool {
+        return self.at(k: .Ident)
+            && (self.peek_nth_kind(offset: 1usize) is .Colon)
+            && self.peek_nth_ctx_ident(offset: 2usize, word: "while");
+    }
+
+    function is_labeled_for_ahead(self: *const Self): Bool {
+        return self.at(k: .Ident)
+            && (self.peek_nth_kind(offset: 1usize) is .Colon)
+            && (self.peek_nth_kind(offset: 2usize) is .KwFor);
+    }
+
+    function looks_like_metavar_stmt(self: *const Self): Bool {
+        if (!self.at(k: .Dollar) || !(self.peek_nth_kind(offset: 1usize) is .Ident)) { return false; }
+        const k2 = self.peek_nth_kind(offset: 2usize);
+        if (k2 is .Ident) { return !self.peek_nth_ctx_ident(offset: 2usize, word: "is"); }
+        return (k2 is .Semicolon) || (k2 is .RBrace) || (k2 is .LBrace) || (k2 is .EOF) || is_stmt_sync(k: k2) || (k2 is .Dollar);
+    }
+
+    function parse_stmt_mode(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, allow_tail: Bool): result.Result<Void, mem.AllocError> {
+        const k = self.peek_kind();
+        if (k is .LBrace) { self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?; return .Ok(()); }
+        if (k is .KwVar) {
+            const cp = self.checkpoint(alloc: alloc)?;
+            self.parse_binding_decl_at(alloc: alloc, bag: bag, node_kind: .VarDecl, has_vis: false, req_semi: true, cp: cp, has_attrs: false)?;
+            return .Ok(());
+        }
+        if (k is .KwConst) {
+            const cp = self.checkpoint(alloc: alloc)?;
+            self.parse_binding_decl_at(alloc: alloc, bag: bag, node_kind: .ConstDecl, has_vis: false, req_semi: true, cp: cp, has_attrs: false)?;
+            return .Ok(());
+        }
+        if (self.is_labeled_for_ahead()) {
+            const cp = self.checkpoint(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?; // label
+            _ = self.bump(alloc: alloc)?; // :
+            self.parse_for_stmt(alloc: alloc, bag: bag, cp: cp, has_label: true)?;
+            return .Ok(());
+        }
+        if (self.is_labeled_while_let_ahead()) {
+            const cp = self.checkpoint(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?; // label
+            _ = self.bump(alloc: alloc)?; // :
+            self.parse_while_let_stmt(alloc: alloc, bag: bag, cp: cp, has_label: true)?;
+            return .Ok(());
+        }
+        if (self.is_while_let_ahead()) {
+            const cp = self.checkpoint(alloc: alloc)?;
+            self.parse_while_let_stmt(alloc: alloc, bag: bag, cp: cp, has_label: false)?;
+            return .Ok(());
+        }
+        if ((k is .Dollar) && self.looks_like_metavar_stmt()) {
+            self.start_node(alloc: alloc, kind: .MetaVarStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.eat(alloc: alloc, k: .Semicolon)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (k is .KwStatic) {
+            self.parse_static_stmt(alloc: alloc, bag: bag)?;
+            return .Ok(());
+        }
+        if (k is .KwReturn) {
+            self.start_node(alloc: alloc, kind: .ReturnStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            if (!self.at(k: .Semicolon) && !self.at(k: .RBrace) && !self.at_eof()) {
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` after return")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (k is .KwIf) { self.parse_if_stmt(alloc: alloc, bag: bag)?; return .Ok(()); }
+        if (k is .KwFor) {
+            const cp = self.checkpoint(alloc: alloc)?;
+            self.parse_for_stmt(alloc: alloc, bag: bag, cp: cp, has_label: false)?;
+            return .Ok(());
+        }
+        if (k is .KwSwitch) { self.parse_switch_stmt(alloc: alloc, bag: bag)?; return .Ok(()); }
+        if ((k is .KwDefer) || (k is .KwErrdefer)) {
+            self.start_node(alloc: alloc, kind: .DeferStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            self.parse_stmt_mode(alloc: alloc, bag: bag, allow_tail: false)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (k is .KwBreak) {
+            self.start_node(alloc: alloc, kind: .BreakStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            if (self.eat(alloc: alloc, k: .Colon)?) {
+                _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected label after `:`")?;
+                if (!self.at(k: .Semicolon) && !self.at(k: .RBrace) && !self.at_eof()) {
+                    _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                }
+            } else if (self.at(k: .Ident) && (self.peek_nth_kind(offset: 1usize) is .Semicolon)) {
+                _ = self.bump(alloc: alloc)?;
+            } else if (!self.at(k: .Semicolon) && !self.at(k: .RBrace) && !self.at_eof()) {
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` after break")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (k is .KwContinue) {
+            self.start_node(alloc: alloc, kind: .ContinueStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.eat(alloc: alloc, k: .Colon)?;
+            _ = self.eat(alloc: alloc, k: .Ident)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` after continue")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (k is .Semicolon) {
+            _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "unexpected `;`")?;
+            self.bump_error(alloc: alloc)?;
+            return .Ok(());
+        }
+        self.parse_simple_stmt(alloc: alloc, bag: bag, req_semi: true, allow_tail: allow_tail)?;
+        return .Ok(());
+    }
+
+    function parse_static_stmt(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        const nk = self.peek_nth_kind(offset: 1usize);
+        if (nk is .KwIf) {
+            self.start_node(alloc: alloc, kind: .StaticIfStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+            if (self.eat(alloc: alloc, k: .KwElse)?) {
+                if (self.at(k: .KwStatic) && (self.peek_nth_kind(offset: 1usize) is .KwIf)) {
+                    self.parse_static_stmt(alloc: alloc, bag: bag)?;
+                } else {
+                    self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+                }
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (nk is .KwFor) {
+            self.start_node(alloc: alloc, kind: .StaticForStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .KwConst, msg: "expected `const`")?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected ident")?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .KwIn, msg: "expected `in`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (nk is .KwSwitch) {
+            self.start_node(alloc: alloc, kind: .StaticSwitchStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            self.parse_switch_stmt_body(alloc: alloc, bag: bag)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        self.skip_error_stmt(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_binding_decl_at(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+        node_kind: cst.NodeKind,
+        has_vis: Bool,
+        req_semi: Bool,
+        cp: USize,
+        has_attrs: Bool,
+    ): result.Result<Void, mem.AllocError> {
+        self.start_decl_node(alloc: alloc, kind: node_kind, cp: cp, has_attrs: has_attrs)?;
+        if (has_vis) { _ = self.bump(alloc: alloc)?; }
+        _ = self.bump(alloc: alloc)?; // var or const
+        if (self.at(k: .LParen) || self.at(k: .LBracket)) {
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+        } else {
+            _ = self.eat(alloc: alloc, k: .Dollar)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected binding name")?;
+        }
+        if (self.eat(alloc: alloc, k: .Colon)?) {
+            _ = self.parse_type(alloc: alloc, bag: bag)?;
+        }
+        if (self.eat(alloc: alloc, k: .Equal)?) {
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        }
+        if (req_semi) {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` after declaration")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_if_stmt(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .IfStmt)?;
+        _ = self.bump(alloc: alloc)?; // if
+        if (self.at_ctx_ident(word: "let")) {
+            _ = self.bump(alloc: alloc)?;
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=` in `if let`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        } else if (self.at(k: .LParen) && self.peek_nth_ctx_ident(offset: 1usize, word: "let")) {
+            _ = self.bump(alloc: alloc)?; // (
+            _ = self.bump(alloc: alloc)?; // let
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=` in `if (let ...)`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        } else {
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(` after `if`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        }
+        self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+        if (self.at(k: .KwElse)) {
+            self.start_node(alloc: alloc, kind: .ElseClause)?;
+            _ = self.bump(alloc: alloc)?;
+            if (self.at(k: .KwIf)) {
+                self.parse_if_stmt(alloc: alloc, bag: bag)?;
+            } else {
+                self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_while_let_stmt(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, cp: USize, has_label: Bool): result.Result<Void, mem.AllocError> {
+        if (has_label) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .WhileLetStmt)?;
+        } else {
+            self.start_node(alloc: alloc, kind: .WhileLetStmt)?;
+        }
+        _ = self.bump(alloc: alloc)?; // while
+        if (self.eat(alloc: alloc, k: .LParen)?) {
+            if (self.at_ctx_ident(word: "let")) { _ = self.bump(alloc: alloc)?; }
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        } else {
+            if (self.at_ctx_ident(word: "let")) { _ = self.bump(alloc: alloc)?; }
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        }
+        self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function is_for_in_header(self: *const Self): Bool {
+        if ((self.peek_kind() is .KwConst) && (self.peek_nth_kind(offset: 1usize) is .Ident) && (self.peek_nth_kind(offset: 2usize) is .KwIn)) {
+            return true;
+        }
+        if ((self.peek_kind() is .Ident) && (self.peek_nth_kind(offset: 1usize) is .KwIn)) {
+            return true;
+        }
+        return false;
+    }
+
+    function parse_for_stmt(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, cp: USize, has_label: Bool): result.Result<Void, mem.AllocError> {
+        if ((self.peek_nth_kind(offset: 1usize) is .LParen)) {
+            // Look ahead inside `(` to distinguish `for (const x in iter)` / `for (x in iter)`
+            const k2 = self.peek_nth_kind(offset: 2usize);
+            const k3 = self.peek_nth_kind(offset: 3usize);
+            const k4 = self.peek_nth_kind(offset: 4usize);
+            const is_for_in = ((k2 is .KwConst) && (k3 is .Ident) && (k4 is .KwIn))
+                || ((k2 is .Ident) && (k3 is .KwIn));
+            if (is_for_in) {
+                if (has_label) {
+                    self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ForInStmt)?;
+                } else {
+                    self.start_node(alloc: alloc, kind: .ForInStmt)?;
+                }
+                _ = self.bump(alloc: alloc)?; // for
+                _ = self.bump(alloc: alloc)?; // (
+                _ = self.eat(alloc: alloc, k: .KwConst)?;
+                _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected loop variable")?;
+                _ = self.expect(alloc: alloc, bag: bag, k: .KwIn, msg: "expected `in`")?;
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+                self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+                return .Ok(());
+            }
+        }
+
+        if (has_label) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ForStmt)?;
+        } else {
+            self.start_node(alloc: alloc, kind: .ForStmt)?;
+        }
+        _ = self.bump(alloc: alloc)?; // for
+        if (self.eat(alloc: alloc, k: .LParen)?) {
+            if (!self.at(k: .RParen)) {
+                self.parse_for_clauses(alloc: alloc, bag: bag)?;
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        }
+        self.parse_block(alloc: alloc, bag: bag, allow_tail: false)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_for_clauses(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        if (self.at(k: .KwVar) || self.at(k: .KwConst)) {
+            self.start_node(alloc: alloc, kind: .ForInit)?;
+            const cp = self.checkpoint(alloc: alloc)?;
+            const nk = if (self.at(k: .KwVar)) { cst.NodeKind.VarDecl } else { cst.NodeKind.ConstDecl };
+            self.parse_binding_decl_at(alloc: alloc, bag: bag, node_kind: nk, has_vis: false, req_semi: false, cp: cp, has_attrs: false)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            if (self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` in for")?) {
+                self.parse_for_cond_post(alloc: alloc, bag: bag)?;
+            }
+            return .Ok(());
+        }
+        if (self.eat(alloc: alloc, k: .Semicolon)?) {
+            self.parse_for_cond_post(alloc: alloc, bag: bag)?;
+            return .Ok(());
+        }
+        const cp = self.checkpoint(alloc: alloc)?;
+        _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        if (is_assign_op(k: self.peek_kind())) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .AssignStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ForInit)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            if (self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?) {
+                self.parse_for_cond_post(alloc: alloc, bag: bag)?;
+            }
+            return .Ok(());
+        }
+        if (self.at(k: .PlusPlus) || self.at(k: .MinusMinus)) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .IncDecStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ForInit)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            if (self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?) {
+                self.parse_for_cond_post(alloc: alloc, bag: bag)?;
+            }
+            return .Ok(());
+        }
+        if (self.at(k: .Semicolon)) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ExprStmt)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ForInit)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            self.parse_for_cond_post(alloc: alloc, bag: bag)?;
+            return .Ok(());
+        }
+        self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ForCond)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_for_cond_post(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        if (!self.at(k: .Semicolon) && !self.at(k: .RParen) && !self.at_eof()) {
+            self.start_node(alloc: alloc, kind: .ForCond)?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        if (!self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;` in for")?) {
+            return .Ok(());
+        }
+        if (!self.at(k: .RParen) && !self.at_eof()) {
+            self.start_node(alloc: alloc, kind: .ForPost)?;
+            self.parse_simple_stmt(alloc: alloc, bag: bag, req_semi: false, allow_tail: false)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        return .Ok(());
+    }
+
+    function parse_switch_stmt(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .SwitchStmt)?;
+        _ = self.bump(alloc: alloc)?; // switch
+        _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+        _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        self.parse_switch_stmt_body(alloc: alloc, bag: bag)?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    function parse_switch_stmt_body(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                if (self.at(k: .KwCase) || self.at(k: .KwDefault)) {
+                    self.start_node(alloc: alloc, kind: .SwitchCase)?;
+                    if (self.eat(alloc: alloc, k: .KwCase)?) {
+                        self.parse_pattern_list(alloc: alloc, bag: bag)?;
+                        if (self.eat(alloc: alloc, k: .KwIf)?) {
+                            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                        }
+                    } else {
+                        _ = self.bump(alloc: alloc)?;
+                    }
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:`")?;
+                    for (!self.at(k: .KwCase) && !self.at(k: .KwDefault) && !self.at(k: .RBrace) && !self.at_eof()) {
+                        const b2 = self.mark();
+                        self.parse_stmt_mode(alloc: alloc, bag: bag, allow_tail: false)?;
+                        if (self.mark() == b2) { self.skip_error_stmt(alloc: alloc)?; }
+                    }
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                } else {
+                    _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected `case` or `default`")?;
+                    self.skip_error_stmt(alloc: alloc)?;
+                }
+                if (self.mark() == before) { self.skip_error_stmt(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        return .Ok(());
+    }
+
+    function parse_simple_stmt(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, req_semi: Bool, allow_tail: Bool): result.Result<Void, mem.AllocError> {
+        const cp = self.checkpoint(alloc: alloc)?;
+        if (!self.parse_expr(alloc: alloc, bag: bag)?) {
+            self.skip_error_stmt(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (is_assign_op(k: self.peek_kind())) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .AssignStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            if (req_semi) { _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?; }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (self.at(k: .PlusPlus) || self.at(k: .MinusMinus)) {
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .IncDecStmt)?;
+            _ = self.bump(alloc: alloc)?;
+            if (req_semi) { _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?; }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        self.builder.start_node_at(alloc: alloc, cp: cp, kind: .ExprStmt)?;
+        if (req_semi && !self.last_expr_ended_with_block) {
+            if (!(allow_tail && self.at(k: .RBrace))) {
+                _ = self.expect(alloc: alloc, bag: bag, k: .Semicolon, msg: "expected `;`")?;
+            }
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    // --- Patterns ---
+
+    function parse_pattern_list(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.parse_pattern(alloc: alloc, bag: bag)?;
+        for (self.eat(alloc: alloc, k: .Comma)?) {
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+        }
+        return .Ok(());
+    }
+
+    function parse_pattern(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .Pattern)?;
+        if (self.at(k: .LBracket)) {
+            self.start_node(alloc: alloc, kind: .SlicePattern)?;
+            _ = self.bump(alloc: alloc)?;
+            for (!self.at(k: .RBracket) && !self.at_eof()) {
+                if (self.eat(alloc: alloc, k: .DotDot)?) {
+                    _ = self.eat(alloc: alloc, k: .Ident)?;
+                } else {
+                    self.parse_pattern(alloc: alloc, bag: bag)?;
+                }
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBracket, msg: "expected `]`")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (self.at(k: .LParen)) {
+            self.start_node(alloc: alloc, kind: .TuplePattern)?;
+            _ = self.bump(alloc: alloc)?;
+            for (!self.at(k: .RParen) && !self.at_eof()) {
+                self.parse_pattern(alloc: alloc, bag: bag)?;
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        if (self.at(k: .Minus) || self.peek_kind().is_literal()) {
+            _ = self.eat(alloc: alloc, k: .Minus)?;
+            _ = self.bump(alloc: alloc)?;
+            // Optional range pattern: `0u8..=9u8` or `0u8..10u8`
+            if (self.eat(alloc: alloc, k: .DotDotEqual)? || self.eat(alloc: alloc, k: .DotDot)?) {
+                _ = self.eat(alloc: alloc, k: .Minus)?;
+                _ = self.bump(alloc: alloc)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        // Leading-dot variant pattern `.Some(v)` or path variant `Option.Some(value: v)` or binding `x`
+        if (self.eat(alloc: alloc, k: .Dot)?) {
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected variant name")?;
+        } else if (self.at(k: .Ident)) {
+            self.parse_path(alloc: alloc, bag: bag)?;
+            if (self.at(k: .Less)) {
+                self.parse_type_arg_list(alloc: alloc, bag: bag)?;
+                if (self.eat(alloc: alloc, k: .Dot)?) {
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected variant name")?;
+                }
+            }
+        } else {
+            _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected pattern")?;
+            self.bump_error(alloc: alloc)?;
+        }
+        if (self.eat(alloc: alloc, k: .LParen)?) {
+            for (!self.at(k: .RParen) && !self.at_eof()) {
+                if (self.eat(alloc: alloc, k: .DotDot)?) {
+                    _ = self.eat(alloc: alloc, k: .Comma)?;
+                    break;
+                }
+                self.start_node(alloc: alloc, kind: .VariantPatternArg)?;
+                if (self.at(k: .Ident) && (self.peek_nth_kind(offset: 1usize) is .Colon)) {
+                    _ = self.bump(alloc: alloc)?; // field label
+                    _ = self.bump(alloc: alloc)?; // :
+                }
+                self.parse_pattern(alloc: alloc, bag: bag)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+
+    // --- Expressions (Pratt Parser) ---
+
+    function parse_expr(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Bool, mem.AllocError> {
+        return self.parse_expr_bp(alloc: alloc, bag: bag, min_bp: BP_LOWEST);
+    }
+
+    function parse_expr_bp(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, min_bp: Int32): result.Result<Bool, mem.AllocError> {
+        self.depth++;
+        if (self.depth > MAX_PARSE_DEPTH) {
+            self.depth--;
+            self.bump_error(alloc: alloc)?;
+            return .Ok(false);
+        }
+        defer self.depth--;
+
+        self.last_expr_ended_with_block = false;
+        const cp = self.checkpoint(alloc: alloc)?;
+        const allow_ta = self.parse_prefix_expr(alloc: alloc, bag: bag)?;
+        if (allow_ta < 0i32) {
+            return .Ok(false);
+        }
+        self.parse_postfix_loop(alloc: alloc, bag: bag, cp: cp, allow_type_args: allow_ta == 1i32)?;
+
+        for (true) {
+            if (self.at_ctx_ident(word: "is") && BP_COMPARE >= min_bp) {
+                self.last_expr_ended_with_block = false;
+                self.builder.start_node_at(alloc: alloc, cp: cp, kind: .IsExpr)?;
+                _ = self.bump(alloc: alloc)?; // is
+                self.parse_pattern(alloc: alloc, bag: bag)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+                continue;
+            }
+            const op = self.peek_kind();
+            const lbp = infix_bp(k: op);
+            if (lbp < 0i32 || lbp < min_bp) {
+                break;
+            }
+            self.last_expr_ended_with_block = false;
+            const nk = if ((op is .DotDot) || (op is .DotDotEqual)) { cst.NodeKind.RangeExpr } else { cst.NodeKind.BinaryExpr };
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: nk)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.parse_expr_bp(alloc: alloc, bag: bag, min_bp: lbp + 1i32)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        return .Ok(true);
+    }
+
+    // Returns: -1 = failed, 0 = ok (no type args), 1 = ok (may have type args)
+    function parse_prefix_expr(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Int32, mem.AllocError> {
+        const k = self.peek_kind();
+        if (k is .Ident) {
+            if (self.peek_nth_kind(offset: 1usize) is .Colon) {
+                const k2 = self.peek_nth_kind(offset: 2usize);
+                if (k2 is .LBrace) {
+                    self.start_node(alloc: alloc, kind: .LabeledBlockExpr)?;
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.bump(alloc: alloc)?;
+                    self.parse_block(alloc: alloc, bag: bag, allow_tail: true)?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                    self.last_expr_ended_with_block = true;
+                    return .Ok(0i32);
+                }
+                if (k2 is .KwFor) {
+                    const cp = self.checkpoint(alloc: alloc)?;
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.bump(alloc: alloc)?;
+                    self.parse_for_stmt(alloc: alloc, bag: bag, cp: cp, has_label: true)?;
+                    self.builder.start_node_at(alloc: alloc, cp: cp, kind: .LoopExpr)?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                    self.last_expr_ended_with_block = true;
+                    return .Ok(0i32);
+                }
+            }
+            if (self.at_ctx_ident(word: "matches") && (self.peek_nth_kind(offset: 1usize) is .Bang) && (self.peek_nth_kind(offset: 2usize) is .LParen)) {
+                self.start_node(alloc: alloc, kind: .IsExpr)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                _ = self.expect(alloc: alloc, bag: bag, k: .Comma, msg: "expected `,` in matches!")?;
+                self.parse_pattern(alloc: alloc, bag: bag)?;
+                if (self.eat(alloc: alloc, k: .KwIf)?) {
+                    _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                }
+                _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+                return .Ok(0i32);
+            }
+            self.start_node(alloc: alloc, kind: .IdentExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(1i32);
+        }
+        if (k is .KwMacro) {
+            self.start_node(alloc: alloc, kind: .IdentExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(1i32);
+        }
+        if (k.is_literal()) {
+            self.start_node(alloc: alloc, kind: .LiteralExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(0i32);
+        }
+        if (k is .LParen) {
+            self.parse_paren_or_tuple_expr(alloc: alloc, bag: bag)?;
+            return .Ok(0i32);
+        }
+        if (is_unary_op(k: k)) {
+            self.start_node(alloc: alloc, kind: .UnaryExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.parse_expr_bp(alloc: alloc, bag: bag, min_bp: BP_PREFIX)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(0i32);
+        }
+        if (k is .KwSwitch) {
+            self.parse_switch_expr(alloc: alloc, bag: bag)?;
+            return .Ok(0i32);
+        }
+        if (k is .KwIf) {
+            self.parse_if_expr(alloc: alloc, bag: bag)?;
+            return .Ok(0i32);
+        }
+        if (k is .LBrace) {
+            self.start_node(alloc: alloc, kind: .LabeledBlockExpr)?;
+            self.parse_block(alloc: alloc, bag: bag, allow_tail: true)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            self.last_expr_ended_with_block = true;
+            return .Ok(0i32);
+        }
+        if (k is .KwFor) {
+            const cp = self.checkpoint(alloc: alloc)?;
+            self.parse_for_stmt(alloc: alloc, bag: bag, cp: cp, has_label: false)?;
+            self.builder.start_node_at(alloc: alloc, cp: cp, kind: .LoopExpr)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            self.last_expr_ended_with_block = true;
+            return .Ok(0i32);
+        }
+        if ((k is .Dot) && (self.peek_nth_kind(offset: 1usize) is .Ident)) {
+            self.start_node(alloc: alloc, kind: .LeadingDotExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(0i32);
+        }
+        if (k is .LBracket) {
+            self.start_node(alloc: alloc, kind: .ArrayLitExpr)?;
+            self.parse_array_type(alloc: alloc, bag: bag)?;
+            if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+                for (!self.at(k: .RBrace) && !self.at_eof()) {
+                    _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                    if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+                }
+                _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(0i32);
+        }
+        if (k is .KwFunction) {
+            self.start_node(alloc: alloc, kind: .FuncLitExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            if (self.at(k: .LBracket)) {
+                self.start_node(alloc: alloc, kind: .CaptureList)?;
+                _ = self.bump(alloc: alloc)?;
+                for (!self.at(k: .RBracket) && !self.at_eof()) {
+                    self.start_node(alloc: alloc, kind: .CaptureItem)?;
+                    _ = self.eat(alloc: alloc, k: .Amp)?;
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected capture name")?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                    if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+                }
+                _ = self.expect(alloc: alloc, bag: bag, k: .RBracket, msg: "expected `]`")?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+            }
+            self.parse_param_list(alloc: alloc, bag: bag)?;
+            if (self.at(k: .Colon)) { self.parse_return_type(alloc: alloc, bag: bag)?; }
+            self.parse_block(alloc: alloc, bag: bag, allow_tail: true)?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            self.last_expr_ended_with_block = true;
+            return .Ok(0i32);
+        }
+        if (k is .KwQuote) {
+            self.start_node(alloc: alloc, kind: .QuoteExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            var qkind_is_expr = false;
+            var qkind_is_decl = false;
+            if (self.at(k: .Ident)) {
+                const qtok = self.bump(alloc: alloc)?;
+                const qt = self.tok_text(tok: qtok);
+                if (qt == "expr") { qkind_is_expr = true; }
+                else if (qt == "decl") { qkind_is_decl = true; }
+            }
+            if (qkind_is_expr) {
+                self.start_node(alloc: alloc, kind: .Block)?;
+                if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+                    if (!self.at(k: .RBrace) && !self.at_eof()) {
+                        _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                    }
+                    _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+                }
+                _ = self.builder.finish_node(alloc: alloc)?;
+            } else if (qkind_is_decl) {
+                self.parse_decl_block(alloc: alloc, bag: bag)?;
+            } else {
+                self.parse_block(alloc: alloc, bag: bag, allow_tail: true)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            self.last_expr_ended_with_block = true;
+            return .Ok(0i32);
+        }
+        if (k is .Dollar) {
+            self.start_node(alloc: alloc, kind: .MetaVarExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected metavar ident")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(1i32);
+        }
+        _ = bag.error(alloc: alloc, code: "E0101", span: self.peek_tok().span, message: "expected expression")?;
+        return .Ok(-1i32);
+    }
+
+    function looks_like_tuple_expr(self: *const Self): Bool {
+        if (self.peek_nth_kind(offset: 1usize) is .RParen) { return true; }
+        var depth = 0usize;
+        var off = 1usize;
+        for (true) {
+            const k = self.peek_nth_kind(offset: off);
+            if (k is .EOF) { return false; }
+            if (is_open_delim(k: k)) { depth++; }
+            else if (is_close_delim(k: k)) {
+                if (depth == 0usize) { return false; }
+                depth--;
+            } else if ((k is .Comma) && depth == 0usize) {
+                return true;
+            }
+            off++;
+        }
+    }
+
+    function parse_paren_or_tuple_expr(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        if (self.looks_like_tuple_expr()) {
+            self.start_node(alloc: alloc, kind: .TupleExpr)?;
+            _ = self.bump(alloc: alloc)?;
+            for (!self.at(k: .RParen) && !self.at_eof()) {
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        self.start_node(alloc: alloc, kind: .ParenExpr)?;
+        _ = self.bump(alloc: alloc)?;
+        _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        self.last_expr_ended_with_block = false;
+        return .Ok(());
+    }
+
+    function parse_if_expr(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .IfExpr)?;
+        _ = self.bump(alloc: alloc)?; // if
+        if (self.at_ctx_ident(word: "let")) {
+            _ = self.bump(alloc: alloc)?;
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        } else if (self.at(k: .LParen) && self.peek_nth_ctx_ident(offset: 1usize, word: "let")) {
+            _ = self.bump(alloc: alloc)?;
+            _ = self.bump(alloc: alloc)?;
+            self.parse_pattern(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        } else {
+            _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        }
+        self.parse_block(alloc: alloc, bag: bag, allow_tail: true)?;
+        if (self.at(k: .KwElse)) {
+            self.start_node(alloc: alloc, kind: .ElseClause)?;
+            _ = self.bump(alloc: alloc)?;
+            if (self.at(k: .KwIf)) {
+                self.parse_if_expr(alloc: alloc, bag: bag)?;
+            } else {
+                self.parse_block(alloc: alloc, bag: bag, allow_tail: true)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        self.last_expr_ended_with_block = true;
+        return .Ok(());
+    }
+
+    function parse_switch_expr(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .SwitchExpr)?;
+        _ = self.bump(alloc: alloc)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+        _ = self.parse_expr(alloc: alloc, bag: bag)?;
+        _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        if (self.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?) {
+            for (!self.at(k: .RBrace) && !self.at_eof()) {
+                const before = self.mark();
+                if (self.at(k: .KwCase) || self.at(k: .KwDefault)) {
+                    self.start_node(alloc: alloc, kind: .SwitchCase)?;
+                    if (self.eat(alloc: alloc, k: .KwCase)?) {
+                        self.parse_pattern_list(alloc: alloc, bag: bag)?;
+                        if (self.eat(alloc: alloc, k: .KwIf)?) {
+                            _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                        }
+                    } else {
+                        _ = self.bump(alloc: alloc)?;
+                    }
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Colon, msg: "expected `:`")?;
+                    _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                    _ = self.eat(alloc: alloc, k: .Comma)?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                } else {
+                    self.skip_error_stmt(alloc: alloc)?;
+                }
+                if (self.mark() == before) { self.skip_error_stmt(alloc: alloc)?; }
+            }
+            _ = self.expect(alloc: alloc, bag: bag, k: .RBrace, msg: "expected `}`")?;
+        }
+        _ = self.builder.finish_node(alloc: alloc)?;
+        self.last_expr_ended_with_block = true;
+        return .Ok(());
+    }
+
+    function looks_like_type_args_follow(self: *const Self): option.Option<token.TokenKind> {
+        if (!self.at(k: .Less)) { return .None; }
+        var off = 1usize;
+        var angle_depth = 1i32;
+        var paren_depth = 0i32;
+        var brace_depth = 0i32;
+        var brack_depth = 0i32;
+        for (angle_depth > 0i32) {
+            const k = self.peek_nth_kind(offset: off);
+            if (k is .EOF || k is .Semicolon) { return .None; }
+            if (k is .LParen) { paren_depth++; }
+            else if (k is .RParen) { paren_depth--; if (paren_depth < 0i32) { return .None; } }
+            else if (k is .LBrace) { brace_depth++; }
+            else if (k is .RBrace) { brace_depth--; if (brace_depth < 0i32) { return .None; } }
+            else if (k is .LBracket) { brack_depth++; }
+            else if (k is .RBracket) { brack_depth--; if (brack_depth < 0i32) { return .None; } }
+            else if (paren_depth == 0i32 && brace_depth == 0i32 && brack_depth == 0i32) {
+                if (k is .Less) { angle_depth++; }
+                else if (k is .Greater) { angle_depth--; }
+                else if (k is .GreaterGreater) {
+                    angle_depth -= 2i32;
+                    if (angle_depth < 0i32) { return .None; }
+                }
+                else if (k is .EqualEqual || k is .BangEqual || k is .AmpAmp || k is .PipePipe || k is .Plus || k is .Slash || k is .Percent) {
+                    return .None;
+                }
+            }
+            off++;
+            if (off > 128usize) { return .None; }
+        }
+        const follow = self.peek_nth_kind(offset: off);
+        if ((follow is .LParen) || (follow is .Dot)) {
+            return .Some(follow);
+        }
+        return .None;
+    }
+
+    function parse_postfix_loop(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag, cp: USize, allow_type_args: Bool): result.Result<Void, mem.AllocError> {
+        var can_ta = allow_type_args;
+        for (true) {
+            const k = self.peek_kind();
+            if (k is .Dot) {
+                self.last_expr_ended_with_block = false;
+                if (self.peek_nth_kind(offset: 1usize) is .Star) {
+                    self.builder.start_node_at(alloc: alloc, cp: cp, kind: .DerefExpr)?;
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                    can_ta = false;
+                    continue;
+                }
+                self.builder.start_node_at(alloc: alloc, cp: cp, kind: .SelectorExpr)?;
+                _ = self.bump(alloc: alloc)?;
+                if (self.at(k: .Int) || self.at(k: .Float)) {
+                    _ = self.bump(alloc: alloc)?;
+                } else {
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected member name after `.`")?;
+                }
+                _ = self.builder.finish_node(alloc: alloc)?;
+                can_ta = true;
+                continue;
+            }
+            if (k is .LParen) {
+                self.builder.start_node_at(alloc: alloc, cp: cp, kind: .CallExpr)?;
+                self.parse_arg_list(alloc: alloc, bag: bag)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+                self.last_expr_ended_with_block = false;
+                can_ta = false;
+                continue;
+            }
+            if ((k is .Less) && can_ta) {
+                if let .Some(follow) = self.looks_like_type_args_follow() {
+                    if (follow is .LParen) {
+                        self.builder.start_node_at(alloc: alloc, cp: cp, kind: .CallExpr)?;
+                        self.parse_type_arg_list(alloc: alloc, bag: bag)?;
+                        self.parse_arg_list(alloc: alloc, bag: bag)?;
+                        _ = self.builder.finish_node(alloc: alloc)?;
+                        self.last_expr_ended_with_block = false;
+                        can_ta = false;
+                        continue;
+                    }
+                    if (follow is .Dot) {
+                        self.builder.start_node_at(alloc: alloc, cp: cp, kind: .TypeInstExpr)?;
+                        self.parse_type_arg_list(alloc: alloc, bag: bag)?;
+                        _ = self.builder.finish_node(alloc: alloc)?;
+                        self.last_expr_ended_with_block = false;
+                        can_ta = false;
+                        continue;
+                    }
+                }
+            }
+            if (k is .Question) {
+                self.last_expr_ended_with_block = false;
+                self.builder.start_node_at(alloc: alloc, cp: cp, kind: .TryExpr)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.builder.finish_node(alloc: alloc)?;
+                can_ta = false;
+                continue;
+            }
+            if (k is .LBracket) {
+                self.last_expr_ended_with_block = false;
+                if (self.peek_nth_kind(offset: 1usize) is .Colon) {
+                    self.builder.start_node_at(alloc: alloc, cp: cp, kind: .SliceExpr)?;
+                    _ = self.bump(alloc: alloc)?;
+                    _ = self.bump(alloc: alloc)?;
+                    if (!self.at(k: .RBracket) && !self.at_eof()) { _ = self.parse_expr(alloc: alloc, bag: bag)?; }
+                    _ = self.expect(alloc: alloc, bag: bag, k: .RBracket, msg: "expected `]`")?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                } else {
+                    _ = self.bump(alloc: alloc)?; // [
+                    _ = self.parse_expr(alloc: alloc, bag: bag)?;
+                    if (self.eat(alloc: alloc, k: .Colon)?) {
+                        self.builder.start_node_at(alloc: alloc, cp: cp, kind: .SliceExpr)?;
+                        if (!self.at(k: .RBracket) && !self.at_eof()) { _ = self.parse_expr(alloc: alloc, bag: bag)?; }
+                        _ = self.expect(alloc: alloc, bag: bag, k: .RBracket, msg: "expected `]`")?;
+                        _ = self.builder.finish_node(alloc: alloc)?;
+                    } else {
+                        self.builder.start_node_at(alloc: alloc, cp: cp, kind: .IndexExpr)?;
+                        _ = self.expect(alloc: alloc, bag: bag, k: .RBracket, msg: "expected `]`")?;
+                        _ = self.builder.finish_node(alloc: alloc)?;
+                    }
+                }
+                can_ta = false;
+                continue;
+            }
+            if ((k is .Bang) && (self.peek_nth_kind(offset: 1usize) is .LParen)) {
+                self.last_expr_ended_with_block = false;
+                self.builder.start_node_at(alloc: alloc, cp: cp, kind: .MacroCallExpr)?;
+                _ = self.bump(alloc: alloc)?; // !
+                self.parse_arg_list(alloc: alloc, bag: bag)?;
+                if (self.at(k: .Pipe)) {
+                    self.start_node(alloc: alloc, kind: .MacroArgBinder)?;
+                    _ = self.bump(alloc: alloc)?;
+                    for (!self.at(k: .Pipe) && !self.at_eof()) {
+                        _ = self.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected binder ident")?;
+                        if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+                    }
+                    _ = self.expect(alloc: alloc, bag: bag, k: .Pipe, msg: "expected `|`")?;
+                    _ = self.builder.finish_node(alloc: alloc)?;
+                }
+                if (self.at(k: .LBrace)) {
+                    self.parse_block(alloc: alloc, bag: bag, allow_tail: true)?;
+                    self.last_expr_ended_with_block = true;
+                }
+                _ = self.builder.finish_node(alloc: alloc)?;
+                can_ta = false;
+                continue;
+            }
+            break;
+        }
+        return .Ok(());
+    }
+
+    function parse_arg_list(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<Void, mem.AllocError> {
+        self.start_node(alloc: alloc, kind: .ArgList)?;
+        if (!self.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?) {
+            _ = self.builder.finish_node(alloc: alloc)?;
+            return .Ok(());
+        }
+        for (!self.at(k: .RParen) && !self.at_eof() && !self.at(k: .Semicolon) && !self.at(k: .RBrace)) {
+            const before = self.mark();
+            self.start_node(alloc: alloc, kind: .Arg)?;
+            if (self.at(k: .Ident) && (self.peek_nth_kind(offset: 1usize) is .Colon)) {
+                _ = self.bump(alloc: alloc)?;
+                _ = self.bump(alloc: alloc)?;
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            } else {
+                _ = self.parse_expr(alloc: alloc, bag: bag)?;
+            }
+            _ = self.builder.finish_node(alloc: alloc)?;
+            if (!self.eat(alloc: alloc, k: .Comma)?) { break; }
+            if (self.mark() == before) { self.bump_error(alloc: alloc)?; }
+        }
+        _ = self.expect(alloc: alloc, bag: bag, k: .RParen, msg: "expected `)`")?;
+        _ = self.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+}
+
+@test
+function test_parser_full_syntax_lossless(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const src = """
+import std.collections;
+
+public type Box<T> struct {
+    public val: T
+}
+
+implement<T> Box<T> {
+    public function get(self: *const Self): []const Byte^{self} {
+        var nested: collections.Vec<collections.Vec<Int32>> = collections.vec_empty<collections.Vec<Int32>>();
+        _ = nested;
+        if let .Some(v) = option.Option<Int32>.Some(value: 1i32) {
+            _ = v;
+        }
+        return "ok";
+    }
+}
+""";
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+
+    var tree = parse(alloc: alloc, file_id: 1u32, src: src, bag: &bag).expect(message: "parse");
+    defer tree.deinit(alloc: alloc);
+    testing.expect_true(cond: !bag.has_errors(), message: "0 parse errors");
+
+    var rebuilt = tree.reconstruct(alloc: alloc, src: src).expect(message: "reconstruct");
+    defer rebuilt.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: rebuilt.as_bytes(), expected: src, message: "lossless CST");
+}

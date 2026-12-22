@@ -1,0 +1,395 @@
+//! Target ABI layout engine for concrete Temzunari types (System V AMD64 default).
+//! Handles structs (native/C/packed/explicit align), tagged enums (1/2/4-byte tag + payload offset),
+//! tuples, fixed arrays, slices (16B), `*dyn Trait` (16B), transparent `UnsafeCell<T>`, and cycle detection.
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import std.testing;
+import tmz_core;
+import tmz_sema.symbols;
+import tmz_sema.types;
+
+public type FieldLayout struct {
+    public name: UInt32
+    public decl_index: UInt32
+    public offset: UInt64
+    public size: UInt64
+    public align: UInt64
+    public ty: UInt32
+}
+
+public type VariantLayout struct {
+    public name: UInt32
+    public tag: UInt16
+    public fields: collections.Vec<FieldLayout>
+    public size: UInt64
+    public align: UInt64
+}
+
+implement VariantLayout {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.fields.deinit(alloc: alloc);
+    }
+}
+
+public type TypeLayout struct {
+    public ty: UInt32
+    public size: UInt64
+    public align: UInt64
+    public tag_size: UInt64
+    public payload_offset: UInt64
+    public fields: collections.Vec<FieldLayout>
+    public variants: collections.Vec<VariantLayout>
+}
+
+implement TypeLayout {
+    public function scalar(ty: UInt32, size: UInt64, align: UInt64): TypeLayout {
+        return TypeLayout(
+            ty: ty,
+            size: size,
+            align: align,
+            tag_size: 0u64,
+            payload_offset: 0u64,
+            fields: collections.vec_empty<FieldLayout>(),
+            variants: collections.vec_empty<VariantLayout>(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.fields.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.variants.len()) {
+            if let .Some(v) = self.variants.get_mut_ptr(index: i) {
+                v.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.variants.deinit(alloc: alloc);
+    }
+
+    public function field_by_decl_idx(self: *const Self, decl_idx: UInt32): option.Option<FieldLayout> {
+        const fs = self.fields.as_slice();
+        var i = 0usize;
+        for (i < len(value: fs)) {
+            if (fs[i].decl_index == decl_idx) { return .Some(fs[i]); }
+            i++;
+        }
+        return .None;
+    }
+}
+
+public type LayoutError enum {
+    Alloc,
+    CyclicType,
+    InvalidType,
+}
+
+function align_up_u64(val: UInt64, align: UInt64): UInt64 {
+    if (align <= 1u64) { return val; }
+    return (val + align - 1u64) & (0xffffffffffffffffu64 ^ (align - 1u64));
+}
+
+public type LayoutEngine struct {
+    public ptr_size: UInt64
+    public ptr_align: UInt64
+    layouts: collections.Vec<TypeLayout>
+    cache: collections.HashMap<UInt32, UInt32>
+    in_flight: collections.Vec<UInt32>
+}
+
+implement LayoutEngine {
+    public function linux_amd64(): LayoutEngine {
+        return LayoutEngine(
+            ptr_size: 8u64,
+            ptr_align: 8u64,
+            layouts: collections.vec_empty<TypeLayout>(),
+            cache: collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4c41594f55543031u64),
+            in_flight: collections.vec_empty<UInt32>(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        var i = 0usize;
+        for (i < self.layouts.len()) {
+            if let .Some(l) = self.layouts.get_mut_ptr(index: i) {
+                l.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.layouts.deinit(alloc: alloc);
+        self.cache.deinit(alloc: alloc);
+        self.in_flight.deinit(alloc: alloc);
+    }
+
+    function is_in_flight(self: *const Self, ty: UInt32): Bool {
+        const s = self.in_flight.as_slice();
+        var i = 0usize;
+        for (i < len(value: s)) {
+            if (s[i] == ty) { return true; }
+            i++;
+        }
+        return false;
+    }
+
+    public function size_align_of(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+    ): result.Result<(UInt64, UInt64), LayoutError> {
+        const lid = self.layout_id_of(alloc: alloc, prog: prog, ty: ty)?;
+        const l = &self.layouts.as_slice()[USize(value: lid)];
+        return .Ok((l.size, l.align));
+    }
+
+    public function layouts_slice(self: *const Self): []const TypeLayout^{self} {
+        return self.layouts.as_slice();
+    }
+
+    public function layout_id_of(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+    ): result.Result<UInt32, LayoutError> {
+        if let .Some(existing) = self.cache.get(key: ty) {
+            return .Ok(existing);
+        }
+        if (self.is_in_flight(ty: ty)) {
+            return .Err(.CyclicType);
+        }
+        if (self.in_flight.push(alloc: alloc, value: ty).is_err()) {
+            return .Err(.Alloc);
+        }
+        defer _ = self.in_flight.pop();
+
+        const computed = self.compute_layout(alloc: alloc, prog: prog, ty: ty)?;
+        const lid = UInt32.truncate(value: self.layouts.len());
+        if (self.layouts.push(alloc: alloc, value: computed).is_err()) {
+            var tmp = computed;
+            tmp.deinit(alloc: alloc);
+            return .Err(.Alloc);
+        }
+        if (self.cache.insert(alloc: alloc, key: ty, value: lid).is_err()) {
+            return .Err(.Alloc);
+        }
+        return .Ok(lid);
+    }
+
+    function compute_layout(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+    ): result.Result<TypeLayout, LayoutError> {
+        const kind = prog.types.get(id: ty);
+        switch (kind) {
+            case .Void, .Never: { return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: 1u64)); }
+            case .Bool: { return .Ok(TypeLayout.scalar(ty: ty, size: 1u64, align: 1u64)); }
+            case .Int(bits: b, signed: _, is_ptr_sized: ips): {
+                const sz = if (ips) { self.ptr_size } else { UInt64(value: b) / 8u64 };
+                return .Ok(TypeLayout.scalar(ty: ty, size: sz, align: sz));
+            }
+            case .Float(bits: b): {
+                const sz = UInt64(value: b) / 8u64;
+                return .Ok(TypeLayout.scalar(ty: ty, size: sz, align: sz));
+            }
+            case .Simd(elem: _, lanes: _): {
+                return .Ok(TypeLayout.scalar(ty: ty, size: 16u64, align: 16u64));
+            }
+            case .Pointer(elem: e, is_const: _): {
+                if (prog.types.get(id: e) is .DynTrait(_, _)) {
+                    return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size * 2u64, align: self.ptr_align));
+                }
+                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size, align: self.ptr_align));
+            }
+            case .MultiPointer(elem: _, is_const: _): {
+                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size, align: self.ptr_align));
+            }
+            case .Slice(elem: _, is_const: _): {
+                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size * 2u64, align: self.ptr_align));
+            }
+            case .Func(params: _, ret: _, is_variadic: _, is_closure: _): {
+                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size, align: self.ptr_align));
+            }
+            case .DynTrait(trait_def: _, type_args: _): {
+                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size * 2u64, align: self.ptr_align));
+            }
+            case .Array(elem: e, length: l): {
+                const (es, ea) = self.size_align_of(alloc: alloc, prog: prog, ty: e)?;
+                const stride = align_up_u64(val: es, align: ea);
+                return .Ok(TypeLayout.scalar(ty: ty, size: stride * l, align: ea));
+            }
+            case .Distinct(def_id: _, underlying: u, type_args: _): {
+                const (us, ua) = self.size_align_of(alloc: alloc, prog: prog, ty: u)?;
+                return .Ok(TypeLayout.scalar(ty: ty, size: us, align: ua));
+            }
+            case .Tuple(elems: er): {
+                var fields = collections.vec_empty<FieldLayout>();
+                var off = 0u64;
+                var max_a = 1u64;
+                var i = 0usize;
+                for (i < USize(value: er.count)) {
+                    const et = prog.types.type_pool.as_slice()[USize(value: er.start) + i];
+                    const (es, ea) = self.size_align_of(alloc: alloc, prog: prog, ty: et)?;
+                    off = align_up_u64(val: off, align: ea);
+                    if (ea > max_a) { max_a = ea; }
+                    if (fields.push(alloc: alloc, value: FieldLayout(
+                        name: tmz_core.intern.STR_EMPTY,
+                        decl_index: UInt32.truncate(value: i),
+                        offset: off,
+                        size: es,
+                        align: ea,
+                        ty: et,
+                    )).is_err()) {
+                        fields.deinit(alloc: alloc);
+                        return .Err(.Alloc);
+                    }
+                    off += es;
+                    i++;
+                }
+                const total = align_up_u64(val: off, align: max_a);
+                return .Ok(TypeLayout(
+                    ty: ty, size: total, align: max_a, tag_size: 0u64, payload_offset: 0u64,
+                    fields: fields, variants: collections.vec_empty<VariantLayout>(),
+                ));
+            }
+            case .Struct(def_id: did, type_args: tar): {
+                const sdef = &prog.structs.as_slice()[USize(value: did)];
+                const is_packed = sdef.is_packed;
+                const exp_align = sdef.explicit_align;
+                const tp_r = sdef.type_params;
+                const fcount = sdef.fields.len();
+
+                // Copy type params & args to avoid borrow conflicts while substituting
+                var tp_ids = collections.vec_empty<UInt32>();
+                defer tp_ids.deinit(alloc: alloc);
+                var ta_ids = collections.vec_empty<UInt32>();
+                defer ta_ids.deinit(alloc: alloc);
+                if (tp_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tp_r)).is_err()) { return .Err(.Alloc); }
+                if (ta_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tar)).is_err()) { return .Err(.Alloc); }
+
+                var fields = collections.vec_empty<FieldLayout>();
+                var off = 0u64;
+                var max_a = if (exp_align > 1u64) { exp_align } else { 1u64 };
+                var i = 0usize;
+                for (i < fcount) {
+                    const fi = prog.structs.as_slice()[USize(value: did)].fields.as_slice()[i];
+                    const fty = switch (prog.types.subst(alloc: alloc, ty: fi.ty, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())) {
+                        case .Ok(v): v
+                        case .Err(_): { fields.deinit(alloc: alloc); return .Err(.Alloc); }
+                    };
+                    const (fs, fa_raw) = self.size_align_of(alloc: alloc, prog: prog, ty: fty)?;
+                    const fa = if (is_packed) { 1u64 } else { fa_raw };
+                    off = align_up_u64(val: off, align: fa);
+                    if (fa > max_a) { max_a = fa; }
+                    if (fields.push(alloc: alloc, value: FieldLayout(
+                        name: fi.name,
+                        decl_index: fi.index,
+                        offset: off,
+                        size: fs,
+                        align: fa,
+                        ty: fty,
+                    )).is_err()) {
+                        fields.deinit(alloc: alloc);
+                        return .Err(.Alloc);
+                    }
+                    off += fs;
+                    i++;
+                }
+                const total = align_up_u64(val: off, align: max_a);
+                return .Ok(TypeLayout(
+                    ty: ty, size: total, align: max_a, tag_size: 0u64, payload_offset: 0u64,
+                    fields: fields, variants: collections.vec_empty<VariantLayout>(),
+                ));
+            }
+            case .Enum(def_id: did, type_args: tar): {
+                const edef = &prog.enums.as_slice()[USize(value: did)];
+                const vcount = edef.variants.len();
+                const tag_size: UInt64 = if (vcount <= 256usize) { 1u64 } else if (vcount <= 65536usize) { 2u64 } else { 4u64 };
+
+                var tp_ids = collections.vec_empty<UInt32>();
+                defer tp_ids.deinit(alloc: alloc);
+                var ta_ids = collections.vec_empty<UInt32>();
+                defer ta_ids.deinit(alloc: alloc);
+                if (tp_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: edef.type_params)).is_err()) { return .Err(.Alloc); }
+                if (ta_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tar)).is_err()) { return .Err(.Alloc); }
+
+                var vlayouts = collections.vec_empty<VariantLayout>();
+                var max_payload_sz = 0u64;
+                var max_payload_align = 1u64;
+
+                var vi = 0usize;
+                for (vi < vcount) {
+                    const vname = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].name;
+                    const vtag = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].tag;
+                    const vfcount = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].fields.len();
+
+                    var vfields = collections.vec_empty<FieldLayout>();
+                    var voff = 0u64;
+                    var valign = 1u64;
+                    var fi = 0usize;
+                    for (fi < vfcount) {
+                        const fld = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].fields.as_slice()[fi];
+                        const fty = switch (prog.types.subst(alloc: alloc, ty: fld.ty, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())) {
+                            case .Ok(v): v
+                            case .Err(_): { vfields.deinit(alloc: alloc); return .Err(.Alloc); }
+                        };
+                        const (fs, fa) = self.size_align_of(alloc: alloc, prog: prog, ty: fty)?;
+                        voff = align_up_u64(val: voff, align: fa);
+                        if (fa > valign) { valign = fa; }
+                        if (vfields.push(alloc: alloc, value: FieldLayout(
+                            name: fld.name, decl_index: fld.index, offset: voff, size: fs, align: fa, ty: fty,
+                        )).is_err()) {
+                            vfields.deinit(alloc: alloc);
+                            return .Err(.Alloc);
+                        }
+                        voff += fs;
+                        fi++;
+                    }
+                    const vsz = align_up_u64(val: voff, align: valign);
+                    if (vsz > max_payload_sz) { max_payload_sz = vsz; }
+                    if (valign > max_payload_align) { max_payload_align = valign; }
+                    if (vlayouts.push(alloc: alloc, value: VariantLayout(
+                        name: vname, tag: vtag, fields: vfields, size: vsz, align: valign,
+                    )).is_err()) {
+                        vfields.deinit(alloc: alloc);
+                        return .Err(.Alloc);
+                    }
+                    vi++;
+                }
+
+                const enum_align = if (tag_size > max_payload_align) { tag_size } else { max_payload_align };
+                const payload_off = if (max_payload_sz == 0u64) { tag_size } else { align_up_u64(val: tag_size, align: max_payload_align) };
+                const total = align_up_u64(val: payload_off + max_payload_sz, align: enum_align);
+                return .Ok(TypeLayout(
+                    ty: ty, size: total, align: enum_align, tag_size: tag_size, payload_offset: payload_off,
+                    fields: collections.vec_empty<FieldLayout>(), variants: vlayouts,
+                ));
+            }
+            default: {
+                return .Err(.InvalidType);
+            }
+        }
+    }
+}
+
+@test
+function test_layout_engine_primitives_and_slices(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var prog = symbols.Program.init(alloc: alloc).expect(message: "prog");
+    defer prog.deinit(alloc: alloc);
+
+    var eng = LayoutEngine.linux_amd64();
+    defer eng.deinit(alloc: alloc);
+
+    const (s_i32, a_i32) = eng.size_align_of(alloc: alloc, prog: &prog, ty: types.TY_I32).expect(message: "i32");
+    testing.expect_eq_u64(actual: s_i32, expected: 4u64, message: "i32 size");
+    testing.expect_eq_u64(actual: a_i32, expected: 4u64, message: "i32 align");
+
+    const (s_slice, a_slice) = eng.size_align_of(alloc: alloc, prog: &prog, ty: types.TY_CONST_BYTES).expect(message: "slice");
+    testing.expect_eq_u64(actual: s_slice, expected: 16u64, message: "slice size");
+    testing.expect_eq_u64(actual: a_slice, expected: 8u64, message: "slice align");
+}

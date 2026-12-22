@@ -1,0 +1,821 @@
+//! SSA Linear Scan Register Allocator following Wimmer & Franz (CGO 2010),
+//! "Linear Scan Register Allocation on SSA Form" (half-open [start, usePos) intervals,
+//! bidirectional move coalescing hints, caller-saved call clobber awareness, spill rewriting
+//! with dedicated R10/R11 reload scratch registers, and 16-byte stack frame alignment).
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_x86_64.machir;
+
+// Allocatable GPR pool: caller-saved first (RAX, RCX, RDX, RSI, RDI, R8, R9),
+// then callee-saved (RBX, R12, R13, R14, R15). R10 and R11 are reserved as spill reload/store scratch!
+const ALLOC_REGS: [12usize]UInt8 = [12usize]UInt8{
+    machir.REG_RAX, machir.REG_RCX, machir.REG_RDX, machir.REG_RSI, machir.REG_RDI,
+    machir.REG_R8, machir.REG_R9,
+    machir.REG_RBX, machir.REG_R12, machir.REG_R13, machir.REG_R14, machir.REG_R15,
+};
+
+const CALLER_SAVED_MASK: UInt16 = (1u16 << 0u16) | (1u16 << 1u16) | (1u16 << 2u16) | (1u16 << 6u16) | (1u16 << 7u16) | (1u16 << 8u16) | (1u16 << 9u16);
+const CALLEE_SAVED_MASK: UInt16 = (1u16 << 3u16) | (1u16 << 12u16) | (1u16 << 13u16) | (1u16 << 14u16) | (1u16 << 15u16);
+
+type LiveInterval struct {
+    vreg: UInt32
+    start: Int32
+    end: Int32
+    crosses_call: Bool
+    forbidden_mask: UInt16
+    hint_reg: UInt8
+    hint_vreg: UInt32
+    assigned: UInt8
+    spill_off: Int32 // 0 = not spilled, negative RBP offset if spilled
+}
+
+type PhysClobber struct {
+    start: Int32
+    end: Int32
+    mask: UInt16
+}
+
+function record_clobber(clobbers: *collections.Vec<PhysClobber>, alloc: mem.Allocator, pos: Int32, mask: UInt16): result.Result<Void, mem.AllocError> {
+    if (mask != 0u16) {
+        _ = clobbers.push(alloc: alloc, value: PhysClobber(start: pos, end: pos, mask: mask))?;
+    }
+    return .Ok(());
+}
+
+function record_phys_def(clobbers: *collections.Vec<PhysClobber>, last_def: []Int32, alloc: mem.Allocator, pos: Int32, v: UInt32): result.Result<Void, mem.AllocError> {
+    if (!machir.is_phys(v: v)) { return .Ok(()); }
+    const r = machir.phys_of(v: v);
+    if (r >= 16u8) { return .Ok(()); }
+    last_def[USize(value: r)] = pos;
+    _ = clobbers.push(alloc: alloc, value: PhysClobber(start: pos, end: pos, mask: 1u16 << UInt16(value: r)))?;
+    return .Ok(());
+}
+
+function record_phys_use(clobbers: *collections.Vec<PhysClobber>, last_def: []const Int32, alloc: mem.Allocator, pos: Int32, v: UInt32): result.Result<Void, mem.AllocError> {
+    if (!machir.is_phys(v: v)) { return .Ok(()); }
+    const r = machir.phys_of(v: v);
+    if (r >= 16u8 || r == machir.REG_RSP || r == machir.REG_RBP) { return .Ok(()); }
+    const s = last_def[USize(value: r)];
+    if (s < pos) {
+        _ = clobbers.push(alloc: alloc, value: PhysClobber(start: s, end: pos, mask: 1u16 << UInt16(value: r)))?;
+    }
+    return .Ok(());
+}
+
+function record_phys_reg_use(clobbers: *collections.Vec<PhysClobber>, last_def: []const Int32, alloc: mem.Allocator, pos: Int32, r: UInt8): result.Result<Void, mem.AllocError> {
+    if (r >= 16u8) { return .Ok(()); }
+    const s = last_def[USize(value: r)];
+    if (s < pos) {
+        _ = clobbers.push(alloc: alloc, value: PhysClobber(start: s, end: pos, mask: 1u16 << UInt16(value: r)))?;
+    }
+    return .Ok(());
+}
+
+function phys_bit(v: UInt32): UInt16 {
+    if (!machir.is_phys(v: v)) { return 0u16; }
+    const r = machir.phys_of(v: v);
+    if (r >= 16u8) { return 0u16; }
+    return 1u16 << UInt16(value: r);
+}
+
+public function allocate_module(alloc: mem.Allocator, mmod: *machir.MachModule): result.Result<Void, mem.AllocError> {
+    var fi = 0usize;
+    for (fi < mmod.funcs.len()) {
+        if let .Some(mf) = mmod.funcs.get_mut_ptr(index: fi) {
+            if (mf.next_vreg > 0u32) {
+                allocate_func(alloc: alloc, mf: mf)?;
+            }
+        }
+        fi++;
+    }
+    return .Ok(());
+}
+
+function record_pos(ivs: *collections.Vec<LiveInterval>, v: UInt32, pos: Int32) {
+    if (machir.is_phys(v: v)) { return; }
+    const idx = USize(value: v);
+    if (idx >= ivs.len()) { return; }
+    if let .Some(iv) = ivs.get_mut_ptr(index: idx) {
+        if (pos < iv.start) { iv.start = pos; }
+        if (pos > iv.end) { iv.end = pos; }
+    }
+}
+
+function record_hint(ivs: *collections.Vec<LiveInterval>, dst: UInt32, src: UInt32) {
+    if (!machir.is_phys(v: dst) && machir.is_phys(v: src)) {
+        const idx = USize(value: dst);
+        if (idx < ivs.len()) {
+            if let .Some(iv) = ivs.get_mut_ptr(index: idx) {
+                if (iv.hint_reg == machir.REG_NONE) { iv.hint_reg = machir.phys_of(v: src); }
+            }
+        }
+    } else if (machir.is_phys(v: dst) && !machir.is_phys(v: src)) {
+        const idx = USize(value: src);
+        if (idx < ivs.len()) {
+            if let .Some(iv) = ivs.get_mut_ptr(index: idx) {
+                if (iv.hint_reg == machir.REG_NONE) { iv.hint_reg = machir.phys_of(v: dst); }
+            }
+        }
+    } else if (!machir.is_phys(v: dst) && !machir.is_phys(v: src) && dst != src) {
+        const di = USize(value: dst);
+        if (di < ivs.len()) {
+            if let .Some(iv) = ivs.get_mut_ptr(index: di) {
+                if (iv.hint_vreg == 0xffffffffu32) { iv.hint_vreg = src; }
+            }
+        }
+    }
+}
+
+function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Result<Void, mem.AllocError> {
+    const nv = USize(value: mf.next_vreg);
+    var ivs = collections.vec_empty<LiveInterval>();
+    defer ivs.deinit(alloc: alloc);
+    var vi = 0usize;
+    for (vi < nv) {
+        _ = ivs.push(alloc: alloc, value: LiveInterval(
+            vreg: UInt32.truncate(value: vi),
+            start: 0x7fffffffi32,
+            end: -1i32,
+            crosses_call: false,
+            forbidden_mask: 0u16,
+            hint_reg: machir.REG_NONE,
+            hint_vreg: 0xffffffffu32,
+            assigned: machir.REG_NONE,
+            spill_off: 0i32,
+        ))?;
+        vi++;
+    }
+
+    // Collect call positions, fixed-register clobbers, block spans, and half-open [start, end) liveness
+    var call_positions = collections.vec_empty<Int32>();
+    defer call_positions.deinit(alloc: alloc);
+    var clobbers = collections.vec_empty<PhysClobber>();
+    defer clobbers.deinit(alloc: alloc);
+    var bb_start = collections.vec_empty<Int32>();
+    defer bb_start.deinit(alloc: alloc);
+    var bb_end = collections.vec_empty<Int32>();
+    defer bb_end.deinit(alloc: alloc);
+    var loop_edges = collections.vec_empty<(UInt32, UInt32)>(); // (target_bb, from_bb)
+    defer loop_edges.deinit(alloc: alloc);
+
+    var pos: Int32 = 0i32;
+    var bi = 0usize;
+    for (bi < mf.blocks.len()) {
+        _ = bb_start.push(alloc: alloc, value: pos)?;
+        // Track last definition of each physical register inside this basic block
+        // (entry block 0 has incoming SysV ABI parameter regs live from pos = -1!).
+        const init_def: Int32 = if (bi == 0usize) { -1i32 } else { pos };
+        var last_def: [16usize]Int32 = [16usize]Int32{
+            init_def, init_def, init_def, init_def, init_def, init_def, init_def, init_def,
+            init_def, init_def, init_def, init_def, init_def, init_def, init_def, init_def,
+        };
+        const blk = &mf.blocks.as_slice()[bi];
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            const inst = blk.insts.as_slice()[ii];
+            switch (inst) {
+                case .MovRR(dst: d, src: s, size: _): {
+                    record_pos(ivs: &ivs, v: s, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: s)?;
+                    record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
+                    record_hint(ivs: &ivs, dst: d, src: s);
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
+                }
+                case .MovImm(dst: d, imm: _, size: _), .LeaStack(dst: d, rbp_off: _), .MovLoadStack(dst: d, rbp_off: _, size: _), .LeaRipSym(dst: d, sym: _), .LoadTlsTpoff(dst: d, sym: _), .SetCC(cc: _, dst: d): {
+                    record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
+                }
+                case .MovLoad(dst: d, base: b, disp: _, size: _), .MovZX(dst: d, src: b, src_size: _), .MovSX(dst: d, src: b, src_size: _), .FpuConv(kind: _, dst: d, src: b): {
+                    record_pos(ivs: &ivs, v: b, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: b)?;
+                    record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
+                }
+                case .MovStore(base: b, disp: _, src: s, size: _), .CmpRR(lhs: b, rhs: s, size: _), .TestRR(lhs: b, rhs: s, size: _): {
+                    record_pos(ivs: &ivs, v: b, pos: pos);
+                    record_pos(ivs: &ivs, v: s, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: b)?;
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: s)?;
+                }
+                case .LockXadd(base: b, src: s, size: _), .LockXchg(base: b, src: s, size: _): {
+                    record_pos(ivs: &ivs, v: b, pos: pos);
+                    record_pos(ivs: &ivs, v: s, pos: pos);
+                    record_pos(ivs: &ivs, v: s, pos: pos + 1i32);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: b)?;
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: s)?;
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: s)?;
+                }
+                case .LockCmpXchg(base: b, src: s, size: _): {
+                    record_pos(ivs: &ivs, v: b, pos: pos);
+                    record_pos(ivs: &ivs, v: s, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: b)?;
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: s)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RAX)?;
+                    last_def[USize(value: machir.REG_RAX)] = pos;
+                    record_clobber(clobbers: &clobbers, alloc: alloc, pos: pos, mask: 1u16 << UInt16(value: machir.REG_RAX))?;
+                }
+                case .FpuBinOp(op: _, dst: d, lhs: l, rhs: r, is_f32: _), .FpuCmp(cc: _, dst: d, lhs: l, rhs: r, is_f32: _), .MovLoadIdx(dst: d, base: l, idx: r, scale: _, size: _): {
+                    record_pos(ivs: &ivs, v: l, pos: pos);
+                    record_pos(ivs: &ivs, v: r, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: l)?;
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: r)?;
+                    record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
+                }
+                case .AddRR(dst: d, src: s, size: _), .SubRR(dst: d, src: s, size: _), .IMulRR(dst: d, src: s, size: _), .AndRR(dst: d, src: s, size: _), .OrRR(dst: d, src: s, size: _), .XorRR(dst: d, src: s, size: _): {
+                    record_pos(ivs: &ivs, v: d, pos: pos);
+                    record_pos(ivs: &ivs, v: s, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: d)?;
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: s)?;
+                    record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
+                }
+                case .ShlCL(dst: d, size: _), .ShrCL(dst: d, size: _), .SarCL(dst: d, size: _): {
+                    record_pos(ivs: &ivs, v: d, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: d)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RCX)?;
+                    record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
+                }
+                case .AddImm(dst: d, imm: _, size: _), .SubImm(dst: d, imm: _, size: _), .AndImm(dst: d, imm: _, size: _), .OrImm(dst: d, imm: _, size: _), .XorImm(dst: d, imm: _, size: _), .ShlImm(dst: d, count: _, size: _), .ShrImm(dst: d, count: _, size: _), .SarImm(dst: d, count: _, size: _), .NegR(dst: d, size: _), .NotR(dst: d, size: _): {
+                    record_pos(ivs: &ivs, v: d, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: d)?;
+                    record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
+                    record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
+                }
+                case .CmpImm(lhs: l, imm: _, size: _), .PushVReg(src: l), .MovStoreStack(rbp_off: _, src: l, size: _): {
+                    record_pos(ivs: &ivs, v: l, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: l)?;
+                }
+                case .IDivR(divisor: l, size: _), .DivR(divisor: l, size: _), .MulR(src: l, size: _): {
+                    record_pos(ivs: &ivs, v: l, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: l)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RAX)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RDX)?;
+                    last_def[USize(value: machir.REG_RAX)] = pos;
+                    last_def[USize(value: machir.REG_RDX)] = pos;
+                    record_clobber(clobbers: &clobbers, alloc: alloc, pos: pos, mask: (1u16 << UInt16(value: machir.REG_RAX)) | (1u16 << UInt16(value: machir.REG_RDX)))?;
+                }
+                case .CQO: {
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RAX)?;
+                    last_def[USize(value: machir.REG_RDX)] = pos;
+                    record_clobber(clobbers: &clobbers, alloc: alloc, pos: pos, mask: 1u16 << UInt16(value: machir.REG_RDX))?;
+                }
+                case .DefVReg(dst: d): {
+                    // Marks a BlockParam live-in at the exact start of its basic block (pos = bb_start)
+                    record_pos(ivs: &ivs, v: d, pos: pos);
+                }
+                case .RepMovsb, .RepMovsq: {
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RDI)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RSI)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RCX)?;
+                    last_def[USize(value: machir.REG_RDI)] = pos;
+                    last_def[USize(value: machir.REG_RSI)] = pos;
+                    last_def[USize(value: machir.REG_RCX)] = pos;
+                    record_clobber(clobbers: &clobbers, alloc: alloc, pos: pos, mask: (1u16 << UInt16(value: machir.REG_RDI)) | (1u16 << UInt16(value: machir.REG_RSI)) | (1u16 << UInt16(value: machir.REG_RCX)))?;
+                }
+                case .RepStosb, .RepStosq: {
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RDI)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RAX)?;
+                    record_phys_reg_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, r: machir.REG_RCX)?;
+                    last_def[USize(value: machir.REG_RDI)] = pos;
+                    last_def[USize(value: machir.REG_RAX)] = pos;
+                    last_def[USize(value: machir.REG_RCX)] = pos;
+                    record_clobber(clobbers: &clobbers, alloc: alloc, pos: pos, mask: (1u16 << UInt16(value: machir.REG_RDI)) | (1u16 << UInt16(value: machir.REG_RAX)) | (1u16 << UInt16(value: machir.REG_RCX)))?;
+                }
+                case .CallSym(sym: _), .Syscall: {
+                    last_def[USize(value: machir.REG_RAX)] = pos;
+                    last_def[USize(value: machir.REG_RDX)] = pos;
+                    last_def[USize(value: machir.REG_RCX)] = pos;
+                    last_def[USize(value: machir.REG_RSI)] = pos;
+                    last_def[USize(value: machir.REG_RDI)] = pos;
+                    last_def[USize(value: machir.REG_R8)] = pos;
+                    last_def[USize(value: machir.REG_R9)] = pos;
+                    _ = call_positions.push(alloc: alloc, value: pos)?;
+                }
+                case .CallReg(reg: r): {
+                    record_pos(ivs: &ivs, v: r, pos: pos);
+                    record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: r)?;
+                    last_def[USize(value: machir.REG_RAX)] = pos;
+                    last_def[USize(value: machir.REG_RDX)] = pos;
+                    last_def[USize(value: machir.REG_RCX)] = pos;
+                    last_def[USize(value: machir.REG_RSI)] = pos;
+                    last_def[USize(value: machir.REG_RDI)] = pos;
+                    last_def[USize(value: machir.REG_R8)] = pos;
+                    last_def[USize(value: machir.REG_R9)] = pos;
+                    _ = call_positions.push(alloc: alloc, value: pos)?;
+                }
+                case .Jmp(target_bb: t), .Jcc(cc: _, target_bb: t): {
+                    if (USize(value: t) <= bi) {
+                        _ = loop_edges.push(alloc: alloc, value: (t, UInt32.truncate(value: bi)))?;
+                    }
+                }
+                default: {}
+            }
+            pos += 2i32;
+            ii++;
+        }
+        _ = bb_end.push(alloc: alloc, value: pos)?;
+        bi++;
+    }
+
+    // Extend live intervals across all backward edges to a fixed point (Wimmer & Franz CGO 2010).
+    // Must use `iv.end >= lstart` (values used at the very first instruction of hdr_bb are live-in!)
+    // and iterate to fixed point so chained backward edges (e.g. b7 -> b4, b5 -> b3) propagate fully.
+    var ext_changed = true;
+    for (ext_changed) {
+        ext_changed = false;
+        var lei = 0usize;
+        for (lei < loop_edges.len()) {
+            const (hdr_bb, tail_bb) = loop_edges.as_slice()[lei];
+            const lstart = bb_start.as_slice()[USize(value: hdr_bb)];
+            const lend = bb_end.as_slice()[USize(value: tail_bb)];
+            vi = 0usize;
+            for (vi < nv) {
+                if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
+                    if (iv.start <= lstart && iv.end >= lstart && iv.end < lend) {
+                        iv.end = lend;
+                        ext_changed = true;
+                    }
+                }
+                vi++;
+            }
+            lei++;
+        }
+    }
+
+    // Mark intervals crossing a call/syscall or fixed-register clobber!
+    var order = collections.vec_empty<UInt32>();
+    defer order.deinit(alloc: alloc);
+    vi = 0usize;
+    for (vi < nv) {
+        if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
+            if (iv.end >= iv.start) {
+                var ci = 0usize;
+                for (ci < call_positions.len()) {
+                    const cp = call_positions.as_slice()[ci];
+                    if (iv.start < cp && cp < iv.end) {
+                        iv.crosses_call = true;
+                        break;
+                    }
+                    ci++;
+                }
+                var cli = 0usize;
+                for (cli < clobbers.len()) {
+                    const cl = clobbers.as_slice()[cli];
+                    if (cl.start == cl.end) {
+                        if (iv.start < cl.start && cl.start < iv.end) {
+                            iv.forbidden_mask = iv.forbidden_mask | cl.mask;
+                        }
+                    } else if (iv.start < cl.end && cl.start < iv.end) {
+                        iv.forbidden_mask = iv.forbidden_mask | cl.mask;
+                    }
+                    cli++;
+                }
+                _ = order.push(alloc: alloc, value: UInt32.truncate(value: vi))?;
+            }
+        }
+        vi++;
+    }
+
+    // Sort active intervals by start position (insertion sort — nearly sorted in SSA order -> O(N)!)
+    var oi = 1usize;
+    for (oi < order.len()) {
+        var j = oi;
+        for (j > 0usize) {
+            const a = order.as_slice()[j - 1usize];
+            const b = order.as_slice()[j];
+            if (ivs.as_slice()[USize(value: a)].start <= ivs.as_slice()[USize(value: b)].start) { break; }
+            _ = order.set(index: j - 1usize, value: b);
+            _ = order.set(index: j, value: a);
+            j--;
+        }
+        oi++;
+    }
+
+    // Linear scan allocation with half-open [start, end) expiration!
+    var active = collections.vec_empty<UInt32>();
+    defer active.deinit(alloc: alloc);
+    var used_regs_mask: UInt16 = 0u16;
+    var cur_frame = mf.frame_size;
+
+    oi = 0usize;
+    for (oi < order.len()) {
+        const vid = order.as_slice()[oi];
+        const cur_start = ivs.as_slice()[USize(value: vid)].start;
+        const crosses = ivs.as_slice()[USize(value: vid)].crosses_call;
+        const forbidden = ivs.as_slice()[USize(value: vid)].forbidden_mask;
+        const hint = ivs.as_slice()[USize(value: vid)].hint_reg;
+        const hv = ivs.as_slice()[USize(value: vid)].hint_vreg;
+
+        // Expire intervals with end <= cur_start (half-open Wimmer & Franz boundary!)
+        var ai = 0usize;
+        for (ai < active.len()) {
+            const aid = active.as_slice()[ai];
+            if (ivs.as_slice()[USize(value: aid)].end <= cur_start) {
+                const r = ivs.as_slice()[USize(value: aid)].assigned;
+                if (r != machir.REG_NONE) {
+                    used_regs_mask = used_regs_mask & (0xffffu16 ^ (1u16 << UInt16(value: r)));
+                }
+                _ = active.swap_remove(index: ai);
+            } else {
+                ai++;
+            }
+        }
+
+        // Try preferred coalescing hint register first (phys hint, then vreg-to-vreg coalescing hint!)
+        var pref_reg = hint;
+        if (pref_reg == machir.REG_NONE && hv != 0xffffffffu32 && USize(value: hv) < nv) {
+            pref_reg = ivs.as_slice()[USize(value: hv)].assigned;
+        }
+        var chosen = machir.REG_NONE;
+        if (pref_reg != machir.REG_NONE && pref_reg != machir.REG_RSP && pref_reg != machir.REG_RBP && pref_reg != machir.REG_R10 && pref_reg != machir.REG_R11) {
+            const bit = 1u16 << UInt16(value: pref_reg);
+            if ((used_regs_mask & bit) == 0u16 && (forbidden & bit) == 0u16 && (!crosses || (CALLEE_SAVED_MASK & bit) != 0u16)) {
+                chosen = pref_reg;
+            }
+        }
+        // Otherwise pick first free register from ALLOC_REGS
+        if (chosen == machir.REG_NONE) {
+            var ri = 0usize;
+            for (ri < 12usize) {
+                const cand = ALLOC_REGS[ri];
+                const bit = 1u16 << UInt16(value: cand);
+                if ((used_regs_mask & bit) == 0u16 && (forbidden & bit) == 0u16) {
+                    if (!crosses || (CALLEE_SAVED_MASK & bit) != 0u16) {
+                        chosen = cand;
+                        break;
+                    }
+                }
+                ri++;
+            }
+        }
+
+        if (chosen != machir.REG_NONE) {
+            const bit = 1u16 << UInt16(value: chosen);
+            used_regs_mask = used_regs_mask | bit;
+            if ((CALLEE_SAVED_MASK & bit) != 0u16) {
+                mf.callee_saved_mask = mf.callee_saved_mask | bit;
+            }
+            if let .Some(iv) = ivs.get_mut_ptr(index: USize(value: vid)) {
+                iv.assigned = chosen;
+            }
+            _ = active.push(alloc: alloc, value: vid)?;
+        } else {
+            // Spill to a new 8-byte RBP-relative stack slot
+            cur_frame = (cur_frame + 15u64) & (0xffffffffffffffffu64 ^ 7u64);
+            if let .Some(iv) = ivs.get_mut_ptr(index: USize(value: vid)) {
+                iv.spill_off = 0i32 - Int32.truncate(value: cur_frame);
+            }
+        }
+        oi++;
+    }
+
+    // Reserve 16-byte-aligned space immediately below RBP for pushed callee-saved registers
+    // so local stack slots and spill slots never overlap `[rbp - saved_bytes .. rbp)`.
+    var saved_count = 0u64;
+    var sr: UInt8 = 0u8;
+    for (sr < 16u8) {
+        if ((mf.callee_saved_mask & (1u16 << UInt16(value: sr))) != 0u16) {
+            saved_count++;
+        }
+        sr++;
+    }
+    const saved_shift_u64 = ((saved_count * 8u64) + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+    const saved_shift = Int32.truncate(value: saved_shift_u64);
+    if (saved_shift > 0i32) {
+        vi = 0usize;
+        for (vi < nv) {
+            if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
+                if (iv.spill_off < 0i32) {
+                    iv.spill_off -= saved_shift;
+                }
+            }
+            vi++;
+        }
+    }
+
+    mf.frame_size = (cur_frame + saved_shift_u64 + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+
+    // Rewrite every MachBlock replacing virtual registers with physical registers (+ R10/R11 spill reloads/stores)
+    bi = 0usize;
+    for (bi < mf.blocks.len()) {
+        var new_insts = collections.vec_empty<machir.MachInst>();
+        errdefer new_insts.deinit(alloc: alloc);
+
+        const old_len = mf.blocks.as_slice()[bi].insts.len();
+        var ii = 0usize;
+        for (ii < old_len) {
+            const inst = mf.blocks.as_slice()[bi].insts.as_slice()[ii];
+            rewrite_inst(alloc: alloc, inst: inst, ivs: ivs.as_slice(), saved_shift: saved_shift, out: &new_insts)?;
+            ii++;
+        }
+        if let .Some(blk) = mf.blocks.get_mut_ptr(index: bi) {
+            blk.insts.deinit(alloc: alloc);
+            blk.insts = new_insts;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+function load_vreg(
+    alloc: mem.Allocator,
+    v: UInt32,
+    scratch: UInt8,
+    ivs: []const LiveInterval,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<UInt32, mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok(v); }
+    const iv = ivs[USize(value: v)];
+    if (iv.assigned != machir.REG_NONE) { return .Ok(machir.phys_vreg(reg: iv.assigned)); }
+    const s = machir.phys_vreg(reg: scratch);
+    _ = out.push(alloc: alloc, value: .MovLoad(dst: s, base: machir.phys_vreg(reg: machir.REG_RBP), disp: iv.spill_off, size: 8u8))?;
+    return .Ok(s);
+}
+
+function dst_vreg(v: UInt32, scratch: UInt8, ivs: []const LiveInterval): UInt32 {
+    if (machir.is_phys(v: v)) { return v; }
+    const iv = ivs[USize(value: v)];
+    if (iv.assigned != machir.REG_NONE) { return machir.phys_vreg(reg: iv.assigned); }
+    return machir.phys_vreg(reg: scratch);
+}
+
+function store_if_spilled(
+    alloc: mem.Allocator,
+    v: UInt32,
+    scratch: UInt8,
+    ivs: []const LiveInterval,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok(()); }
+    const iv = ivs[USize(value: v)];
+    if (iv.assigned == machir.REG_NONE && iv.spill_off != 0i32) {
+        _ = out.push(alloc: alloc, value: .MovStore(base: machir.phys_vreg(reg: machir.REG_RBP), disp: iv.spill_off, src: machir.phys_vreg(reg: scratch), size: 8u8))?;
+    }
+    return .Ok(());
+}
+
+function rewrite_inst(
+    alloc: mem.Allocator,
+    inst: machir.MachInst,
+    ivs: []const LiveInterval,
+    saved_shift: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    switch (inst) {
+        case .MovRR(dst: d, src: s, size: sz): {
+            // Never clobber R10 (Linux syscall arg4) when reloading a spilled source into a physical arg register!
+            const src_scratch = if (machir.is_phys(v: d)) { machir.REG_R11 } else { machir.REG_R10 };
+            const ps = load_vreg(alloc: alloc, v: s, scratch: src_scratch, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R11, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovRR(dst: pd, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+        }
+        case .MovImm(dst: d, imm: imm, size: sz): {
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovImm(dst: pd, imm: imm, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .LeaStack(dst: d, rbp_off: off): {
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .LeaStack(dst: pd, rbp_off: off - saved_shift))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .MovLoadStack(dst: d, rbp_off: off, size: sz): {
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovLoad(dst: pd, base: machir.phys_vreg(reg: machir.REG_RBP), disp: off - saved_shift, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .MovStoreStack(rbp_off: off, src: s, size: sz): {
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovStore(base: machir.phys_vreg(reg: machir.REG_RBP), disp: off - saved_shift, src: ps, size: sz))?;
+        }
+        case .LeaRipSym(dst: d, sym: sym): {
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .LeaRipSym(dst: pd, sym: sym))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .MovLoad(dst: d, base: b, disp: disp, size: sz): {
+            const pb = load_vreg(alloc: alloc, v: b, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R11, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovLoad(dst: pd, base: pb, disp: disp, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+        }
+        case .MovLoadIdx(dst: d, base: b, idx: ix, scale: sc, size: sz): {
+            const pb = load_vreg(alloc: alloc, v: b, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pix = load_vreg(alloc: alloc, v: ix, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovLoadIdx(dst: pd, base: pb, idx: pix, scale: sc, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .MovStore(base: b, disp: disp, src: s, size: sz): {
+            const pb = load_vreg(alloc: alloc, v: b, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovStore(base: pb, disp: disp, src: ps, size: sz))?;
+        }
+        case .AddRR(dst: d, src: s, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .AddRR(dst: pd, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .SubRR(dst: d, src: s, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .SubRR(dst: pd, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .IMulRR(dst: d, src: s, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .IMulRR(dst: pd, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .AndRR(dst: d, src: s, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .AndRR(dst: pd, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .OrRR(dst: d, src: s, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .OrRR(dst: pd, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .XorRR(dst: d, src: s, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .XorRR(dst: pd, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .CmpRR(lhs: l, rhs: r, size: sz): {
+            const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .CmpRR(lhs: pl, rhs: pr, size: sz))?;
+        }
+        case .TestRR(lhs: l, rhs: r, size: sz): {
+            const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .TestRR(lhs: pl, rhs: pr, size: sz))?;
+        }
+        case .SetCC(cc: cc, dst: d): {
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .SetCC(cc: cc, dst: pd))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .MovZX(dst: d, src: s, src_size: ssz): {
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R11, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovZX(dst: pd, src: ps, src_size: ssz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+        }
+        case .MovSX(dst: d, src: s, src_size: ssz): {
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R11, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovSX(dst: pd, src: ps, src_size: ssz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+        }
+        case .NegR(dst: d, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .NegR(dst: pd, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .NotR(dst: d, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .NotR(dst: pd, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .ShlCL(dst: d, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShlCL(dst: pd, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .ShrCL(dst: d, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShrCL(dst: pd, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .SarCL(dst: d, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .SarCL(dst: pd, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .IDivR(divisor: r, size: sz): {
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .IDivR(divisor: pr, size: sz))?;
+        }
+        case .DivR(divisor: r, size: sz): {
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .DivR(divisor: pr, size: sz))?;
+        }
+        case .MulR(src: r, size: sz): {
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .MulR(src: pr, size: sz))?;
+        }
+        case .CallReg(reg: r): {
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .CallReg(reg: pr))?;
+        }
+        case .PushVReg(src: s): {
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .PushR(reg: machir.phys_of(v: ps)))?;
+        }
+        case .LoadTlsTpoff(dst: d, sym: sym): {
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .LoadTlsTpoff(dst: pd, sym: sym))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .LockXadd(base: b, src: s, size: sz): {
+            const pb = load_vreg(alloc: alloc, v: b, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .LockXadd(base: pb, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+        }
+        case .LockXchg(base: b, src: s, size: sz): {
+            const pb = load_vreg(alloc: alloc, v: b, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .LockXchg(base: pb, src: ps, size: sz))?;
+            store_if_spilled(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+        }
+        case .LockCmpXchg(base: b, src: s, size: sz): {
+            const pb = load_vreg(alloc: alloc, v: b, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .LockCmpXchg(base: pb, src: ps, size: sz))?;
+        }
+        case .FpuBinOp(op: fop, dst: d, lhs: l, rhs: r, is_f32: f32): {
+            const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .FpuBinOp(op: fop, dst: pd, lhs: pl, rhs: pr, is_f32: f32))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .FpuCmp(cc: cc, dst: d, lhs: l, rhs: r, is_f32: f32): {
+            const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .FpuCmp(cc: cc, dst: pd, lhs: pl, rhs: pr, is_f32: f32))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .FpuConv(kind: k, dst: d, src: s): {
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            const pd = dst_vreg(v: d, scratch: machir.REG_R11, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .FpuConv(kind: k, dst: pd, src: ps))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+        }
+        case .AddImm(dst: d, imm: imm, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .AddImm(dst: pd, imm: imm, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .SubImm(dst: d, imm: imm, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .SubImm(dst: pd, imm: imm, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .AndImm(dst: d, imm: imm, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .AndImm(dst: pd, imm: imm, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .OrImm(dst: d, imm: imm, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .OrImm(dst: pd, imm: imm, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .XorImm(dst: d, imm: imm, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .XorImm(dst: pd, imm: imm, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .ShlImm(dst: d, count: c, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShlImm(dst: pd, count: c, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .ShrImm(dst: d, count: c, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShrImm(dst: pd, count: c, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .SarImm(dst: d, count: c, size: sz): {
+            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .SarImm(dst: pd, count: c, size: sz))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
+        case .CmpImm(lhs: l, imm: imm, size: sz): {
+            const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .CmpImm(lhs: pl, imm: imm, size: sz))?;
+        }
+        case .DefVReg(dst: _): {
+            // Pseudo-instruction for BlockParam liveness anchor: emits zero machine code.
+        }
+        default: {
+            _ = out.push(alloc: alloc, value: inst)?;
+        }
+    }
+    return .Ok(());
+}

@@ -1,0 +1,591 @@
+//! `storage` package facade: thread-safe durable KV engine backed by `MemStore` + binary WAL + atomic compaction.
+
+import builtin;
+import std.collections;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem;
+import std.option;
+import std.os;
+import std.result;
+import std.sync;
+import std.testing;
+import std.thread;
+import std.time;
+
+public import storage.error as error;
+public import storage.wal as wal;
+public import storage.store as store;
+
+public type EngineConfig struct {
+    public wal_path: []const Byte
+    public sync_on_write: Bool
+    public max_key_bytes: USize
+    public max_value_bytes: USize
+    public compact_threshold_bytes: UInt64
+}
+
+implement EngineConfig {
+    public function default_for(wal_path: []const Byte): EngineConfig {
+        return EngineConfig(
+            wal_path: wal_path,
+            sync_on_write: false,
+            max_key_bytes: 4096usize,
+            max_value_bytes: 1048576usize,
+            compact_threshold_bytes: 4194304u64,
+        );
+    }
+}
+
+public type EngineStats struct {
+    public store_stats: store.StoreStats
+    public wal_bytes: UInt64
+    public compactions: UInt64
+    public recovered_records: UInt64
+    public truncated_tail_bytes: USize
+}
+
+type EngineInner struct {
+    mem_store: store.MemStore
+    wal_writer: option.Option<wal.WalWriter>
+    wal_path: collections.String
+    alloc: mem.Allocator
+    max_key_bytes: USize
+    max_value_bytes: USize
+    compact_threshold_bytes: UInt64
+    sync_on_write: Bool
+    compactions: UInt64
+    recovered_records: UInt64
+    truncated_tail_bytes: USize
+}
+
+public type Engine struct {
+    lock: sync.RwLock<EngineInner>
+    io_ctx: io.Io
+}
+
+public function now_unix_ms(): UInt64 {
+    const st = time.SystemTime.now();
+    const secs = st.unix_secs();
+    const nsec = st.nsec();
+    if (secs <= 0i64) {
+        return 0u64;
+    }
+    return UInt64.bit_cast(value: secs) * 1000u64 + UInt64.bit_cast(value: nsec) / 1000000u64;
+}
+
+implement Engine {
+    /// Opens (or creates) a durable KV engine at `cfg.wal_path`, replaying any existing WAL
+    /// and repairing incomplete trailing crash frames automatically.
+    public function open(
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        cfg: EngineConfig,
+    ): result.Result<Engine, error.StorageError> {
+        if (cfg.max_key_bytes == 0usize || cfg.max_value_bytes == 0usize) {
+            return .Err(error.StorageError.InvalidConfig);
+        }
+
+        var path_str = collections.String.from_bytes(alloc: alloc, bytes: cfg.wal_path)?;
+        errdefer path_str.deinit(alloc: alloc);
+
+        var ms = store.MemStore.init();
+        errdefer ms.deinit(alloc: alloc);
+
+        var recovered = 0u64;
+        var tail_bytes = 0usize;
+        var writer_opt: option.Option<wal.WalWriter> = .None;
+
+        if (len(value: cfg.wal_path) > 0usize && !ctx.is_mock) {
+            if (fs.exists(ctx: ctx, path: cfg.wal_path)) {
+                var raw = fs.read_file(ctx: ctx, alloc: alloc, path: cfg.wal_path)?;
+                defer raw.deinit(alloc: alloc);
+
+                var records = collections.vec_empty<wal.WalRecordMeta>();
+                defer records.deinit(alloc: alloc);
+
+                const summary = wal.scan_wal_records(
+                    alloc: alloc,
+                    buf: raw.as_slice(),
+                    max_key_bytes: cfg.max_key_bytes,
+                    max_val_bytes: cfg.max_value_bytes,
+                    out_records: &records,
+                )?;
+
+                const data_slice = raw.as_slice();
+                var idx = 0usize;
+                for (idx < records.len()) {
+                    if let .Some(rec) = records.get(index: idx) {
+                        const k = wal.record_key_view(buf: data_slice, meta: rec);
+                        const v = wal.record_val_view(buf: data_slice, meta: rec);
+                        if (rec.op == wal.WAL_OP_SET) {
+                            ms.set(
+                                alloc: alloc,
+                                key: k,
+                                val: v,
+                                expire_at_ms: rec.expire_at_ms,
+                                seq: rec.seq,
+                            )?;
+                        } else if (rec.op == wal.WAL_OP_DEL) {
+                            _ = ms.delete(alloc: alloc, key: k);
+                            ms.advance_seq(seen_seq: rec.seq);
+                        } else {
+                            ms.advance_seq(seen_seq: rec.seq);
+                        }
+                    }
+                    idx++;
+                }
+
+                recovered = summary.records_applied;
+                tail_bytes = summary.truncated_tail_bytes;
+                if (tail_bytes > 0usize) {
+                    wal.repair_truncated_tail(
+                        ctx: ctx,
+                        path: cfg.wal_path,
+                        valid_end_offset: summary.valid_end_offset,
+                    )?;
+                }
+            }
+
+            const w = wal.WalWriter.open(ctx: ctx, path: cfg.wal_path, sync_on_write: cfg.sync_on_write)?;
+            writer_opt = .Some(w);
+        }
+
+        const inner = EngineInner(
+            mem_store: ms,
+            wal_writer: writer_opt,
+            wal_path: path_str,
+            alloc: alloc,
+            max_key_bytes: cfg.max_key_bytes,
+            max_value_bytes: cfg.max_value_bytes,
+            compact_threshold_bytes: cfg.compact_threshold_bytes,
+            sync_on_write: cfg.sync_on_write,
+            compactions: 0u64,
+            recovered_records: recovered,
+            truncated_tail_bytes: tail_bytes,
+        );
+        return .Ok(Engine(
+            lock: sync.rwlock_init<EngineInner>(value: inner),
+            io_ctx: ctx,
+        ));
+    }
+
+    public function set(
+        self: *const Self,
+        key: []const Byte,
+        val: []const Byte,
+        ttl_secs: UInt64,
+    ): result.Result<Void, error.StorageError> {
+        const inner = self.lock.write_lock();
+        defer self.lock.write_unlock();
+
+        const klen = len(value: key);
+        const vlen = len(value: val);
+        if (klen == 0usize || klen > inner.max_key_bytes) {
+            return .Err(error.StorageError.InvalidKey);
+        }
+        if (vlen > inner.max_value_bytes) {
+            return .Err(error.StorageError.ValueTooLarge);
+        }
+
+        var expire_at = 0u64;
+        if (ttl_secs > 0u64) {
+            const max_ttl_secs: UInt64 = 31536000000u64; // ~1000 years, avoids overflow trap
+            const clamped_ttl = if (ttl_secs > max_ttl_secs) { max_ttl_secs } else { ttl_secs };
+            const now = now_unix_ms();
+            const delta_ms = clamped_ttl * 1000u64;
+            const u64_max: UInt64 = 18446744073709551615u64;
+            if (now > u64_max - delta_ms) {
+                expire_at = u64_max;
+            } else {
+                expire_at = now + delta_ms;
+            }
+        }
+        const seq = inner.mem_store.alloc_seq();
+
+        if let .Some(w) = inner.wal_writer.take() {
+            var writer = w;
+            defer { inner.wal_writer = .Some(writer); }
+            _ = writer.append_record(
+                alloc: inner.alloc,
+                op: wal.WAL_OP_SET,
+                seq: seq,
+                expire_at_ms: expire_at,
+                key: key,
+                val: val,
+            )?;
+        }
+
+        inner.mem_store.set(
+            alloc: inner.alloc,
+            key: key,
+            val: val,
+            expire_at_ms: expire_at,
+            seq: seq,
+        )?;
+        return .Ok();
+    }
+
+    public function get(
+        self: *const Self,
+        out_alloc: mem.Allocator,
+        key: []const Byte,
+    ): result.Result<option.Option<collections.Vec<Byte>>, error.StorageError> {
+        const inner = self.lock.read_lock();
+        defer self.lock.read_unlock();
+
+        return inner.mem_store.get_copy(out_alloc: out_alloc, key: key, now_ms: 0u64);
+    }
+
+    public function get_with_version(
+        self: *const Self,
+        out_alloc: mem.Allocator,
+        key: []const Byte,
+    ): result.Result<option.Option<(collections.Vec<Byte>, UInt64)>, error.StorageError> {
+        const inner = self.lock.read_lock();
+        defer self.lock.read_unlock();
+
+        return inner.mem_store.get_copy_with_version(out_alloc: out_alloc, key: key, now_ms: 0u64);
+    }
+
+    public function exists(self: *const Self, key: []const Byte): Bool {
+        const inner = self.lock.read_lock();
+        defer self.lock.read_unlock();
+
+        return inner.mem_store.exists(key: key, now_ms: 0u64);
+    }
+
+    public function delete(self: *const Self, key: []const Byte): result.Result<Bool, error.StorageError> {
+        const inner = self.lock.write_lock();
+        defer self.lock.write_unlock();
+
+        if (!inner.mem_store.exists(key: key, now_ms: 0u64)) {
+            _ = inner.mem_store.delete(alloc: inner.alloc, key: key);
+            return .Ok(false);
+        }
+        const seq = inner.mem_store.alloc_seq();
+        if let .Some(w) = inner.wal_writer.take() {
+            var writer = w;
+            defer { inner.wal_writer = .Some(writer); }
+            _ = writer.append_record(
+                alloc: inner.alloc,
+                op: wal.WAL_OP_DEL,
+                seq: seq,
+                expire_at_ms: 0u64,
+                key: key,
+                val: "",
+            )?;
+        }
+        const existed = inner.mem_store.delete(alloc: inner.alloc, key: key);
+        return .Ok(existed);
+    }
+
+    public function incr_by(
+        self: *const Self,
+        key: []const Byte,
+        delta: Int64,
+    ): result.Result<Int64, error.StorageError> {
+        const inner = self.lock.write_lock();
+        defer self.lock.write_unlock();
+
+        if (len(value: key) == 0usize || len(value: key) > inner.max_key_bytes) {
+            return .Err(error.StorageError.InvalidKey);
+        }
+
+        const now = now_unix_ms();
+        const seq = inner.mem_store.alloc_seq();
+        const next_val = inner.mem_store.incr_by(
+            alloc: inner.alloc,
+            key: key,
+            delta: delta,
+            now_ms: now,
+            seq: seq,
+        )?;
+
+        if let .Some(w) = inner.wal_writer.take() {
+            var writer = w;
+            defer { inner.wal_writer = .Some(writer); }
+            var num_buf: [32usize]Byte;
+            const formatted = fmt.buf_print!(buf: num_buf[0usize:32usize], format: "{v}", v: next_val);
+            var keep_exp = 0u64;
+            if let .Some(meta) = inner.mem_store.get_meta(key: key, now_ms: now) {
+                keep_exp = meta.expire_at_ms;
+            }
+            _ = writer.append_record(
+                alloc: inner.alloc,
+                op: wal.WAL_OP_SET,
+                seq: seq,
+                expire_at_ms: keep_exp,
+                key: key,
+                val: formatted,
+            )?;
+        }
+
+        return .Ok(next_val);
+    }
+
+    public function keys(
+        self: *const Self,
+        out_alloc: mem.Allocator,
+        prefix: []const Byte,
+        limit: USize,
+        out: *collections.Vec<collections.String>,
+    ): result.Result<USize, error.StorageError> {
+        const inner = self.lock.read_lock();
+        defer self.lock.read_unlock();
+
+        return inner.mem_store.keys_with_prefix(
+            out_alloc: out_alloc,
+            prefix: prefix,
+            now_ms: now_unix_ms(),
+            limit: limit,
+            out: out,
+        );
+    }
+
+    /// Performs atomic WAL compaction: writes all live entries to `<wal_path>.compact.tmp`,
+    /// fsyncs it, atomically renames over `<wal_path>`, and reopens the WAL writer.
+    public function compact(self: *const Self): result.Result<UInt64, error.StorageError> {
+        const inner = self.lock.write_lock();
+        defer self.lock.write_unlock();
+
+        const now = now_unix_ms();
+        _ = inner.mem_store.purge_expired(alloc: inner.alloc, now_ms: now)?;
+
+        if (inner.wal_path.is_empty() || self.io_ctx.is_mock) {
+            inner.compactions += 1u64;
+            return .Ok(0u64);
+        }
+
+        var tmp_path = collections.String.from_bytes(alloc: inner.alloc, bytes: inner.wal_path.as_bytes())?;
+        defer tmp_path.deinit(alloc: inner.alloc);
+        _ = tmp_path.push_str(alloc: inner.alloc, text: ".compact.tmp")?;
+
+        var snap = collections.vec_empty<store.SnapshotItem>();
+        defer {
+            var i = 0usize;
+            for (i < snap.len()) {
+                if let .Some(item) = snap.get_mut_ptr(index: i) {
+                    item.deinit(alloc: inner.alloc);
+                }
+                i++;
+            }
+            snap.deinit(alloc: inner.alloc);
+        }
+        _ = inner.mem_store.snapshot_live(out_alloc: inner.alloc, now_ms: now, out: &snap)?;
+
+        var tmp_file = fs.File.create(ctx: self.io_ctx, path: tmp_path.as_bytes())?;
+        defer tmp_file.close();
+        var frame_buf = collections.vec_empty<Byte>();
+        defer frame_buf.deinit(alloc: inner.alloc);
+
+        var written_bytes = 0u64;
+        var idx = 0usize;
+        for (idx < snap.len()) {
+            if let .Some(item) = snap.get_mut_ptr(index: idx) {
+                frame_buf.clear();
+                const flen = wal.encode_frame_into(
+                    alloc: inner.alloc,
+                    out: &frame_buf,
+                    op: wal.WAL_OP_SET,
+                    seq: item.version,
+                    expire_at_ms: item.expire_at_ms,
+                    key: item.key.as_slice(),
+                    val: item.val.as_slice(),
+                )?;
+                _ = tmp_file.write_all(data: frame_buf.as_slice())?;
+                written_bytes += UInt64(value: flen);
+            }
+            idx++;
+        }
+
+        const cp_seq = inner.mem_store.alloc_seq();
+        frame_buf.clear();
+        const cp_len = wal.encode_frame_into(
+            alloc: inner.alloc,
+            out: &frame_buf,
+            op: wal.WAL_OP_CHECKPOINT,
+            seq: cp_seq,
+            expire_at_ms: 0u64,
+            key: "",
+            val: "",
+        )?;
+        _ = tmp_file.write_all(data: frame_buf.as_slice())?;
+        written_bytes += UInt64(value: cp_len);
+
+        _ = tmp_file.sync_all()?;
+        tmp_file.close();
+
+        if let .Some(old_w) = inner.wal_writer.take() {
+            var owned_w = old_w;
+            owned_w.close(alloc: inner.alloc);
+        }
+
+        const ren_res = fs.rename(ctx: self.io_ctx, old_path: tmp_path.as_bytes(), new_path: inner.wal_path.as_bytes());
+        if (ren_res.is_err()) {
+            if let .Ok(reopened) = wal.WalWriter.open(
+                ctx: self.io_ctx,
+                path: inner.wal_path.as_bytes(),
+                sync_on_write: inner.sync_on_write,
+            ) {
+                inner.wal_writer = .Some(reopened);
+            }
+            _ = ren_res?;
+        }
+        const new_w = wal.WalWriter.open(
+            ctx: self.io_ctx,
+            path: inner.wal_path.as_bytes(),
+            sync_on_write: inner.sync_on_write,
+        )?;
+        inner.wal_writer = .Some(new_w);
+        inner.compactions += 1u64;
+        return .Ok(written_bytes);
+    }
+
+    public function stats(self: *const Self): EngineStats {
+        const inner = self.lock.read_lock();
+        defer self.lock.read_unlock();
+
+        var wal_bytes = 0u64;
+        if let .Some(w) = inner.wal_writer {
+            wal_bytes = w.bytes_on_disk();
+        }
+        return EngineStats(
+            store_stats: inner.mem_store.stats(),
+            wal_bytes: wal_bytes,
+            compactions: inner.compactions,
+            recovered_records: inner.recovered_records,
+            truncated_tail_bytes: inner.truncated_tail_bytes,
+        );
+    }
+
+    public function close(self: *Self) {
+        const inner = self.lock.write_lock();
+        defer self.lock.write_unlock();
+
+        if let .Some(w) = inner.wal_writer {
+            var owned_w = w;
+            owned_w.close(alloc: inner.alloc);
+            inner.wal_writer = .None;
+        }
+        inner.mem_store.deinit(alloc: inner.alloc);
+        inner.wal_path.deinit(alloc: inner.alloc);
+    }
+}
+
+@test
+function test_engine_wal_persistence_recovery_and_compaction(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    const sys_io = io.Io.system();
+    const pid = os.getpid();
+
+    var path_buf: [128usize]Byte;
+    const wal_path = fmt.buf_print!(buf: path_buf[0usize:128usize], format: "/tmp/tmz_kvs_test_wal_{pid}.wal", pid: pid);
+    _ = fs.remove_file(ctx: sys_io, path: wal_path);
+    defer { _ = fs.remove_file(ctx: sys_io, path: wal_path); }
+
+    var cfg = EngineConfig.default_for(wal_path: wal_path);
+    cfg.sync_on_write = true;
+
+    // Session 1: write, overwrite, delete, incr
+    {
+        var eng = Engine.open(ctx: sys_io, alloc: alloc, cfg: cfg).expect(message: "open 1");
+        defer eng.close();
+
+        eng.set(key: "k1", val: "v1", ttl_secs: 0u64).expect(message: "set k1");
+        eng.set(key: "k1", val: "v1-updated", ttl_secs: 0u64).expect(message: "update k1");
+        eng.set(key: "k2", val: "to-delete", ttl_secs: 0u64).expect(message: "set k2");
+        _ = eng.delete(key: "k2").expect(message: "del k2");
+        const c = eng.incr_by(key: "hits", delta: 5i64).expect(message: "incr");
+        testing.expect_eq_i64(actual: c, expected: 5i64, message: "hits 5");
+    }
+
+    // Append garbage partial bytes to simulate mid-write crash.
+    {
+        var f = fs.File.open_append(ctx: sys_io, path: wal_path).expect(message: "append crash bytes");
+        defer f.close();
+        _ = f.write_all(data: "TZWLpartial-crash-frame").expect(message: "write partial");
+    }
+
+    // Session 2: reopen and verify crash recovery + compaction
+    {
+        var eng2 = Engine.open(ctx: sys_io, alloc: alloc, cfg: cfg).expect(message: "open 2");
+        defer eng2.close();
+
+        const st = eng2.stats();
+        testing.expect_eq_usize(actual: st.truncated_tail_bytes, expected: 23usize, message: "repaired 23B tail");
+        testing.expect_eq_usize(actual: st.store_stats.keys, expected: 2usize, message: "2 live keys");
+
+        var v1 = eng2.get(out_alloc: alloc, key: "k1").expect(message: "get k1").expect(message: "some k1");
+        defer v1.deinit(alloc: alloc);
+        testing.expect_bytes_eq(actual: v1.as_slice(), expected: "v1-updated", message: "k1 recovered");
+        testing.expect_true(cond: !eng2.exists(key: "k2"), message: "k2 stayed deleted");
+
+        var hits = eng2.get(out_alloc: alloc, key: "hits").expect(message: "get hits").expect(message: "some hits");
+        defer hits.deinit(alloc: alloc);
+        testing.expect_bytes_eq(actual: hits.as_slice(), expected: "5", message: "hits recovered");
+
+        const before_bytes = eng2.stats().wal_bytes;
+        const compacted_bytes = eng2.compact().expect(message: "compact");
+        testing.expect_true(cond: compacted_bytes > 0u64 && compacted_bytes < before_bytes, message: "wal shrank");
+    }
+
+    // Session 3: reopen compacted WAL and verify all live data survived
+    {
+        var eng3 = Engine.open(ctx: sys_io, alloc: alloc, cfg: cfg).expect(message: "open 3");
+        defer eng3.close();
+
+        var v1 = eng3.get(out_alloc: alloc, key: "k1").expect(message: "get k1 post compact").expect(message: "some");
+        defer v1.deinit(alloc: alloc);
+        testing.expect_bytes_eq(actual: v1.as_slice(), expected: "v1-updated", message: "post compact k1");
+    }
+}
+
+type ConcurrentWorkerCtx struct {
+    eng: *const Engine
+    worker_id: UInt64
+    ok_count: UInt64
+}
+
+function concurrent_worker_fn(arg: USize) {
+    const ctx_slice = builtin.slice_from_raw<ConcurrentWorkerCtx>(ptr: arg, len: 1usize);
+    var ctx = &ctx_slice[0usize];
+    var key_buf: [32usize]Byte;
+    var val_buf: [32usize]Byte;
+    var i = 0u64;
+    for (i < 40u64) {
+        const k = fmt.buf_print!(buf: key_buf[0usize:32usize], format: "t{wid}:k{idx}", wid: ctx.worker_id, idx: i);
+        const v = fmt.buf_print!(buf: val_buf[0usize:32usize], format: "v{idx}", idx: i);
+        if (ctx.eng.set(key: k, val: v, ttl_secs: 0u64).is_ok()) {
+            ctx.ok_count += 1u64;
+        }
+        i += 1u64;
+    }
+}
+
+@test
+function test_engine_multithreaded_concurrent_writes(t: *testing.TestContext) {
+    const alloc = t.allocator();
+    // In-memory mode (mock io) exercises RwLock + shared storage under concurrent threads.
+    const cfg = EngineConfig.default_for(wal_path: "");
+    var eng = Engine.open(ctx: t.io(), alloc: alloc, cfg: cfg).expect(message: "open in-mem");
+    defer eng.close();
+
+    var w0 = ConcurrentWorkerCtx(eng: &eng, worker_id: 0u64, ok_count: 0u64);
+    var w1 = ConcurrentWorkerCtx(eng: &eng, worker_id: 1u64, ok_count: 0u64);
+    var w2 = ConcurrentWorkerCtx(eng: &eng, worker_id: 2u64, ok_count: 0u64);
+
+    var h0 = thread.spawn(entry: concurrent_worker_fn, arg: os.addr_of<ConcurrentWorkerCtx>(ptr: &w0)).expect(message: "spawn 0");
+    var h1 = thread.spawn(entry: concurrent_worker_fn, arg: os.addr_of<ConcurrentWorkerCtx>(ptr: &w1)).expect(message: "spawn 1");
+    var h2 = thread.spawn(entry: concurrent_worker_fn, arg: os.addr_of<ConcurrentWorkerCtx>(ptr: &w2)).expect(message: "spawn 2");
+
+    h0.join();
+    h1.join();
+    h2.join();
+
+    testing.expect_eq_u64(actual: w0.ok_count, expected: 40u64, message: "w0 wrote 40");
+    testing.expect_eq_u64(actual: w1.ok_count, expected: 40u64, message: "w1 wrote 40");
+    testing.expect_eq_u64(actual: w2.ok_count, expected: 40u64, message: "w2 wrote 40");
+    testing.expect_eq_usize(actual: eng.stats().store_stats.keys, expected: 120usize, message: "120 total keys");
+}

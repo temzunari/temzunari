@@ -1,0 +1,1656 @@
+//! Workspace root discovery, glob member expansion, path/symlink escape guards,
+//! Kahn topological sort + cycle detection, and compiler package dependency map resolution.
+
+import builtin;
+import std.collections;
+import std.fs;
+import std.io;
+import std.mem;
+import std.option;
+import std.os;
+import std.path;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_project.manifest;
+
+public type WorkspaceError enum {
+    ManifestErr(err: manifest.ManifestError)
+    NotAWorkspace
+    MemberNotFound
+    PathEscape
+    CycleDetected
+    InvalidDepName
+    IoError(err: os.OsError)
+    OutOfMemory
+}
+
+public type WorkspaceMember struct {
+    public rel_path: collections.String
+    public dir: collections.String
+    public manifest: manifest.Manifest
+}
+
+implement WorkspaceMember {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.rel_path.deinit(alloc: alloc);
+        self.dir.deinit(alloc: alloc);
+        self.manifest.deinit(alloc: alloc);
+    }
+}
+
+public type Workspace struct {
+    public root_dir: collections.String
+    public root_manifest: manifest.Manifest
+    public members: collections.Vec<WorkspaceMember>
+}
+
+implement Workspace {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.root_dir.deinit(alloc: alloc);
+        self.root_manifest.deinit(alloc: alloc);
+        deinit_member_vec(vec: &self.members, alloc: alloc);
+    }
+
+    public function member_by_name(self: *const Self, name: []const Byte): option.Option<*const WorkspaceMember^{self}> {
+        const sl = self.members.as_slice();
+        for (var i = 0usize; i < len(value: sl); i++) {
+            if (sl[i].manifest.pkg.name.as_bytes() == name) {
+                return .Some(&sl[i]);
+            }
+        }
+        return .None;
+    }
+}
+
+public type FoundWorkspaceRoot struct {
+    public root_dir: collections.String
+    public root_manifest: manifest.Manifest
+}
+
+implement FoundWorkspaceRoot {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.root_dir.deinit(alloc: alloc);
+        self.root_manifest.deinit(alloc: alloc);
+    }
+}
+
+public type PackageRootEntry struct {
+    public name: collections.String
+    public root_dir: collections.String
+    public entry_path: collections.String
+}
+
+implement PackageRootEntry {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+        self.root_dir.deinit(alloc: alloc);
+        self.entry_path.deinit(alloc: alloc);
+    }
+}
+
+public type PackageDepMap struct {
+    public entries: collections.Vec<PackageRootEntry>
+}
+
+implement PackageDepMap {
+    public function init(): PackageDepMap {
+        return PackageDepMap(entries: collections.vec_empty<PackageRootEntry>());
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        var i = 0usize;
+        for (i < self.entries.len()) {
+            if let .Some(e) = self.entries.get_mut_ptr(index: i) {
+                e.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.entries.deinit(alloc: alloc);
+    }
+
+    public function find(self: *const Self, name: []const Byte): option.Option<*const PackageRootEntry^{self}> {
+        const sl = self.entries.as_slice();
+        for (var i = 0usize; i < len(value: sl); i++) {
+            if (sl[i].name.as_bytes() == name) {
+                return .Some(&sl[i]);
+            }
+        }
+        return .None;
+    }
+
+    /// Resolves an import module path (e.g. `tmz_core` or `tmz_core.source`) to a `.tmznr` file path on disk.
+    public function resolve_module_path(
+        self: *const Self,
+        ctx: io.Io,
+        alloc: mem.Allocator,
+        mod_path: []const Byte,
+    ): result.Result<option.Option<collections.String>, WorkspaceError> {
+        const n = len(value: mod_path);
+        var dot = n;
+        for (var i = 0usize; i < n; i++) {
+            if (mod_path[i] == '.') {
+                dot = i;
+                break;
+            }
+        }
+        const head = mod_path[0usize:dot];
+        const entry_opt = self.find(name: head);
+        var dep_dir: []const Byte = "";
+        switch (entry_opt) {
+            case .None: { return .Ok(.None); }
+            case .Some(value: e): { dep_dir = e.root_dir.as_bytes(); }
+        }
+
+        if (dot == n) {
+            // Root package import: try `<dep_dir>/src/lib.tmznr`, `<dep_dir>/src/<name>.tmznr`, `<dep_dir>/<name>.tmznr`.
+            var c1 = build_candidate_path(alloc: alloc, base: dep_dir, sub1: "src", sub2: "lib.tmznr")?;
+            if (fs.exists(ctx: ctx, path: c1.as_bytes())) {
+                return .Ok(.Some(c1));
+            }
+            c1.deinit(alloc: alloc);
+
+            var file_name = collections.String.init();
+            defer file_name.deinit(alloc: alloc);
+            if (file_name.push_str(alloc: alloc, text: head).is_err() || file_name.push_str(alloc: alloc, text: ".tmznr").is_err()) {
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+
+            var c2 = build_candidate_path(alloc: alloc, base: dep_dir, sub1: "src", sub2: file_name.as_bytes())?;
+            if (fs.exists(ctx: ctx, path: c2.as_bytes())) {
+                return .Ok(.Some(c2));
+            }
+            c2.deinit(alloc: alloc);
+
+            var c3 = build_candidate_path(alloc: alloc, base: dep_dir, sub1: "", sub2: file_name.as_bytes())?;
+            if (fs.exists(ctx: ctx, path: c3.as_bytes())) {
+                return .Ok(.Some(c3));
+            }
+            c3.deinit(alloc: alloc);
+            return .Ok(.None);
+        }
+
+        // Submodule import: `head.a.b` -> `src/a/b.tmznr` or `a/b.tmznr`.
+        const rest = mod_path[dot + 1usize:n];
+        var rel = collections.String.init();
+        defer rel.deinit(alloc: alloc);
+        for (var i = 0usize; i < len(value: rest); i++) {
+            const ch = if (rest[i] == '.') { '/' } else { rest[i] };
+            if (rel.push_byte(alloc: alloc, b: ch).is_err()) {
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+        }
+        if (rel.push_str(alloc: alloc, text: ".tmznr").is_err()) {
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+
+        var c_src = build_candidate_path(alloc: alloc, base: dep_dir, sub1: "src", sub2: rel.as_bytes())?;
+        if (fs.exists(ctx: ctx, path: c_src.as_bytes())) {
+            return .Ok(.Some(c_src));
+        }
+        c_src.deinit(alloc: alloc);
+
+        var c_root = build_candidate_path(alloc: alloc, base: dep_dir, sub1: "", sub2: rel.as_bytes())?;
+        if (fs.exists(ctx: ctx, path: c_root.as_bytes())) {
+            return .Ok(.Some(c_root));
+        }
+        c_root.deinit(alloc: alloc);
+        return .Ok(.None);
+    }
+}
+
+function build_candidate_path(
+    alloc: mem.Allocator,
+    base: []const Byte,
+    sub1: []const Byte,
+    sub2: []const Byte,
+): result.Result<collections.String, WorkspaceError> {
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    if (out.push_str(alloc: alloc, text: base).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+    if (len(value: sub1) > 0usize) {
+        if (!out.is_empty() && out.as_bytes()[out.len() - 1usize] != '/') {
+            if (out.push_byte(alloc: alloc, b: '/').is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        if (out.push_str(alloc: alloc, text: sub1).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+    }
+    if (len(value: sub2) > 0usize) {
+        if (!out.is_empty() && out.as_bytes()[out.len() - 1usize] != '/') {
+            if (out.push_byte(alloc: alloc, b: '/').is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        if (out.push_str(alloc: alloc, text: sub2).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+    }
+    return .Ok(out);
+}
+
+function deinit_member_vec(vec: *collections.Vec<WorkspaceMember>, alloc: mem.Allocator) {
+    var i = 0usize;
+    for (i < vec.len()) {
+        if let .Some(m) = vec.get_mut_ptr(index: i) {
+            m.deinit(alloc: alloc);
+        }
+        i++;
+    }
+    vec.deinit(alloc: alloc);
+}
+
+function deinit_dir_entries(entries: *collections.Vec<fs.DirEntry>, alloc: mem.Allocator) {
+    var i = 0usize;
+    for (i < entries.len()) {
+        if let .Some(e) = entries.get_mut_ptr(index: i) {
+            e.deinit(alloc: alloc);
+        }
+        i++;
+    }
+    entries.deinit(alloc: alloc);
+}
+
+function cmp_bytes(a: []const Byte, b: []const Byte): Int32 {
+    switch (slices.compare<Byte>(a: a, b: b)) {
+        case Ordering.Less: { return -1i32; }
+        case Ordering.Equal: { return 0i32; }
+        case Ordering.Greater: { return 1i32; }
+    }
+}
+
+function sort_string_vec(vec: *collections.Vec<collections.String>) {
+    const sl = vec.as_mut_slice();
+    const n = len(value: sl);
+    for (var i = 1usize; i < n; i++) {
+        var j = i;
+        for (j > 0usize && cmp_bytes(a: sl[j - 1usize].as_bytes(), b: sl[j].as_bytes()) > 0i32) {
+            const tmp = sl[j - 1usize];
+            sl[j - 1usize] = sl[j];
+            sl[j] = tmp;
+            j--;
+        }
+    }
+}
+
+function sort_members_by_rel_path(members: []WorkspaceMember) {
+    const n = len(value: members);
+    for (var i = 1usize; i < n; i++) {
+        var j = i;
+        for (j > 0usize && cmp_bytes(a: members[j - 1usize].rel_path.as_bytes(), b: members[j].rel_path.as_bytes()) > 0i32) {
+            const tmp = members[j - 1usize];
+            members[j - 1usize] = members[j];
+            members[j] = tmp;
+            j--;
+        }
+    }
+}
+
+function vec_contains_bytes(vec: *const collections.Vec<collections.String>, needle: []const Byte): Bool {
+    const sl = vec.as_slice();
+    for (var i = 0usize; i < len(value: sl); i++) {
+        if (sl[i].as_bytes() == needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// =============================================================================
+// Validation & Path/Symlink Escape Guards
+// =============================================================================
+
+public function validate_dep_name(name: []const Byte): result.Result<Bool, WorkspaceError> {
+    const n = len(value: name);
+    if (n == 0usize || name == "." || name == "..") {
+        return .Err(WorkspaceError.InvalidDepName);
+    }
+    const c0 = name[0usize];
+    const lead_ok = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9') || c0 == '_';
+    if (!lead_ok) {
+        return .Err(WorkspaceError.InvalidDepName);
+    }
+    for (var i = 0usize; i < n; i++) {
+        const ch = name[i];
+        const ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+        if (!ok) {
+            return .Err(WorkspaceError.InvalidDepName);
+        }
+        if (ch == '.' && i + 1usize < n && name[i + 1usize] == '.') {
+            return .Err(WorkspaceError.InvalidDepName);
+        }
+    }
+    return .Ok(true);
+}
+
+public function is_path_escape(
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    target: []const Byte,
+): result.Result<Bool, mem.AllocError> {
+    const rel_mut = path.relative(alloc: alloc, base: root_dir, target: target)?;
+    defer alloc.free<Byte>(slice: rel_mut);
+    const rel: []const Byte = rel_mut;
+    if (rel == "..") {
+        return .Ok(true);
+    }
+    if (len(value: rel) >= 3usize && rel[0usize:3usize] == "../") {
+        return .Ok(true);
+    }
+    return .Ok(false);
+}
+
+/// Resolves symlinks along an existing path (up to 40 hops) to detect symlink-based escapes.
+function resolve_symlinks_if_present(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    input_path: []const Byte,
+): result.Result<option.Option<collections.String>, WorkspaceError> {
+    if (!fs.exists(ctx: ctx, path: input_path)) {
+        return .Ok(.None);
+    }
+
+    var cur = collections.String.init();
+    switch (collections.String.from_bytes(alloc: alloc, bytes: input_path)) {
+        case .Ok(value: s): { cur = s; }
+        case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+    }
+    errdefer cur.deinit(alloc: alloc);
+
+    var hops = 0usize;
+    for (hops < 40usize) {
+        // Walk path prefixes to find any symlink component.
+        const bytes = cur.as_bytes();
+        const n = len(value: bytes);
+        var replaced = false;
+        var pos = 0usize;
+        if (n > 0usize && bytes[0usize] == '/') {
+            pos = 1usize;
+        }
+        for (pos < n) {
+            var end = pos;
+            for (end < n && bytes[end] != '/') {
+                end++;
+            }
+            const prefix = bytes[0usize:end];
+            var is_lnk = false;
+            switch (fs.lstat(ctx: ctx, path: prefix)) {
+                case .Ok(value: m): { is_lnk = m.is_symlink(); }
+                case .Err(error: _): {
+                    cur.deinit(alloc: alloc);
+                    return .Ok(.None);
+                }
+            }
+            if (is_lnk) {
+                var link_buf: [4096usize]Byte;
+                var link_len = 0usize;
+                switch (fs.read_link(ctx: ctx, path: prefix, dst: link_buf[0usize:4096usize])) {
+                    case .Ok(value: k): { link_len = k; }
+                    case .Err(error: _): {
+                        cur.deinit(alloc: alloc);
+                        return .Ok(.None);
+                    }
+                }
+                const target = link_buf[0usize:link_len];
+                const remainder = bytes[end:n];
+
+                var next_raw = collections.String.init();
+                defer next_raw.deinit(alloc: alloc);
+                if (path.is_absolute(p: target)) {
+                    if (next_raw.push_str(alloc: alloc, text: target).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+                } else {
+                    const parent = path.dirname(p: prefix);
+                    if (next_raw.push_str(alloc: alloc, text: parent).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+                    if (!next_raw.is_empty() && next_raw.as_bytes()[next_raw.len() - 1usize] != '/') {
+                        if (next_raw.push_byte(alloc: alloc, b: '/').is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+                    }
+                    if (next_raw.push_str(alloc: alloc, text: target).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+                }
+                if (len(value: remainder) > 0usize) {
+                    if (next_raw.push_str(alloc: alloc, text: remainder).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+                }
+
+                var cleaned_buf = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+                switch (path.clean(alloc: alloc, p: next_raw.as_bytes())) {
+                    case .Ok(value: b): { cleaned_buf = b; }
+                    case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+                }
+                defer alloc.free<Byte>(slice: cleaned_buf);
+
+                cur.clear();
+                if (cur.push_str(alloc: alloc, text: cleaned_buf).is_err()) {
+                    return .Err(WorkspaceError.OutOfMemory);
+                }
+                replaced = true;
+                break;
+            }
+            pos = end;
+            for (pos < n && bytes[pos] == '/') {
+                pos++;
+            }
+        }
+        if (!replaced) {
+            return .Ok(.Some(cur));
+        }
+        hops++;
+    }
+
+    cur.deinit(alloc: alloc);
+    return .Err(WorkspaceError.PathEscape);
+}
+
+public function ensure_inside_root(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    candidate: []const Byte,
+): result.Result<collections.String, WorkspaceError> {
+    var abs_root = collections.String.init();
+    switch (manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: root_dir)) {
+        case .Ok(value: s): { abs_root = s; }
+        case .Err(error: e): { return .Err(WorkspaceError.ManifestErr(err: e)); }
+    }
+    defer abs_root.deinit(alloc: alloc);
+
+    var abs_cand = collections.String.init();
+    switch (manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: candidate)) {
+        case .Ok(value: s): { abs_cand = s; }
+        case .Err(error: e): { return .Err(WorkspaceError.ManifestErr(err: e)); }
+    }
+    errdefer abs_cand.deinit(alloc: alloc);
+
+    var escaped = false;
+    switch (is_path_escape(alloc: alloc, root_dir: abs_root.as_bytes(), target: abs_cand.as_bytes())) {
+        case .Ok(value: b): { escaped = b; }
+        case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+    }
+    if (escaped) {
+        return .Err(WorkspaceError.PathEscape);
+    }
+
+    const real_root_opt = resolve_symlinks_if_present(ctx: ctx, alloc: alloc, input_path: abs_root.as_bytes())?;
+    const real_cand_opt = resolve_symlinks_if_present(ctx: ctx, alloc: alloc, input_path: abs_cand.as_bytes())?;
+    if let .Some(rr) = real_root_opt {
+        var rr_mut = rr;
+        defer rr_mut.deinit(alloc: alloc);
+        if let .Some(rc) = real_cand_opt {
+            var rc_mut = rc;
+            defer rc_mut.deinit(alloc: alloc);
+            var sym_esc = false;
+            switch (is_path_escape(alloc: alloc, root_dir: rr_mut.as_bytes(), target: rc_mut.as_bytes())) {
+                case .Ok(value: b): { sym_esc = b; }
+                case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+            }
+            if (sym_esc) {
+                return .Err(WorkspaceError.PathEscape);
+            }
+        }
+    } else {
+        if let .Some(rc) = real_cand_opt {
+            var rc_mut = rc;
+            rc_mut.deinit(alloc: alloc);
+        }
+    }
+
+    return .Ok(abs_cand);
+}
+
+// =============================================================================
+// Glob Matching & Expansion
+// =============================================================================
+
+public function has_glob_meta(pattern: []const Byte): Bool {
+    const n = len(value: pattern);
+    for (var i = 0usize; i < n; i++) {
+        const ch = pattern[i];
+        if (ch == '*' || ch == '?' || ch == '[') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Matches a single path segment against a glob pattern supporting `*`, `?`, and `[...]` classes.
+public function glob_match(pattern: []const Byte, name: []const Byte): Bool {
+    return glob_match_rec(pat: pattern, pi: 0usize, name: name, ni: 0usize);
+}
+
+function glob_match_rec(pat: []const Byte, pi: USize, name: []const Byte, ni: USize): Bool {
+    const pn = len(value: pat);
+    const nn = len(value: name);
+    var p = pi;
+    var s = ni;
+    for (p < pn) {
+        const pc = pat[p];
+        if (pc == '*') {
+            for (p < pn && pat[p] == '*') {
+                p++;
+            }
+            if (p == pn) {
+                return true;
+            }
+            for (var k = s; k <= nn; k++) {
+                if (glob_match_rec(pat: pat, pi: p, name: name, ni: k)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (s >= nn) {
+            return false;
+        }
+        if (pc == '?') {
+            p++;
+            s++;
+        } else if (pc == '[') {
+            var close = p + 1usize;
+            for (close < pn && pat[close] != ']') {
+                close++;
+            }
+            if (close >= pn) {
+                if (name[s] != '[') { return false; }
+                p++;
+                s++;
+            } else {
+                const ch = name[s];
+                var neg = false;
+                var idx = p + 1usize;
+                if (idx < close && (pat[idx] == '!' || pat[idx] == '^')) {
+                    neg = true;
+                    idx++;
+                }
+                var matched = false;
+                for (idx < close) {
+                    if (idx + 2usize < close && pat[idx + 1usize] == '-') {
+                        if (ch >= pat[idx] && ch <= pat[idx + 2usize]) {
+                            matched = true;
+                        }
+                        idx += 3usize;
+                    } else {
+                        if (ch == pat[idx]) {
+                            matched = true;
+                        }
+                        idx++;
+                    }
+                }
+                if (neg) { matched = !matched; }
+                if (!matched) { return false; }
+                p = close + 1usize;
+                s++;
+            }
+        } else {
+            if (pc != name[s]) {
+                return false;
+            }
+            p++;
+            s++;
+        }
+    }
+    return s == nn;
+}
+
+function expand_glob_segments(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    cur_dir: []const Byte,
+    segments: []const []const Byte,
+    seg_idx: USize,
+    out_dirs: *collections.Vec<collections.String>,
+): result.Result<Bool, WorkspaceError> {
+    if (seg_idx >= len(value: segments)) {
+        var s = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: cur_dir)) {
+            case .Ok(value: v): { s = v; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        if (out_dirs.push(alloc: alloc, value: s).is_err()) {
+            s.deinit(alloc: alloc);
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+        return .Ok(true);
+    }
+
+    const seg = segments[seg_idx];
+    if (!has_glob_meta(pattern: seg)) {
+        var next_dir = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: cur_dir, b: seg)) {
+            case .Ok(value: b): { next_dir = b; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: next_dir);
+        if (fs.exists(ctx: ctx, path: next_dir)) {
+            return expand_glob_segments(
+                ctx: ctx,
+                alloc: alloc,
+                cur_dir: next_dir,
+                segments: segments,
+                seg_idx: seg_idx + 1usize,
+                out_dirs: out_dirs,
+            );
+        }
+        return .Ok(true);
+    }
+
+    var entries = collections.vec_empty<fs.DirEntry>();
+    switch (fs.read_dir(ctx: ctx, alloc: alloc, path: cur_dir)) {
+        case .Ok(value: v): { entries = v; }
+        case .Err(error: os.OsError.NoEnt): { return .Ok(true); }
+        case .Err(error: os.OsError.NotDir): { return .Ok(true); }
+        case .Err(error: e): { return .Err(WorkspaceError.IoError(err: e)); }
+    }
+    defer deinit_dir_entries(entries: &entries, alloc: alloc);
+
+    const sl = entries.as_slice();
+    for (var i = 0usize; i < len(value: sl); i++) {
+        const ename = sl[i].name.as_bytes();
+        if (!glob_match(pattern: seg, name: ename)) {
+            continue;
+        }
+        var next_dir = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: cur_dir, b: ename)) {
+            case .Ok(value: b): { next_dir = b; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: next_dir);
+
+        _ = expand_glob_segments(
+            ctx: ctx,
+            alloc: alloc,
+            cur_dir: next_dir,
+            segments: segments,
+            seg_idx: seg_idx + 1usize,
+            out_dirs: out_dirs,
+        )?;
+    }
+    return .Ok(true);
+}
+
+function split_path_segments(alloc: mem.Allocator, p: []const Byte): result.Result<collections.Vec<[]const Byte>, WorkspaceError> {
+    var segs = collections.vec_empty<[]const Byte>();
+    errdefer segs.deinit(alloc: alloc);
+    const n = len(value: p);
+    var pos = 0usize;
+    for (pos < n) {
+        for (pos < n && p[pos] == '/') {
+            pos++;
+        }
+        if (pos >= n) { break; }
+        const st = pos;
+        for (pos < n && p[pos] != '/') {
+            pos++;
+        }
+        if (segs.push(alloc: alloc, value: p[st:pos]).is_err()) {
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+    }
+    return .Ok(segs);
+}
+
+// =============================================================================
+// Kahn Topological Sort + Cycle Detection
+// =============================================================================
+
+/// Runs deterministic Kahn topological sort over `0..count-1` given directed edges `edges_from[i] -> edges_to[i]`
+/// (meaning `edges_from[i]` must come BEFORE `edges_to[i]`). Ties are broken by ascending node index.
+public function topo_sort_indices(
+    alloc: mem.Allocator,
+    count: USize,
+    edges_from: []const USize,
+    edges_to: []const USize,
+): result.Result<collections.Vec<USize>, WorkspaceError> {
+    var ordered = collections.vec_empty<USize>();
+    errdefer ordered.deinit(alloc: alloc);
+
+    if (count == 0usize) {
+        return .Ok(ordered);
+    }
+
+    var in_deg = collections.vec_empty<USize>();
+    defer in_deg.deinit(alloc: alloc);
+    if (in_deg.resize(alloc: alloc, new_len: count, fill: 0usize).is_err()) {
+        return .Err(WorkspaceError.OutOfMemory);
+    }
+
+    const edge_count = len(value: edges_from);
+    const deg_mut = in_deg.as_mut_slice();
+    for (var i = 0usize; i < edge_count; i++) {
+        const to = edges_to[i];
+        if (to < count) {
+            deg_mut[to] += 1usize;
+        }
+    }
+
+    var ready = collections.vec_empty<USize>();
+    defer ready.deinit(alloc: alloc);
+    for (var i = 0usize; i < count; i++) {
+        if (deg_mut[i] == 0usize) {
+            if (ready.push(alloc: alloc, value: i).is_err()) {
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+        }
+    }
+
+    for (ready.len() > 0usize) {
+        // Pick smallest index in `ready` for deterministic order (matching Go `slices.Sort(ready)`).
+        const rsl = ready.as_mut_slice();
+        var min_pos = 0usize;
+        for (var k = 1usize; k < len(value: rsl); k++) {
+            if (rsl[k] < rsl[min_pos]) {
+                min_pos = k;
+            }
+        }
+        const cur = rsl[min_pos];
+        _ = ready.swap_remove(index: min_pos);
+
+        if (ordered.push(alloc: alloc, value: cur).is_err()) {
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+
+        for (var e = 0usize; e < edge_count; e++) {
+            if (edges_from[e] == cur) {
+                const nxt = edges_to[e];
+                if (nxt < count && deg_mut[nxt] > 0usize) {
+                    deg_mut[nxt] -= 1usize;
+                    if (deg_mut[nxt] == 0usize) {
+                        if (ready.push(alloc: alloc, value: nxt).is_err()) {
+                            return .Err(WorkspaceError.OutOfMemory);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ordered.len() != count) {
+        return .Err(WorkspaceError.CycleDetected);
+    }
+    return .Ok(ordered);
+}
+
+function topo_sort_workspace_members(
+    alloc: mem.Allocator,
+    members: *collections.Vec<WorkspaceMember>,
+): result.Result<collections.Vec<WorkspaceMember>, WorkspaceError> {
+    const count = members.len();
+    if (count <= 1usize) {
+        const res = members.*;
+        members.* = collections.vec_empty<WorkspaceMember>();
+        return .Ok(res);
+    }
+
+    var edges_from = collections.vec_empty<USize>();
+    defer edges_from.deinit(alloc: alloc);
+    var edges_to = collections.vec_empty<USize>();
+    defer edges_to.deinit(alloc: alloc);
+
+    const msl = members.as_slice();
+    for (var idx = 0usize; idx < count; idx++) {
+        const deps = msl[idx].manifest.dependencies.as_slice();
+        var seen_dep = collections.vec_empty<USize>();
+        defer seen_dep.deinit(alloc: alloc);
+
+        for (var d = 0usize; d < len(value: deps); d++) {
+            if (deps[d].path.is_empty()) {
+                continue;
+            }
+            var joined = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            switch (path.join(alloc: alloc, a: msl[idx].dir.as_bytes(), b: deps[d].path.as_bytes())) {
+                case .Ok(value: b): { joined = b; }
+                case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+            }
+            defer alloc.free<Byte>(slice: joined);
+
+            var dep_dir = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            switch (path.clean(alloc: alloc, p: joined)) {
+                case .Ok(value: b): { dep_dir = b; }
+                case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+            }
+            defer alloc.free<Byte>(slice: dep_dir);
+
+            const dep_dir_c: []const Byte = dep_dir;
+            var dep_idx = count;
+            for (var j = 0usize; j < count; j++) {
+                if (msl[j].dir.as_bytes() == dep_dir_c) {
+                    dep_idx = j;
+                    break;
+                }
+            }
+            if (dep_idx >= count || dep_idx == idx) {
+                continue;
+            }
+            var dup = false;
+            const ssl = seen_dep.as_slice();
+            for (var s = 0usize; s < len(value: ssl); s++) {
+                if (ssl[s] == dep_idx) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            if (seen_dep.push(alloc: alloc, value: dep_idx).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+            if (edges_from.push(alloc: alloc, value: dep_idx).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+            if (edges_to.push(alloc: alloc, value: idx).is_err()) { return .Err(WorkspaceError.OutOfMemory); }
+        }
+    }
+
+    var order = topo_sort_indices(
+        alloc: alloc,
+        count: count,
+        edges_from: edges_from.as_slice(),
+        edges_to: edges_to.as_slice(),
+    )?;
+    defer order.deinit(alloc: alloc);
+
+    var ordered = collections.vec_empty<WorkspaceMember>();
+    if (ordered.reserve(alloc: alloc, additional: count).is_err()) {
+        return .Err(WorkspaceError.OutOfMemory);
+    }
+
+    const ord_sl = order.as_slice();
+    for (var i = 0usize; i < count; i++) {
+        const src_idx = ord_sl[i];
+        _ = ordered.push(alloc: alloc, value: msl[src_idx]);
+    }
+    // Ownership of member fields moved into `ordered`; free only the backing array of `members`.
+    members.deinit(alloc: alloc);
+    return .Ok(ordered);
+}
+
+// =============================================================================
+// FindWorkspaceRoot & LoadWorkspace
+// =============================================================================
+
+/// Walks upward from `start_dir` looking for an enclosing `temzunari.toml` that declares `[workspace] members`.
+public function find_workspace_root(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    start_dir: []const Byte,
+): result.Result<option.Option<FoundWorkspaceRoot>, WorkspaceError> {
+    var cur = collections.String.init();
+    switch (manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: start_dir)) {
+        case .Ok(value: s): { cur = s; }
+        case .Err(error: e): { return .Err(WorkspaceError.ManifestErr(err: e)); }
+    }
+    defer cur.deinit(alloc: alloc);
+
+    for (true) {
+        const load_res = manifest.load_manifest(ctx: ctx, alloc: alloc, dir: cur.as_bytes());
+        switch (load_res) {
+            case .Ok(value: m): {
+                if (m.workspace_members.len() > 0usize) {
+                    var root_copy = collections.String.init();
+                    switch (collections.String.from_bytes(alloc: alloc, bytes: cur.as_bytes())) {
+                        case .Ok(value: s): { root_copy = s; }
+                        case .Err(error: _): {
+                            var m_mut = m;
+                            m_mut.deinit(alloc: alloc);
+                            return .Err(WorkspaceError.OutOfMemory);
+                        }
+                    }
+                    return .Ok(.Some(FoundWorkspaceRoot(root_dir: root_copy, root_manifest: m)));
+                }
+                var m_mut = m;
+                m_mut.deinit(alloc: alloc);
+            }
+            case .Err(error: manifest.ManifestError.NotFound): {}
+            case .Err(error: e): {
+                return .Err(WorkspaceError.ManifestErr(err: e));
+            }
+        }
+
+        const parent = path.dirname(p: cur.as_bytes());
+        if (parent == cur.as_bytes()) {
+            return .Ok(.None);
+        }
+        var next_cur = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: parent)) {
+            case .Ok(value: s): { next_cur = s; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        cur.deinit(alloc: alloc);
+        cur = next_cur;
+    }
+    return .Ok(.None);
+}
+
+function expand_workspace_exclude(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    patterns: []const collections.String,
+): result.Result<collections.Vec<collections.String>, WorkspaceError> {
+    var excluded = collections.vec_empty<collections.String>();
+    errdefer manifest.deinit_string_vec(vec: &excluded, alloc: alloc);
+
+    for (var i = 0usize; i < len(value: patterns); i++) {
+        const pat = manifest.trim_toml_ws(s: patterns[i].as_bytes());
+        if (len(value: pat) == 0usize) {
+            continue;
+        }
+        if (has_glob_meta(pattern: pat)) {
+            var segs = split_path_segments(alloc: alloc, p: pat)?;
+            defer segs.deinit(alloc: alloc);
+            var matches = collections.vec_empty<collections.String>();
+            defer manifest.deinit_string_vec(vec: &matches, alloc: alloc);
+            _ = expand_glob_segments(
+                ctx: ctx,
+                alloc: alloc,
+                cur_dir: root_dir,
+                segments: segs.as_slice(),
+                seg_idx: 0usize,
+                out_dirs: &matches,
+            )?;
+            const msl = matches.as_slice();
+            for (var k = 0usize; k < len(value: msl); k++) {
+                var abs_m = collections.String.init();
+                switch (manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: msl[k].as_bytes())) {
+                    case .Ok(value: s): { abs_m = s; }
+                    case .Err(error: _): { continue; }
+                }
+                if (excluded.push(alloc: alloc, value: abs_m).is_err()) {
+                    abs_m.deinit(alloc: alloc);
+                    return .Err(WorkspaceError.OutOfMemory);
+                }
+            }
+        } else {
+            var joined = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            switch (path.join(alloc: alloc, a: root_dir, b: pat)) {
+                case .Ok(value: b): { joined = b; }
+                case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+            }
+            defer alloc.free<Byte>(slice: joined);
+
+            switch (manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: joined)) {
+                case .Ok(value: s): {
+                    if (excluded.push(alloc: alloc, value: s).is_err()) {
+                        var s_mut = s;
+                        s_mut.deinit(alloc: alloc);
+                        return .Err(WorkspaceError.OutOfMemory);
+                    }
+                }
+                case .Err(error: _): {}
+            }
+        }
+    }
+    return .Ok(excluded);
+}
+
+function resolve_member_pattern(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    pattern: []const Byte,
+): result.Result<collections.Vec<collections.String>, WorkspaceError> {
+    const clean_pat = manifest.trim_toml_ws(s: pattern);
+    if (len(value: clean_pat) == 0usize) {
+        return .Err(WorkspaceError.MemberNotFound);
+    }
+    if (path.is_absolute(p: clean_pat)) {
+        return .Err(WorkspaceError.PathEscape);
+    }
+
+    var out = collections.vec_empty<collections.String>();
+    errdefer manifest.deinit_string_vec(vec: &out, alloc: alloc);
+
+    if (!has_glob_meta(pattern: clean_pat)) {
+        var joined = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: root_dir, b: clean_pat)) {
+            case .Ok(value: b): { joined = b; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: joined);
+
+        var abs_member = ensure_inside_root(ctx: ctx, alloc: alloc, root_dir: root_dir, candidate: joined)?;
+        errdefer abs_member.deinit(alloc: alloc);
+
+        var mpath = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: abs_member.as_bytes(), b: manifest.MANIFEST_FILE_NAME)) {
+            case .Ok(value: b): { mpath = b; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        defer alloc.free<Byte>(slice: mpath);
+
+        switch (fs.stat(ctx: ctx, path: mpath)) {
+            case .Ok(value: meta): {
+                if (meta.is_dir()) {
+                    return .Err(WorkspaceError.MemberNotFound);
+                }
+            }
+            case .Err(error: _): { return .Err(WorkspaceError.MemberNotFound); }
+        }
+
+        if (out.push(alloc: alloc, value: abs_member).is_err()) {
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+        return .Ok(out);
+    }
+
+    var segs = split_path_segments(alloc: alloc, p: clean_pat)?;
+    defer segs.deinit(alloc: alloc);
+    var raw_matches = collections.vec_empty<collections.String>();
+    defer manifest.deinit_string_vec(vec: &raw_matches, alloc: alloc);
+
+    _ = expand_glob_segments(
+        ctx: ctx,
+        alloc: alloc,
+        cur_dir: root_dir,
+        segments: segs.as_slice(),
+        seg_idx: 0usize,
+        out_dirs: &raw_matches,
+    )?;
+    sort_string_vec(vec: &raw_matches);
+
+    const rmsl = raw_matches.as_slice();
+    for (var i = 0usize; i < len(value: rmsl); i++) {
+        const cand = rmsl[i].as_bytes();
+        var is_dir = false;
+        switch (fs.stat(ctx: ctx, path: cand)) {
+            case .Ok(value: meta): { is_dir = meta.is_dir(); }
+            case .Err(error: _): {}
+        }
+        if (!is_dir) {
+            continue;
+        }
+        var abs_member = ensure_inside_root(ctx: ctx, alloc: alloc, root_dir: root_dir, candidate: cand)?;
+        var mpath = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+        switch (path.join(alloc: alloc, a: abs_member.as_bytes(), b: manifest.MANIFEST_FILE_NAME)) {
+            case .Ok(value: b): { mpath = b; }
+            case .Err(error: _): {
+                abs_member.deinit(alloc: alloc);
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+        }
+        defer alloc.free<Byte>(slice: mpath);
+
+        var has_manifest = false;
+        switch (fs.stat(ctx: ctx, path: mpath)) {
+            case .Ok(value: meta): { has_manifest = !meta.is_dir(); }
+            case .Err(error: _): {}
+        }
+        if (!has_manifest) {
+            abs_member.deinit(alloc: alloc);
+            continue;
+        }
+        if (out.push(alloc: alloc, value: abs_member).is_err()) {
+            abs_member.deinit(alloc: alloc);
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+    }
+
+    if (out.len() == 0usize) {
+        return .Err(WorkspaceError.MemberNotFound);
+    }
+    return .Ok(out);
+}
+
+/// Loads the root workspace manifest at `root_dir`, expands `[workspace] members` and `exclude`,
+/// enforces path/symlink escape guards, and topologically sorts members with Kahn's algorithm.
+public function load_workspace(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+): result.Result<Workspace, WorkspaceError> {
+    var root_manifest = manifest.Manifest.empty();
+    switch (manifest.load_manifest(ctx: ctx, alloc: alloc, dir: root_dir)) {
+        case .Ok(value: m): { root_manifest = m; }
+        case .Err(error: e): { return .Err(WorkspaceError.ManifestErr(err: e)); }
+    }
+    errdefer root_manifest.deinit(alloc: alloc);
+
+    if (root_manifest.workspace_members.len() == 0usize) {
+        return .Err(WorkspaceError.NotAWorkspace);
+    }
+
+    var excluded = expand_workspace_exclude(
+        ctx: ctx,
+        alloc: alloc,
+        root_dir: root_manifest.root_dir.as_bytes(),
+        patterns: root_manifest.workspace_exclude.as_slice(),
+    )?;
+    defer manifest.deinit_string_vec(vec: &excluded, alloc: alloc);
+
+    var seen_dirs = collections.vec_empty<collections.String>();
+    defer manifest.deinit_string_vec(vec: &seen_dirs, alloc: alloc);
+
+    var members = collections.vec_empty<WorkspaceMember>();
+    errdefer deinit_member_vec(vec: &members, alloc: alloc);
+
+    const patterns = root_manifest.workspace_members.as_slice();
+    for (var i = 0usize; i < len(value: patterns); i++) {
+        var matched = resolve_member_pattern(
+            ctx: ctx,
+            alloc: alloc,
+            root_dir: root_manifest.root_dir.as_bytes(),
+            pattern: patterns[i].as_bytes(),
+        )?;
+        defer manifest.deinit_string_vec(vec: &matched, alloc: alloc);
+
+        const msl = matched.as_slice();
+        for (var j = 0usize; j < len(value: msl); j++) {
+            const mdir = msl[j].as_bytes();
+            if (vec_contains_bytes(vec: &excluded, needle: mdir) || vec_contains_bytes(vec: &seen_dirs, needle: mdir)) {
+                continue;
+            }
+
+            var member_manifest = manifest.load_manifest(ctx: ctx, alloc: alloc, dir: mdir);
+            var mm = manifest.Manifest.empty();
+            switch (member_manifest) {
+                case .Ok(value: okm): { mm = okm; }
+                case .Err(error: e): { return .Err(WorkspaceError.ManifestErr(err: e)); }
+            }
+
+            var rel_buf = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+            switch (path.relative(alloc: alloc, base: root_manifest.root_dir.as_bytes(), target: mdir)) {
+                case .Ok(value: b): { rel_buf = b; }
+                case .Err(error: _): {
+                    mm.deinit(alloc: alloc);
+                    return .Err(WorkspaceError.OutOfMemory);
+                }
+            }
+            defer alloc.free<Byte>(slice: rel_buf);
+
+            var rel_str = collections.String.init();
+            switch (collections.String.from_bytes(alloc: alloc, bytes: rel_buf)) {
+                case .Ok(value: s): { rel_str = s; }
+                case .Err(error: _): {
+                    mm.deinit(alloc: alloc);
+                    return .Err(WorkspaceError.OutOfMemory);
+                }
+            }
+
+            var dir_str = collections.String.init();
+            switch (collections.String.from_bytes(alloc: alloc, bytes: mdir)) {
+                case .Ok(value: s): { dir_str = s; }
+                case .Err(error: _): {
+                    rel_str.deinit(alloc: alloc);
+                    mm.deinit(alloc: alloc);
+                    return .Err(WorkspaceError.OutOfMemory);
+                }
+            }
+
+            var seen_copy = collections.String.init();
+            switch (collections.String.from_bytes(alloc: alloc, bytes: mdir)) {
+                case .Ok(value: s): { seen_copy = s; }
+                case .Err(error: _): {
+                    dir_str.deinit(alloc: alloc);
+                    rel_str.deinit(alloc: alloc);
+                    mm.deinit(alloc: alloc);
+                    return .Err(WorkspaceError.OutOfMemory);
+                }
+            }
+
+            if (seen_dirs.push(alloc: alloc, value: seen_copy).is_err()) {
+                seen_copy.deinit(alloc: alloc);
+                dir_str.deinit(alloc: alloc);
+                rel_str.deinit(alloc: alloc);
+                mm.deinit(alloc: alloc);
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+
+            var member = WorkspaceMember(rel_path: rel_str, dir: dir_str, manifest: mm);
+            if (members.push(alloc: alloc, value: member).is_err()) {
+                member.deinit(alloc: alloc);
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+        }
+    }
+
+    sort_members_by_rel_path(members: members.as_mut_slice());
+    var ordered = topo_sort_workspace_members(alloc: alloc, members: &members)?;
+    errdefer deinit_member_vec(vec: &ordered, alloc: alloc);
+
+    var root_dir_copy = collections.String.init();
+    switch (collections.String.from_bytes(alloc: alloc, bytes: root_manifest.root_dir.as_bytes())) {
+        case .Ok(value: s): { root_dir_copy = s; }
+        case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+    }
+
+    return .Ok(Workspace(
+        root_dir: root_dir_copy,
+        root_manifest: root_manifest,
+        members: ordered,
+    ));
+}
+
+// =============================================================================
+// Package Dependency Map Resolver (for Compiler Driver Package Roots)
+// =============================================================================
+
+function resolve_package_deps_recursive(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    owner: *const manifest.Manifest,
+    out_map: *PackageDepMap,
+    stack: *collections.Vec<collections.String>,
+): result.Result<Bool, WorkspaceError> {
+    const deps = owner.dependencies.as_slice();
+    for (var i = 0usize; i < len(value: deps); i++) {
+        const dep = &deps[i];
+        const dep_name = dep.name.as_bytes();
+        _ = validate_dep_name(name: dep_name)?;
+
+        if (vec_contains_bytes(vec: stack, needle: dep_name)) {
+            return .Err(WorkspaceError.CycleDetected);
+        }
+
+        // Prefer vendored copy `<root_dir>/vendor/<name>` when present.
+        var dep_dir = collections.String.init();
+        errdefer dep_dir.deinit(alloc: alloc);
+
+        var vendored = build_candidate_path(alloc: alloc, base: root_dir, sub1: "vendor", sub2: dep_name)?;
+        var use_vendor = false;
+        switch (fs.stat(ctx: ctx, path: vendored.as_bytes())) {
+            case .Ok(value: m): { use_vendor = m.is_dir(); }
+            case .Err(error: _): {}
+        }
+
+        if (use_vendor) {
+            dep_dir = vendored;
+        } else {
+            vendored.deinit(alloc: alloc);
+            if (dep.path.is_empty()) {
+                continue;
+            }
+            if (path.is_absolute(p: dep.path.as_bytes())) {
+                switch (path.clean(alloc: alloc, p: dep.path.as_bytes())) {
+                    case .Ok(value: b): {
+                        defer alloc.free<Byte>(slice: b);
+                        switch (collections.String.from_bytes(alloc: alloc, bytes: b)) {
+                            case .Ok(value: s): { dep_dir = s; }
+                            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+                        }
+                    }
+                    case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+                }
+            } else {
+                var joined = builtin.slice_from_raw<Byte>(ptr: 0usize, len: 0usize);
+                switch (path.join(alloc: alloc, a: owner.root_dir.as_bytes(), b: dep.path.as_bytes())) {
+                    case .Ok(value: b): { joined = b; }
+                    case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+                }
+                defer alloc.free<Byte>(slice: joined);
+
+                switch (path.clean(alloc: alloc, p: joined)) {
+                    case .Ok(value: b): {
+                        defer alloc.free<Byte>(slice: b);
+                        switch (collections.String.from_bytes(alloc: alloc, bytes: b)) {
+                            case .Ok(value: s): { dep_dir = s; }
+                            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+                        }
+                    }
+                    case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+                }
+            }
+        }
+
+        if (out_map.find(name: dep_name).is_some()) {
+            dep_dir.deinit(alloc: alloc);
+            continue;
+        }
+
+        var entry_rel: []const Byte = "src/lib.tmznr";
+        var has_child_manifest = false;
+        var child_manifest = manifest.Manifest.empty();
+        switch (manifest.load_manifest(ctx: ctx, alloc: alloc, dir: dep_dir.as_bytes())) {
+            case .Ok(value: cm): {
+                child_manifest = cm;
+                has_child_manifest = true;
+                entry_rel = child_manifest.pkg.entry.as_bytes();
+            }
+            case .Err(error: manifest.ManifestError.NotFound): {}
+            case .Err(error: e): {
+                return .Err(WorkspaceError.ManifestErr(err: e));
+            }
+        }
+        defer {
+            if (has_child_manifest) {
+                child_manifest.deinit(alloc: alloc);
+            }
+        }
+
+        var entry_full = build_candidate_path(alloc: alloc, base: dep_dir.as_bytes(), sub1: "", sub2: entry_rel)?;
+        errdefer entry_full.deinit(alloc: alloc);
+
+        var name_copy = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: dep_name)) {
+            case .Ok(value: s): { name_copy = s; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        errdefer name_copy.deinit(alloc: alloc);
+
+        // Recurse into transitive children with cycle stack tracking.
+        if (has_child_manifest && child_manifest.dependencies.len() > 0usize) {
+            var stack_entry = collections.String.init();
+            switch (collections.String.from_bytes(alloc: alloc, bytes: dep_name)) {
+                case .Ok(value: s): { stack_entry = s; }
+                case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+            }
+            if (stack.push(alloc: alloc, value: stack_entry).is_err()) {
+                stack_entry.deinit(alloc: alloc);
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+            const rec_res = resolve_package_deps_recursive(
+                ctx: ctx,
+                alloc: alloc,
+                root_dir: root_dir,
+                owner: &child_manifest,
+                out_map: out_map,
+                stack: stack,
+            );
+            if let .Some(popped) = stack.pop() {
+                var p_mut = popped;
+                p_mut.deinit(alloc: alloc);
+            }
+            _ = rec_res?;
+        }
+
+        var ce = PackageRootEntry(name: name_copy, root_dir: dep_dir, entry_path: entry_full);
+        if (out_map.entries.push(alloc: alloc, value: ce).is_err()) {
+            ce.deinit(alloc: alloc);
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+    }
+    return .Ok(true);
+}
+
+/// Resolves the package dependency map (root package + direct & transitive path/vendored dependencies)
+/// suitable for passing package roots to the compiler driver.
+public function resolve_package_dep_map(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_manifest: *const manifest.Manifest,
+): result.Result<PackageDepMap, WorkspaceError> {
+    var out = PackageDepMap.init();
+    errdefer out.deinit(alloc: alloc);
+
+    var stack = collections.vec_empty<collections.String>();
+    defer manifest.deinit_string_vec(vec: &stack, alloc: alloc);
+
+    if (!root_manifest.pkg.name.is_empty()) {
+        var self_name = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: root_manifest.pkg.name.as_bytes())) {
+            case .Ok(value: s): { self_name = s; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        errdefer self_name.deinit(alloc: alloc);
+
+        var self_dir = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: root_manifest.root_dir.as_bytes())) {
+            case .Ok(value: s): { self_dir = s; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        errdefer self_dir.deinit(alloc: alloc);
+
+        var self_entry = build_candidate_path(
+            alloc: alloc,
+            base: root_manifest.root_dir.as_bytes(),
+            sub1: "",
+            sub2: root_manifest.pkg.entry.as_bytes(),
+        )?;
+        errdefer self_entry.deinit(alloc: alloc);
+
+        var stack_self = collections.String.init();
+        switch (collections.String.from_bytes(alloc: alloc, bytes: root_manifest.pkg.name.as_bytes())) {
+            case .Ok(value: s): { stack_self = s; }
+            case .Err(error: _): { return .Err(WorkspaceError.OutOfMemory); }
+        }
+        if (stack.push(alloc: alloc, value: stack_self).is_err()) {
+            stack_self.deinit(alloc: alloc);
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+
+        var ce = PackageRootEntry(name: self_name, root_dir: self_dir, entry_path: self_entry);
+        if (out.entries.push(alloc: alloc, value: ce).is_err()) {
+            ce.deinit(alloc: alloc);
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+    }
+
+    _ = resolve_package_deps_recursive(
+        ctx: ctx,
+        alloc: alloc,
+        root_dir: root_manifest.root_dir.as_bytes(),
+        owner: root_manifest,
+        out_map: &out,
+        stack: &stack,
+    )?;
+
+    return .Ok(out);
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+function push_pid_suffix(s: *collections.String, alloc: mem.Allocator) {
+    var v = UInt64(value: UInt32.bit_cast(value: os.getpid()));
+    var buf: [24usize]Byte;
+    var pos = 24usize;
+    if (v == 0u64) {
+        pos--;
+        buf[pos] = '0';
+    } else {
+        for (v > 0u64) {
+            pos--;
+            buf[pos] = Byte.truncate(value: (v % 10u64) + 48u64);
+            v = v / 10u64;
+        }
+    }
+    _ = s.push_str(alloc: alloc, text: buf[pos:24usize]).expect(message: "pid");
+}
+
+@test
+function test_kahn_topo_sort_and_cycle_detection(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Graph: 2 -> 0, 2 -> 1, 1 -> 0  => expected deterministic order: [2, 1, 0]
+    const from1: [3usize]USize = [3usize]USize{2usize, 2usize, 1usize};
+    const to1: [3usize]USize = [3usize]USize{0usize, 1usize, 0usize};
+    var ord = topo_sort_indices(
+        alloc: alloc,
+        count: 3usize,
+        edges_from: from1[0usize:3usize],
+        edges_to: to1[0usize:3usize],
+    ).expect(message: "acyclic topo sort");
+    defer ord.deinit(alloc: alloc);
+
+    const sl = ord.as_slice();
+    testing.expect_eq_usize(actual: len(value: sl), expected: 3usize, message: "len 3");
+    testing.expect_eq_usize(actual: sl[0usize], expected: 2usize, message: "first 2");
+    testing.expect_eq_usize(actual: sl[1usize], expected: 1usize, message: "second 1");
+    testing.expect_eq_usize(actual: sl[2usize], expected: 0usize, message: "third 0");
+
+    // Cycle: 0 -> 1 -> 2 -> 0 => CycleDetected
+    const from2: [3usize]USize = [3usize]USize{0usize, 1usize, 2usize};
+    const to2: [3usize]USize = [3usize]USize{1usize, 2usize, 0usize};
+    const cyc = topo_sort_indices(
+        alloc: alloc,
+        count: 3usize,
+        edges_from: from2[0usize:3usize],
+        edges_to: to2[0usize:3usize],
+    );
+    testing.expect_true(cond: cyc.is_err(), message: "cycle detected");
+}
+
+@test
+function test_path_escape_and_glob_match(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const sys_io = io.Io.system();
+
+    testing.expect_true(
+        cond: is_path_escape(alloc: alloc, root_dir: "/ws", target: "/ws/packages/a").expect(message: "inside") == false,
+        message: "inside root",
+    );
+    testing.expect_true(
+        cond: is_path_escape(alloc: alloc, root_dir: "/ws", target: "/etc/passwd").expect(message: "escape"),
+        message: "outside root",
+    );
+    testing.expect_true(
+        cond: is_path_escape(alloc: alloc, root_dir: "/ws", target: "/ws/../other").expect(message: "dotdot"),
+        message: "dotdot escape",
+    );
+
+    testing.expect_true(cond: glob_match(pattern: "tmz_*", name: "tmz_core"), message: "star match");
+    testing.expect_true(cond: glob_match(pattern: "pkg-?", name: "pkg-a"), message: "qmark match");
+    testing.expect_true(cond: !glob_match(pattern: "pkg-?", name: "pkg-ab"), message: "qmark mismatch");
+    testing.expect_true(cond: glob_match(pattern: "pkg_[0-9]", name: "pkg_7"), message: "class match");
+
+    // Reject path escape via ensure_inside_root.
+    const esc = ensure_inside_root(ctx: sys_io, alloc: alloc, root_dir: "/tmp/ws_root_guard", candidate: "/tmp/ws_root_guard/../outside");
+    testing.expect_true(cond: esc.is_err(), message: "ensure_inside_root rejects escape");
+}
+
+@test
+function test_load_workspace_glob_topo_and_package_map(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const sys_io = io.Io.system();
+
+    var root = collections.String.init();
+    defer root.deinit(alloc: alloc);
+    _ = root.push_str(alloc: alloc, text: "/tmp/tmz_project_test_ws_").expect(message: "root");
+    push_pid_suffix(s: &root, alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: root.as_bytes()).expect(message: "mkdir root");
+    defer _ = fs.remove_dir_all(ctx: sys_io, alloc: alloc, path: root.as_bytes());
+
+    // Create root temzunari.toml with glob + exclude.
+    var root_toml = build_candidate_path(alloc: alloc, base: root.as_bytes(), sub1: "", sub2: "temzunari.toml").expect(message: "p");
+    defer root_toml.deinit(alloc: alloc);
+    _ = fs.write_file(
+        ctx: sys_io,
+        path: root_toml.as_bytes(),
+        data: "[workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/skip_me\"]\n",
+    ).expect(message: "write root toml");
+
+    // Create packages/app (depends on packages/core) and packages/core and packages/skip_me.
+    var app_src = build_candidate_path(alloc: alloc, base: root.as_bytes(), sub1: "packages/app", sub2: "src").expect(message: "p");
+    defer app_src.deinit(alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: app_src.as_bytes()).expect(message: "mkdir app");
+    var app_toml = build_candidate_path(alloc: alloc, base: root.as_bytes(), sub1: "packages/app", sub2: "temzunari.toml").expect(message: "p");
+    defer app_toml.deinit(alloc: alloc);
+    _ = fs.write_file(
+        ctx: sys_io,
+        path: app_toml.as_bytes(),
+        data: "[package]\nname = \"app\"\n\n[dependencies]\ncore = { path = \"../core\" }\n",
+    ).expect(message: "write app toml");
+
+    var core_src = build_candidate_path(alloc: alloc, base: root.as_bytes(), sub1: "packages/core", sub2: "src").expect(message: "p");
+    defer core_src.deinit(alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: core_src.as_bytes()).expect(message: "mkdir core");
+    var core_toml = build_candidate_path(alloc: alloc, base: root.as_bytes(), sub1: "packages/core", sub2: "temzunari.toml").expect(message: "p");
+    defer core_toml.deinit(alloc: alloc);
+    _ = fs.write_file(
+        ctx: sys_io,
+        path: core_toml.as_bytes(),
+        data: "[package]\nname = \"core\"\nkind = \"lib\"\n",
+    ).expect(message: "write core toml");
+    var core_lib = build_candidate_path(alloc: alloc, base: core_src.as_bytes(), sub1: "", sub2: "lib.tmznr").expect(message: "p");
+    defer core_lib.deinit(alloc: alloc);
+    _ = fs.write_file(ctx: sys_io, path: core_lib.as_bytes(), data: "public const V: UInt32 = 1u32;\n").expect(message: "write core lib");
+
+    var skip_dir = build_candidate_path(alloc: alloc, base: root.as_bytes(), sub1: "packages", sub2: "skip_me").expect(message: "p");
+    defer skip_dir.deinit(alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: skip_dir.as_bytes()).expect(message: "mkdir skip");
+    var skip_toml = build_candidate_path(alloc: alloc, base: skip_dir.as_bytes(), sub1: "", sub2: "temzunari.toml").expect(message: "p");
+    defer skip_toml.deinit(alloc: alloc);
+    _ = fs.write_file(ctx: sys_io, path: skip_toml.as_bytes(), data: "[package]\nname = \"skip_me\"\n").expect(message: "write skip");
+
+    // Test FindWorkspaceRoot from nested package dir.
+    var found_opt = find_workspace_root(ctx: sys_io, alloc: alloc, start_dir: app_src.as_bytes()).expect(message: "find root");
+    var found = found_opt.expect(message: "expected workspace root");
+    defer found.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: found.root_dir.as_bytes(), expected: root.as_bytes(), message: "found root dir");
+
+    // Test LoadWorkspace: `core` MUST come before `app` despite `app` sorting before `core` alphabetically!
+    var ws = load_workspace(ctx: sys_io, alloc: alloc, root_dir: root.as_bytes()).expect(message: "load workspace");
+    defer ws.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: ws.members.len(), expected: 2usize, message: "2 non-excluded members");
+    const msl = ws.members.as_slice();
+    testing.expect_bytes_eq(actual: msl[0usize].manifest.pkg.name.as_bytes(), expected: "core", message: "topo[0] == core");
+    testing.expect_bytes_eq(actual: msl[1usize].manifest.pkg.name.as_bytes(), expected: "app", message: "topo[1] == app");
+
+    // Test resolve_package_dep_map on `app`.
+    var dep_map = resolve_package_dep_map(ctx: sys_io, alloc: alloc, root_manifest: &msl[1usize].manifest).expect(message: "dep map");
+    defer dep_map.deinit(alloc: alloc);
+    const core_entry = dep_map.find(name: "core").expect(message: "core in dep_map");
+    testing.expect_bytes_eq(actual: core_entry.entry_path.as_bytes(), expected: core_lib.as_bytes(), message: "core entry_path");
+
+    var mod_opt = dep_map.resolve_module_path(ctx: sys_io, alloc: alloc, mod_path: "core").expect(message: "resolve core");
+    var mod_path = mod_opt.expect(message: "expected core lib.tmznr");
+    defer mod_path.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: mod_path.as_bytes(), expected: core_lib.as_bytes(), message: "resolved module path");
+}
+
+@test
+function test_load_workspace_rejects_cycle_and_symlink_escape(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const sys_io = io.Io.system();
+
+    // 1. Cyclic workspace on disk: a -> b -> a
+    var cyc_root = collections.String.init();
+    defer cyc_root.deinit(alloc: alloc);
+    _ = cyc_root.push_str(alloc: alloc, text: "/tmp/tmz_project_test_wscyc_").expect(message: "r");
+    push_pid_suffix(s: &cyc_root, alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: cyc_root.as_bytes()).expect(message: "mkdir");
+    defer _ = fs.remove_dir_all(ctx: sys_io, alloc: alloc, path: cyc_root.as_bytes());
+
+    var rtoml = build_candidate_path(alloc: alloc, base: cyc_root.as_bytes(), sub1: "", sub2: "temzunari.toml").expect(message: "p");
+    defer rtoml.deinit(alloc: alloc);
+    _ = fs.write_file(ctx: sys_io, path: rtoml.as_bytes(), data: "[workspace]\nmembers = [\"a\", \"b\"]\n").expect(message: "w");
+
+    var a_dir = build_candidate_path(alloc: alloc, base: cyc_root.as_bytes(), sub1: "", sub2: "a").expect(message: "p");
+    defer a_dir.deinit(alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: a_dir.as_bytes()).expect(message: "mkdir a");
+    var a_toml = build_candidate_path(alloc: alloc, base: a_dir.as_bytes(), sub1: "", sub2: "temzunari.toml").expect(message: "p");
+    defer a_toml.deinit(alloc: alloc);
+    _ = fs.write_file(ctx: sys_io, path: a_toml.as_bytes(), data: "[package]\nname = \"a\"\n\n[dependencies]\nb = { path = \"../b\" }\n").expect(message: "w a");
+
+    var b_dir = build_candidate_path(alloc: alloc, base: cyc_root.as_bytes(), sub1: "", sub2: "b").expect(message: "p");
+    defer b_dir.deinit(alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: b_dir.as_bytes()).expect(message: "mkdir b");
+    var b_toml = build_candidate_path(alloc: alloc, base: b_dir.as_bytes(), sub1: "", sub2: "temzunari.toml").expect(message: "p");
+    defer b_toml.deinit(alloc: alloc);
+    _ = fs.write_file(ctx: sys_io, path: b_toml.as_bytes(), data: "[package]\nname = \"b\"\n\n[dependencies]\na = { path = \"../a\" }\n").expect(message: "w b");
+
+    const cyc_res = load_workspace(ctx: sys_io, alloc: alloc, root_dir: cyc_root.as_bytes());
+    testing.expect_true(cond: cyc_res.is_err(), message: "workspace cycle rejected");
+
+    // 2. Symlink escape: workspace member `escape_link` -> outside directory.
+    var outside_dir = collections.String.init();
+    defer outside_dir.deinit(alloc: alloc);
+    _ = outside_dir.push_str(alloc: alloc, text: "/tmp/tmz_project_test_outside_").expect(message: "o");
+    push_pid_suffix(s: &outside_dir, alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: outside_dir.as_bytes()).expect(message: "mkdir outside");
+    defer _ = fs.remove_dir_all(ctx: sys_io, alloc: alloc, path: outside_dir.as_bytes());
+    var out_toml = build_candidate_path(alloc: alloc, base: outside_dir.as_bytes(), sub1: "", sub2: "temzunari.toml").expect(message: "p");
+    defer out_toml.deinit(alloc: alloc);
+    _ = fs.write_file(ctx: sys_io, path: out_toml.as_bytes(), data: "[package]\nname = \"evil\"\n").expect(message: "w out");
+
+    var sym_root = collections.String.init();
+    defer sym_root.deinit(alloc: alloc);
+    _ = sym_root.push_str(alloc: alloc, text: "/tmp/tmz_project_test_symws_").expect(message: "s");
+    push_pid_suffix(s: &sym_root, alloc: alloc);
+    _ = fs.create_dir_all(ctx: sys_io, path: sym_root.as_bytes()).expect(message: "mkdir symws");
+    defer _ = fs.remove_dir_all(ctx: sys_io, alloc: alloc, path: sym_root.as_bytes());
+
+    var sym_toml = build_candidate_path(alloc: alloc, base: sym_root.as_bytes(), sub1: "", sub2: "temzunari.toml").expect(message: "p");
+    defer sym_toml.deinit(alloc: alloc);
+    _ = fs.write_file(ctx: sys_io, path: sym_toml.as_bytes(), data: "[workspace]\nmembers = [\"escape_link\"]\n").expect(message: "w sym");
+
+    var link_path = build_candidate_path(alloc: alloc, base: sym_root.as_bytes(), sub1: "", sub2: "escape_link").expect(message: "p");
+    defer link_path.deinit(alloc: alloc);
+
+    var target_c: [4096usize]Byte;
+    var link_c: [4096usize]Byte;
+    const ob = outside_dir.as_bytes();
+    for (var i = 0usize; i < len(value: ob); i++) { target_c[i] = ob[i]; }
+    target_c[len(value: ob)] = 0u8;
+    const lb = link_path.as_bytes();
+    for (var i = 0usize; i < len(value: lb); i++) { link_c[i] = lb[i]; }
+    link_c[len(value: lb)] = 0u8;
+
+    _ = os.symlinkat_cstr(
+        target_addr: builtin.slice_ptr<Byte>(slice: target_c[0usize:4096usize]),
+        newdirfd: os.AT_FDCWD,
+        linkpath_addr: builtin.slice_ptr<Byte>(slice: link_c[0usize:4096usize]),
+    ).expect(message: "create symlink");
+
+    const sym_res = load_workspace(ctx: sys_io, alloc: alloc, root_dir: sym_root.as_bytes());
+    testing.expect_true(cond: sym_res.is_err(), message: "symlink escape rejected");
+}

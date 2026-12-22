@@ -1,0 +1,355 @@
+//! LSP 3.17 JSON-RPC base protocol transport (Content-Length framing).
+//! Enforces case-insensitive header names (`Content-Length` / `content-length`),
+//! a strict 32 MiB maximum message size cap (`33554432` bytes), and clean EOF handling.
+
+import std.collections;
+import std.io;
+import std.mem;
+import std.option;
+import std.parse;
+import std.result;
+import std.slices;
+import std.testing;
+
+/// Strict 32 MiB upper bound on incoming LSP message bodies (matches `internal/lsp/protocol.go`).
+public const MAX_CONTENT_LENGTH: USize = 33554432usize;
+
+const MAX_HEADER_LINE_BYTES: USize = 4096usize;
+
+public type TransportError enum {
+    InvalidHeader,
+    MessageTooLarge,
+    UnexpectedEof,
+    IoFailure,
+    OutOfMemory,
+}
+
+/// ASCII case-insensitive byte slice comparison.
+public function ascii_eq_ignore_case(a: []const Byte, b: []const Byte): Bool {
+    const n = len(value: a);
+    if (n != len(value: b)) {
+        return false;
+    }
+    var i = 0usize;
+    for (i < n) {
+        var ca = a[i];
+        var cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = ca + 32u8;
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = cb + 32u8;
+        }
+        if (ca != cb) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+/// Parses a single LSP header line (without trailing `\r\n`).
+/// Returns:
+/// - `.Ok(.Some(n))` if this line is a valid `Content-Length` header (case-insensitive) within 32 MiB
+/// - `.Ok(.None)` if this line is some other valid header (e.g. `Content-Type`)
+/// - `.Err(.MessageTooLarge)` if `Content-Length` exceeds `MAX_CONTENT_LENGTH`
+/// - `.Err(.InvalidHeader)` if `Content-Length` is malformed
+public function parse_content_length_header(line: []const Byte): result.Result<option.Option<USize>, TransportError> {
+    const n = len(value: line);
+    var colon_idx = n;
+    var i = 0usize;
+    for (i < n) {
+        if (line[i] == ':') {
+            colon_idx = i;
+            break;
+        }
+        i++;
+    }
+    if (colon_idx == n) {
+        return .Ok(.None);
+    }
+
+    const name = slices.trim(s: line[0usize:colon_idx]);
+    if (!ascii_eq_ignore_case(a: name, b: "Content-Length")) {
+        return .Ok(.None);
+    }
+
+    const val = slices.trim(s: line[colon_idx + 1usize:n]);
+    if (len(value: val) == 0usize) {
+        return .Err(.InvalidHeader);
+    }
+
+    // Reject leading '+'/'-' or non-digit characters explicitly.
+    var k = 0usize;
+    for (k < len(value: val)) {
+        if (val[k] < '0' || val[k] > '9') {
+            return .Err(.InvalidHeader);
+        }
+        k++;
+    }
+
+    switch (parse.parse_usize(text: val)) {
+        case .Ok(parsed): {
+            if (parsed > MAX_CONTENT_LENGTH) {
+                return .Err(.MessageTooLarge);
+            }
+            return .Ok(.Some(parsed));
+        }
+        case .Err(_): {
+            // Overflow of USize on a pure-digit string is definitely > MAX_CONTENT_LENGTH.
+            return .Err(.MessageTooLarge);
+        }
+    }
+}
+
+/// Reads a single Content-Length framed LSP JSON body from `reader`.
+/// Returns `.Ok(.None)` on a clean EOF before any header bytes of the next frame.
+public function read_frame(
+    alloc: mem.Allocator,
+    reader: *io.BufferedReader,
+): result.Result<option.Option<collections.String>, TransportError> {
+    var line_buf: [4096usize]Byte;
+    var has_content_len = false;
+    var content_len = 0usize;
+    var saw_any_header = false;
+
+    for (true) {
+        const line_res = reader.read_line(dst: line_buf[0usize:MAX_HEADER_LINE_BYTES]);
+        switch (line_res) {
+            case .Err(e): {
+                switch (e) {
+                    case .BufferFull: { return .Err(.InvalidHeader); }
+                    default: { return .Err(.IoFailure); }
+                }
+            }
+            case .Ok(opt_len): {
+                switch (opt_len) {
+                    case .None: {
+                        if (!saw_any_header) {
+                            return .Ok(.None);
+                        }
+                        return .Err(.UnexpectedEof);
+                    }
+                    case .Some(line_len): {
+                        if (line_len == 0usize) {
+                            if (!saw_any_header && !has_content_len) {
+                                // Empty line before any headers is invalid.
+                                return .Err(.InvalidHeader);
+                            }
+                            break;
+                        }
+                        saw_any_header = true;
+                        const parsed = parse_content_length_header(line: line_buf[0usize:line_len])?;
+                        if let .Some(clen) = parsed {
+                            content_len = clen;
+                            has_content_len = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!has_content_len) {
+        return .Err(.InvalidHeader);
+    }
+
+    if (content_len > MAX_CONTENT_LENGTH) {
+        return .Err(.MessageTooLarge);
+    }
+
+    var body_vec = collections.vec_empty<Byte>();
+    errdefer body_vec.deinit(alloc: alloc);
+    switch (body_vec.resize(alloc: alloc, new_len: content_len, fill: 0u8)) {
+        case .Ok(_): {}
+        case .Err(_): { return .Err(.OutOfMemory); }
+    }
+
+    if (content_len > 0usize) {
+        switch (reader.read_exact(dst: body_vec.as_mut_slice())) {
+            case .Ok(_): {}
+            case .Err(e): {
+                switch (e) {
+                    case .UnexpectedEof: { return .Err(.UnexpectedEof); }
+                    default: { return .Err(.IoFailure); }
+                }
+            }
+        }
+    }
+
+    const s_res = collections.String.from_bytes(alloc: alloc, bytes: body_vec.as_slice());
+    body_vec.deinit(alloc: alloc);
+    switch (s_res) {
+        case .Ok(s): { return .Ok(.Some(s)); }
+        case .Err(_): { return .Err(.OutOfMemory); }
+    }
+}
+
+/// Formats `val` as ASCII decimal into `out`.
+public function push_usize_decimal(
+    out: *collections.String,
+    alloc: mem.Allocator,
+    val: USize,
+): result.Result<Void, mem.AllocError> {
+    if (val == 0usize) {
+        _ = out.push_byte(alloc: alloc, b: '0')?;
+        return .Ok(());
+    }
+    var buf: [24usize]Byte;
+    var n = 0usize;
+    var v = val;
+    for (v > 0usize) {
+        buf[n] = Byte.truncate(value: (v % 10usize) + 48usize);
+        v = v / 10usize;
+        n++;
+    }
+    for (n > 0usize) {
+        n--;
+        _ = out.push_byte(alloc: alloc, b: buf[n])?;
+    }
+    return .Ok(());
+}
+
+/// Builds a complete Content-Length framed byte buffer for `body`.
+public function encode_frame(
+    alloc: mem.Allocator,
+    body: []const Byte,
+): result.Result<collections.String, mem.AllocError> {
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: "Content-Length: ")?;
+    push_usize_decimal(out: &out, alloc: alloc, val: len(value: body))?;
+    _ = out.push_str(alloc: alloc, text: "\r\n\r\n")?;
+    _ = out.push_str(alloc: alloc, text: body)?;
+    return .Ok(out);
+}
+
+/// Writes a Content-Length framed LSP message to any `io.Writer`.
+public function write_frame_to_writer(
+    alloc: mem.Allocator,
+    writer: io.Writer,
+    body: []const Byte,
+): result.Result<Void, TransportError> {
+    var framed = switch (encode_frame(alloc: alloc, body: body)) {
+        case .Ok(s): s
+        case .Err(_): { return .Err(.OutOfMemory); }
+    };
+    defer framed.deinit(alloc: alloc);
+
+    switch (io.write_all_checked(to: writer, data: framed.as_bytes())) {
+        case .Ok(_): { return .Ok(()); }
+        case .Err(_): { return .Err(.IoFailure); }
+    }
+}
+
+/// Writes a Content-Length framed LSP message to `io_ctx.stdout_fd`.
+public function write_frame_to_io(
+    io_ctx: io.Io,
+    alloc: mem.Allocator,
+    body: []const Byte,
+): result.Result<Void, TransportError> {
+    var framed = switch (encode_frame(alloc: alloc, body: body)) {
+        case .Ok(s): s
+        case .Err(_): { return .Err(.OutOfMemory); }
+    };
+    defer framed.deinit(alloc: alloc);
+
+    const data = framed.as_bytes();
+    const total = len(value: data);
+    var sent = 0usize;
+    for (sent < total) {
+        switch (io_ctx.write_fd(fd: io_ctx.stdout_fd, data: data[sent:total])) {
+            case .Ok(n): {
+                if (n == 0usize) {
+                    return .Err(.IoFailure);
+                }
+                sent += n;
+            }
+            case .Err(_): {
+                return .Err(.IoFailure);
+            }
+        }
+    }
+    return .Ok(());
+}
+
+/// Adapter implementing `io.RawReader` over `io.Io` (`stdin_fd`), works with both `SystemIo` and `MockIo`.
+public type IoStdinReader struct {
+    public io_ctx: io.Io
+}
+
+implement io.RawReader for IoStdinReader {
+    function read_once(self: *Self, buf: []Byte): result.Result<USize, io.IoError> {
+        return self.io_ctx.read_fd(fd: self.io_ctx.stdin_fd, buf: buf);
+    }
+}
+
+@test
+function test_transport_case_insensitive_and_roundtrip(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Case-insensitive headers + extra Content-Type header
+    const wire = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: 15\r\n\r\n{\"hello\":\"lsp\"}";
+    var sr = io.SliceReader.init(data: wire);
+    var rbuf: [256usize]Byte;
+    var br = io.BufferedReader.init(raw: &sr, buf: rbuf[0usize:256usize]);
+
+    const frame1 = read_frame(alloc: alloc, reader: &br).expect(message: "read frame1");
+    var body1 = frame1.expect(message: "expected Some body1");
+    defer body1.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: body1.as_bytes(), expected: "{\"hello\":\"lsp\"}", message: "frame1 body");
+
+    // Clean EOF after last frame
+    const frame2 = read_frame(alloc: alloc, reader: &br).expect(message: "clean eof");
+    testing.expect_true(cond: frame2.is_none(), message: "clean EOF returns None");
+
+    // Mixed-case CONTENT-LENGTH
+    const wire2 = "CONTENT-LENGTH: 2\r\n\r\n{}";
+    var sr2 = io.SliceReader.init(data: wire2);
+    var br2 = io.BufferedReader.init(raw: &sr2, buf: rbuf[0usize:256usize]);
+    var body2 = read_frame(alloc: alloc, reader: &br2).expect(message: "read frame2").expect(message: "Some body2");
+    defer body2.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: body2.as_bytes(), expected: "{}", message: "frame2 body");
+
+    // Encode roundtrip
+    var encoded = encode_frame(alloc: alloc, body: "{\"ok\":true}").expect(message: "encode");
+    defer encoded.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: encoded.as_bytes(), expected: "Content-Length: 11\r\n\r\n{\"ok\":true}", message: "encoded frame");
+}
+
+@test
+function test_transport_32mib_cap_and_invalid_headers(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Exact 32 MiB boundary is allowed in header parsing
+    const ok_cap = parse_content_length_header(line: "content-length: 33554432").expect(message: "32MiB exact ok");
+    testing.expect_eq_usize(actual: ok_cap.expect(message: "some"), expected: MAX_CONTENT_LENGTH, message: "32MiB exact value");
+
+    // 32 MiB + 1 byte is rejected with MessageTooLarge
+    const over_cap = parse_content_length_header(line: "Content-Length: 33554433");
+    testing.expect_true(cond: over_cap is .Err(.MessageTooLarge), message: "32MiB+1 rejected");
+
+    // Oversized frame rejected by read_frame without allocating 32+ MiB
+    const oversized_wire = "CoNtEnT-LeNgTh: 33554433\r\n\r\n{}";
+    var sr = io.SliceReader.init(data: oversized_wire);
+    var rbuf: [256usize]Byte;
+    var br = io.BufferedReader.init(raw: &sr, buf: rbuf[0usize:256usize]);
+    const res = read_frame(alloc: alloc, reader: &br);
+    testing.expect_true(cond: res is .Err(.MessageTooLarge), message: "read_frame rejects >32MiB");
+
+    // Negative / non-numeric Content-Length rejected
+    testing.expect_true(cond: parse_content_length_header(line: "Content-Length: -5") is .Err(.InvalidHeader), message: "negative rejected");
+    testing.expect_true(cond: parse_content_length_header(line: "Content-Length: abc") is .Err(.InvalidHeader), message: "alpha rejected");
+
+    // Missing Content-Length rejected
+    const missing_wire = "Content-Type: application/json\r\n\r\n{}";
+    var sr2 = io.SliceReader.init(data: missing_wire);
+    var br2 = io.BufferedReader.init(raw: &sr2, buf: rbuf[0usize:256usize]);
+    testing.expect_true(cond: read_frame(alloc: alloc, reader: &br2) is .Err(.InvalidHeader), message: "missing header rejected");
+
+    // Truncated body rejected with UnexpectedEof
+    const trunc_wire = "Content-Length: 20\r\n\r\n{\"a\":1}";
+    var sr3 = io.SliceReader.init(data: trunc_wire);
+    var br3 = io.BufferedReader.init(raw: &sr3, buf: rbuf[0usize:256usize]);
+    testing.expect_true(cond: read_frame(alloc: alloc, reader: &br3) is .Err(.UnexpectedEof), message: "truncated body rejected");
+}

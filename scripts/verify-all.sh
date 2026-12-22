@@ -1,0 +1,341 @@
+#!/bin/sh
+# Comprehensive pure-Temzunari self-hosted verification suite (zero Go required).
+# Verifies:
+#   1. Zero Go files in worktree
+#   2. 3-stage bit-for-bit fixed point for both `temzunari` and `temzunari-lsp`
+#   3. All 14 workspace package unit tests
+#   4. All 116 E2E tests across debug, release-safe, and release-fast
+#   5. Security, DWARF 5, .eh_frame, .sframe V3, --gc-sections, --split-debug,
+#      --remap-path-prefix, deterministic .a archive, E0325 escape check,
+#      50k LOC compile speed (<= 60s), std 3-layer boundary, and LSP JSON-RPC smoke
+#   6. examples/tmz-kvs 14/14 tests (all 3 modes), benchmarks, and live TCP/HTTP/RESP smoke
+set -eu
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+SEED="${TEMZUNARI_BOOTSTRAP:-}"
+if [ -z "${SEED}" ]; then
+	if [ -x "${REPO_ROOT}/target/temzunari" ]; then
+		SEED="${REPO_ROOT}/target/temzunari"
+	else
+		SEED="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
+	fi
+fi
+SKIP_PACKAGE_TESTS="${SKIP_PACKAGE_TESTS:-${SKIP_CRATE_TESTS:-0}}"
+
+printf '==> [1/6] Checking zero-Go worktree hygiene\n'
+GO_FOUND="$(find . -maxdepth 4 \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name '.golangci.yml' \) | sort)"
+if [ -n "${GO_FOUND}" ]; then
+	printf 'ERROR: unexpected Go files in self-hosted worktree:\n%s\n' "${GO_FOUND}" >&2
+	exit 1
+fi
+printf '  [OK] Zero Go files in worktree\n'
+
+printf '==> [2/6] Running 3-stage self-hosting fixed-point bootstrap\n'
+./scripts/bootstrap.sh --seed "${SEED}" --out-dir "${REPO_ROOT}/target"
+BIN="${REPO_ROOT}/target/temzunari"
+LSP="${REPO_ROOT}/target/temzunari-lsp"
+
+if [ "${SKIP_PACKAGE_TESTS}" != "1" ]; then
+	printf '==> [3/6] Running all 14 workspace package unit test suites\n'
+	for p in packages/*; do
+		printf '  -> %s\n' "${p}"
+		"${BIN}" test "${p}" --mode=release-safe
+	done
+else
+	printf '==> [3/6] Skipping package unit tests (SKIP_PACKAGE_TESTS=1)\n'
+fi
+
+printf '==> [4/6] Running all E2E tests across debug, release-safe, release-fast\n'
+python3 - "${BIN}" <<'PYEOF'
+import concurrent.futures, glob, os, re, subprocess, sys, tempfile
+
+BIN = sys.argv[1]
+files = sorted(glob.glob("e2e/**/*.tmznr", recursive=True))
+
+def parse_expect(path):
+    lines = open(path).read().splitlines()
+    kind, expected, has_trap = None, [], False
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^//\s*(Output|CompileError|Trap):(.*)$", lines[i])
+        if m:
+            k = m.group(1)
+            if k == "Trap":
+                has_trap = True
+                if kind is None:
+                    kind = "Trap"
+                i += 1
+                continue
+            if kind is None:
+                kind = k
+            rest = m.group(2).strip()
+            if rest:
+                expected.append(rest)
+            i += 1
+            while i < len(lines) and lines[i].startswith("//"):
+                if re.match(r"^//\s*(Output|CompileError|Trap):", lines[i]):
+                    break
+                body = lines[i][2:]
+                if body.startswith(" "):
+                    body = body[1:]
+                expected.append(body)
+                i += 1
+            continue
+        i += 1
+    return kind, expected, has_trap
+
+def run_one(args):
+    path, mode = args
+    kind, exp, has_trap = parse_expect(path)
+    if kind is None:
+        return ("skip", path, mode, "")
+    if has_trap and mode == "release-fast":
+        return ("skip", path, mode, "")
+    with tempfile.NamedTemporaryFile(prefix="e2e_", delete=False) as tf:
+        outp = tf.name
+    try:
+        r = subprocess.run([BIN, "compile", path, "-o", outp, f"--mode={mode}"],
+                           capture_output=True, text=True, timeout=30)
+        if kind == "CompileError":
+            if r.returncode == 0:
+                return ("fail", path, mode, f"expected compile error {exp}, got success")
+            combined = r.stdout + r.stderr
+            for want in exp:
+                if want not in combined:
+                    return ("fail", path, mode, f"missing {want!r} in {combined!r}")
+            return ("pass", path, mode, "")
+        if r.returncode != 0:
+            return ("fail", path, mode, f"compile failed rc={r.returncode}: {(r.stdout+r.stderr)[:200]}")
+        rr = subprocess.run([outp], capture_output=True, text=True, timeout=20)
+        if has_trap:
+            if rr.returncode == 0:
+                return ("fail", path, mode, "expected trap, got rc=0")
+            if exp:
+                want = "\n".join(exp) + "\n"
+                if rr.stdout != want:
+                    return ("fail", path, mode, f"trap stdout got={rr.stdout!r} want={want!r}")
+            return ("pass", path, mode, "")
+        want = "\n".join(exp) + ("\n" if exp else "")
+        if rr.returncode != 0 or rr.stdout != want:
+            return ("fail", path, mode, f"rc={rr.returncode} got={rr.stdout!r} want={want!r}")
+        return ("pass", path, mode, "")
+    finally:
+        if os.path.exists(outp):
+            os.unlink(outp)
+
+for mode in ["debug", "release-safe", "release-fast"]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        res = list(ex.map(run_one, [(f, mode) for f in files]))
+    passed = sum(1 for s, *_ in res if s == "pass")
+    failed = [(p, msg) for s, p, _, msg in res if s == "fail"]
+    print(f"  [{mode}] {passed}/{passed+len(failed)} PASS, {len(failed)} FAIL")
+    if failed:
+        for p, msg in failed:
+            print(f"    FAIL {p}: {msg}")
+        sys.exit(1)
+PYEOF
+
+printf '==> [5/6] Running security, DWARF 5, .eh_frame, .sframe V3, GC, 50k LOC, and LSP gates\n'
+python3 - "${BIN}" "${LSP}" <<'PYEOF'
+import json, os, shutil, subprocess, sys, tempfile, time
+
+BIN, LSP = sys.argv[1], sys.argv[2]
+TMP = tempfile.mkdtemp(prefix="tmz_verify_gates_")
+fails = []
+
+def check(name, cond, detail=""):
+    if cond:
+        print(f"  [PASS] {name}" + (f" ({detail})" if detail else ""))
+    else:
+        print(f"  [FAIL] {name}: {detail}")
+        fails.append((name, detail))
+
+def run(cmd, input_bytes=None, timeout=60):
+    return subprocess.run(cmd, input=input_bytes, capture_output=True, timeout=timeout)
+
+try:
+    sec_src = os.path.join(TMP, "sec.tmznr")
+    open(sec_src, "w").write("""@thread_local var tl_val: Int64 = 0i64;
+var dyn_selector: Int32 = 0i32;
+trait Greeter { function code(self: *const Self): Int32; }
+type Impl struct { n: Int32 }
+type AltImpl struct { n: Int32 }
+implement Greeter for Impl { function code(self: *const Self): Int32 { return self.n; } }
+implement Greeter for AltImpl { function code(self: *const Self): Int32 { return self.n + 1i32; } }
+function run_dyn(g: *const dyn Greeter): Int32 {
+    var buf: [4usize]Int32 = [4usize]Int32{1i32, 2i32, 3i32, 4i32};
+    return g.code() + buf[0usize];
+}
+function main(): Int32 {
+    tl_val = 40i64;
+    var imp = Impl(n: 1i32);
+    var alt = AltImpl(n: 2i32);
+    var g: *const dyn Greeter = &imp;
+    if (dyn_selector != 0i32) { g = &alt; }
+    const r = run_dyn(g: g);
+    return Int32.truncate(value: tl_val) + r;
+}
+""")
+    pie_bin = os.path.join(TMP, "sec_pie")
+    r = run([BIN, "compile", sec_src, "-o", pie_bin, "--mode=release-safe", "-g", "--sframe"])
+    check("Static-PIE + DWARF5 + SFrame compile", r.returncode == 0)
+    check("Static-PIE exit==42", run([pie_bin]).returncode == 42)
+    hdr = run(["readelf", "-hW", pie_bin]).stdout.decode()
+    ph = run(["readelf", "-lW", pie_bin]).stdout.decode()
+    sh = run(["readelf", "-SW", pie_bin]).stdout.decode()
+    notes = run(["readelf", "-nW", pie_bin]).stdout.decode()
+    check("Static-PIE ET_DYN & no PT_INTERP", "DYN" in hdr and "INTERP" not in ph)
+    check("PT_PHDR + PT_TLS + PT_GNU_RELRO + PT_GNU_PROPERTY + NX",
+          all(k in ph for k in ["PHDR", "TLS", "GNU_RELRO", "GNU_PROPERTY", "GNU_STACK"]) and "RWE" not in ph)
+    check("CET IBT+SHSTK note", "IBT" in notes and "SHSTK" in notes)
+    check("DWARF 5 + .eh_frame + .sframe V3 sections",
+          all(s in sh for s in [".debug_info", ".debug_line", ".debug_abbrev", ".eh_frame", ".sframe"]))
+    check("readelf DW_TAG_subprogram + CIE/FDE",
+          "DW_TAG_subprogram" in run(["readelf", "--debug-dump=info", pie_bin]).stdout.decode()
+          and "CIE" in run(["readelf", "--debug-dump=frames", pie_bin]).stdout.decode())
+
+    nopie_bin = os.path.join(TMP, "sec_nopie")
+    r = run([BIN, "compile", sec_src, "-o", nopie_bin, "--mode=debug", "--no-pie"])
+    check("--no-pie ET_EXEC & exit==42",
+          r.returncode == 0 and "EXEC" in run(["readelf", "-hW", nopie_bin]).stdout.decode() and run([nopie_bin]).returncode == 42)
+
+    sc_src = os.path.join(TMP, "sc.tmznr")
+    open(sc_src, "w").write("function big_frame(x: Int64): Int64 { var buf: [2048usize]Int64; buf[0usize] = x; buf[2047usize] = x + 1i64; return buf[0usize] + buf[2047usize]; }\nfunction main(): Int32 { return Int32.truncate(value: big_frame(x: 20i64)); }\n")
+    sc_bin = os.path.join(TMP, "sc_bin")
+    r = run([BIN, "compile", sc_src, "-o", sc_bin, "--mode=release-safe"])
+    check("Stack Clash 4 KiB probe + exit==41",
+          r.returncode == 0 and "sub    $0x1000,%rsp" in run(["objdump", "-d", sc_bin]).stdout.decode() and run([sc_bin]).returncode == 41)
+
+    can_src = os.path.join(TMP, "canary.tmznr")
+    open(can_src, "w").write("import builtin;\nfunction smash_canary(): Int32 { var buf: [8usize]UInt64; buf[0usize] = 1u64; const mp = builtin.ptr_from_addr<UInt64>(addr: builtin.slice_ptr<UInt64>(slice: buf[0usize:8usize])); var i = 0usize; for (i < 16usize) { mp[i] = 0xdeadbeefcafebabeu64; i++; } return 0i32; }\nfunction main(): Int32 { return smash_canary(); }\n")
+    can_bin = os.path.join(TMP, "can_bin")
+    r = run([BIN, "compile", can_src, "-o", can_bin, "--mode=release-safe", "--stack-protector"])
+    check("Stack Protector Canary smash abort (rc==134)", r.returncode == 0 and run([can_bin]).returncode == 134)
+
+    gc_src = os.path.join(TMP, "gc.tmznr")
+    open(gc_src, "w").write('function dead_func(): Int32 { const s = "DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999"; return Int32.truncate(value: len(value: s)); }\nfunction main(): Int32 { return 0i32; }\n')
+    gc_bin = os.path.join(TMP, "gc_bin")
+    r = run([BIN, "compile", gc_src, "-o", gc_bin, "--mode=release-safe", "--gc-sections"])
+    check("--gc-sections strips dead rodata & runs",
+          r.returncode == 0 and b"DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999" not in open(gc_bin, "rb").read() and run([gc_bin]).returncode == 0)
+
+    sd_bin = os.path.join(TMP, "sd_bin")
+    sd_dbg = os.path.join(TMP, "sd_bin.debug")
+    r = run([BIN, "compile", sec_src, "-o", sd_bin, "--mode=release-safe", "-g", f"--split-debug={sd_dbg}", f"--remap-path-prefix={TMP}=/remapped"])
+    check("--split-debug + .gnu_debuglink + --remap-path-prefix",
+          r.returncode == 0
+          and ".gnu_debuglink" in run(["readelf", "-SW", sd_bin]).stdout.decode()
+          and ".debug_info" not in run(["readelf", "-SW", sd_bin]).stdout.decode()
+          and os.path.exists(sd_dbg)
+          and TMP.encode() not in open(sd_dbg, "rb").read()
+          and b"/remapped" in open(sd_dbg, "rb").read())
+
+    ar1, ar2 = os.path.join(TMP, "a1.a"), os.path.join(TMP, "a2.a")
+    r1 = run([BIN, "compile", sec_src, "-o", ar1, "--emit=archive", "--mode=release-safe"])
+    r2 = run([BIN, "compile", sec_src, "-o", ar2, "--emit=archive", "--mode=release-safe"])
+    check("Deterministic .a archive", r1.returncode == 0 and r2.returncode == 0 and open(ar1, "rb").read() == open(ar2, "rb").read())
+
+    esc_src = os.path.join(TMP, "esc.tmznr")
+    open(esc_src, "w").write("public function bad_escape(): *const Int32 { var x: Int32 = 42i32; return &x; }\n")
+    r = run([BIN, "check", esc_src])
+    check("Library check E0325 escape analysis", r.returncode != 0 and "E0325" in (r.stdout + r.stderr).decode())
+
+    loc_src = os.path.join(TMP, "big50k.tmznr")
+    with open(loc_src, "w") as f:
+        for i in range(2500):
+            f.write(f"function f_{i}(x: Int64): Int64 {{\n")
+            for k in range(17):
+                f.write(f"    var v{k} = x + {i + k}i64;\n")
+            f.write("    return (v0 + v16) & 0xffi64;\n}\n")
+        f.write("function main(): Int32 {\n    var acc: Int64 = 0i64;\n")
+        for i in range(0, 2500, 25):
+            f.write(f"    acc += f_{i}(x: {i}i64);\n")
+        f.write("    return if (acc >= 0i64) { 0i32 } else { 1i32 };\n}\n")
+    big_bin = os.path.join(TMP, "big50k_bin")
+    t0 = time.monotonic()
+    r = run([BIN, "compile", loc_src, "-o", big_bin, "--mode=release-safe"])
+    dt = time.monotonic() - t0
+    check("50k LOC compile <= 60s + exit==0", r.returncode == 0 and dt <= 60.0 and run([big_bin]).returncode == 0, f"{dt:.2f}s")
+
+    core_mods = ["std/option.tmznr", "std/result.tmznr", "std/slices.tmznr", "std/hash.tmznr", "std/encoding.tmznr", "std/parse.tmznr"]
+    bad = [
+        (cm, fb)
+        for cm in core_mods if os.path.exists(cm)
+        for fb in ["import std.os", "import std.fs", "import std.net", "import std.process", "import std.thread", "import std.heap"]
+        if fb in open(cm).read()
+    ]
+    check("std 3-layer boundary", len(bad) == 0, str(bad))
+
+    def frame(obj):
+        b = json.dumps(obj).encode("utf-8")
+        return f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+    msgs = b"".join([
+        frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}}),
+        frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///tmp/d.tmznr", "languageId": "temzunari", "version": 1, "text": "function add(a: Int32, b: Int32): Int32 { return a + b; }\n"}}}),
+        frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///tmp/d.tmznr"}, "position": {"line": 0, "character": 10}}}),
+        frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None}),
+        frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
+    ])
+    lr = run([LSP], input_bytes=msgs)
+    lout = lr.stdout.decode("utf-8", errors="replace")
+    check("temzunari-lsp JSON-RPC smoke", lr.returncode == 0 and '"id":1' in lout and '"id":2' in lout and '"id":3' in lout)
+
+    if fails:
+        sys.exit(1)
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
+PYEOF
+
+printf '==> [6/6] Verifying examples/tmz-kvs (tests across 3 modes, benchmarks, live server smoke)\n'
+for m in debug release-safe release-fast; do
+	printf '  -> tmz-kvs tests (%s)\n' "${m}"
+	"${BIN}" test examples/tmz-kvs --mode="${m}"
+done
+
+printf '  -> tmz-kvs benchmarks\n'
+"${BIN}" bench examples/tmz-kvs
+
+KVS_TMP="$(mktemp -d "${TMPDIR:-/tmp}/tmz-kvs-smoke-XXXXXX")"
+trap 'rm -rf "${KVS_TMP}"' EXIT INT TERM
+"${BIN}" build examples/tmz-kvs/packages/server -o "${KVS_TMP}/tmz-kvs-server" --mode=release-fast
+python3 - "${KVS_TMP}/tmz-kvs-server" "${KVS_TMP}/test.wal" <<'PYEOF'
+import os, socket, subprocess, sys, time
+srv, wal = sys.argv[1], sys.argv[2]
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+proc = subprocess.Popen([srv, "--host", "127.0.0.1", "--port", str(port), "--wal", wal, "--workers", "2"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    for _ in range(50):
+        try:
+            c = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+            c.close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    c = socket.create_connection(("127.0.0.1", port), timeout=2)
+    c.sendall(b"*3\r\n$3\r\nSET\r\n$4\r\nping\r\n$4\r\npong\r\n")
+    r1 = c.recv(4096)
+    c.sendall(b"*2\r\n$3\r\nGET\r\n$4\r\nping\r\n")
+    r2 = c.recv(4096)
+    c.close()
+    assert b"+OK" in r1 and b"pong" in r2, f"RESP failed: {r1} {r2}"
+    c = socket.create_connection(("127.0.0.1", port), timeout=2)
+    c.sendall(b"GET /kv/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    hr = c.recv(4096)
+    c.close()
+    assert b"200 OK" in hr and b"pong" in hr, f"HTTP failed: {hr}"
+    assert os.path.exists(wal) and os.path.getsize(wal) > 0
+    print("  [PASS] live tmz-kvs RESP2 + HTTP/1.1 + WAL smoke")
+finally:
+    proc.terminate()
+    try: proc.wait(timeout=3)
+    except subprocess.TimeoutExpired: proc.kill()
+PYEOF
+
+printf '==> ALL SELF-HOSTED VERIFICATION GATES PASSED!\n'

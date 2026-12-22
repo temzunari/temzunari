@@ -1,11 +1,15 @@
 #!/bin/sh
-# Deterministic release build & packaging script for Temzunari (Go bootstrap phase).
-# Produces bit-for-bit reproducible .tar.zst archives, SPDX 2.3 SBOM, and SHA256SUMS.
+# Deterministic release build & packaging script for pure self-hosted Temzunari.
+# Builds inside an isolated clean `git archive` tree with deterministic buildinfo injection,
+# enforces 3-stage bit-for-bit fixed point (sha256(stage2) == sha256(stage3)),
+# and emits reproducible .tar.zst archives, SPDX 2.3 SBOM, and SHA256SUMS.
 set -eu
 
 VERSION=""
 OUT_DIR="dist"
-BUILD_STAGE="stage0-go"
+BUILD_STAGE="stage3-fixedpoint"
+BOOTSTRAP_BIN="${TEMZUNARI_BOOTSTRAP:-}"
+BOOTSTRAP_ORIGIN=""
 COMMIT=""
 SOURCE_DATE_EPOCH_ARG=""
 
@@ -16,7 +20,9 @@ Usage: scripts/build-release.sh --version <X.Y.Z> [options]
 Options:
   --version <ver>              Release semantic version (required, leading 'v' stripped)
   --out-dir <dir>              Output directory (default: dist)
-  --stage <stage>              Build stage metadata (default: stage0-go)
+  --bootstrap <path>           Stage0 temzunari compiler (default: $TEMZUNARI_BOOTSTRAP, target/temzunari, or bootstrap.lock)
+  --bootstrap-origin <origin>  Stage0 provenance tag embedded in buildinfo (default: bootstrap.lock BOOTSTRAP_ORIGIN)
+  --stage <stage>              Build stage metadata (default: stage3-fixedpoint)
   --commit <sha>               Git commit SHA (default: git rev-parse HEAD)
   --source-date-epoch <epoch>  Unix timestamp for deterministic metadata (default: git commit time)
   -h, --help                   Show this help
@@ -31,6 +37,14 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--out-dir)
 			OUT_DIR="${2:-}"
+			shift 2
+			;;
+		--bootstrap)
+			BOOTSTRAP_BIN="${2:-}"
+			shift 2
+			;;
+		--bootstrap-origin)
+			BOOTSTRAP_ORIGIN="${2:-}"
 			shift 2
 			;;
 		--stage)
@@ -64,21 +78,20 @@ if [ -z "${VERSION}" ]; then
 	exit 2
 fi
 
-# Reject newlines or unsafe characters before interpolating into ldflags, filenames, or SPDX JSON.
 case "${VERSION}" in
 	*[!0-9A-Za-z.-]*)
-		printf 'error: invalid version %q (expected SemVer characters only)\n' "${VERSION}" >&2
+		printf 'error: invalid version %s (expected SemVer characters only)\n' "${VERSION}" >&2
 		exit 2
 		;;
 esac
 if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-	printf 'error: version %q does not match SemVer (X.Y.Z or X.Y.Z-prerelease)\n' "${VERSION}" >&2
+	printf 'error: version %s does not match SemVer (X.Y.Z or X.Y.Z-prerelease)\n' "${VERSION}" >&2
 	exit 2
 fi
 
 case "${BUILD_STAGE}" in
 	""|*[!0-9A-Za-z._-]*)
-		printf 'error: invalid --stage %q\n' "${BUILD_STAGE}" >&2
+		printf 'error: invalid --stage %s\n' "${BUILD_STAGE}" >&2
 		exit 2
 		;;
 esac
@@ -86,7 +99,7 @@ esac
 if [ -n "${COMMIT}" ]; then
 	case "${COMMIT}" in
 		*[!0-9a-fA-F]*)
-			printf 'error: invalid --commit %q (expected hex SHA)\n' "${COMMIT}" >&2
+			printf 'error: invalid --commit %s (expected hex SHA)\n' "${COMMIT}" >&2
 			exit 2
 			;;
 	esac
@@ -95,7 +108,7 @@ fi
 if [ -n "${SOURCE_DATE_EPOCH_ARG}" ]; then
 	case "${SOURCE_DATE_EPOCH_ARG}" in
 		*[!0-9]*)
-			printf 'error: invalid --source-date-epoch %q (expected Unix epoch seconds)\n' "${SOURCE_DATE_EPOCH_ARG}" >&2
+			printf 'error: invalid --source-date-epoch %s (expected Unix epoch seconds)\n' "${SOURCE_DATE_EPOCH_ARG}" >&2
 			exit 2
 			;;
 	esac
@@ -103,24 +116,48 @@ fi
 
 require_cmd() {
 	if ! command -v "$1" >/dev/null 2>&1; then
-		printf 'error: required command %q not found on PATH (%s)\n' "$1" "$2" >&2
+		printf 'error: required command %s not found on PATH (%s)\n' "$1" "$2" >&2
 		exit 1
 	fi
 }
 
-require_cmd go "install Go matching go.mod or run via 'mise exec -- ...'"
 require_cmd tar "GNU tar with --sort/--mtime/--owner/--group support is required"
-require_cmd zstd "install zstd (e.g. 'sudo apt-get install -y zstd' or 'brew install zstd')"
+require_cmd zstd "install zstd (e.g. 'sudo apt-get install -y zstd')"
 require_cmd sha256sum "coreutils sha256sum is required"
 require_cmd git "git is required"
 
-# Enforce deterministic locale & timezone.
+REPO_ROOT="$(pwd)"
+
+if [ -z "${BOOTSTRAP_ORIGIN}" ] && [ -f "${REPO_ROOT}/bootstrap.lock" ]; then
+	BOOTSTRAP_ORIGIN="$(awk -F= '/^BOOTSTRAP_ORIGIN=/{gsub(/^"|"$/, "", $2); print $2; exit}' "${REPO_ROOT}/bootstrap.lock")"
+fi
+BOOTSTRAP_ORIGIN="${BOOTSTRAP_ORIGIN:-selfhost}"
+
+case "${BOOTSTRAP_ORIGIN}" in
+	*[!0-9A-Za-z._:-]*)
+		printf 'error: invalid --bootstrap-origin %s\n' "${BOOTSTRAP_ORIGIN}" >&2
+		exit 2
+		;;
+esac
+
+if [ -z "${BOOTSTRAP_BIN}" ]; then
+	if [ -x "${REPO_ROOT}/target/temzunari" ]; then
+		BOOTSTRAP_BIN="${REPO_ROOT}/target/temzunari"
+	elif command -v temzunari >/dev/null 2>&1; then
+		BOOTSTRAP_BIN="$(command -v temzunari)"
+	else
+		BOOTSTRAP_BIN="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
+	fi
+fi
+
+if [ ! -x "${BOOTSTRAP_BIN}" ]; then
+	printf 'error: bootstrap compiler is not executable: %s\n' "${BOOTSTRAP_BIN}" >&2
+	exit 1
+fi
+
 export TZ="UTC"
 export LC_ALL="C"
 export LANG="C"
-export CGO_ENABLED="0"
-export GOOS="linux"
-export GOARCH="amd64"
 
 if [ -z "${COMMIT}" ]; then
 	COMMIT="$(git rev-parse HEAD)"
@@ -129,44 +166,81 @@ fi
 if [ -n "${SOURCE_DATE_EPOCH_ARG}" ]; then
 	SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH_ARG}"
 elif [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-	SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+	SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct "${COMMIT}")"
 fi
 export SOURCE_DATE_EPOCH
 
 BUILD_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
-GO_VERSION="$(go env GOVERSION)"
-VERSION_SPEC="${VERSION}|commit=${COMMIT}|date=${BUILD_DATE}|stage=${BUILD_STAGE}|origin=${GO_VERSION}"
-LDFLAGS="-s -w -buildid= -X github.com/temzunari/temzunari/internal/buildinfo.version=${VERSION_SPEC}"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/temzunari-release-XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 
 PKG_NAME="temzunari-${VERSION}-linux-x86_64"
 STAGE_DIR="${WORK_DIR}/${PKG_NAME}"
-mkdir -p "${STAGE_DIR}/bin" "${OUT_DIR}"
+BUILD_SRC="${WORK_DIR}/build-src"
+mkdir -p "${STAGE_DIR}/bin" "${WORK_DIR}/s1" "${WORK_DIR}/s2" "${WORK_DIR}/s3" "${BUILD_SRC}" "${OUT_DIR}"
 
-printf '==> Building temzunari %s (commit=%s, epoch=%s, stage=%s)\n' \
-	"${VERSION}" "${COMMIT}" "${SOURCE_DATE_EPOCH}" "${BUILD_STAGE}"
+printf '==> Building self-hosted temzunari %s (commit=%s, epoch=%s, stage=%s, origin=%s)\n' \
+	"${VERSION}" "${COMMIT}" "${SOURCE_DATE_EPOCH}" "${BUILD_STAGE}" "${BOOTSTRAP_ORIGIN}"
 
-go build -trimpath -buildvcs=true -ldflags="${LDFLAGS}" \
-	-o "${STAGE_DIR}/bin/temzunari" ./cmd/temzunari
-go build -trimpath -buildvcs=true -ldflags="${LDFLAGS}" \
-	-o "${STAGE_DIR}/bin/temzunari-lsp" ./cmd/temzunari-lsp
+# Build strictly from a clean git archive of COMMIT so untracked files never leak and
+# the binary archive matches temzunari-<ver>-src.tar.zst 1:1.
+git archive --format=tar "${COMMIT}" | tar -xf - -C "${BUILD_SRC}"
 
+# Deterministically inject release build provenance inside the isolated build tree.
+cat > "${BUILD_SRC}/packages/tmz_core/src/buildinfo_meta.tmznr" <<EOF
+//! Build provenance metadata constants (generated deterministically by scripts/build-release.sh).
+
+public const VERSION: []const Byte = "${VERSION}";
+public const COMMIT: []const Byte = "${COMMIT}";
+public const BUILD_DATE: []const Byte = "${BUILD_DATE}";
+public const BUILD_STAGE: []const Byte = "${BUILD_STAGE}";
+public const BOOTSTRAP_ORIGIN: []const Byte = "${BOOTSTRAP_ORIGIN}";
+EOF
+
+# Stage 1 -> Stage 2 -> Stage 3 self-hosted fixed-point build with remapped paths.
+(
+	cd "${BUILD_SRC}"
+	"${BOOTSTRAP_BIN}" build packages/tmz_cli -o "${WORK_DIR}/s1/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+
+	"${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+	"${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+
+	"${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+	"${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+)
+
+H2_CLI="$(sha256sum "${WORK_DIR}/s2/temzunari" | awk '{print $1}')"
+H3_CLI="$(sha256sum "${WORK_DIR}/s3/temzunari" | awk '{print $1}')"
+H2_LSP="$(sha256sum "${WORK_DIR}/s2/temzunari-lsp" | awk '{print $1}')"
+H3_LSP="$(sha256sum "${WORK_DIR}/s3/temzunari-lsp" | awk '{print $1}')"
+
+if [ "${H2_CLI}" != "${H3_CLI}" ]; then
+	printf 'error: release fixed-point mismatch for temzunari (s2=%s != s3=%s)\n' "${H2_CLI}" "${H3_CLI}" >&2
+	exit 1
+fi
+if [ "${H2_LSP}" != "${H3_LSP}" ]; then
+	printf 'error: release fixed-point mismatch for temzunari-lsp (s2=%s != s3=%s)\n' "${H2_LSP}" "${H3_LSP}" >&2
+	exit 1
+fi
+printf '  [OK] 3-stage fixed point verified (temzunari=%s, temzunari-lsp=%s)\n' "${H3_CLI}" "${H3_LSP}"
+
+cp "${WORK_DIR}/s3/temzunari" "${STAGE_DIR}/bin/temzunari"
+cp "${WORK_DIR}/s3/temzunari-lsp" "${STAGE_DIR}/bin/temzunari-lsp"
 chmod 0755 "${STAGE_DIR}/bin/temzunari" "${STAGE_DIR}/bin/temzunari-lsp"
 
-# Smoke-check injected version contract on Linux x86-64 hosts.
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 	GOT_VER="$("${STAGE_DIR}/bin/temzunari" version)"
-	if [ "${GOT_VER}" != "temzunari ${VERSION}" ]; then
-		printf 'error: smoke check failed: got %q, want %q\n' "${GOT_VER}" "temzunari ${VERSION}" >&2
+	WANT_VER="temzunari ${VERSION}"
+	if [ "${GOT_VER}" != "${WANT_VER}" ]; then
+		printf 'error: smoke check failed: got %s, want %s\n' "${GOT_VER}" "${WANT_VER}" >&2
 		exit 1
 	fi
 fi
 
 for doc in LICENSE README.md SECURITY.md VERIFY.md; do
-	if [ -f "${doc}" ]; then
-		cp "${doc}" "${STAGE_DIR}/${doc}"
+	if [ -f "${BUILD_SRC}/${doc}" ]; then
+		cp "${BUILD_SRC}/${doc}" "${STAGE_DIR}/${doc}"
 		chmod 0644 "${STAGE_DIR}/${doc}"
 	fi
 done
@@ -175,14 +249,12 @@ BIN_ARCHIVE="${OUT_DIR}/${PKG_NAME}.tar.zst"
 SRC_ARCHIVE="${OUT_DIR}/temzunari-${VERSION}-src.tar.zst"
 SBOM_FILE="${OUT_DIR}/temzunari-${VERSION}-sbom.spdx.json"
 
-# Deterministic binary tarball (GNU tar + single-threaded zstd).
 tar --sort=name \
 	--mtime="@${SOURCE_DATE_EPOCH}" \
 	--owner=0 --group=0 --numeric-owner \
 	-cf - -C "${WORK_DIR}" "${PKG_NAME}" \
 	| zstd -19 --no-check -T1 -q -f -o "${BIN_ARCHIVE}"
 
-# Deterministic source tarball (re-packed from git archive with fixed mtime/owner).
 SRC_STAGE="${WORK_DIR}/src-stage"
 SRC_ROOT="${SRC_STAGE}/temzunari-${VERSION}-src"
 mkdir -p "${SRC_ROOT}"
@@ -196,7 +268,6 @@ tar --sort=name \
 BIN_SHA="$(sha256sum "${BIN_ARCHIVE}" | awk '{print $1}')"
 SRC_SHA="$(sha256sum "${SRC_ARCHIVE}" | awk '{print $1}')"
 
-# Deterministic SPDX 2.3 SBOM (zero external Go module dependencies).
 cat > "${SBOM_FILE}" <<EOF
 {
   "spdxVersion": "SPDX-2.3",
@@ -232,7 +303,7 @@ cat > "${SBOM_FILE}" <<EOF
           "checksumValue": "${BIN_SHA}"
         }
       ],
-      "comment": "Statically linked pure-Go bootstrap compiler and LSP (zero external Go module dependencies; stage=${BUILD_STAGE}; runtime=${GO_VERSION}; commit=${COMMIT})."
+      "comment": "Statically linked pure-Temzunari self-hosted compiler and LSP (zero external dependencies; stage=${BUILD_STAGE}; origin=${BOOTSTRAP_ORIGIN}; commit=${COMMIT})."
     },
     {
       "SPDXID": "SPDXRef-Package-temzunari-src",
@@ -249,7 +320,7 @@ cat > "${SBOM_FILE}" <<EOF
           "checksumValue": "${SRC_SHA}"
         }
       ],
-      "comment": "Source archive for git commit ${COMMIT}."
+      "comment": "Clean git source archive at commit ${COMMIT}."
     }
   ],
   "relationships": [
@@ -271,6 +342,7 @@ cat > "${SBOM_FILE}" <<EOF
   ]
 }
 EOF
+chmod 0644 "${SBOM_FILE}"
 
 (
 	cd "${OUT_DIR}"
@@ -278,8 +350,9 @@ EOF
 		"${PKG_NAME}.tar.zst" \
 		"temzunari-${VERSION}-src.tar.zst" \
 		"temzunari-${VERSION}-sbom.spdx.json" \
-		| LC_ALL=C sort -k2 > SHA256SUMS
+		| sort -k2,2 > SHA256SUMS
 )
+chmod 0644 "${OUT_DIR}/SHA256SUMS"
 
-printf '==> Built release artifacts in %s:\n' "${OUT_DIR}"
+printf '==> Release artifacts written to %s:\n' "${OUT_DIR}"
 cat "${OUT_DIR}/SHA256SUMS"
