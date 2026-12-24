@@ -56,7 +56,7 @@ files = sorted(glob.glob("e2e/**/*.tmznr", recursive=True))
 
 def parse_expect(path):
     lines = open(path).read().splitlines()
-    kind, expected, has_trap = None, [], False
+    kind, expected, trap_expected, has_trap = None, [], [], False
     i = 0
     while i < len(lines):
         m = re.match(r"^//\s*(Output|CompileError|Trap):(.*)$", lines[i])
@@ -66,7 +66,19 @@ def parse_expect(path):
                 has_trap = True
                 if kind is None:
                     kind = "Trap"
+                rest = m.group(2).strip()
+                if rest:
+                    trap_expected.append(rest)
                 i += 1
+                while i < len(lines) and lines[i].startswith("//"):
+                    if re.match(r"^//\s*(Output|CompileError|Trap):", lines[i]):
+                        break
+                    body = lines[i][2:]
+                    if body.startswith(" "):
+                        body = body[1:]
+                    if body.strip():
+                        trap_expected.append(body.strip())
+                    i += 1
                 continue
             if kind is None:
                 kind = k
@@ -84,13 +96,13 @@ def parse_expect(path):
                 i += 1
             continue
         i += 1
-    return kind, expected, has_trap
+    return kind, expected, trap_expected, has_trap
 
 def run_one(args):
     path, mode = args
-    kind, exp, has_trap = parse_expect(path)
+    kind, exp, trap_exp, has_trap = parse_expect(path)
     if kind is None:
-        return ("skip", path, mode, "")
+        return ("skip_nodir", path, mode, "")
     if has_trap and mode == "release-fast":
         return ("skip", path, mode, "")
     with tempfile.NamedTemporaryFile(prefix="e2e_", delete=False) as tf:
@@ -110,8 +122,8 @@ def run_one(args):
             return ("fail", path, mode, f"compile failed rc={r.returncode}: {(r.stdout+r.stderr)[:200]}")
         rr = subprocess.run([outp], capture_output=True, text=True, timeout=20)
         if has_trap:
-            if rr.returncode == 0:
-                return ("fail", path, mode, "expected trap, got rc=0")
+            if rr.returncode not in (-4, -8):
+                return ("fail", path, mode, f"expected trap signal (SIGILL=-4 or SIGFPE=-8), got rc={rr.returncode}")
             if exp:
                 want = "\n".join(exp) + "\n"
                 if rr.stdout != want:
@@ -130,7 +142,9 @@ for mode in ["debug", "release-safe", "release-fast"]:
         res = list(ex.map(run_one, [(f, mode) for f in files]))
     passed = sum(1 for s, *_ in res if s == "pass")
     failed = [(p, msg) for s, p, _, msg in res if s == "fail"]
-    print(f"  [{mode}] {passed}/{passed+len(failed)} PASS, {len(failed)} FAIL")
+    nodir = [p for s, p, _, _ in res if s == "skip_nodir"]
+    note = f" ({len(nodir)} helper/no-directive files)" if nodir else ""
+    print(f"  [{mode}] {passed}/{passed+len(failed)} PASS, {len(failed)} FAIL{note}")
     if failed:
         for p, msg in failed:
             print(f"    FAIL {p}: {msg}")
@@ -139,7 +153,7 @@ PYEOF
 
 printf '==> [5/6] Running security, DWARF 5, .eh_frame, .sframe V3, GC, 50k LOC, and LSP gates\n'
 python3 - "${BIN}" "${LSP}" <<'PYEOF'
-import json, os, shutil, subprocess, sys, tempfile, time
+import json, os, re, shutil, subprocess, sys, tempfile, time
 
 BIN, LSP = sys.argv[1], sys.argv[2]
 TMP = tempfile.mkdtemp(prefix="tmz_verify_gates_")
@@ -182,19 +196,23 @@ function main(): Int32 {
     r = run([BIN, "compile", sec_src, "-o", pie_bin, "--mode=release-safe", "-g", "--sframe"])
     check("Static-PIE + DWARF5 + SFrame compile", r.returncode == 0)
     check("Static-PIE exit==42", run([pie_bin]).returncode == 42)
-    hdr = run(["readelf", "-hW", pie_bin]).stdout.decode()
-    ph = run(["readelf", "-lW", pie_bin]).stdout.decode()
-    sh = run(["readelf", "-SW", pie_bin]).stdout.decode()
-    notes = run(["readelf", "-nW", pie_bin]).stdout.decode()
+    hdr_r = run(["readelf", "-hW", pie_bin])
+    ph_r = run(["readelf", "-lW", pie_bin])
+    sh_r = run(["readelf", "-SW", pie_bin])
+    notes_r = run(["readelf", "-nW", pie_bin])
+    hdr, ph, sh, notes = hdr_r.stdout.decode(), ph_r.stdout.decode(), sh_r.stdout.decode(), notes_r.stdout.decode()
+    check("readelf exit==0", hdr_r.returncode == 0 and ph_r.returncode == 0 and sh_r.returncode == 0 and notes_r.returncode == 0)
     check("Static-PIE ET_DYN & no PT_INTERP", "DYN" in hdr and "INTERP" not in ph)
     check("PT_PHDR + PT_TLS + PT_GNU_RELRO + PT_GNU_PROPERTY + NX",
           all(k in ph for k in ["PHDR", "TLS", "GNU_RELRO", "GNU_PROPERTY", "GNU_STACK"]) and "RWE" not in ph)
     check("CET IBT+SHSTK note", "IBT" in notes and "SHSTK" in notes)
     check("DWARF 5 + .eh_frame + .sframe V3 sections",
           all(s in sh for s in [".debug_info", ".debug_line", ".debug_abbrev", ".eh_frame", ".sframe"]))
+    dw_r = run(["readelf", "--debug-dump=info", pie_bin])
+    fr_r = run(["readelf", "--debug-dump=frames", pie_bin])
     check("readelf DW_TAG_subprogram + CIE/FDE",
-          "DW_TAG_subprogram" in run(["readelf", "--debug-dump=info", pie_bin]).stdout.decode()
-          and "CIE" in run(["readelf", "--debug-dump=frames", pie_bin]).stdout.decode())
+          dw_r.returncode == 0 and "DW_TAG_subprogram" in dw_r.stdout.decode()
+          and fr_r.returncode == 0 and "CIE" in fr_r.stdout.decode())
 
     nopie_bin = os.path.join(TMP, "sec_nopie")
     r = run([BIN, "compile", sec_src, "-o", nopie_bin, "--mode=debug", "--no-pie"])
@@ -206,7 +224,7 @@ function main(): Int32 {
     sc_bin = os.path.join(TMP, "sc_bin")
     r = run([BIN, "compile", sc_src, "-o", sc_bin, "--mode=release-safe"])
     check("Stack Clash 4 KiB probe + exit==41",
-          r.returncode == 0 and "sub    $0x1000,%rsp" in run(["objdump", "-d", sc_bin]).stdout.decode() and run([sc_bin]).returncode == 41)
+          r.returncode == 0 and re.search(r"\bsub\s+\$0x1000,%rsp\b", run(["objdump", "-d", sc_bin]).stdout.decode()) is not None and run([sc_bin]).returncode == 41)
 
     can_src = os.path.join(TMP, "canary.tmznr")
     open(can_src, "w").write("import builtin;\nfunction smash_canary(): Int32 { var buf: [8usize]UInt64; buf[0usize] = 1u64; const mp = builtin.ptr_from_addr<UInt64>(addr: builtin.slice_ptr<UInt64>(slice: buf[0usize:8usize])); var i = 0usize; for (i < 16usize) { mp[i] = 0xdeadbeefcafebabeu64; i++; } return 0i32; }\nfunction main(): Int32 { return smash_canary(); }\n")
@@ -280,8 +298,33 @@ function main(): Int32 {
         frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
     ])
     lr = run([LSP], input_bytes=msgs)
-    lout = lr.stdout.decode("utf-8", errors="replace")
-    check("temzunari-lsp JSON-RPC smoke", lr.returncode == 0 and '"id":1' in lout and '"id":2' in lout and '"id":3' in lout)
+    lraw = lr.stdout
+    lsp_msgs = {}
+    pos = 0
+    while pos < len(lraw):
+        hdr_end = lraw.find(b"\r\n\r\n", pos)
+        if hdr_end == -1:
+            break
+        hdr_txt = lraw[pos:hdr_end].decode("ascii", errors="replace")
+        cl = 0
+        for line in hdr_txt.splitlines():
+            if line.lower().startswith("content-length:"):
+                cl = int(line.split(":", 1)[1].strip())
+        body_start = hdr_end + 4
+        body_end = body_start + cl
+        if body_end > len(lraw):
+            break
+        obj = json.loads(lraw[body_start:body_end].decode("utf-8"))
+        if "id" in obj:
+            lsp_msgs[obj["id"]] = obj
+        pos = body_end
+    lsp_ok = (
+        lr.returncode == 0
+        and 1 in lsp_msgs and "error" not in lsp_msgs[1] and lsp_msgs[1].get("result") is not None
+        and 2 in lsp_msgs and "error" not in lsp_msgs[2] and lsp_msgs[2].get("result") is not None
+        and 3 in lsp_msgs and "error" not in lsp_msgs[3]
+    )
+    check("temzunari-lsp JSON-RPC smoke (no error responses)", lsp_ok, str(lsp_msgs))
 
     if fails:
         sys.exit(1)
@@ -311,13 +354,17 @@ s.close()
 proc = subprocess.Popen([srv, "--host", "127.0.0.1", "--port", str(port), "--wal", wal, "--workers", "2"],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 try:
+    ready = False
     for _ in range(50):
+        assert proc.poll() is None, f"tmz-kvs exited early rc={proc.returncode} err={proc.stderr.read()!r}"
         try:
             c = socket.create_connection(("127.0.0.1", port), timeout=0.2)
             c.close()
+            ready = True
             break
         except OSError:
             time.sleep(0.05)
+    assert ready, "tmz-kvs failed to accept connections within timeout"
     c = socket.create_connection(("127.0.0.1", port), timeout=2)
     c.sendall(b"*3\r\n$3\r\nSET\r\n$4\r\nping\r\n$4\r\npong\r\n")
     r1 = c.recv(4096)
@@ -327,7 +374,13 @@ try:
     assert b"+OK" in r1 and b"pong" in r2, f"RESP failed: {r1} {r2}"
     c = socket.create_connection(("127.0.0.1", port), timeout=2)
     c.sendall(b"GET /kv/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-    hr = c.recv(4096)
+    chunks = []
+    while True:
+        ch = c.recv(4096)
+        if not ch:
+            break
+        chunks.append(ch)
+    hr = b"".join(chunks)
     c.close()
     assert b"200 OK" in hr and b"pong" in hr, f"HTTP failed: {hr}"
     assert os.path.exists(wal) and os.path.getsize(wal) > 0

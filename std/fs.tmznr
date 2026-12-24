@@ -23,6 +23,8 @@ public const DT_LNK: UInt8 = 10u8;
 
 const O_DIRECTORY: USize = 0x10000usize;
 const F_OK: USize = 0usize;
+const MAX_READ_PREALLOC: USize = 16777216usize; // 16 MiB cap on fstat-based pre-allocation
+const MAX_REMOVE_DIR_DEPTH: USize = 64usize;
 
 function os_error_to_io_error(err: os.OsError): io.IoError {
     switch (err) {
@@ -177,8 +179,19 @@ implement File {
         }
         var cbuf: [4096usize]Byte;
         const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
-        const flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC;
+        // Open without O_TRUNC so permissions are tightened via fchmod BEFORE truncating/writing existing files.
+        const flags = os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC;
         const fd = os.openat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, flags: flags, mode: mode)?;
+        const chmod_res = os.fchmod(fd: fd, mode: mode);
+        if (chmod_res.is_err()) {
+            _ = os.close(fd: fd);
+            return result.Result<File, os.OsError>.Err(error: chmod_res.unwrap_err());
+        }
+        const trunc_res = os.ftruncate(fd: fd, length: 0i64);
+        if (trunc_res.is_err()) {
+            _ = os.close(fd: fd);
+            return result.Result<File, os.OsError>.Err(error: trunc_res.unwrap_err());
+        }
         return result.Result<File, os.OsError>.Ok(value: File(fd: fd));
     }
 
@@ -263,9 +276,7 @@ implement File {
 public function write_file_with_mode(ctx: io.Io, path: []const Byte, data: []const Byte, mode: USize): result.Result<USize, os.OsError> {
     var f = File.create_with_mode(ctx: ctx, path: path, mode: mode)?;
     defer f.close();
-    const written = f.write_all(data: data)?;
-    _ = f.set_permissions(mode: mode)?;
-    return result.Result<USize, os.OsError>.Ok(value: written);
+    return f.write_all(data: data);
 }
 
 public function write_file(ctx: io.Io, path: []const Byte, data: []const Byte): result.Result<USize, os.OsError> {
@@ -284,7 +295,10 @@ public function read_file(ctx: io.Io, alloc: mem.Allocator, path: []const Byte):
     switch (meta_res) {
         case result.Result.Ok(value: meta): {
             if (meta.size > 0u64) {
-                const pre = USize.truncate(value: meta.size);
+                var pre = MAX_READ_PREALLOC;
+                if (meta.size < UInt64(value: MAX_READ_PREALLOC)) {
+                    pre = USize.truncate(value: meta.size);
+                }
                 if (out.reserve(alloc: alloc, additional: pre).is_err()) {
                     out.deinit(alloc: alloc);
                     return result.Result<collections.Vec<Byte>, os.OsError>.Err(error: os.OsError.NoMem);
@@ -602,30 +616,146 @@ function build_child_path(
     return result.Result<collections.String, os.OsError>.Ok(value: child);
 }
 
-public function remove_dir_all(ctx: io.Io, alloc: mem.Allocator, path: []const Byte): result.Result<USize, os.OsError> {
-    var entries = read_dir(ctx: ctx, alloc: alloc, path: path)?;
+function read_dir_fd(
+    alloc: mem.Allocator,
+    fd: UInt32,
+): result.Result<collections.Vec<DirEntry>, os.OsError> {
+    var entries = collections.vec_empty<DirEntry>();
+    var raw_buf: [8192usize]Byte;
+    for (true) {
+        const n_res = os.getdents64(fd: fd, buf: raw_buf[0usize:8192usize]);
+        switch (n_res) {
+            case result.Result.Err(error: e): {
+                deinit_dir_entries(entries: &entries, alloc: alloc);
+                return result.Result<collections.Vec<DirEntry>, os.OsError>.Err(error: e);
+            }
+            case result.Result.Ok(value: n): {
+                if (n == 0usize) {
+                    return result.Result<collections.Vec<DirEntry>, os.OsError>.Ok(value: entries);
+                }
+                var off = 0usize;
+                for (off + 19usize <= n) {
+                    const reclen = USize(value: raw_buf[off + 16usize])
+                        | (USize(value: raw_buf[off + 17usize]) << 8usize);
+                    if (reclen < 19usize || off + reclen > n) {
+                        break;
+                    }
+                    const dtype = raw_buf[off + 18usize];
+                    const name_start = off + 19usize;
+                    var name_end = name_start;
+                    for (name_end < off + reclen && raw_buf[name_end] != 0u8) {
+                        name_end++;
+                    }
+                    const name_slice: []const Byte = raw_buf[name_start:name_end];
+                    if (name_slice != "." && name_slice != "..") {
+                        const s_res = collections.String.from_bytes(alloc: alloc, bytes: name_slice);
+                        switch (s_res) {
+                            case result.Result.Ok(value: s): {
+                                const p = entries.push(alloc: alloc, value: DirEntry(name: s, d_type: dtype));
+                                if (p.is_err()) {
+                                    var s_mut = s;
+                                    s_mut.deinit(alloc: alloc);
+                                    deinit_dir_entries(entries: &entries, alloc: alloc);
+                                    return result.Result<collections.Vec<DirEntry>, os.OsError>.Err(error: os.OsError.NoMem);
+                                }
+                            }
+                            case result.Result.Err(error: _): {
+                                deinit_dir_entries(entries: &entries, alloc: alloc);
+                                return result.Result<collections.Vec<DirEntry>, os.OsError>.Err(error: os.OsError.NoMem);
+                            }
+                        }
+                    }
+                    off += reclen;
+                }
+            }
+        }
+    }
+    return result.Result<collections.Vec<DirEntry>, os.OsError>.Ok(value: entries);
+}
+
+function remove_dir_all_inner(
+    alloc: mem.Allocator,
+    dirfd: UInt32,
+    depth: USize,
+): result.Result<USize, os.OsError> {
+    if (depth > MAX_REMOVE_DIR_DEPTH) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Inval);
+    }
+    var entries = read_dir_fd(alloc: alloc, fd: dirfd)?;
     defer deinit_dir_entries(entries: &entries, alloc: alloc);
 
     var i = 0usize;
+    var name_buf: [4096usize]Byte;
     for (i < entries.len()) {
         const ent_sl = entries.as_slice();
-        var child = build_child_path(alloc: alloc, parent: path, name: ent_sl[i].name.as_bytes())?;
-        defer child.deinit(alloc: alloc);
+        const ename = ent_sl[i].name.as_bytes();
+        const paddr = copy_cpath(path: ename, dst: name_buf[0usize:4096usize])?;
 
-        var is_subdir = ent_sl[i].is_dir();
-        if (!is_subdir && ent_sl[i].d_type == DT_UNKNOWN) {
-            // Use lstat (AT_SYMLINK_NOFOLLOW) so symlinks to directories are unlinked, never traversed.
-            const lm = lstat(ctx: ctx, path: child.as_bytes())?;
-            is_subdir = lm.is_dir();
-        }
-        if (is_subdir) {
-            _ = remove_dir_all(ctx: ctx, alloc: alloc, path: child.as_bytes())?;
+        if (ent_sl[i].is_dir()) {
+            const sub_fd = os.openat_cstr(
+                dirfd: USize(value: dirfd),
+                path_addr: paddr,
+                flags: os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                mode: 0usize,
+            )?;
+            const sub_res = remove_dir_all_inner(alloc: alloc, dirfd: sub_fd, depth: depth + 1usize);
+            _ = os.close(fd: sub_fd);
+            _ = sub_res?;
+            _ = os.unlinkat_cstr(dirfd: USize(value: dirfd), path_addr: paddr, flags: os.AT_REMOVEDIR)?;
+        } else if (ent_sl[i].d_type == DT_UNKNOWN) {
+            // Try unlink first without following symlinks; if EISDIR, descend via O_NOFOLLOW | O_DIRECTORY.
+            const ul_res = os.unlinkat_cstr(dirfd: USize(value: dirfd), path_addr: paddr, flags: 0usize);
+            switch (ul_res) {
+                case result.Result.Ok(value: _): {}
+                case result.Result.Err(error: e): {
+                    var is_dir_err = false;
+                    switch (e) {
+                        case os.OsError.IsDir: { is_dir_err = true; }
+                        default: {}
+                    }
+                    if (is_dir_err) {
+                        const sub_fd = os.openat_cstr(
+                            dirfd: USize(value: dirfd),
+                            path_addr: paddr,
+                            flags: os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            mode: 0usize,
+                        )?;
+                        const sub_res = remove_dir_all_inner(alloc: alloc, dirfd: sub_fd, depth: depth + 1usize);
+                        _ = os.close(fd: sub_fd);
+                        _ = sub_res?;
+                        _ = os.unlinkat_cstr(dirfd: USize(value: dirfd), path_addr: paddr, flags: os.AT_REMOVEDIR)?;
+                    } else {
+                        return result.Result<USize, os.OsError>.Err(error: e);
+                    }
+                }
+            }
         } else {
-            _ = remove_file(ctx: ctx, path: child.as_bytes())?;
+            // Regular files, symlinks, FIFOs, sockets: unlinkat never follows symlinks.
+            _ = os.unlinkat_cstr(dirfd: USize(value: dirfd), path_addr: paddr, flags: 0usize)?;
         }
         i++;
     }
-    return remove_dir(ctx: ctx, path: path);
+    return result.Result<USize, os.OsError>.Ok(value: 0usize);
+}
+
+// TOCTOU-safe recursive directory removal using dirfd-relative openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+// and unlinkat(AT_REMOVEDIR) (CVE-2022-21658 class mitigation).
+public function remove_dir_all(ctx: io.Io, alloc: mem.Allocator, path: []const Byte): result.Result<USize, os.OsError> {
+    if (ctx.is_mock) {
+        return result.Result<USize, os.OsError>.Err(error: os.OsError.Perm);
+    }
+    var cbuf: [4096usize]Byte;
+    const paddr = copy_cpath(path: path, dst: cbuf[0usize:4096usize])?;
+    const root_fd = os.openat_cstr(
+        dirfd: os.AT_FDCWD,
+        path_addr: paddr,
+        flags: os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        mode: 0usize,
+    )?;
+    const inner_res = remove_dir_all_inner(alloc: alloc, dirfd: root_fd, depth: 0usize);
+    _ = os.close(fd: root_fd);
+    _ = inner_res?;
+    return os.unlinkat_cstr(dirfd: os.AT_FDCWD, path_addr: paddr, flags: os.AT_REMOVEDIR);
 }
 
 // Zero-copy read-only memory-mapped file region (`mmap_file`).
