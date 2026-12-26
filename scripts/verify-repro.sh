@@ -7,10 +7,11 @@ VERSION=""
 BOOTSTRAP_BIN="${TEMZUNARI_BOOTSTRAP:-}"
 BOOTSTRAP_ORIGIN=""
 KEEP_TMP="0"
+OUT_DIR=""
 
 usage() {
 	cat <<'EOF'
-Usage: scripts/verify-repro.sh --version <X.Y.Z> [--bootstrap <path>] [--bootstrap-origin <origin>] [--keep-tmp]
+Usage: scripts/verify-repro.sh --version <X.Y.Z> [--bootstrap <path>] [--bootstrap-origin <origin>] [--out-dir <dir>] [--keep-tmp]
 
 Runs two isolated self-hosted builds in different directory structures and verifies 100%
 SHA-256 bit-exact equality of all binaries, archives, SPDX SBOM, and SHA256SUMS.
@@ -29,6 +30,10 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--bootstrap-origin)
 			BOOTSTRAP_ORIGIN="${2:-}"
+			shift 2
+			;;
+		--out-dir)
+			OUT_DIR="${2:-}"
 			shift 2
 			;;
 		--keep-tmp)
@@ -95,37 +100,53 @@ if [ -n "${BOOTSTRAP_ORIGIN}" ]; then
 	ORIGIN_FLAG="${BOOTSTRAP_ORIGIN}"
 fi
 
-printf '==> Repro Build A (dir=%s, noisy env #1)\n' "${SRC_A}"
+printf '==> Repro Build A & B (parallel, distinct dir depths and noisy envs)\n'
 (
 	cd "${SRC_A}"
 	TZ="Asia/Tokyo" \
 	LANG="C" \
+	USER="repro-alpha" \
 	TMPDIR="${BASE_TMP}/tmp-a" \
 	BUILD_NOISE="build-alpha-1" \
-		sh -c 'mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
+		sh -c 'umask 0022 && mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
 			--version "${VERSION}" \
 			--bootstrap "${BOOTSTRAP_BIN}" \
 			${ORIGIN_FLAG:+--bootstrap-origin "${ORIGIN_FLAG}"} \
 			--out-dir "${OUT_A}" \
 			--commit "${COMMIT}" \
 			--source-date-epoch "${EPOCH}"
-)
+) > "${BASE_TMP}/build-a.log" 2>&1 &
+PID_A=$!
 
-printf '==> Repro Build B (dir=%s, noisy env #2)\n' "${SRC_B}"
 (
 	cd "${SRC_B}"
 	TZ="America/New_York" \
-	LANG="C" \
+	LANG="C.UTF-8" \
+	USER="repro-beta" \
 	TMPDIR="${BASE_TMP}/tmp-b" \
 	BUILD_NOISE="build-beta-2" \
-		sh -c 'mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
+		sh -c 'umask 0002 && mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
 			--version "${VERSION}" \
 			--bootstrap "${BOOTSTRAP_BIN}" \
 			${ORIGIN_FLAG:+--bootstrap-origin "${ORIGIN_FLAG}"} \
 			--out-dir "${OUT_B}" \
 			--commit "${COMMIT}" \
 			--source-date-epoch "${EPOCH}"
-)
+) > "${BASE_TMP}/build-b.log" 2>&1 &
+PID_B=$!
+
+RC_A=0
+RC_B=0
+wait "${PID_A}" || RC_A=$?
+wait "${PID_B}" || RC_B=$?
+printf '%s\n' '--- Build A log ---'
+cat "${BASE_TMP}/build-a.log"
+printf '%s\n' '--- Build B log ---'
+cat "${BASE_TMP}/build-b.log"
+if [ "${RC_A}" -ne 0 ] || [ "${RC_B}" -ne 0 ]; then
+	printf 'ERROR: repro build failed (A=%s, B=%s)\n' "${RC_A}" "${RC_B}" >&2
+	exit 1
+fi
 
 if ! diff -u "${OUT_A}/SHA256SUMS" "${OUT_B}/SHA256SUMS"; then
 	printf 'ERROR: SHA256SUMS mismatch between Build A and Build B!\n' >&2
@@ -157,6 +178,12 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 		exit 1
 	fi
 	printf '  [OK] version --json identical: %s\n' "${VER_A}"
+fi
+
+if [ -n "${OUT_DIR}" ]; then
+	mkdir -p "${OUT_DIR}"
+	cp -f "${OUT_A}"/* "${OUT_DIR}/"
+	printf '==> Installed verified reproducible release artifacts to %s\n' "${OUT_DIR}"
 fi
 
 printf '==> SUCCESS: Bit-for-bit reproducibility verified!\n'

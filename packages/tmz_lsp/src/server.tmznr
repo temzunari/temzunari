@@ -1,5 +1,6 @@
 //! LSP 3.17 JSON-RPC server state machine, overlay document store, and request dispatcher.
 
+import builtin;
 import std.collections;
 import std.io;
 import std.json;
@@ -23,12 +24,28 @@ public type OpenDocument struct {
     public uri: collections.String
     public version: Int64
     public text: collections.String
+    cached_version: Int64
+    cached_analysis: option.Option<analysis.DocumentAnalysis>
 }
 
 implement OpenDocument {
     public function deinit(self: *Self, alloc: mem.Allocator) {
         self.uri.deinit(alloc: alloc);
         self.text.deinit(alloc: alloc);
+        if let .Some(ca) = self.cached_analysis {
+            var c = ca;
+            c.deinit(alloc: alloc);
+        }
+        self.cached_analysis = .None;
+    }
+
+    function invalidate_cache(self: *Self, alloc: mem.Allocator) {
+        if let .Some(ca) = self.cached_analysis {
+            var c = ca;
+            c.deinit(alloc: alloc);
+        }
+        self.cached_analysis = .None;
+        self.cached_version = -1i64;
     }
 }
 
@@ -36,6 +53,7 @@ public type LspServer struct {
     io_ctx: io.Io
     root_dir: collections.String
     docs: collections.Vec<OpenDocument>
+    cancel_gen: UnsafeCell<UInt64>
     public initialized: Bool
     public shutdown_requested: Bool
     public should_exit: Bool
@@ -188,10 +206,21 @@ implement LspServer {
             io_ctx: io_ctx,
             root_dir: collections.String.init(),
             docs: collections.vec_empty<OpenDocument>(),
+            cancel_gen: UnsafeCell.new(value: 0u64),
             initialized: false,
             shutdown_requested: false,
             should_exit: false,
         );
+    }
+
+    public function cancel_generation(self: *const Self): UInt64 {
+        const p = builtin.multi_from_single<UInt64>(ptr: self.cancel_gen.get_const());
+        return builtin.atomic_load<UInt64>(ptr: p, order: builtin.AtomicOrder.Acquire);
+    }
+
+    public function bump_cancel_gen(self: *Self): UInt64 {
+        const p = builtin.multi_from_single<UInt64>(ptr: self.cancel_gen.get());
+        return builtin.atomic_rmw_add<UInt64>(ptr: p, value: 1u64, order: builtin.AtomicOrder.AcqRel) + 1u64;
     }
 
     public function deinit(self: *Self, alloc: mem.Allocator) {
@@ -246,6 +275,7 @@ implement LspServer {
                 doc.text.deinit(alloc: alloc);
                 doc.text = next_text;
                 doc.version = version;
+                doc.invalidate_cache(alloc: alloc);
                 return .Ok(());
             }
         }
@@ -253,7 +283,13 @@ implement LspServer {
         errdefer u.deinit(alloc: alloc);
         var t = collections.String.from_bytes(alloc: alloc, bytes: text)?;
         errdefer t.deinit(alloc: alloc);
-        _ = self.docs.push(alloc: alloc, value: OpenDocument(uri: u, version: version, text: t))?;
+        _ = self.docs.push(alloc: alloc, value: OpenDocument(
+            uri: u,
+            version: version,
+            text: t,
+            cached_version: -1i64,
+            cached_analysis: .None,
+        ))?;
         return .Ok(());
     }
 
@@ -266,41 +302,63 @@ implement LspServer {
         }
     }
 
-    function analyze_uri(
-        self: *const Self,
+    /// Returns the index into `self.docs` whose `cached_analysis` is guaranteed up-to-date
+    /// for the document's current `(uri, version)`, avoiding full re-analysis on repeat requests.
+    function ensure_analyzed_idx(
+        self: *Self,
         alloc: mem.Allocator,
         uri: []const Byte,
-    ): result.Result<option.Option<analysis.DocumentAnalysis>, mem.AllocError> {
-        const text_opt = self.get_document(uri: uri);
-        if (text_opt.is_none()) {
+    ): result.Result<option.Option<USize>, mem.AllocError> {
+        const idx_opt = self.find_doc_index(uri: uri);
+        if (idx_opt.is_none()) {
             return .Ok(.None);
         }
-        const text = text_opt.expect(message: "text");
-        const da = analysis.DocumentAnalysis.analyze(
+        const idx = idx_opt.expect(message: "idx");
+        const doc_ref = &self.docs.as_slice()[idx];
+        if (doc_ref.cached_analysis.is_some() && doc_ref.cached_version == doc_ref.version) {
+            return .Ok(.Some(idx));
+        }
+        const cur_ver = doc_ref.version;
+        var da = analysis.DocumentAnalysis.analyze(
             alloc: alloc,
             io_ctx: self.io_ctx,
             root_dir: self.root_dir.as_bytes(),
             uri: uri,
-            text: text,
+            text: doc_ref.text.as_bytes(),
         )?;
-        return .Ok(.Some(da));
+        if let .Some(doc_mut) = self.docs.get_mut_ptr(index: idx) {
+            doc_mut.invalidate_cache(alloc: alloc);
+            doc_mut.cached_version = cur_ver;
+            doc_mut.cached_analysis = .Some(da);
+        } else {
+            da.deinit(alloc: alloc);
+            return .Ok(.None);
+        }
+        return .Ok(.Some(idx));
     }
 
     function publish_diagnostics_for_uri(
-        self: *const Self,
+        self: *Self,
         alloc: mem.Allocator,
         uri: []const Byte,
     ): result.Result<collections.String, mem.AllocError> {
-        const da_opt = self.analyze_uri(alloc: alloc, uri: uri)?;
-        if (da_opt.is_none()) {
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri)?;
+        if (idx_opt.is_none()) {
             var empty = collections.vec_empty<analysis.LspDiagnostic>();
             defer empty.deinit(alloc: alloc);
             return build_publish_diagnostics_json(alloc: alloc, uri: uri, diags: empty.as_slice());
         }
-        var da = da_opt.expect(message: "da");
-        defer da.deinit(alloc: alloc);
+        const idx = idx_opt.expect(message: "idx");
+        const da_ref = switch (self.docs.as_slice()[idx].cached_analysis) {
+            case .Some(ref_da): ref_da
+            case .None: {
+                var empty = collections.vec_empty<analysis.LspDiagnostic>();
+                defer empty.deinit(alloc: alloc);
+                return build_publish_diagnostics_json(alloc: alloc, uri: uri, diags: empty.as_slice());
+            }
+        };
 
-        var diags = da.collect_diagnostics(alloc: alloc)?;
+        var diags = da_ref.collect_diagnostics(alloc: alloc)?;
         defer {
             var k = 0usize;
             for (k < diags.len()) {
@@ -321,6 +379,24 @@ implement LspServer {
         alloc: mem.Allocator,
         json_body: []const Byte,
     ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        // JSON-RPC 2.0 §5: reject malformed JSON syntax with -32700 Parse error.
+        var tok = json.JsonTokenizer.init(src: json_body);
+        for (true) {
+            switch (tok.next()) {
+                case .Err(error: _): {
+                    const err_resp = build_error_response(
+                        alloc: alloc,
+                        raw_id: "null",
+                        code: JSONRPC_PARSE_ERROR,
+                        message: "parse error: invalid JSON",
+                    )?;
+                    return .Ok(.Some(err_resp));
+                }
+                case .Ok(value: tv): {
+                    if (tv is .Eof) { break; }
+                }
+            }
+        }
         const raw_id_opt = json_util.extract_field_raw(obj_src: json_body, key: "id");
         const method_opt = json_util.get_string_field(alloc: alloc, obj_src: json_body, key: "method")?;
         if (method_opt.is_none()) {
@@ -375,6 +451,7 @@ implement LspServer {
             return .Ok(.None);
         }
         if (method == "$/cancelRequest") {
+            _ = self.bump_cancel_gen();
             return .Ok(.None);
         }
 
@@ -730,7 +807,7 @@ implement LspServer {
     }
 
     function handle_hover(
-        self: *const Self,
+        self: *Self,
         alloc: mem.Allocator,
         raw_id: []const Byte,
         params_opt: option.Option<[]const Byte>,
@@ -748,15 +825,20 @@ implement LspServer {
             case .None: analysis.LspPos(line: 0u32, character: 0u32)
         };
 
-        const da_opt = self.analyze_uri(alloc: alloc, uri: uri.as_bytes())?;
-        if (da_opt.is_none()) {
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri.as_bytes())?;
+        if (idx_opt.is_none()) {
             const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
             return .Ok(.Some(resp));
         }
-        var da = da_opt.expect(message: "da");
-        defer da.deinit(alloc: alloc);
+        const da_ref = switch (self.docs.as_slice()[idx_opt.expect(message: "idx")].cached_analysis) {
+            case .Some(r): r
+            case .None: {
+                const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+                return .Ok(.Some(resp));
+            }
+        };
 
-        const hover_opt = da.compute_hover(alloc: alloc, pos: pos)?;
+        const hover_opt = da_ref.compute_hover(alloc: alloc, pos: pos)?;
         if (hover_opt.is_none()) {
             const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
             return .Ok(.Some(resp));
@@ -790,7 +872,7 @@ implement LspServer {
     }
 
     function handle_definition(
-        self: *const Self,
+        self: *Self,
         alloc: mem.Allocator,
         raw_id: []const Byte,
         params_opt: option.Option<[]const Byte>,
@@ -808,15 +890,20 @@ implement LspServer {
             case .None: analysis.LspPos(line: 0u32, character: 0u32)
         };
 
-        const da_opt = self.analyze_uri(alloc: alloc, uri: uri.as_bytes())?;
-        if (da_opt.is_none()) {
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri.as_bytes())?;
+        if (idx_opt.is_none()) {
             const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
             return .Ok(.Some(resp));
         }
-        var da = da_opt.expect(message: "da");
-        defer da.deinit(alloc: alloc);
+        const da_ref = switch (self.docs.as_slice()[idx_opt.expect(message: "idx")].cached_analysis) {
+            case .Some(r): r
+            case .None: {
+                const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+                return .Ok(.Some(resp));
+            }
+        };
 
-        const loc_opt = da.compute_definition(alloc: alloc, pos: pos)?;
+        const loc_opt = da_ref.compute_definition(alloc: alloc, pos: pos)?;
         if (loc_opt.is_none()) {
             const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
             return .Ok(.Some(resp));
@@ -843,7 +930,7 @@ implement LspServer {
     }
 
     function handle_completion(
-        self: *const Self,
+        self: *Self,
         alloc: mem.Allocator,
         raw_id: []const Byte,
         params_opt: option.Option<[]const Byte>,
@@ -865,8 +952,8 @@ implement LspServer {
             case .None: analysis.LspPos(line: 0u32, character: 0u32)
         };
 
-        const da_opt = self.analyze_uri(alloc: alloc, uri: uri.as_bytes())?;
-        if (da_opt.is_none()) {
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri.as_bytes())?;
+        if (idx_opt.is_none()) {
             var out = collections.String.init();
             errdefer out.deinit(alloc: alloc);
             _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
@@ -874,10 +961,19 @@ implement LspServer {
             _ = out.push_str(alloc: alloc, text: ",\"result\":[]}")?;
             return .Ok(.Some(out));
         }
-        var da = da_opt.expect(message: "da");
-        defer da.deinit(alloc: alloc);
+        const da_ref = switch (self.docs.as_slice()[idx_opt.expect(message: "idx")].cached_analysis) {
+            case .Some(r): r
+            case .None: {
+                var out = collections.String.init();
+                errdefer out.deinit(alloc: alloc);
+                _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+                _ = out.push_str(alloc: alloc, text: raw_id)?;
+                _ = out.push_str(alloc: alloc, text: ",\"result\":[]}")?;
+                return .Ok(.Some(out));
+            }
+        };
 
-        var items = da.compute_completions(alloc: alloc, pos: pos)?;
+        var items = da_ref.compute_completions(alloc: alloc, pos: pos)?;
         defer {
             var k = 0usize;
             for (k < items.len()) {
@@ -917,7 +1013,7 @@ implement LspServer {
     }
 
     function handle_document_symbol(
-        self: *const Self,
+        self: *Self,
         alloc: mem.Allocator,
         raw_id: []const Byte,
         params_opt: option.Option<[]const Byte>,
@@ -934,8 +1030,8 @@ implement LspServer {
         var uri = uri_opt.expect(message: "uri");
         defer uri.deinit(alloc: alloc);
 
-        const da_opt = self.analyze_uri(alloc: alloc, uri: uri.as_bytes())?;
-        if (da_opt.is_none()) {
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri.as_bytes())?;
+        if (idx_opt.is_none()) {
             var out = collections.String.init();
             errdefer out.deinit(alloc: alloc);
             _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
@@ -943,10 +1039,19 @@ implement LspServer {
             _ = out.push_str(alloc: alloc, text: ",\"result\":[]}")?;
             return .Ok(.Some(out));
         }
-        var da = da_opt.expect(message: "da");
-        defer da.deinit(alloc: alloc);
+        const da_ref = switch (self.docs.as_slice()[idx_opt.expect(message: "idx")].cached_analysis) {
+            case .Some(r): r
+            case .None: {
+                var out = collections.String.init();
+                errdefer out.deinit(alloc: alloc);
+                _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+                _ = out.push_str(alloc: alloc, text: raw_id)?;
+                _ = out.push_str(alloc: alloc, text: ",\"result\":[]}")?;
+                return .Ok(.Some(out));
+            }
+        };
 
-        var syms = da.compute_document_symbols(alloc: alloc)?;
+        var syms = da_ref.compute_document_symbols(alloc: alloc)?;
         defer {
             var k = 0usize;
             for (k < syms.len()) {
@@ -990,7 +1095,7 @@ implement LspServer {
     }
 
     function handle_signature_help(
-        self: *const Self,
+        self: *Self,
         alloc: mem.Allocator,
         raw_id: []const Byte,
         params_opt: option.Option<[]const Byte>,
@@ -1008,15 +1113,20 @@ implement LspServer {
             case .None: analysis.LspPos(line: 0u32, character: 0u32)
         };
 
-        const da_opt = self.analyze_uri(alloc: alloc, uri: uri.as_bytes())?;
-        if (da_opt.is_none()) {
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri.as_bytes())?;
+        if (idx_opt.is_none()) {
             const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
             return .Ok(.Some(resp));
         }
-        var da = da_opt.expect(message: "da");
-        defer da.deinit(alloc: alloc);
+        const da_ref = switch (self.docs.as_slice()[idx_opt.expect(message: "idx")].cached_analysis) {
+            case .Some(r): r
+            case .None: {
+                const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+                return .Ok(.Some(resp));
+            }
+        };
 
-        const sig_opt = da.compute_signature_help(alloc: alloc, pos: pos)?;
+        const sig_opt = da_ref.compute_signature_help(alloc: alloc, pos: pos)?;
         if (sig_opt.is_none()) {
             const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
             return .Ok(.Some(resp));
@@ -1062,7 +1172,7 @@ implement LspServer {
     }
 
     function handle_inlay_hint(
-        self: *const Self,
+        self: *Self,
         alloc: mem.Allocator,
         raw_id: []const Byte,
         params_opt: option.Option<[]const Byte>,
@@ -1087,8 +1197,8 @@ implement LspServer {
             )
         };
 
-        const da_opt = self.analyze_uri(alloc: alloc, uri: uri.as_bytes())?;
-        if (da_opt.is_none()) {
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri.as_bytes())?;
+        if (idx_opt.is_none()) {
             var out = collections.String.init();
             errdefer out.deinit(alloc: alloc);
             _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
@@ -1096,10 +1206,19 @@ implement LspServer {
             _ = out.push_str(alloc: alloc, text: ",\"result\":[]}")?;
             return .Ok(.Some(out));
         }
-        var da = da_opt.expect(message: "da");
-        defer da.deinit(alloc: alloc);
+        const da_ref = switch (self.docs.as_slice()[idx_opt.expect(message: "idx")].cached_analysis) {
+            case .Some(r): r
+            case .None: {
+                var out = collections.String.init();
+                errdefer out.deinit(alloc: alloc);
+                _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+                _ = out.push_str(alloc: alloc, text: raw_id)?;
+                _ = out.push_str(alloc: alloc, text: ",\"result\":[]}")?;
+                return .Ok(.Some(out));
+            }
+        };
 
-        var hints = da.compute_inlay_hints(alloc: alloc, req_range: rng)?;
+        var hints = da_ref.compute_inlay_hints(alloc: alloc, req_range: rng)?;
         defer {
             var k = 0usize;
             for (k < hints.len()) {
@@ -1351,4 +1470,68 @@ function test_lsp_did_save_close_incremental_and_module_completion(tc: *testing.
     defer d4.deinit(alloc: alloc);
     testing.expect_true(cond: slices.contains(haystack: d4.as_bytes(), needle: "\"diagnostics\":[]"), message: "didClose clears diagnostics");
     testing.expect_true(cond: srv.get_document(uri: "file:///workspace/mod_test.tmznr").is_none(), message: "overlay removed");
+}
+
+@test
+function test_lsp_malformed_json_and_oob_cursor(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var srv = LspServer.init(io_ctx: tc.io());
+    defer srv.deinit(alloc: alloc);
+
+    // 1. Malformed JSON returns JSON-RPC Parse Error (-32700)
+    var bad = srv.handle_message(alloc: alloc, json_body: "{not valid json").expect(message: "bad").expect(message: "bad resp");
+    defer bad.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: bad.as_bytes(), needle: "-32700"), message: "parse error code -32700");
+
+    // 2. Hover on unopened document returns null result cleanly
+    var missing = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///missing.tmznr\"},\"position\":{\"line\":0,\"character\":0}}}",
+    ).expect(message: "missing").expect(message: "missing resp");
+    defer missing.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: missing.as_bytes(), needle: "\"result\":null"), message: "unopened hover null");
+
+    // 3. Open short file and query far out-of-bounds cursor (must not panic)
+    var d_open = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///oob.tmznr\",\"version\":1,\"text\":\"function f() {}\\n\"}}}",
+    ).expect(message: "open").expect(message: "d_open");
+    defer d_open.deinit(alloc: alloc);
+
+    var oob = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///oob.tmznr\"},\"position\":{\"line\":999,\"character\":999}}}",
+    ).expect(message: "oob").expect(message: "oob resp");
+    defer oob.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: oob.as_bytes(), needle: "\"result\":null"), message: "OOB cursor hover null");
+}
+
+@test
+function test_lsp_unknown_method_and_post_shutdown_guard(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var srv = LspServer.init(io_ctx: tc.io());
+    defer srv.deinit(alloc: alloc);
+
+    // 1. Unknown request returns -32601 Method not found
+    var unk = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"workspace/nonexistentMethod\"}",
+    ).expect(message: "unk").expect(message: "unk resp");
+    defer unk.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: unk.as_bytes(), needle: "-32601"), message: "unknown method -32601");
+
+    // 2. Shutdown followed by another request returns -32600 InvalidRequest
+    var sd = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"shutdown\"}",
+    ).expect(message: "sd").expect(message: "sd resp");
+    defer sd.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: sd.as_bytes(), needle: "\"result\":null"), message: "shutdown returns null");
+
+    var after = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.tmznr\"},\"position\":{\"line\":0,\"character\":0}}}",
+    ).expect(message: "after").expect(message: "after resp");
+    defer after.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: after.as_bytes(), needle: "-32600"), message: "post-shutdown -32600");
 }

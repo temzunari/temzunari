@@ -4,9 +4,125 @@ import std.collections;
 import std.mem;
 import std.option;
 import std.result;
+import std.testing;
 import tmz_core;
 import tmz_middle;
 import tmz_x86_64.machir;
+
+function is_sse_ty(ty: tmz_middle.ir.IrTy): Bool {
+    return (ty is .F32) || (ty is .F64);
+}
+
+/// Emits System V AMD64 ABI §3.2.3 call arguments:
+/// - `ByVal` (>16B `MEMORY` class) arguments consume zero GPR/XMM registers and are copied
+///   directly onto the caller stack argument area at `[rsp + off]`.
+/// - Remaining scalar/pair arguments fill `XMM0..7` and `RDI..R9` independently; overflow goes
+///   onto `[rsp + off]` left-to-right.
+/// Returns the total 16B-aligned bytes subtracted from `rsp` (to be restored after `call`).
+function emit_sysv_call_args(
+    alloc: mem.Allocator,
+    irf: *const tmz_middle.ir.IrFunc,
+    mf: *machir.MachFunc,
+    val_to_vreg: []const UInt32,
+    bb: UInt32,
+    ar_start: UInt32,
+    ar_count: UInt32,
+    set_al_for_vararg: Bool,
+): result.Result<Int32, mem.AllocError> {
+    const astart = USize(value: ar_start);
+    const acount = USize(value: ar_count);
+    var gpr_cnt = 0usize;
+    var xmm_cnt = 0usize;
+    var stack_words = 0usize;
+    var ci_cnt = 0usize;
+    for (ci_cnt < acount) {
+        const av = irf.arg_pool.as_slice()[astart + ci_cnt];
+        const ainst = irf.insts.as_slice()[USize(value: av)];
+        if let .ByVal(addr: _, size: bsz) = ainst.op {
+            stack_words += (USize(value: bsz) + 7usize) / 8usize;
+        } else if (is_sse_ty(ty: ainst.ty)) {
+            if (xmm_cnt < 8usize) { xmm_cnt++; } else { stack_words++; }
+        } else {
+            if (gpr_cnt < 6usize) { gpr_cnt++; } else { stack_words++; }
+        }
+        ci_cnt++;
+    }
+
+    var total_bytes: Int32 = 0i32;
+    if (stack_words > 0usize) {
+        const need_pad = (stack_words & 1usize) != 0usize;
+        total_bytes = Int32.truncate(value: (stack_words + if (need_pad) { 1usize } else { 0usize }) * 8usize);
+        mf.emit(alloc: alloc, bb: bb, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: total_bytes, size: 8u8))?;
+
+        // Write MEMORY-class ByVal copies and overflow scalars strictly left-to-right at [rsp + cur_off].
+        var gpr_lim = 0usize;
+        var xmm_lim = 0usize;
+        var cur_off: Int32 = 0i32;
+        var si_arg = 0usize;
+        for (si_arg < acount) {
+            const av = irf.arg_pool.as_slice()[astart + si_arg];
+            const ainst = irf.insts.as_slice()[USize(value: av)];
+            if let .ByVal(addr: _, size: bsz) = ainst.op {
+                const src_vr = val_to_vreg[USize(value: av)];
+                const total_sz = USize(value: bsz);
+                var off = 0usize;
+                for (off < total_sz) {
+                    const rem = total_sz - off;
+                    const chunk: UInt8 = if (rem >= 8usize) { 8u8 } else if (rem >= 4usize) { 4u8 } else if (rem >= 2usize) { 2u8 } else { 1u8 };
+                    const r_scratch = machir.phys_vreg(reg: machir.REG_R10);
+                    mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: r_scratch, base: src_vr, disp: Int32.truncate(value: off), size: chunk))?;
+                    mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: cur_off + Int32.truncate(value: off), src: r_scratch, size: chunk))?;
+                    off += USize(value: chunk);
+                }
+                const nwords = (total_sz + 7usize) / 8usize;
+                cur_off += Int32.truncate(value: nwords * 8usize);
+            } else if (is_sse_ty(ty: ainst.ty)) {
+                if (xmm_lim < 8usize) {
+                    xmm_lim++;
+                } else {
+                    mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: cur_off, src: val_to_vreg[USize(value: av)], size: 8u8))?;
+                    cur_off += 8i32;
+                }
+            } else {
+                if (gpr_lim < 6usize) {
+                    gpr_lim++;
+                } else {
+                    mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: cur_off, src: val_to_vreg[USize(value: av)], size: 8u8))?;
+                    cur_off += 8i32;
+                }
+            }
+            si_arg++;
+        }
+    }
+
+    // Load SSE arguments BEFORE GPR register moves so GPR overwrites cannot clobber SSE sources!
+    var xi = 0usize;
+    var ai_x = 0usize;
+    for (ai_x < acount && xi < 8usize) {
+        const av = irf.arg_pool.as_slice()[astart + ai_x];
+        const ainst = irf.insts.as_slice()[USize(value: av)];
+        if (!(ainst.op is .ByVal(_, _)) && is_sse_ty(ty: ainst.ty)) {
+            mf.emit(alloc: alloc, bb: bb, inst: .MovGprToXmm(xmm: UInt8.truncate(value: xi), src: val_to_vreg[USize(value: av)], is_f32: ainst.ty is .F32))?;
+            xi++;
+        }
+        ai_x++;
+    }
+    var gi = 0usize;
+    var ai_g = 0usize;
+    for (ai_g < acount && gi < 6usize) {
+        const av = irf.arg_pool.as_slice()[astart + ai_g];
+        const ainst = irf.insts.as_slice()[USize(value: av)];
+        if (!(ainst.op is .ByVal(_, _)) && !is_sse_ty(ty: ainst.ty)) {
+            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: abi_arg_reg(idx: gi)), src: val_to_vreg[USize(value: av)], size: 8u8))?;
+            gi++;
+        }
+        ai_g++;
+    }
+    if (set_al_for_vararg && xmm_cnt > 0usize) {
+        mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: UInt64(value: xmm_cnt), size: 4u8))?;
+    }
+    return .Ok(total_bytes);
+}
 
 function abi_arg_reg(idx: USize): UInt8 {
     if (idx == 0usize) { return machir.REG_RDI; }
@@ -117,6 +233,7 @@ function build_addr_stub_func(
     return .Ok(mf);
 }
 
+
 function build_get_init_sp_func(
     alloc: mem.Allocator,
     interner: *tmz_core.intern.Interner,
@@ -133,6 +250,7 @@ function build_get_init_sp_func(
     mf.emit(alloc: alloc, bb: bb0, inst: .Ret)?;
     return .Ok(mf);
 }
+
 
 // Linux x86-64 `clone(2)` thread trampoline:
 // __tmznr_clone_thread(flags: rdi, stack_top: rsi, fn_ptr: rdx, arg: rcx, ctid_ptr: r8, tls_ptr: r9) -> i64
@@ -177,6 +295,7 @@ function build_clone_thread_func(
     return .Ok(mf);
 }
 
+
 function build_stack_chk_fail_func(
     alloc: mem.Allocator,
     emit_cet: Bool,
@@ -192,6 +311,7 @@ function build_stack_chk_fail_func(
     mf.emit(alloc: alloc, bb: bb0, inst: .Ud2)?;
     return .Ok(mf);
 }
+
 
 function build_linux_start_func(
     alloc: mem.Allocator,
@@ -268,6 +388,9 @@ function build_linux_start_func(
     mf.emit(alloc: alloc, bb: bb_relro, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 10u64, size: 8u8))?; // SYS_mprotect
     mf.emit(alloc: alloc, bb: bb_relro, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RDX), imm: 1u64, size: 8u8))?;  // PROT_READ
     mf.emit(alloc: alloc, bb: bb_relro, inst: .Syscall)?;
+    // Fail closed if Full RELRO mprotect fails (RAX < 0; TestRR clears OF so .L checks SF == 1).
+    mf.emit(alloc: alloc, bb: bb_relro, inst: .TestRR(lhs: machir.phys_vreg(reg: machir.REG_RAX), rhs: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_relro, inst: .Jcc(cc: .L, target_bb: bb_trap))?;
     mf.emit(alloc: alloc, bb: bb_relro, inst: .Jmp(target_bb: bb_tls))?;
 
     // bb4: Variant II TLS block allocation + `.tdata` copy (`__tmznr_tls_info` = {image_rel, filesz, memsz, align})
@@ -397,6 +520,7 @@ function build_linux_start_func(
     mf.emit(alloc: alloc, bb: bb_trap, inst: .Ud2)?;
     return .Ok(mf);
 }
+
 
 function fits_i32(v: UInt64): Bool {
     const sv = Int64.bit_cast(value: v);
@@ -633,22 +757,238 @@ function emit_edge_copies(
         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dsts.as_slice()[0usize], src: srcs.as_slice()[0usize], size: 8u8))?;
         return .Ok(());
     }
-    // Parallel copy via fresh temp vregs (100% cycle-safe!)
-    var tmps = collections.vec_empty<UInt32>();
-    defer tmps.deinit(alloc: alloc);
+    // Parallel move sequentialization (Rideau, Serpette, Leroy, CC 2008):
+    // Emit non-blocking moves in topological order (`N` moves, 0 temporaries for DAGs),
+    // and break each cycle using at most 1 temporary virtual register (`N + #cycles` moves total).
+    const mcount = dsts.len();
+    var done = collections.vec_empty<Bool>();
+    defer done.deinit(alloc: alloc);
     k = 0usize;
-    for (k < dsts.len()) {
-        const tv = mf.alloc_vreg();
-        _ = tmps.push(alloc: alloc, value: tv)?;
-        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: tv, src: srcs.as_slice()[k], size: 8u8))?;
+    for (k < mcount) {
+        _ = done.push(alloc: alloc, value: false)?;
         k++;
     }
-    k = 0usize;
-    for (k < dsts.len()) {
-        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dsts.as_slice()[k], src: tmps.as_slice()[k], size: 8u8))?;
-        k++;
+    var remaining = mcount;
+    for (remaining > 0usize) {
+        // 1. Find a pending move `i` whose destination is not read by any other pending move
+        var picked = mcount;
+        var i = 0usize;
+        for (i < mcount) {
+            if (!done.as_slice()[i]) {
+                const dv = dsts.as_slice()[i];
+                var blocked = false;
+                var j = 0usize;
+                for (j < mcount) {
+                    if (!done.as_slice()[j] && srcs.as_slice()[j] == dv) {
+                        blocked = true;
+                        break;
+                    }
+                    j++;
+                }
+                if (!blocked) {
+                    picked = i;
+                    break;
+                }
+            }
+            i++;
+        }
+        if (picked < mcount) {
+            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dsts.as_slice()[picked], src: srcs.as_slice()[picked], size: 8u8))?;
+            _ = done.set(index: picked, value: true);
+            remaining--;
+        } else {
+            // 2. All remaining moves lie on cycles: save one source into a single scratch vreg to break its cycle
+            var cyc = 0usize;
+            for (cyc < mcount) {
+                if (!done.as_slice()[cyc]) { break; }
+                cyc++;
+            }
+            const old_src = srcs.as_slice()[cyc];
+            const tv = mf.alloc_vreg();
+            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: tv, src: old_src, size: 8u8))?;
+            var u = 0usize;
+            for (u < mcount) {
+                if (!done.as_slice()[u] && srcs.as_slice()[u] == old_src) {
+                    _ = srcs.set(index: u, value: tv);
+                }
+                u++;
+            }
+        }
     }
     return .Ok(());
+}
+
+function compute_isel_use_and_fold(
+    irf: *const tmz_middle.ir.IrFunc,
+    ninst: USize,
+    use_count: *collections.Vec<UInt32>,
+    folded_uses: *collections.Vec<UInt32>,
+    def_bb: *collections.Vec<UInt32>,
+    fused_icmp: *collections.Vec<Bool>,
+) {
+    // Pass 1: count all uses & record def block
+    var bi = 0usize;
+    for (bi < irf.blocks.len()) {
+        const blk = &irf.blocks.as_slice()[bi];
+        var pi_cnt = 0usize;
+        for (pi_cnt < blk.params.len()) {
+            const pvid = blk.params.as_slice()[pi_cnt];
+            const pinst = irf.insts.as_slice()[USize(value: pvid)];
+            if (!pinst.dead) {
+                _ = def_bb.set(index: USize(value: pvid), value: UInt32.truncate(value: bi));
+                if let .Copy(val: cv) = pinst.op {
+                    bump_use(uses: use_count, v: cv);
+                }
+            }
+            pi_cnt++;
+        }
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            const vid = blk.insts.as_slice()[ii];
+            const inst = irf.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+            _ = def_bb.set(index: USize(value: vid), value: UInt32.truncate(value: bi));
+            const uses = tmz_middle.ir.op_uses(op: inst.op);
+            var ui = 0usize;
+            for (ui < USize(value: uses.count)) {
+                bump_use(uses: use_count, v: uses.vals[ui]);
+                ui++;
+            }
+            if (uses.has_arg_range) {
+                var k = 0usize;
+                for (k < USize(value: uses.arg_range.count)) {
+                    bump_use(uses: use_count, v: irf.arg_pool.as_slice()[USize(value: uses.arg_range.start) + k]);
+                    k++;
+                }
+            }
+            ii++;
+        }
+        switch (blk.term) {
+            case .Jmp(target: _, args: ar): {
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    bump_use(uses: use_count, v: irf.arg_pool.as_slice()[USize(value: ar.start) + k]);
+                    k++;
+                }
+            }
+            case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+                bump_use(uses: use_count, v: c);
+                var k = 0usize;
+                for (k < USize(value: ta.count)) {
+                    bump_use(uses: use_count, v: irf.arg_pool.as_slice()[USize(value: ta.start) + k]);
+                    k++;
+                }
+                k = 0usize;
+                for (k < USize(value: ea.count)) {
+                    bump_use(uses: use_count, v: irf.arg_pool.as_slice()[USize(value: ea.start) + k]);
+                    k++;
+                }
+            }
+            case .Ret(val: v1, val2: v2): {
+                bump_use(uses: use_count, v: v1);
+                bump_use(uses: use_count, v: v2);
+            }
+            default: {}
+        }
+        bi++;
+    }
+
+    // Pass 2a: mark fused same-block ICmp+Br and Load/Store address folding FIRST
+    bi = 0usize;
+    for (bi < irf.blocks.len()) {
+        const blk = &irf.blocks.as_slice()[bi];
+        if let .Br(cond: c, then_bb: _, then_args: _, else_bb: _, else_args: _) = blk.term {
+            if (c != tmz_middle.ir.NO_VAL && USize(value: c) < ninst && !irf.insts.as_slice()[USize(value: c)].dead) {
+                if (def_bb.as_slice()[USize(value: c)] == UInt32.truncate(value: bi) && use_count.as_slice()[USize(value: c)] == 1u32) {
+                    if let .ICmp(pred: _, a: _, b: ib) = irf.insts.as_slice()[USize(value: c)].op {
+                        _ = fused_icmp.set(index: USize(value: c), value: true);
+                        if (get_const_i32(irf: irf, v: ib).is_some()) {
+                            bump_use(uses: folded_uses, v: ib);
+                        }
+                    }
+                }
+            }
+        }
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            const vid = blk.insts.as_slice()[ii];
+            const inst = irf.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+            switch (inst.op) {
+                case .Load(addr: a, is_volatile: _): {
+                    record_addr_fold_uses(irf: irf, use_count: use_count.as_slice(), folded_uses: folded_uses, addr: a, allow_idx: true);
+                }
+                case .Store(addr: a, val: _, val_ty: _, is_volatile: _): {
+                    record_addr_fold_uses(irf: irf, use_count: use_count.as_slice(), folded_uses: folded_uses, addr: a, allow_idx: false);
+                }
+                default: {}
+            }
+            ii++;
+        }
+        bi++;
+    }
+
+    // Pass 2b: mark immediate folding on remaining non-folded instructions (never double-counting!)
+    bi = 0usize;
+    for (bi < irf.blocks.len()) {
+        const blk = &irf.blocks.as_slice()[bi];
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            const vid = blk.insts.as_slice()[ii];
+            const inst = irf.insts.as_slice()[USize(value: vid)];
+            if (inst.dead || fused_icmp.as_slice()[USize(value: vid)]) { ii++; continue; }
+            if (folded_uses.as_slice()[USize(value: vid)] >= use_count.as_slice()[USize(value: vid)] && ((inst.op is .Add(_, _)) || (inst.op is .Mul(_, _)) || (inst.op is .Shl(_, _)))) {
+                ii++;
+                continue;
+            }
+            switch (inst.op) {
+                case .Add(a: a, b: b), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b): {
+                    if (get_const_i32(irf: irf, v: b).is_some()) {
+                        bump_use(uses: folded_uses, v: b);
+                    } else if (get_const_i32(irf: irf, v: a).is_some()) {
+                        bump_use(uses: folded_uses, v: a);
+                    }
+                }
+                case .Sub(a: _, b: b), .ICmp(pred: _, a: _, b: b): {
+                    if (get_const_i32(irf: irf, v: b).is_some()) {
+                        bump_use(uses: folded_uses, v: b);
+                    }
+                }
+                case .Shl(a: _, b: b), .LShr(a: _, b: b), .AShr(a: _, b: b): {
+                    if (get_const_u64(irf: irf, v: b).is_some()) {
+                        bump_use(uses: folded_uses, v: b);
+                    }
+                }
+                case .Mul(a: a, b: b): {
+                    if let .Some(cv) = get_const_u64(irf: irf, v: b) {
+                        if (is_pow2_u64(v: cv)) { bump_use(uses: folded_uses, v: b); }
+                    } else if let .Some(cv) = get_const_u64(irf: irf, v: a) {
+                        if (is_pow2_u64(v: cv)) { bump_use(uses: folded_uses, v: a); }
+                    }
+                }
+                case .UDiv(a: _, b: b): {
+                    if let .Some(cv) = get_const_u64(irf: irf, v: b) {
+                        if (is_pow2_u64(v: cv)) { bump_use(uses: folded_uses, v: b); }
+                    }
+                }
+                case .URem(a: _, b: b): {
+                    if let .Some(cv) = get_const_u64(irf: irf, v: b) {
+                        if (is_pow2_u64(v: cv) && cv - 1u64 <= 0x7fffffffu64) { bump_use(uses: folded_uses, v: b); }
+                    }
+                }
+                case .MemSet(dst: _, fill_byte: fb, size: msz): {
+                    if (msz <= 128u64 || (msz & 7u64) == 0u64) {
+                        if let .Some(cv) = get_const_u64(irf: irf, v: fb) {
+                            if (cv == 0u64) { bump_use(uses: folded_uses, v: fb); }
+                        }
+                    }
+                }
+                default: {}
+            }
+            ii++;
+        }
+        bi++;
+    }
 }
 
 function select_func(
@@ -661,6 +1001,18 @@ function select_func(
 ): result.Result<machir.MachFunc, mem.AllocError> {
     var mf = machir.MachFunc.init(alloc: alloc, name: irf.link_name.as_bytes())?;
     errdefer mf.deinit(alloc: alloc);
+
+    // Emit a naked Linux x86-64 rt_sigreturn trampoline so SA_RESTORER has zero prologue rsp skew.
+    if (irf.link_name.as_bytes() == "std.start.crash_sigreturn"
+        || irf.link_name.as_bytes() == "std__start__crash_sigreturn")
+    {
+        mf.is_naked = true;
+        const bb0 = mf.add_block(alloc: alloc)?;
+        mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 15u64, size: 8u8))?;
+        mf.emit(alloc: alloc, bb: bb0, inst: .Syscall)?;
+        mf.emit(alloc: alloc, bb: bb0, inst: .Ud2)?;
+        return .Ok(mf);
+    }
 
     // Compute RBP-negative offsets for all live stack slots
     var cur_off: UInt64 = if (emit_canary) { 8u64 } else { 0u64 };
@@ -702,189 +1054,13 @@ function select_func(
     _ = def_bb.resize(alloc: alloc, new_len: ninst, fill: 0xffffffffu32)?;
     _ = fused_icmp.resize(alloc: alloc, new_len: ninst, fill: false)?;
 
-    // Pass 1: count all uses & record def block
-    var bi = 0usize;
-    for (bi < irf.blocks.len()) {
-        const blk = &irf.blocks.as_slice()[bi];
-        var pi_cnt = 0usize;
-        for (pi_cnt < blk.params.len()) {
-            const pvid = blk.params.as_slice()[pi_cnt];
-            const pinst = irf.insts.as_slice()[USize(value: pvid)];
-            if (!pinst.dead) {
-                _ = def_bb.set(index: USize(value: pvid), value: UInt32.truncate(value: bi));
-                if let .Copy(val: cv) = pinst.op {
-                    bump_use(uses: &use_count, v: cv);
-                }
-            }
-            pi_cnt++;
-        }
-        var ii = 0usize;
-        for (ii < blk.insts.len()) {
-            const vid = blk.insts.as_slice()[ii];
-            const inst = irf.insts.as_slice()[USize(value: vid)];
-            if (inst.dead) { ii++; continue; }
-            _ = def_bb.set(index: USize(value: vid), value: UInt32.truncate(value: bi));
-            switch (inst.op) {
-                case .Load(addr: a, is_volatile: _), .Neg(a: a), .BitNot(a: a), .FNeg(a: a), .ZExt(a: a), .SExt(a: a), .Trunc(a: a), .IntToFloat(a: a, signed: _), .FloatToInt(a: a, signed: _), .FloatConv(a: a), .BitCast(a: a), .Copy(val: a), .ExtractRet2(call_val: a), .AtomicLoad(addr: a, order: _): {
-                    bump_use(uses: &use_count, v: a);
-                }
-                case .Store(addr: a, val: b, val_ty: _, is_volatile: _), .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b), .SDiv(a: a, b: b), .UDiv(a: a, b: b), .SRem(a: a, b: b), .URem(a: a, b: b), .CheckedAdd(a: a, b: b, signed: _), .CheckedSub(a: a, b: b, signed: _), .CheckedMul(a: a, b: b, signed: _), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b), .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b), .FAdd(a: a, b: b), .FSub(a: a, b: b), .FMul(a: a, b: b), .FDiv(a: a, b: b), .ICmp(pred: _, a: a, b: b), .FCmp(pred: _, a: a, b: b), .MemCopy(dst: a, src: b, size: _), .MemSet(dst: a, fill_byte: b, size: _), .AtomicStore(addr: a, val: b, order: _), .AtomicRmw(rmw_op: _, addr: a, val: b, order: _): {
-                    bump_use(uses: &use_count, v: a);
-                    bump_use(uses: &use_count, v: b);
-                }
-                case .Select(cond: a, tval: b, fval: c), .AtomicCmpXchg(addr: a, expected: b, desired: c, order: _): {
-                    bump_use(uses: &use_count, v: a);
-                    bump_use(uses: &use_count, v: b);
-                    bump_use(uses: &use_count, v: c);
-                }
-                case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
-                    var k = 0usize;
-                    for (k < USize(value: ar.count)) {
-                        bump_use(uses: &use_count, v: irf.arg_pool.as_slice()[USize(value: ar.start) + k]);
-                        k++;
-                    }
-                }
-                case .IndirectCall(callee_ptr: cp, args: ar): {
-                    bump_use(uses: &use_count, v: cp);
-                    var k = 0usize;
-                    for (k < USize(value: ar.count)) {
-                        bump_use(uses: &use_count, v: irf.arg_pool.as_slice()[USize(value: ar.start) + k]);
-                        k++;
-                    }
-                }
-                default: {}
-            }
-            ii++;
-        }
-        switch (blk.term) {
-            case .Jmp(target: _, args: ar): {
-                var k = 0usize;
-                for (k < USize(value: ar.count)) {
-                    bump_use(uses: &use_count, v: irf.arg_pool.as_slice()[USize(value: ar.start) + k]);
-                    k++;
-                }
-            }
-            case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
-                bump_use(uses: &use_count, v: c);
-                var k = 0usize;
-                for (k < USize(value: ta.count)) {
-                    bump_use(uses: &use_count, v: irf.arg_pool.as_slice()[USize(value: ta.start) + k]);
-                    k++;
-                }
-                k = 0usize;
-                for (k < USize(value: ea.count)) {
-                    bump_use(uses: &use_count, v: irf.arg_pool.as_slice()[USize(value: ea.start) + k]);
-                    k++;
-                }
-            }
-            case .Ret(val: v1, val2: v2): {
-                bump_use(uses: &use_count, v: v1);
-                bump_use(uses: &use_count, v: v2);
-            }
-            default: {}
-        }
-        bi++;
-    }
-
-    // Pass 2a: mark fused same-block ICmp+Br and Load/Store address folding FIRST
-    bi = 0usize;
-    for (bi < irf.blocks.len()) {
-        const blk = &irf.blocks.as_slice()[bi];
-        if let .Br(cond: c, then_bb: _, then_args: _, else_bb: _, else_args: _) = blk.term {
-            if (c != tmz_middle.ir.NO_VAL && USize(value: c) < ninst && !irf.insts.as_slice()[USize(value: c)].dead) {
-                if (def_bb.as_slice()[USize(value: c)] == UInt32.truncate(value: bi) && use_count.as_slice()[USize(value: c)] == 1u32) {
-                    if let .ICmp(pred: _, a: _, b: ib) = irf.insts.as_slice()[USize(value: c)].op {
-                        _ = fused_icmp.set(index: USize(value: c), value: true);
-                        if (get_const_i32(irf: irf, v: ib).is_some()) {
-                            bump_use(uses: &folded_uses, v: ib);
-                        }
-                    }
-                }
-            }
-        }
-        var ii = 0usize;
-        for (ii < blk.insts.len()) {
-            const vid = blk.insts.as_slice()[ii];
-            const inst = irf.insts.as_slice()[USize(value: vid)];
-            if (inst.dead) { ii++; continue; }
-            switch (inst.op) {
-                case .Load(addr: a, is_volatile: _): {
-                    record_addr_fold_uses(irf: irf, use_count: use_count.as_slice(), folded_uses: &folded_uses, addr: a, allow_idx: true);
-                }
-                case .Store(addr: a, val: _, val_ty: _, is_volatile: _): {
-                    record_addr_fold_uses(irf: irf, use_count: use_count.as_slice(), folded_uses: &folded_uses, addr: a, allow_idx: false);
-                }
-                default: {}
-            }
-            ii++;
-        }
-        bi++;
-    }
-
-    // Pass 2b: mark immediate folding on remaining non-folded instructions (never double-counting!)
-    bi = 0usize;
-    for (bi < irf.blocks.len()) {
-        const blk = &irf.blocks.as_slice()[bi];
-        var ii = 0usize;
-        for (ii < blk.insts.len()) {
-            const vid = blk.insts.as_slice()[ii];
-            const inst = irf.insts.as_slice()[USize(value: vid)];
-            if (inst.dead || fused_icmp.as_slice()[USize(value: vid)]) { ii++; continue; }
-            if (folded_uses.as_slice()[USize(value: vid)] >= use_count.as_slice()[USize(value: vid)] && ((inst.op is .Add(_, _)) || (inst.op is .Mul(_, _)) || (inst.op is .Shl(_, _)))) {
-                ii++;
-                continue;
-            }
-            switch (inst.op) {
-                case .Add(a: a, b: b), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b): {
-                    if (get_const_i32(irf: irf, v: b).is_some()) {
-                        bump_use(uses: &folded_uses, v: b);
-                    } else if (get_const_i32(irf: irf, v: a).is_some()) {
-                        bump_use(uses: &folded_uses, v: a);
-                    }
-                }
-                case .Sub(a: _, b: b), .ICmp(pred: _, a: _, b: b): {
-                    if (get_const_i32(irf: irf, v: b).is_some()) {
-                        bump_use(uses: &folded_uses, v: b);
-                    }
-                }
-                case .Shl(a: _, b: b), .LShr(a: _, b: b), .AShr(a: _, b: b): {
-                    if (get_const_u64(irf: irf, v: b).is_some()) {
-                        bump_use(uses: &folded_uses, v: b);
-                    }
-                }
-                case .Mul(a: a, b: b): {
-                    if let .Some(cv) = get_const_u64(irf: irf, v: b) {
-                        if (is_pow2_u64(v: cv)) { bump_use(uses: &folded_uses, v: b); }
-                    } else if let .Some(cv) = get_const_u64(irf: irf, v: a) {
-                        if (is_pow2_u64(v: cv)) { bump_use(uses: &folded_uses, v: a); }
-                    }
-                }
-                case .UDiv(a: _, b: b): {
-                    if let .Some(cv) = get_const_u64(irf: irf, v: b) {
-                        if (is_pow2_u64(v: cv)) { bump_use(uses: &folded_uses, v: b); }
-                    }
-                }
-                case .URem(a: _, b: b): {
-                    if let .Some(cv) = get_const_u64(irf: irf, v: b) {
-                        if (is_pow2_u64(v: cv) && cv - 1u64 <= 0x7fffffffu64) { bump_use(uses: &folded_uses, v: b); }
-                    }
-                }
-                case .MemSet(dst: _, fill_byte: fb, size: msz): {
-                    if (msz <= 128u64 || (msz & 7u64) == 0u64) {
-                        if let .Some(cv) = get_const_u64(irf: irf, v: fb) {
-                            if (cv == 0u64) { bump_use(uses: &folded_uses, v: fb); }
-                        }
-                    }
-                }
-                default: {}
-            }
-            ii++;
-        }
-        bi++;
-    }
+    compute_isel_use_and_fold(
+        irf: irf, ninst: ninst, use_count: &use_count,
+        folded_uses: &folded_uses, def_bb: &def_bb, fused_icmp: &fused_icmp,
+    );
 
     // Create MachBlocks 1:1 with IR blocks
-    bi = 0usize;
+    var bi = 0usize;
     for (bi < irf.blocks.len()) {
         _ = mf.add_block(alloc: alloc)?;
         bi++;
@@ -949,12 +1125,44 @@ function select_func(
                     mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: dst, rbp_off: base_off + off))?;
                 }
                 case .FuncParam(param_idx: pidx): {
-                    if (pidx < 6u32) {
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: abi_arg_reg(idx: USize(value: pidx))), size: sz))?;
-                    } else {
-                        const stack_disp = Int32.truncate(value: 16u32 + (pidx - 6u32) * 8u32);
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: dst, base: machir.phys_vreg(reg: machir.REG_RBP), disp: stack_disp, size: sz))?;
+                    var gpr_i = 0usize;
+                    var xmm_i = 0usize;
+                    var stk_i = 0usize;
+                    const p_lim = USize(value: pidx);
+                    var pk = 0usize;
+                    for (pk < p_lim && pk < irf.param_tys.len()) {
+                        const pmsz = irf.param_mem_size(pidx: UInt32.truncate(value: pk));
+                        if (pmsz > 0u32) {
+                            stk_i += (USize(value: pmsz) + 7usize) / 8usize;
+                        } else if (is_sse_ty(ty: irf.param_tys.as_slice()[pk])) {
+                            if (xmm_i < 8usize) { xmm_i++; } else { stk_i++; }
+                        } else {
+                            if (gpr_i < 6usize) { gpr_i++; } else { stk_i++; }
+                        }
+                        pk++;
                     }
+                    const my_msz = irf.param_mem_size(pidx: pidx);
+                    if (my_msz > 0u32) {
+                        const stack_disp = Int32.truncate(value: 16usize + stk_i * 8usize);
+                        mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: dst, rbp_off: stack_disp))?;
+                    } else if (is_sse_ty(ty: inst.ty)) {
+                        if (xmm_i < 8usize) {
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovXmmToGpr(dst: dst, xmm: UInt8.truncate(value: xmm_i), is_f32: inst.ty is .F32))?;
+                        } else {
+                            const stack_disp = Int32.truncate(value: 16usize + stk_i * 8usize);
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: dst, base: machir.phys_vreg(reg: machir.REG_RBP), disp: stack_disp, size: sz))?;
+                        }
+                    } else {
+                        if (gpr_i < 6usize) {
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: abi_arg_reg(idx: gpr_i)), size: sz))?;
+                        } else {
+                            const stack_disp = Int32.truncate(value: 16usize + stk_i * 8usize);
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: dst, base: machir.phys_vreg(reg: machir.REG_RBP), disp: stack_disp, size: sz))?;
+                        }
+                    }
+                }
+                case .ByVal(addr: ba, size: _): {
+                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: ba)], size: 8u8))?;
                 }
                 case .Load(addr: a, is_volatile: _): {
                     switch (match_addr_fold(irf: irf, slot_offsets: mf.slot_offsets.as_slice(), use_count: use_count.as_slice(), addr: a, allow_idx: true)) {
@@ -1464,63 +1672,43 @@ function select_func(
                     mf.emit(alloc: alloc, bb: bb, inst: .OrRR(dst: dst, src: tmp, size: eff_sz))?;
                 }
                 case .Call(callee_sym: csym, args: ar): {
-                    const acount = USize(value: ar.count);
-                    const stack_args = if (acount > 6usize) { acount - 6usize } else { 0usize };
-                    const need_pad = (stack_args & 1usize) != 0usize;
-                    if (need_pad) {
-                        mf.emit(alloc: alloc, bb: bb, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: 8i32, size: 8u8))?;
-                    }
-                    var si_arg = acount;
-                    for (si_arg > 6usize) {
-                        si_arg--;
-                        const av = irf.arg_pool.as_slice()[USize(value: ar.start) + si_arg];
-                        mf.emit(alloc: alloc, bb: bb, inst: .PushVReg(src: val_to_vreg.as_slice()[USize(value: av)]))?;
-                    }
-                    var ai = 0usize;
-                    for (ai < acount && ai < 6usize) {
-                        const av = irf.arg_pool.as_slice()[USize(value: ar.start) + ai];
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: abi_arg_reg(idx: ai)), src: val_to_vreg.as_slice()[USize(value: av)], size: 8u8))?;
-                        ai++;
-                    }
+                    const stack_bytes = emit_sysv_call_args(alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(), bb: bb, ar_start: ar.start, ar_count: ar.count, set_al_for_vararg: true)?;
                     mf.emit(alloc: alloc, bb: bb, inst: .CallSym(sym: csym))?;
-                    if (stack_args > 0usize) {
-                        const total_sp = Int32.truncate(value: (stack_args + if (need_pad) { 1usize } else { 0usize }) * 8usize);
-                        mf.emit(alloc: alloc, bb: bb, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: total_sp, size: 8u8))?;
+                    if (stack_bytes > 0i32) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: stack_bytes, size: 8u8))?;
                     }
                     if (!(inst.ty is .Void)) {
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RAX), size: sz))?;
+                        if (is_sse_ty(ty: inst.ty)) {
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovXmmToGpr(dst: dst, xmm: 0u8, is_f32: inst.ty is .F32))?;
+                        } else {
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RAX), size: sz))?;
+                        }
                     }
                 }
                 case .IndirectCall(callee_ptr: cp, args: ar): {
-                    const acount = USize(value: ar.count);
-                    const stack_args = if (acount > 6usize) { acount - 6usize } else { 0usize };
-                    const need_pad = (stack_args & 1usize) != 0usize;
-                    if (need_pad) {
-                        mf.emit(alloc: alloc, bb: bb, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: 8i32, size: 8u8))?;
-                    }
-                    var si_arg = acount;
-                    for (si_arg > 6usize) {
-                        si_arg--;
-                        const av = irf.arg_pool.as_slice()[USize(value: ar.start) + si_arg];
-                        mf.emit(alloc: alloc, bb: bb, inst: .PushVReg(src: val_to_vreg.as_slice()[USize(value: av)]))?;
-                    }
-                    var ai = 0usize;
-                    for (ai < acount && ai < 6usize) {
-                        const av = irf.arg_pool.as_slice()[USize(value: ar.start) + ai];
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: abi_arg_reg(idx: ai)), src: val_to_vreg.as_slice()[USize(value: av)], size: 8u8))?;
-                        ai++;
-                    }
+                    const stack_bytes = emit_sysv_call_args(alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(), bb: bb, ar_start: ar.start, ar_count: ar.count, set_al_for_vararg: false)?;
                     mf.emit(alloc: alloc, bb: bb, inst: .CallReg(reg: val_to_vreg.as_slice()[USize(value: cp)]))?;
-                    if (stack_args > 0usize) {
-                        const total_sp = Int32.truncate(value: (stack_args + if (need_pad) { 1usize } else { 0usize }) * 8usize);
-                        mf.emit(alloc: alloc, bb: bb, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: total_sp, size: 8u8))?;
+                    if (stack_bytes > 0i32) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: stack_bytes, size: 8u8))?;
                     }
                     if (!(inst.ty is .Void)) {
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RAX), size: sz))?;
+                        if (is_sse_ty(ty: inst.ty)) {
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovXmmToGpr(dst: dst, xmm: 0u8, is_f32: inst.ty is .F32))?;
+                        } else {
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RAX), size: sz))?;
+                        }
                     }
                 }
-                case .ExtractRet2(call_val: _): {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RDX), size: 8u8))?;
+                case .ExtractRet2(call_val: cv): {
+                    const first_sse = is_sse_ty(ty: irf.insts.as_slice()[USize(value: cv)].ty);
+                    const second_sse = is_sse_ty(ty: inst.ty);
+                    if (second_sse) {
+                        const xmm_idx: UInt8 = if (first_sse) { 1u8 } else { 0u8 };
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovXmmToGpr(dst: dst, xmm: xmm_idx, is_f32: inst.ty is .F32))?;
+                    } else {
+                        const gpr_reg: UInt8 = if (first_sse) { machir.REG_RAX } else { machir.REG_RDX };
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: gpr_reg), size: 8u8))?;
+                    }
                 }
                 case .Syscall(args: ar): {
                     var ai = 0usize;
@@ -1578,11 +1766,32 @@ function select_func(
                 mf.emit(alloc: alloc, bb: bb, inst: .Jmp(target_bb: eb))?;
             }
             case .Ret(val: v1, val2: v2): {
+                var first_sse = false;
                 if (v1 != tmz_middle.ir.NO_VAL) {
+                    const t1 = irf.insts.as_slice()[USize(value: v1)].ty;
+                    first_sse = is_sse_ty(ty: t1);
+                }
+                // Emit SSE return moves before GPR moves so GPR writes to RAX/RDX cannot clobber SSE sources.
+                if (v1 != tmz_middle.ir.NO_VAL && first_sse) {
+                    const t1 = irf.insts.as_slice()[USize(value: v1)].ty;
+                    mf.emit(alloc: alloc, bb: bb, inst: .MovGprToXmm(xmm: 0u8, src: val_to_vreg.as_slice()[USize(value: v1)], is_f32: t1 is .F32))?;
+                }
+                if (v2 != tmz_middle.ir.NO_VAL) {
+                    const t2 = irf.insts.as_slice()[USize(value: v2)].ty;
+                    if (is_sse_ty(ty: t2)) {
+                        const xmm_idx: UInt8 = if (first_sse) { 1u8 } else { 0u8 };
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovGprToXmm(xmm: xmm_idx, src: val_to_vreg.as_slice()[USize(value: v2)], is_f32: t2 is .F32))?;
+                    }
+                }
+                if (v1 != tmz_middle.ir.NO_VAL && !first_sse) {
                     mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: val_to_vreg.as_slice()[USize(value: v1)], size: 8u8))?;
                 }
                 if (v2 != tmz_middle.ir.NO_VAL) {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RDX), src: val_to_vreg.as_slice()[USize(value: v2)], size: 8u8))?;
+                    const t2 = irf.insts.as_slice()[USize(value: v2)].ty;
+                    if (!is_sse_ty(ty: t2)) {
+                        const gpr_reg: UInt8 = if (first_sse) { machir.REG_RAX } else { machir.REG_RDX };
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: gpr_reg), src: val_to_vreg.as_slice()[USize(value: v2)], size: 8u8))?;
+                    }
                 }
                 mf.emit(alloc: alloc, bb: bb, inst: .Ret)?;
             }
@@ -1594,4 +1803,94 @@ function select_func(
     }
 
     return .Ok(mf);
+}
+
+@test
+function test_isel_sysv_sse_and_parallel_swap(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
+    defer interner.deinit(alloc: alloc);
+
+    var ir_mod = tmz_middle.ir.IrModule.init();
+    defer ir_mod.deinit(alloc: alloc);
+
+    // Build: fn mix(i0: i64, f0: f64, i1: i64, f1: f32) -> f64 { loop swap (i0, i1) = (i1, i0); return f0; }
+    var f = tmz_middle.ir.IrFunc.init(alloc: alloc, link_name: "mix", ret_ty: .F64).expect(message: "fn");
+    _ = f.param_tys.push(alloc: alloc, value: .I64).expect(message: "p0");
+    _ = f.param_tys.push(alloc: alloc, value: .F64).expect(message: "p1");
+    _ = f.param_tys.push(alloc: alloc, value: .I64).expect(message: "p2");
+    _ = f.param_tys.push(alloc: alloc, value: .F32).expect(message: "p3");
+
+    const b0 = f.add_block(alloc: alloc).expect(message: "b0");
+    const b1 = f.add_block(alloc: alloc).expect(message: "b1");
+    const p_i0 = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .FuncParam(param_idx: 0u32)).expect(message: "pi0");
+    const p_f0 = f.emit(alloc: alloc, bb: b0, ty: .F64, op: .FuncParam(param_idx: 1u32)).expect(message: "pf0");
+    const p_i1 = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .FuncParam(param_idx: 2u32)).expect(message: "pi1");
+    const p_f1 = f.emit(alloc: alloc, bb: b0, ty: .F32, op: .FuncParam(param_idx: 3u32)).expect(message: "pf1");
+    _ = p_f1;
+
+    // Add 2-variable parallel swap cycle into b1: (bp_a, bp_b) <- (bp_b, bp_a)
+    const bp_a = f.emit(alloc: alloc, bb: b1, ty: .I64, op: .BlockParam(block_id: b1, param_idx: 0u32)).expect(message: "bpa");
+    const bp_b = f.emit(alloc: alloc, bb: b1, ty: .I64, op: .BlockParam(block_id: b1, param_idx: 1u32)).expect(message: "bpb");
+    if let .Some(b1p) = f.blocks.get_mut_ptr(index: USize(value: b1)) {
+        _ = b1p.params.push(alloc: alloc, value: bp_a).expect(message: "pa");
+        _ = b1p.params.push(alloc: alloc, value: bp_b).expect(message: "pb");
+    }
+    var init_pair: [2usize]UInt32 = [2usize]UInt32{p_i0, p_i1};
+    const r0 = f.push_args(alloc: alloc, vals: init_pair[0usize:2usize]).expect(message: "r0");
+    if let .Some(b0p) = f.blocks.get_mut_ptr(index: USize(value: b0)) {
+        b0p.term = .Jmp(target: b1, args: r0);
+    }
+    var swap_pair: [2usize]UInt32 = [2usize]UInt32{bp_b, bp_a};
+    const r1 = f.push_args(alloc: alloc, vals: swap_pair[0usize:2usize]).expect(message: "r1");
+    const cond = f.emit(alloc: alloc, bb: b1, ty: .I8, op: .ConstInt(val: 0u64)).expect(message: "c");
+    const b2 = f.add_block(alloc: alloc).expect(message: "b2");
+    var empty_a: [0usize]UInt32 = [0usize]UInt32{};
+    const no_args = f.push_args(alloc: alloc, vals: empty_a[0usize:0usize]).expect(message: "na");
+    if let .Some(b1p) = f.blocks.get_mut_ptr(index: USize(value: b1)) {
+        b1p.term = .Br(cond: cond, then_bb: b1, then_args: r1, else_bb: b2, else_args: no_args);
+    }
+    if let .Some(b2p) = f.blocks.get_mut_ptr(index: USize(value: b2)) {
+        b2p.term = .Ret(val: p_f0, val2: tmz_middle.ir.NO_VAL);
+    }
+    _ = ir_mod.funcs.push(alloc: alloc, value: f).expect(message: "push");
+
+    var mmod = select_module(alloc: alloc, ir_mod: &ir_mod, interner: &interner, emit_cet: true, emit_stack_clash: false, emit_canary: false).expect(message: "isel");
+    defer mmod.deinit(alloc: alloc);
+    const mf = &mmod.funcs.as_slice()[0usize];
+
+    // Verify independent GPR (RDI, RSI) and SSE (XMM0, XMM1) incoming params & XMM0 return!
+    var saw_rdi = false;
+    var saw_rsi = false;
+    var saw_xmm0_in = false;
+    var saw_xmm1_in = false;
+    var saw_xmm0_ret = false;
+    var bi = 0usize;
+    for (bi < mf.blocks.len()) {
+        const blk = &mf.blocks.as_slice()[bi];
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            switch (blk.insts.as_slice()[ii]) {
+                case .MovRR(dst: _, src: s, size: _): {
+                    if (machir.is_phys(v: s) && machir.phys_of(v: s) == machir.REG_RDI) { saw_rdi = true; }
+                    if (machir.is_phys(v: s) && machir.phys_of(v: s) == machir.REG_RSI) { saw_rsi = true; }
+                }
+                case .MovXmmToGpr(dst: _, xmm: x, is_f32: f32): {
+                    if (x == 0u8 && !f32) { saw_xmm0_in = true; }
+                    if (x == 1u8 && f32) { saw_xmm1_in = true; }
+                }
+                case .MovGprToXmm(xmm: x, src: _, is_f32: f32): {
+                    if (x == 0u8 && !f32) { saw_xmm0_ret = true; }
+                }
+                default: {}
+            }
+            ii++;
+        }
+        bi++;
+    }
+    testing.expect_true(cond: saw_rdi && saw_rsi, message: "GPR args use RDI and RSI independently");
+    testing.expect_true(cond: saw_xmm0_in && saw_xmm1_in, message: "SSE args use XMM0 (f64) and XMM1 (f32)");
+    testing.expect_true(cond: saw_xmm0_ret, message: "SSE return uses XMM0");
+    // Parallel swap creates trampoline block (mf.blocks.len() == 4)
+    testing.expect_true(cond: mf.blocks.len() >= 4usize, message: "swap edge trampoline created");
 }

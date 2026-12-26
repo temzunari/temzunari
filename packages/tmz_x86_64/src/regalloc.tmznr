@@ -3,9 +3,12 @@
 //! bidirectional move coalescing hints, caller-saved call clobber awareness, spill rewriting
 //! with dedicated R10/R11 reload scratch registers, and 16-byte stack frame alignment).
 
+import builtin;
 import std.collections;
 import std.mem;
 import std.result;
+import std.testing;
+import std.thread;
 import tmz_x86_64.machir;
 
 // Allocatable GPR pool: caller-saved first (RAX, RCX, RDX, RSI, RDI, R8, R9),
@@ -19,16 +22,71 @@ const ALLOC_REGS: [12usize]UInt8 = [12usize]UInt8{
 const CALLER_SAVED_MASK: UInt16 = (1u16 << 0u16) | (1u16 << 1u16) | (1u16 << 2u16) | (1u16 << 6u16) | (1u16 << 7u16) | (1u16 << 8u16) | (1u16 << 9u16);
 const CALLEE_SAVED_MASK: UInt16 = (1u16 << 3u16) | (1u16 << 12u16) | (1u16 << 13u16) | (1u16 << 14u16) | (1u16 << 15u16);
 
+type LiveRange struct {
+    start: Int32
+    end: Int32
+}
+
 type LiveInterval struct {
     vreg: UInt32
     start: Int32
     end: Int32
+    range_start: UInt32
+    range_count: UInt32
+    weight: UInt32
     crosses_call: Bool
     forbidden_mask: UInt16
     hint_reg: UInt8
     hint_vreg: UInt32
     assigned: UInt8
     spill_off: Int32 // 0 = not spilled, negative RBP offset if spilled
+}
+
+/// Two-pointer intersection check on sorted, non-overlapping half-open `[start, end)` live ranges.
+function ranges_intersect(a: []const LiveRange, b: []const LiveRange): Bool {
+    var i = 0usize;
+    var j = 0usize;
+    const na = len(value: a);
+    const nb = len(value: b);
+    for (i < na && j < nb) {
+        const ra = a[i];
+        const rb = b[j];
+        if (ra.end <= rb.start) {
+            i++;
+        } else if (rb.end <= ra.start) {
+            j++;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+function interval_ranges(pool: []const LiveRange, iv: LiveInterval): []const LiveRange {
+    const s = USize(value: iv.range_start);
+    const c = USize(value: iv.range_count);
+    return pool[s : s + c];
+}
+
+function push_live_range(
+    alloc: mem.Allocator,
+    pool: *collections.Vec<LiveRange>,
+    base_len: USize,
+    s: Int32,
+    e: Int32,
+): result.Result<Void, mem.AllocError> {
+    if (e <= s) { return .Ok(()); }
+    const cur_len = pool.len();
+    if (cur_len > base_len) {
+        if let .Some(last) = pool.get_mut_ptr(index: cur_len - 1usize) {
+            if (s <= last.end) {
+                if (e > last.end) { last.end = e; }
+                return .Ok(());
+            }
+        }
+    }
+    _ = pool.push(alloc: alloc, value: LiveRange(start: s, end: e))?;
+    return .Ok(());
 }
 
 type PhysClobber struct {
@@ -78,6 +136,153 @@ function phys_bit(v: UInt32): UInt16 {
     const r = machir.phys_of(v: v);
     if (r >= 16u8) { return 0u16; }
     return 1u16 << UInt16(value: r);
+}
+
+type RegAllocWork struct {
+    alloc: mem.Allocator
+    mmod: *machir.MachModule
+    start: USize
+    stride: USize
+    failed: Bool
+}
+
+function sift_down_interval(osl: []UInt32, isl: []const LiveInterval, start: USize, end: USize) {
+    var root = start;
+    for (true) {
+        const left = root * 2usize + 1usize;
+        if (left >= end) { break; }
+        var largest = root;
+        if (isl[USize(value: osl[left])].start > isl[USize(value: osl[largest])].start) { largest = left; }
+        const right = left + 1usize;
+        if (right < end && isl[USize(value: osl[right])].start > isl[USize(value: osl[largest])].start) { largest = right; }
+        if (largest == root) { break; }
+        const tmp = osl[root];
+        osl[root] = osl[largest];
+        osl[largest] = tmp;
+        root = largest;
+    }
+}
+
+function sort_interval_order(osl: []UInt32, isl: []const LiveInterval) {
+    const on = len(value: osl);
+    if (on < 2usize) { return; }
+    var hi_i = on / 2usize;
+    for (hi_i > 0usize) {
+        hi_i--;
+        sift_down_interval(osl: osl, isl: isl, start: hi_i, end: on);
+    }
+    var oend = on;
+    for (oend > 1usize) {
+        oend--;
+        const tmp0 = osl[0usize];
+        osl[0usize] = osl[oend];
+        osl[oend] = tmp0;
+        sift_down_interval(osl: osl, isl: isl, start: 0usize, end: oend);
+    }
+}
+
+function find_block_for_pos(bstart_sl: []const Int32, bend_sl: []const Int32, nb: USize, pos: Int32): USize {
+    var lo = 0usize;
+    var hi = nb;
+    for (lo < hi) {
+        const mid = lo + (hi - lo) / 2usize;
+        if (bend_sl[mid] <= pos) { lo = mid + 1usize; }
+        else if (bstart_sl[mid] > pos) { hi = mid; }
+        else { return mid; }
+    }
+    return nb;
+}
+
+function vreg_live_in_block(
+    bin_sl: []const UInt64,
+    bout_sl: []const UInt64,
+    bstart_sl: []const Int32,
+    bend_sl: []const Int32,
+    words: USize,
+    cb: USize,
+    wi: USize,
+    bit: UInt64,
+    iv_start: Int32,
+    iv_end: Int32,
+): Bool {
+    const cbase = cb * words + wi;
+    return ((bin_sl[cbase] | bout_sl[cbase]) & bit) != 0u64
+        || (bstart_sl[cb] <= iv_start && iv_start < bend_sl[cb])
+        || (bstart_sl[cb] <= iv_end && iv_end < bend_sl[cb]);
+}
+
+function regalloc_worker(arg: USize) {
+    const mp = builtin.ptr_from_addr<RegAllocWork>(addr: arg);
+    var w: *RegAllocWork = &mp[0usize];
+    var fi = w.start;
+    const fcount = w.mmod.funcs.len();
+    for (fi < fcount) {
+        if let .Some(mf) = w.mmod.funcs.get_mut_ptr(index: fi) {
+            if (mf.next_vreg > 0u32) {
+                if (allocate_func(alloc: w.alloc, mf: mf).is_err()) {
+                    w.failed = true;
+                    return;
+                }
+            }
+        }
+        fi += w.stride;
+    }
+}
+
+/// Deterministic parallel register allocation across independent functions.
+/// Each worker processes a disjoint strided slice `fi = wid, wid + k, ...` in-place
+/// (zero reordering, preserving bit-for-bit reproducibility across runs).
+public function allocate_module_parallel(
+    alloc: mem.Allocator,
+    mmod: *machir.MachModule,
+    workers: USize,
+): result.Result<Void, mem.AllocError> {
+    const fcount = mmod.funcs.len();
+    if (workers <= 1usize || fcount < 64usize) {
+        return allocate_module(alloc: alloc, mmod: mmod);
+    }
+    const nw = if (workers > 8usize) { 8usize } else { workers };
+    var slots = collections.vec_empty<RegAllocWork>();
+    defer slots.deinit(alloc: alloc);
+    var handles = collections.vec_empty<thread.JoinHandle>();
+    defer handles.deinit(alloc: alloc);
+
+    var wi = 0usize;
+    for (wi < nw) {
+        _ = slots.push(alloc: alloc, value: RegAllocWork(
+            alloc: alloc,
+            mmod: mmod,
+            start: wi,
+            stride: nw,
+            failed: false,
+        ))?;
+        wi++;
+    }
+    wi = 1usize;
+    for (wi < nw) {
+        const sptr = &slots.as_mut_slice()[wi];
+        const saddr = builtin.ptr_to_addr<RegAllocWork>(ptr: builtin.multi_from_single<RegAllocWork>(ptr: sptr));
+        switch (thread.spawn(entry: regalloc_worker, arg: saddr)) {
+            case .Ok(value: h): { _ = handles.push(alloc: alloc, value: h)?; }
+            case .Err(error: _): { regalloc_worker(arg: saddr); }
+        }
+        wi++;
+    }
+    // Worker 0 executes inline on the calling thread.
+    const s0ptr = &slots.as_mut_slice()[0usize];
+    regalloc_worker(arg: builtin.ptr_to_addr<RegAllocWork>(ptr: builtin.multi_from_single<RegAllocWork>(ptr: s0ptr)));
+
+    var hi = 0usize;
+    for (hi < handles.len()) {
+        if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+        hi++;
+    }
+    wi = 0usize;
+    for (wi < nw) {
+        if (slots.as_slice()[wi].failed) { return .Err(.OutOfMemory); }
+        wi++;
+    }
+    return .Ok(());
 }
 
 public function allocate_module(alloc: mem.Allocator, mmod: *machir.MachModule): result.Result<Void, mem.AllocError> {
@@ -138,6 +343,9 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
             vreg: UInt32.truncate(value: vi),
             start: 0x7fffffffi32,
             end: -1i32,
+            range_start: 0u32,
+            range_count: 0u32,
+            weight: 1u32,
             crosses_call: false,
             forbidden_mask: 0u16,
             hint_reg: machir.REG_NONE,
@@ -183,7 +391,7 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
                     record_hint(ivs: &ivs, dst: d, src: s);
                     record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
                 }
-                case .MovImm(dst: d, imm: _, size: _), .LeaStack(dst: d, rbp_off: _), .MovLoadStack(dst: d, rbp_off: _, size: _), .LeaRipSym(dst: d, sym: _), .LoadTlsTpoff(dst: d, sym: _), .SetCC(cc: _, dst: d): {
+                case .MovImm(dst: d, imm: _, size: _), .LeaStack(dst: d, rbp_off: _), .MovLoadStack(dst: d, rbp_off: _, size: _), .LeaRipSym(dst: d, sym: _), .LoadTlsTpoff(dst: d, sym: _), .SetCC(cc: _, dst: d), .MovXmmToGpr(dst: d, xmm: _, is_f32: _): {
                     record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
                     record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
                 }
@@ -245,7 +453,7 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
                     record_pos(ivs: &ivs, v: d, pos: pos + 1i32);
                     record_phys_def(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos + 1i32, v: d)?;
                 }
-                case .CmpImm(lhs: l, imm: _, size: _), .PushVReg(src: l), .MovStoreStack(rbp_off: _, src: l, size: _): {
+                case .CmpImm(lhs: l, imm: _, size: _), .PushVReg(src: l), .MovStoreStack(rbp_off: _, src: l, size: _), .MovGprToXmm(xmm: _, src: l, is_f32: _): {
                     record_pos(ivs: &ivs, v: l, pos: pos);
                     record_phys_use(clobbers: &clobbers, last_def: last_def[0usize:16usize], alloc: alloc, pos: pos, v: l)?;
                 }
@@ -321,28 +529,75 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
         bi++;
     }
 
-    // Extend live intervals across all backward edges to a fixed point (Wimmer & Franz CGO 2010).
-    // Must use `iv.end >= lstart` (values used at the very first instruction of hdr_bb are live-in!)
-    // and iterate to fixed point so chained backward edges (e.g. b7 -> b4, b5 -> b3) propagate fully.
-    var ext_changed = true;
-    for (ext_changed) {
-        ext_changed = false;
-        var lei = 0usize;
-        for (lei < loop_edges.len()) {
-            const (hdr_bb, tail_bb) = loop_edges.as_slice()[lei];
-            const lstart = bb_start.as_slice()[USize(value: hdr_bb)];
-            const lend = bb_end.as_slice()[USize(value: tail_bb)];
-            vi = 0usize;
-            for (vi < nv) {
-                if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
-                    if (iv.start <= lstart && iv.end >= lstart && iv.end < lend) {
-                        iv.end = lend;
-                        ext_changed = true;
-                    }
-                }
-                vi++;
+    // Compute per-block loop depth from back-edges for Wimmer & Franz §5.4 weighted Belady eviction.
+    const nb = mf.blocks.len();
+    var bb_depth = collections.vec_empty<UInt32>();
+    defer bb_depth.deinit(alloc: alloc);
+    _ = bb_depth.resize(alloc: alloc, new_len: nb, fill: 0u32)?;
+    var ldi = 0usize;
+    for (ldi < loop_edges.len()) {
+        const (hdr_bb, tail_bb) = loop_edges.as_slice()[ldi];
+        var db = USize(value: hdr_bb);
+        const db_end = USize(value: tail_bb);
+        for (db <= db_end && db < nb) {
+            if (bb_depth.as_slice()[db] < 8u32) {
+                _ = bb_depth.set(index: db, value: bb_depth.as_slice()[db] + 1u32);
             }
-            lei++;
+            db++;
+        }
+        ldi++;
+    }
+
+    // Extend live intervals via true backward dataflow liveness (Wimmer & Franz CGO 2010 §5.1)
+    // and populate multi-range lifetime-hole segment lists for functions with nv <= 4096;
+    // fall back to fixed-point back-edge extension for huge functions.
+    var ranges_pool = collections.vec_empty<LiveRange>();
+    defer ranges_pool.deinit(alloc: alloc);
+    var holes_resolved = false;
+    if (nb > 0usize && nv > 0usize && nv <= 4096usize) {
+        compute_backward_liveness_and_holes(
+            alloc: alloc, mf: mf, nv: nv, nb: nb,
+            bb_start: bb_start.as_slice(), bb_end: bb_end.as_slice(),
+            bb_depth: bb_depth.as_slice(),
+            call_positions: call_positions.as_slice(), clobbers: clobbers.as_slice(),
+            ivs: &ivs, ranges_pool: &ranges_pool,
+        )?;
+        holes_resolved = true;
+    } else {
+        // Fallback fixed-point back-edge extension for huge functions (> 4096 vregs).
+        var ext_changed = true;
+        for (ext_changed) {
+            ext_changed = false;
+            var lei = 0usize;
+            for (lei < loop_edges.len()) {
+                const (hdr_bb, tail_bb) = loop_edges.as_slice()[lei];
+                const lstart = bb_start.as_slice()[USize(value: hdr_bb)];
+                const lend = bb_end.as_slice()[USize(value: tail_bb)];
+                vi = 0usize;
+                for (vi < nv) {
+                    if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
+                        if (iv.start <= lstart && iv.end >= lstart && iv.end < lend) {
+                            iv.end = lend;
+                            ext_changed = true;
+                        }
+                    }
+                    vi++;
+                }
+                lei++;
+            }
+        }
+        vi = 0usize;
+        for (vi < nv) {
+            const iv0 = ivs.as_slice()[vi];
+            if (iv0.end >= iv0.start) {
+                const rs = UInt32.truncate(value: ranges_pool.len());
+                _ = ranges_pool.push(alloc: alloc, value: LiveRange(start: iv0.start, end: iv0.end + 1i32))?;
+                if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
+                    iv.range_start = rs;
+                    iv.range_count = 1u32;
+                }
+            }
+            vi++;
         }
     }
 
@@ -353,26 +608,28 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
     for (vi < nv) {
         if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
             if (iv.end >= iv.start) {
-                var ci = 0usize;
-                for (ci < call_positions.len()) {
-                    const cp = call_positions.as_slice()[ci];
-                    if (iv.start < cp && cp < iv.end) {
-                        iv.crosses_call = true;
-                        break;
+                if (!holes_resolved) {
+                    var ci = 0usize;
+                    for (ci < call_positions.len()) {
+                        const cp = call_positions.as_slice()[ci];
+                        if (iv.start < cp && cp < iv.end) {
+                            iv.crosses_call = true;
+                            break;
+                        }
+                        ci++;
                     }
-                    ci++;
-                }
-                var cli = 0usize;
-                for (cli < clobbers.len()) {
-                    const cl = clobbers.as_slice()[cli];
-                    if (cl.start == cl.end) {
-                        if (iv.start < cl.start && cl.start < iv.end) {
+                    var cli = 0usize;
+                    for (cli < clobbers.len()) {
+                        const cl = clobbers.as_slice()[cli];
+                        if (cl.start == cl.end) {
+                            if (iv.start < cl.start && cl.start < iv.end) {
+                                iv.forbidden_mask = iv.forbidden_mask | cl.mask;
+                            }
+                        } else if (iv.start < cl.end && cl.start < iv.end) {
                             iv.forbidden_mask = iv.forbidden_mask | cl.mask;
                         }
-                    } else if (iv.start < cl.end && cl.start < iv.end) {
-                        iv.forbidden_mask = iv.forbidden_mask | cl.mask;
+                        cli++;
                     }
-                    cli++;
                 }
                 _ = order.push(alloc: alloc, value: UInt32.truncate(value: vi))?;
             }
@@ -380,47 +637,45 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
         vi++;
     }
 
-    // Sort active intervals by start position (insertion sort — nearly sorted in SSA order -> O(N)!)
-    var oi = 1usize;
-    for (oi < order.len()) {
-        var j = oi;
-        for (j > 0usize) {
-            const a = order.as_slice()[j - 1usize];
-            const b = order.as_slice()[j];
-            if (ivs.as_slice()[USize(value: a)].start <= ivs.as_slice()[USize(value: b)].start) { break; }
-            _ = order.set(index: j - 1usize, value: b);
-            _ = order.set(index: j, value: a);
-            j--;
-        }
-        oi++;
-    }
+    // Sort intervals by start position using in-place O(N log N) heapsort
+    sort_interval_order(osl: order.as_mut_slice(), isl: ivs.as_slice());
 
-    // Linear scan allocation with half-open [start, end) expiration!
+    // Linear scan allocation with half-open [start, end) expiration and true lifetime-hole reuse!
+    const rpool_sl = ranges_pool.as_slice();
     var active = collections.vec_empty<UInt32>();
     defer active.deinit(alloc: alloc);
-    var used_regs_mask: UInt16 = 0u16;
     var cur_frame = mf.frame_size;
 
-    oi = 0usize;
+    var oi = 0usize;
     for (oi < order.len()) {
         const vid = order.as_slice()[oi];
-        const cur_start = ivs.as_slice()[USize(value: vid)].start;
-        const crosses = ivs.as_slice()[USize(value: vid)].crosses_call;
-        const forbidden = ivs.as_slice()[USize(value: vid)].forbidden_mask;
-        const hint = ivs.as_slice()[USize(value: vid)].hint_reg;
-        const hv = ivs.as_slice()[USize(value: vid)].hint_vreg;
+        const cur_iv = ivs.as_slice()[USize(value: vid)];
+        const cur_start = cur_iv.start;
+        const cur_end = cur_iv.end;
+        const cur_weight = cur_iv.weight;
+        const crosses = cur_iv.crosses_call;
+        const forbidden = cur_iv.forbidden_mask;
+        const hint = cur_iv.hint_reg;
+        const hv = cur_iv.hint_vreg;
+        const cur_ranges = interval_ranges(pool: rpool_sl, iv: cur_iv);
 
         // Expire intervals with end <= cur_start (half-open Wimmer & Franz boundary!)
+        // and compute blocked registers ONLY from active intervals that actually intersect
+        // `cur_ranges` (allows reusing a register inside another interval's lifetime hole!).
+        var blocked_mask: UInt16 = 0u16;
         var ai = 0usize;
         for (ai < active.len()) {
             const aid = active.as_slice()[ai];
-            if (ivs.as_slice()[USize(value: aid)].end <= cur_start) {
-                const r = ivs.as_slice()[USize(value: aid)].assigned;
-                if (r != machir.REG_NONE) {
-                    used_regs_mask = used_regs_mask & (0xffffu16 ^ (1u16 << UInt16(value: r)));
-                }
+            const aiv = ivs.as_slice()[USize(value: aid)];
+            if (aiv.end <= cur_start) {
                 _ = active.swap_remove(index: ai);
             } else {
+                if (aiv.assigned != machir.REG_NONE) {
+                    const a_ranges = interval_ranges(pool: rpool_sl, iv: aiv);
+                    if (ranges_intersect(a: cur_ranges, b: a_ranges)) {
+                        blocked_mask = blocked_mask | (1u16 << UInt16(value: aiv.assigned));
+                    }
+                }
                 ai++;
             }
         }
@@ -433,7 +688,7 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
         var chosen = machir.REG_NONE;
         if (pref_reg != machir.REG_NONE && pref_reg != machir.REG_RSP && pref_reg != machir.REG_RBP && pref_reg != machir.REG_R10 && pref_reg != machir.REG_R11) {
             const bit = 1u16 << UInt16(value: pref_reg);
-            if ((used_regs_mask & bit) == 0u16 && (forbidden & bit) == 0u16 && (!crosses || (CALLEE_SAVED_MASK & bit) != 0u16)) {
+            if ((blocked_mask & bit) == 0u16 && (forbidden & bit) == 0u16 && (!crosses || (CALLEE_SAVED_MASK & bit) != 0u16)) {
                 chosen = pref_reg;
             }
         }
@@ -443,7 +698,7 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
             for (ri < 12usize) {
                 const cand = ALLOC_REGS[ri];
                 const bit = 1u16 << UInt16(value: cand);
-                if ((used_regs_mask & bit) == 0u16 && (forbidden & bit) == 0u16) {
+                if ((blocked_mask & bit) == 0u16 && (forbidden & bit) == 0u16) {
                     if (!crosses || (CALLEE_SAVED_MASK & bit) != 0u16) {
                         chosen = cand;
                         break;
@@ -455,7 +710,6 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
 
         if (chosen != machir.REG_NONE) {
             const bit = 1u16 << UInt16(value: chosen);
-            used_regs_mask = used_regs_mask | bit;
             if ((CALLEE_SAVED_MASK & bit) != 0u16) {
                 mf.callee_saved_mask = mf.callee_saved_mask | bit;
             }
@@ -464,10 +718,63 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
             }
             _ = active.push(alloc: alloc, value: vid)?;
         } else {
-            // Spill to a new 8-byte RBP-relative stack slot
+            // Loop-depth weighted Belady eviction (Wimmer & Franz CGO 2010 §5.3–5.4):
+            // prefer keeping inner-loop hot intervals in registers; break ties by farthest end.
+            // Only evict an active interval whose register has no OTHER intersecting owner.
+            var spill_ai: USize = active.len();
+            var victim_weight = cur_weight;
+            var farthest_end = cur_end;
+            var evict_reg = machir.REG_NONE;
+            var ai2 = 0usize;
+            for (ai2 < active.len()) {
+                const aid = active.as_slice()[ai2];
+                const aiv = ivs.as_slice()[USize(value: aid)];
+                if (aiv.assigned != machir.REG_NONE) {
+                    const abit = 1u16 << UInt16(value: aiv.assigned);
+                    const better_victim = (aiv.weight < victim_weight)
+                        || (aiv.weight == victim_weight && aiv.end > farthest_end);
+                    if (better_victim && (forbidden & abit) == 0u16 && (!crosses || (CALLEE_SAVED_MASK & abit) != 0u16)) {
+                        const a_ranges = interval_ranges(pool: rpool_sl, iv: aiv);
+                        if (ranges_intersect(a: cur_ranges, b: a_ranges)) {
+                            var shared = false;
+                            var ai3 = 0usize;
+                            for (ai3 < active.len()) {
+                                if (ai3 != ai2) {
+                                    const oiv = ivs.as_slice()[USize(value: active.as_slice()[ai3])];
+                                    if (oiv.assigned == aiv.assigned && ranges_intersect(a: cur_ranges, b: interval_ranges(pool: rpool_sl, iv: oiv))) {
+                                        shared = true;
+                                        break;
+                                    }
+                                }
+                                ai3++;
+                            }
+                            if (!shared) {
+                                victim_weight = aiv.weight;
+                                farthest_end = aiv.end;
+                                spill_ai = ai2;
+                                evict_reg = aiv.assigned;
+                            }
+                        }
+                    }
+                }
+                ai2++;
+            }
             cur_frame = (cur_frame + 15u64) & (0xffffffffffffffffu64 ^ 7u64);
-            if let .Some(iv) = ivs.get_mut_ptr(index: USize(value: vid)) {
-                iv.spill_off = 0i32 - Int32.truncate(value: cur_frame);
+            const new_spill_off = 0i32 - Int32.truncate(value: cur_frame);
+            if (spill_ai < active.len() && evict_reg != machir.REG_NONE) {
+                const evicted_vid = active.as_slice()[spill_ai];
+                if let .Some(eiv) = ivs.get_mut_ptr(index: USize(value: evicted_vid)) {
+                    eiv.assigned = machir.REG_NONE;
+                    eiv.spill_off = new_spill_off;
+                }
+                if let .Some(iv) = ivs.get_mut_ptr(index: USize(value: vid)) {
+                    iv.assigned = evict_reg;
+                }
+                _ = active.set(index: spill_ai, value: vid);
+            } else {
+                if let .Some(iv) = ivs.get_mut_ptr(index: USize(value: vid)) {
+                    iv.spill_off = new_spill_off;
+                }
             }
         }
         oi++;
@@ -497,10 +804,311 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
         }
     }
 
-    mf.frame_size = (cur_frame + saved_shift_u64 + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+    // Prologue already pushes `saved_count * 8` bytes below RBP, so `sub rsp, frame_size`
+    // only needs the alignment pad `(saved_shift - saved_count * 8)` plus `cur_frame`!
+    const pushed_bytes = saved_count * 8u64;
+    const saved_pad = if (saved_shift_u64 > pushed_bytes) { saved_shift_u64 - pushed_bytes } else { 0u64 };
+    mf.frame_size = (cur_frame + saved_pad + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
 
     // Rewrite every MachBlock replacing virtual registers with physical registers (+ R10/R11 spill reloads/stores)
-    bi = 0usize;
+    rewrite_func_blocks(alloc: alloc, mf: mf, ivs: ivs.as_slice(), saved_shift: saved_shift)?;
+    // Allocate XMM2-XMM15 directly within basic blocks to eliminate GPR<->XMM movq bounces
+    allocate_func_xmm_cache(alloc: alloc, mf: mf)?;
+    return .Ok(());
+}
+
+function compute_backward_liveness_and_holes(
+    alloc: mem.Allocator,
+    mf: *const machir.MachFunc,
+    nv: USize,
+    nb: USize,
+    bb_start: []const Int32,
+    bb_end: []const Int32,
+    bb_depth: []const UInt32,
+    call_positions: []const Int32,
+    clobbers: []const PhysClobber,
+    ivs: *collections.Vec<LiveInterval>,
+    ranges_pool: *collections.Vec<LiveRange>,
+): result.Result<Void, mem.AllocError> {
+    const words = (nv + 63usize) / 64usize;
+    var b_use = collections.vec_empty<UInt64>();
+    defer b_use.deinit(alloc: alloc);
+    var b_def = collections.vec_empty<UInt64>();
+    defer b_def.deinit(alloc: alloc);
+    var b_in = collections.vec_empty<UInt64>();
+    defer b_in.deinit(alloc: alloc);
+    var b_out = collections.vec_empty<UInt64>();
+    defer b_out.deinit(alloc: alloc);
+    _ = b_use.resize(alloc: alloc, new_len: nb * words, fill: 0u64)?;
+    _ = b_def.resize(alloc: alloc, new_len: nb * words, fill: 0u64)?;
+    _ = b_in.resize(alloc: alloc, new_len: nb * words, fill: 0u64)?;
+    _ = b_out.resize(alloc: alloc, new_len: nb * words, fill: 0u64)?;
+
+    var succ_off = collections.vec_empty<USize>();
+    defer succ_off.deinit(alloc: alloc);
+    var succ_list = collections.vec_empty<USize>();
+    defer succ_list.deinit(alloc: alloc);
+    _ = succ_off.push(alloc: alloc, value: 0usize)?;
+
+    var lb = 0usize;
+    for (lb < nb) {
+        const base = lb * words;
+        const blk = &mf.blocks.as_slice()[lb];
+        var falls_through = true;
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            const inst = blk.insts.as_slice()[ii];
+            var u0 = 0xffffffffu32;
+            var u1 = 0xffffffffu32;
+            var d0 = 0xffffffffu32;
+            switch (inst) {
+                case .MovRR(dst: d, src: s, size: _), .MovLoad(dst: d, base: s, disp: _, size: _),
+                     .MovZX(dst: d, src: s, src_size: _), .MovSX(dst: d, src: s, src_size: _),
+                     .FpuConv(kind: _, dst: d, src: s): { u0 = s; d0 = d; }
+                case .MovImm(dst: d, imm: _, size: _), .LeaStack(dst: d, rbp_off: _),
+                     .MovLoadStack(dst: d, rbp_off: _, size: _), .LeaRipSym(dst: d, sym: _),
+                     .LoadTlsTpoff(dst: d, sym: _), .SetCC(cc: _, dst: d),
+                     .MovXmmToGpr(dst: d, xmm: _, is_f32: _): { d0 = d; }
+                case .DefVReg(dst: d): {
+                    // BlockParam anchor is live-in from predecessors (MUST be in `use`, NOT `def`,
+                    // otherwise backward liveness removes it from `live_in[hdr]` and breaks back-edges!).
+                    u0 = d;
+                }
+                case .MovStore(base: a, disp: _, src: b, size: _), .CmpRR(lhs: a, rhs: b, size: _),
+                     .TestRR(lhs: a, rhs: b, size: _): { u0 = a; u1 = b; }
+                case .FpuBinOp(op: _, dst: d, lhs: a, rhs: b, is_f32: _),
+                     .FpuCmp(cc: _, dst: d, lhs: a, rhs: b, is_f32: _),
+                     .MovLoadIdx(dst: d, base: a, idx: b, scale: _, size: _): { u0 = a; u1 = b; d0 = d; }
+                case .AddRR(dst: d, src: s, size: _), .SubRR(dst: d, src: s, size: _),
+                     .IMulRR(dst: d, src: s, size: _), .AndRR(dst: d, src: s, size: _),
+                     .OrRR(dst: d, src: s, size: _), .XorRR(dst: d, src: s, size: _),
+                     .LockXadd(base: s, src: d, size: _), .LockXchg(base: s, src: d, size: _): { u0 = d; u1 = s; d0 = d; }
+                case .ShlCL(dst: d, size: _), .ShrCL(dst: d, size: _), .SarCL(dst: d, size: _),
+                     .AddImm(dst: d, imm: _, size: _), .SubImm(dst: d, imm: _, size: _),
+                     .AndImm(dst: d, imm: _, size: _), .OrImm(dst: d, imm: _, size: _),
+                     .XorImm(dst: d, imm: _, size: _), .ShlImm(dst: d, count: _, size: _),
+                     .ShrImm(dst: d, count: _, size: _), .SarImm(dst: d, count: _, size: _),
+                     .NegR(dst: d, size: _), .NotR(dst: d, size: _): { u0 = d; d0 = d; }
+                case .CmpImm(lhs: l, imm: _, size: _), .PushVReg(src: l),
+                     .MovStoreStack(rbp_off: _, src: l, size: _), .MovGprToXmm(xmm: _, src: l, is_f32: _),
+                     .IDivR(divisor: l, size: _), .DivR(divisor: l, size: _), .MulR(src: l, size: _),
+                     .CallReg(reg: l): { u0 = l; }
+                case .LockCmpXchg(base: a, src: b, size: _): { u0 = a; u1 = b; }
+                case .Jmp(target_bb: t): {
+                    if (USize(value: t) < nb) { _ = succ_list.push(alloc: alloc, value: USize(value: t))?; }
+                    falls_through = false;
+                }
+                case .Jcc(cc: _, target_bb: t): {
+                    if (USize(value: t) < nb) { _ = succ_list.push(alloc: alloc, value: USize(value: t))?; }
+                }
+                case .Ret, .Ud2: { falls_through = false; }
+                default: {}
+            }
+            if (u0 != 0xffffffffu32 && !machir.is_phys(v: u0)) {
+                const ui = USize(value: u0);
+                if (ui < nv) {
+                    const wi = ui / 64usize;
+                    const bit = 1u64 << UInt64(value: ui & 63usize);
+                    if ((b_def.as_slice()[base + wi] & bit) == 0u64) {
+                        _ = b_use.set(index: base + wi, value: b_use.as_slice()[base + wi] | bit);
+                    }
+                }
+            }
+            if (u1 != 0xffffffffu32 && !machir.is_phys(v: u1)) {
+                const ui = USize(value: u1);
+                if (ui < nv) {
+                    const wi = ui / 64usize;
+                    const bit = 1u64 << UInt64(value: ui & 63usize);
+                    if ((b_def.as_slice()[base + wi] & bit) == 0u64) {
+                        _ = b_use.set(index: base + wi, value: b_use.as_slice()[base + wi] | bit);
+                    }
+                }
+            }
+            if (d0 != 0xffffffffu32 && !machir.is_phys(v: d0)) {
+                const di = USize(value: d0);
+                if (di < nv) {
+                    const wi = di / 64usize;
+                    const bit = 1u64 << UInt64(value: di & 63usize);
+                    _ = b_def.set(index: base + wi, value: b_def.as_slice()[base + wi] | bit);
+                }
+            }
+            ii++;
+        }
+        if (falls_through && lb + 1usize < nb) {
+            _ = succ_list.push(alloc: alloc, value: lb + 1usize)?;
+        }
+        _ = succ_off.push(alloc: alloc, value: succ_list.len())?;
+        lb++;
+    }
+
+    // Backward dataflow fixpoint: live_out[b] = union succ live_in[s], live_in[b] = use[b] | (live_out[b] & ~def[b])
+    var df_changed = true;
+    for (df_changed) {
+        df_changed = false;
+        var rb = nb;
+        for (rb > 0usize) {
+            rb--;
+            const base = rb * words;
+            const s_start = succ_off.as_slice()[rb];
+            const s_end = succ_off.as_slice()[rb + 1usize];
+            var wi = 0usize;
+            for (wi < words) {
+                var out_w = 0u64;
+                var si = s_start;
+                for (si < s_end) {
+                    const sb = succ_list.as_slice()[si];
+                    out_w = out_w | b_in.as_slice()[sb * words + wi];
+                    si++;
+                }
+                const old_out = b_out.as_slice()[base + wi];
+                if (out_w != old_out) {
+                    _ = b_out.set(index: base + wi, value: out_w);
+                    df_changed = true;
+                }
+                const in_w = b_use.as_slice()[base + wi] | (out_w & (0xffffffffffffffffu64 ^ b_def.as_slice()[base + wi]));
+                const old_in = b_in.as_slice()[base + wi];
+                if (in_w != old_in) {
+                    _ = b_in.set(index: base + wi, value: in_w);
+                    df_changed = true;
+                }
+                wi++;
+            }
+        }
+    }
+
+    // Merge live_in / live_out block spans into each interval
+    var eb = 0usize;
+    for (eb < nb) {
+        const base = eb * words;
+        const bstart = bb_start[eb];
+        const bend = bb_end[eb];
+        var wi = 0usize;
+        for (wi < words) {
+            var mask_in = b_in.as_slice()[base + wi];
+            var mask_out = b_out.as_slice()[base + wi];
+            var both = mask_in | mask_out;
+            for (both != 0u64) {
+                const lsb = both & (0u64.wrapping_sub(other: both));
+                var bpos = 0usize;
+                var tmp = lsb;
+                for ((tmp & 1u64) == 0u64) { tmp = tmp >> 1u64; bpos++; }
+                const vidx = wi * 64usize + bpos;
+                if (vidx < nv) {
+                    if let .Some(iv) = ivs.get_mut_ptr(index: vidx) {
+                        if ((mask_in & lsb) != 0u64) {
+                            if (bstart < iv.start) { iv.start = bstart; }
+                            if (bstart > iv.end) { iv.end = bstart; }
+                        }
+                        if ((mask_out & lsb) != 0u64) {
+                            if (bend > iv.end) { iv.end = bend; }
+                        }
+                    }
+                }
+                both = both ^ lsb;
+            }
+            wi++;
+        }
+        eb++;
+    }
+
+    // Lifetime-hole-aware call crossing and point-clobber computation (Wimmer & Franz §5.1):
+    // if a vreg is neither live-in nor live-out of the block containing a call/clobber,
+    // and neither its interval start nor end lies in that block, the block is a lifetime hole.
+    const bstart_sl = bb_start;
+    const bend_sl = bb_end;
+    const bin_sl = b_in.as_slice();
+    const bout_sl = b_out.as_slice();
+    var call_bbs = collections.vec_empty<USize>();
+    defer call_bbs.deinit(alloc: alloc);
+    var ci0 = 0usize;
+    for (ci0 < len(value: call_positions)) {
+        const cp = call_positions[ci0];
+        _ = call_bbs.push(alloc: alloc, value: find_block_for_pos(bstart_sl: bstart_sl, bend_sl: bend_sl, nb: nb, pos: cp))?;
+        ci0++;
+    }
+    var cl_bbs = collections.vec_empty<USize>();
+    defer cl_bbs.deinit(alloc: alloc);
+    var cli0 = 0usize;
+    for (cli0 < len(value: clobbers)) {
+        const cl = clobbers[cli0];
+        const found_cb = if (cl.start == cl.end) {
+            find_block_for_pos(bstart_sl: bstart_sl, bend_sl: bend_sl, nb: nb, pos: cl.start)
+        } else { nb };
+        _ = cl_bbs.push(alloc: alloc, value: found_cb)?;
+        cli0++;
+    }
+    var vi = 0usize;
+    for (vi < nv) {
+        if let .Some(iv) = ivs.get_mut_ptr(index: vi) {
+            if (iv.end >= iv.start) {
+                const wi = vi / 64usize;
+                const bit = 1u64 << UInt64(value: vi & 63usize);
+                const rbase = ranges_pool.len();
+                var max_d: UInt32 = 0u32;
+                var rb_i = 0usize;
+                for (rb_i < nb) {
+                    const bs = bstart_sl[rb_i];
+                    const be = bend_sl[rb_i];
+                    const bidx = rb_i * words + wi;
+                    const lin = (bin_sl[bidx] & bit) != 0u64;
+                    const lout = (bout_sl[bidx] & bit) != 0u64;
+                    const has_local = (bs <= iv.start && iv.start < be) || (bs <= iv.end && iv.end < be);
+                    if (lin || lout || has_local) {
+                        const seg_s = if (lin || iv.start < bs) { bs } else { iv.start };
+                        const seg_e = if (lout || iv.end >= be) { be } else { iv.end + 1i32 };
+                        push_live_range(alloc: alloc, pool: ranges_pool, base_len: rbase, s: seg_s, e: seg_e)?;
+                        if (bb_depth[rb_i] > max_d) { max_d = bb_depth[rb_i]; }
+                    }
+                    rb_i++;
+                }
+                if (ranges_pool.len() == rbase) {
+                    _ = ranges_pool.push(alloc: alloc, value: LiveRange(start: iv.start, end: iv.end + 1i32))?;
+                }
+                iv.range_start = UInt32.truncate(value: rbase);
+                iv.range_count = UInt32.truncate(value: ranges_pool.len() - rbase);
+                iv.weight = 1u32 << max_d;
+
+                var ci = 0usize;
+                for (ci < len(value: call_positions)) {
+                    const cp = call_positions[ci];
+                    if (iv.start < cp && cp < iv.end) {
+                        const cb = call_bbs.as_slice()[ci];
+                        if (cb >= nb || vreg_live_in_block(bin_sl: bin_sl, bout_sl: bout_sl, bstart_sl: bstart_sl, bend_sl: bend_sl, words: words, cb: cb, wi: wi, bit: bit, iv_start: iv.start, iv_end: iv.end)) {
+                            iv.crosses_call = true;
+                            break;
+                        }
+                    }
+                    ci++;
+                }
+                var cli = 0usize;
+                for (cli < len(value: clobbers)) {
+                    const cl = clobbers[cli];
+                    if (cl.start == cl.end) {
+                        if (iv.start < cl.start && cl.start < iv.end) {
+                            const cb = cl_bbs.as_slice()[cli];
+                            if (cb >= nb || vreg_live_in_block(bin_sl: bin_sl, bout_sl: bout_sl, bstart_sl: bstart_sl, bend_sl: bend_sl, words: words, cb: cb, wi: wi, bit: bit, iv_start: iv.start, iv_end: iv.end)) {
+                                iv.forbidden_mask = iv.forbidden_mask | cl.mask;
+                            }
+                        }
+                    } else if (iv.start < cl.end && cl.start < iv.end) {
+                        iv.forbidden_mask = iv.forbidden_mask | cl.mask;
+                    }
+                    cli++;
+                }
+            }
+        }
+        vi++;
+    }
+    return .Ok(());
+}
+
+function rewrite_func_blocks(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    ivs: []const LiveInterval,
+    saved_shift: Int32,
+): result.Result<Void, mem.AllocError> {
+    var bi = 0usize;
     for (bi < mf.blocks.len()) {
         var new_insts = collections.vec_empty<machir.MachInst>();
         errdefer new_insts.deinit(alloc: alloc);
@@ -509,7 +1117,7 @@ function allocate_func(alloc: mem.Allocator, mf: *machir.MachFunc): result.Resul
         var ii = 0usize;
         for (ii < old_len) {
             const inst = mf.blocks.as_slice()[bi].insts.as_slice()[ii];
-            rewrite_inst(alloc: alloc, inst: inst, ivs: ivs.as_slice(), saved_shift: saved_shift, out: &new_insts)?;
+            rewrite_inst(alloc: alloc, inst: inst, ivs: ivs, saved_shift: saved_shift, out: &new_insts)?;
             ii++;
         }
         if let .Some(blk) = mf.blocks.get_mut_ptr(index: bi) {
@@ -558,6 +1166,44 @@ function store_if_spilled(
     return .Ok(());
 }
 
+function emit_rmw_rr(
+    alloc: mem.Allocator,
+    op_kind: UInt8,
+    d: UInt32,
+    s: UInt32,
+    sz: UInt8,
+    ivs: []const LiveInterval,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+    const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+    const mi: machir.MachInst = if (op_kind == 0u8) { .AddRR(dst: pd, src: ps, size: sz) }
+        else if (op_kind == 1u8) { .SubRR(dst: pd, src: ps, size: sz) }
+        else if (op_kind == 2u8) { .IMulRR(dst: pd, src: ps, size: sz) }
+        else if (op_kind == 3u8) { .AndRR(dst: pd, src: ps, size: sz) }
+        else if (op_kind == 4u8) { .OrRR(dst: pd, src: ps, size: sz) }
+        else { .XorRR(dst: pd, src: ps, size: sz) };
+    _ = out.push(alloc: alloc, value: mi)?;
+    store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+    return .Ok(());
+}
+
+function emit_cmp_rr(
+    alloc: mem.Allocator,
+    is_test: Bool,
+    l: UInt32,
+    r: UInt32,
+    sz: UInt8,
+    ivs: []const LiveInterval,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+    const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R11, ivs: ivs, out: out)?;
+    const mi: machir.MachInst = if (is_test) { .TestRR(lhs: pl, rhs: pr, size: sz) } else { .CmpRR(lhs: pl, rhs: pr, size: sz) };
+    _ = out.push(alloc: alloc, value: mi)?;
+    return .Ok(());
+}
+
 function rewrite_inst(
     alloc: mem.Allocator,
     inst: machir.MachInst,
@@ -580,18 +1226,23 @@ function rewrite_inst(
             store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
         }
         case .LeaStack(dst: d, rbp_off: off): {
+            // Positive RBP offsets (`[rbp + 16 + ...]`) refer to caller-frame stack arguments
+            // and MUST NOT be shifted down by local callee-saved spill space.
+            const eff_off = if (off >= 0i32) { off } else { off - saved_shift };
             const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
-            _ = out.push(alloc: alloc, value: .LeaStack(dst: pd, rbp_off: off - saved_shift))?;
+            _ = out.push(alloc: alloc, value: .LeaStack(dst: pd, rbp_off: eff_off))?;
             store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
         }
         case .MovLoadStack(dst: d, rbp_off: off, size: sz): {
+            const eff_off = if (off >= 0i32) { off } else { off - saved_shift };
             const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
-            _ = out.push(alloc: alloc, value: .MovLoad(dst: pd, base: machir.phys_vreg(reg: machir.REG_RBP), disp: off - saved_shift, size: sz))?;
+            _ = out.push(alloc: alloc, value: .MovLoad(dst: pd, base: machir.phys_vreg(reg: machir.REG_RBP), disp: eff_off, size: sz))?;
             store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
         }
         case .MovStoreStack(rbp_off: off, src: s, size: sz): {
+            const eff_off = if (off >= 0i32) { off } else { off - saved_shift };
             const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .MovStore(base: machir.phys_vreg(reg: machir.REG_RBP), disp: off - saved_shift, src: ps, size: sz))?;
+            _ = out.push(alloc: alloc, value: .MovStore(base: machir.phys_vreg(reg: machir.REG_RBP), disp: eff_off, src: ps, size: sz))?;
         }
         case .LeaRipSym(dst: d, sym: sym): {
             const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
@@ -616,52 +1267,14 @@ function rewrite_inst(
             const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
             _ = out.push(alloc: alloc, value: .MovStore(base: pb, disp: disp, src: ps, size: sz))?;
         }
-        case .AddRR(dst: d, src: s, size: sz): {
-            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .AddRR(dst: pd, src: ps, size: sz))?;
-            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-        }
-        case .SubRR(dst: d, src: s, size: sz): {
-            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .SubRR(dst: pd, src: ps, size: sz))?;
-            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-        }
-        case .IMulRR(dst: d, src: s, size: sz): {
-            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .IMulRR(dst: pd, src: ps, size: sz))?;
-            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-        }
-        case .AndRR(dst: d, src: s, size: sz): {
-            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .AndRR(dst: pd, src: ps, size: sz))?;
-            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-        }
-        case .OrRR(dst: d, src: s, size: sz): {
-            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .OrRR(dst: pd, src: ps, size: sz))?;
-            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-        }
-        case .XorRR(dst: d, src: s, size: sz): {
-            const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .XorRR(dst: pd, src: ps, size: sz))?;
-            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-        }
-        case .CmpRR(lhs: l, rhs: r, size: sz): {
-            const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .CmpRR(lhs: pl, rhs: pr, size: sz))?;
-        }
-        case .TestRR(lhs: l, rhs: r, size: sz): {
-            const pl = load_vreg(alloc: alloc, v: l, scratch: machir.REG_R10, ivs: ivs, out: out)?;
-            const pr = load_vreg(alloc: alloc, v: r, scratch: machir.REG_R11, ivs: ivs, out: out)?;
-            _ = out.push(alloc: alloc, value: .TestRR(lhs: pl, rhs: pr, size: sz))?;
-        }
+        case .AddRR(dst: d, src: s, size: sz): { emit_rmw_rr(alloc: alloc, op_kind: 0u8, d: d, s: s, sz: sz, ivs: ivs, out: out)?; }
+        case .SubRR(dst: d, src: s, size: sz): { emit_rmw_rr(alloc: alloc, op_kind: 1u8, d: d, s: s, sz: sz, ivs: ivs, out: out)?; }
+        case .IMulRR(dst: d, src: s, size: sz): { emit_rmw_rr(alloc: alloc, op_kind: 2u8, d: d, s: s, sz: sz, ivs: ivs, out: out)?; }
+        case .AndRR(dst: d, src: s, size: sz): { emit_rmw_rr(alloc: alloc, op_kind: 3u8, d: d, s: s, sz: sz, ivs: ivs, out: out)?; }
+        case .OrRR(dst: d, src: s, size: sz): { emit_rmw_rr(alloc: alloc, op_kind: 4u8, d: d, s: s, sz: sz, ivs: ivs, out: out)?; }
+        case .XorRR(dst: d, src: s, size: sz): { emit_rmw_rr(alloc: alloc, op_kind: 5u8, d: d, s: s, sz: sz, ivs: ivs, out: out)?; }
+        case .CmpRR(lhs: l, rhs: r, size: sz): { emit_cmp_rr(alloc: alloc, is_test: false, l: l, r: r, sz: sz, ivs: ivs, out: out)?; }
+        case .TestRR(lhs: l, rhs: r, size: sz): { emit_cmp_rr(alloc: alloc, is_test: true, l: l, r: r, sz: sz, ivs: ivs, out: out)?; }
         case .SetCC(cc: cc, dst: d): {
             const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
             _ = out.push(alloc: alloc, value: .SetCC(cc: cc, dst: pd))?;
@@ -766,6 +1379,15 @@ function rewrite_inst(
             _ = out.push(alloc: alloc, value: .FpuConv(kind: k, dst: pd, src: ps))?;
             store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R11, ivs: ivs, out: out)?;
         }
+        case .MovGprToXmm(xmm: x, src: s, is_f32: f32): {
+            const ps = load_vreg(alloc: alloc, v: s, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovGprToXmm(xmm: x, src: ps, is_f32: f32))?;
+        }
+        case .MovXmmToGpr(dst: d, xmm: x, is_f32: f32): {
+            const pd = dst_vreg(v: d, scratch: machir.REG_R10, ivs: ivs);
+            _ = out.push(alloc: alloc, value: .MovXmmToGpr(dst: pd, xmm: x, is_f32: f32))?;
+            store_if_spilled(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
+        }
         case .AddImm(dst: d, imm: imm, size: sz): {
             const pd = load_vreg(alloc: alloc, v: d, scratch: machir.REG_R10, ivs: ivs, out: out)?;
             _ = out.push(alloc: alloc, value: .AddImm(dst: pd, imm: imm, size: sz))?;
@@ -818,4 +1440,427 @@ function rewrite_inst(
         }
     }
     return .Ok(());
+}
+
+@test
+function test_regalloc_high_pressure_spill_and_callee_saved(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var mmod = machir.MachModule.init();
+    defer mmod.deinit(alloc: alloc);
+
+    var mf = machir.MachFunc.init(alloc: alloc, name: "spill_heavy").expect(message: "mf");
+    const bb0 = mf.add_block(alloc: alloc).expect(message: "bb0");
+
+    // Create 20 simultaneously live virtual registers crossing a call boundary
+    var vregs = collections.vec_empty<UInt32>();
+    defer vregs.deinit(alloc: alloc);
+    var i = 0usize;
+    for (i < 20usize) {
+        const vr = mf.alloc_vreg();
+        _ = vregs.push(alloc: alloc, value: vr).expect(message: "vr");
+        mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: vr, imm: UInt64(value: i + 1usize), size: 8u8)).expect(message: "mov");
+        i++;
+    }
+    // Accumulate all 20 vregs into v0 so every single one stays live across all defs
+    const acc = vregs.as_slice()[0usize];
+    i = 1usize;
+    for (i < 20usize) {
+        mf.emit(alloc: alloc, bb: bb0, inst: .AddRR(dst: acc, src: vregs.as_slice()[i], size: 8u8)).expect(message: "add");
+        i++;
+    }
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: acc, size: 8u8)).expect(message: "retmov");
+    mf.emit(alloc: alloc, bb: bb0, inst: .Ret).expect(message: "ret");
+    _ = mmod.funcs.push(alloc: alloc, value: mf).expect(message: "push mf");
+
+    allocate_module(alloc: alloc, mmod: &mmod).expect(message: "regalloc");
+    const out_f = &mmod.funcs.as_slice()[0usize];
+    // Must spill overflow vregs onto stack frame and stay 16-byte aligned
+    testing.expect_true(cond: out_f.frame_size > 0u64, message: "spill frame allocated for 20 live vregs");
+    testing.expect_eq_u64(actual: out_f.frame_size % 16u64, expected: 0u64, message: "frame_size 16-byte aligned");
+    testing.expect_true(cond: out_f.blocks.as_slice()[0usize].insts.len() > 20usize, message: "rewritten insts preserved");
+}
+
+@test
+function test_regalloc_if_else_and_loop_liveness(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var mmod = machir.MachModule.init();
+    defer mmod.deinit(alloc: alloc);
+
+    var mf = machir.MachFunc.init(alloc: alloc, name: "liveness_cfg").expect(message: "mf");
+    const bb0 = mf.add_block(alloc: alloc).expect(message: "bb0");
+    const bb_then = mf.add_block(alloc: alloc).expect(message: "bb_then");
+    const bb_else = mf.add_block(alloc: alloc).expect(message: "bb_else");
+    const bb_join = mf.add_block(alloc: alloc).expect(message: "bb_join");
+
+    const v_live = mf.alloc_vreg();
+    const v_cond = mf.alloc_vreg();
+    const v_tmp = mf.alloc_vreg();
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: v_live, imm: 42u64, size: 8u8)).expect(message: "live");
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: v_cond, imm: 1u64, size: 8u8)).expect(message: "cond");
+    mf.emit(alloc: alloc, bb: bb0, inst: .TestRR(lhs: v_cond, rhs: v_cond, size: 8u8)).expect(message: "test");
+    mf.emit(alloc: alloc, bb: bb0, inst: .Jcc(cc: .E, target_bb: bb_else)).expect(message: "jcc");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .MovImm(dst: v_tmp, imm: 7u64, size: 8u8)).expect(message: "tmp");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .Jmp(target_bb: bb_join)).expect(message: "jmp");
+    mf.emit(alloc: alloc, bb: bb_else, inst: .MovImm(dst: v_tmp, imm: 9u64, size: 8u8)).expect(message: "tmp2");
+    mf.emit(alloc: alloc, bb: bb_else, inst: .Jmp(target_bb: bb_join)).expect(message: "jmp2");
+    mf.emit(alloc: alloc, bb: bb_join, inst: .AddRR(dst: v_live, src: v_tmp, size: 8u8)).expect(message: "add");
+    mf.emit(alloc: alloc, bb: bb_join, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: v_live, size: 8u8)).expect(message: "retm");
+    mf.emit(alloc: alloc, bb: bb_join, inst: .Ret).expect(message: "ret");
+    _ = mmod.funcs.push(alloc: alloc, value: mf).expect(message: "push");
+
+    allocate_module(alloc: alloc, mmod: &mmod).expect(message: "regalloc");
+    // v_live and v_tmp MUST get distinct physical registers because both are live at bb_join!
+    const join_insts = mmod.funcs.as_slice()[0usize].blocks.as_slice()[3usize].insts.as_slice();
+    var found_add = false;
+    var i = 0usize;
+    for (i < len(value: join_insts)) {
+        if let .AddRR(dst: d, src: s, size: _) = join_insts[i] {
+            testing.expect_true(cond: machir.is_phys(v: d) && machir.is_phys(v: s), message: "add regs assigned");
+            testing.expect_true(cond: machir.phys_of(v: d) != machir.phys_of(v: s), message: "v_live and v_tmp do not collide");
+            found_add = true;
+        }
+        i++;
+    }
+    testing.expect_true(cond: found_add, message: "found rewritten add");
+}
+
+@test
+function test_regalloc_lifetime_hole_avoids_callee_saved(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var mmod = machir.MachModule.init();
+    defer mmod.deinit(alloc: alloc);
+
+    // bb0: define x = 42, cond = 1, if cond == 0 goto bb_else
+    // bb_then: call helper(); return 0      (x is DEAD here -> lifetime hole!)
+    // bb_else: return x                     (x used only here, never crosses call!)
+    var mf = machir.MachFunc.init(alloc: alloc, name: "hole_fn").expect(message: "mf");
+    const bb0 = mf.add_block(alloc: alloc).expect(message: "bb0");
+    const bb_then = mf.add_block(alloc: alloc).expect(message: "bb_then");
+    const bb_else = mf.add_block(alloc: alloc).expect(message: "bb_else");
+    const vx = mf.alloc_vreg();
+    const vc = mf.alloc_vreg();
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: vx, imm: 42u64, size: 8u8)).expect(message: "vx");
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: vc, imm: 1u64, size: 8u8)).expect(message: "vc");
+    mf.emit(alloc: alloc, bb: bb0, inst: .TestRR(lhs: vc, rhs: vc, size: 8u8)).expect(message: "test");
+    mf.emit(alloc: alloc, bb: bb0, inst: .Jcc(cc: .E, target_bb: bb_else)).expect(message: "jcc");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .CallSym(sym: "helper")).expect(message: "call");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 0u64, size: 8u8)).expect(message: "ret0");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .Ret).expect(message: "r1");
+    mf.emit(alloc: alloc, bb: bb_else, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: vx, size: 8u8)).expect(message: "retx");
+    mf.emit(alloc: alloc, bb: bb_else, inst: .Ret).expect(message: "r2");
+    _ = mmod.funcs.push(alloc: alloc, value: mf).expect(message: "push");
+
+    allocate_module(alloc: alloc, mmod: &mmod).expect(message: "regalloc");
+    // Because bb_then is a lifetime hole for vx, no callee-saved register is required!
+    testing.expect_eq_u64(actual: UInt64(value: mmod.funcs.as_slice()[0usize].callee_saved_mask), expected: 0u64, message: "no callee-saved reg wasted across hole");
+}
+
+@test
+function test_regalloc_reuses_reg_inside_lifetime_hole(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var mmod = machir.MachModule.init();
+    defer mmod.deinit(alloc: alloc);
+
+    // bb0: define vx = 42, cond = 1, if cond == 0 goto bb_else
+    // bb_then: define vy = 99; return vy    (vx is DEAD here -> vy reuses vx's register!)
+    // bb_else: return vx
+    var mf = machir.MachFunc.init(alloc: alloc, name: "hole_reuse_fn").expect(message: "mf");
+    const bb0 = mf.add_block(alloc: alloc).expect(message: "bb0");
+    const bb_then = mf.add_block(alloc: alloc).expect(message: "bb_then");
+    const bb_else = mf.add_block(alloc: alloc).expect(message: "bb_else");
+    const vx = mf.alloc_vreg();
+    const vc = mf.alloc_vreg();
+    const vy = mf.alloc_vreg();
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: vx, imm: 42u64, size: 8u8)).expect(message: "vx");
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: vc, imm: 1u64, size: 8u8)).expect(message: "vc");
+    mf.emit(alloc: alloc, bb: bb0, inst: .TestRR(lhs: vc, rhs: vc, size: 8u8)).expect(message: "test");
+    mf.emit(alloc: alloc, bb: bb0, inst: .Jcc(cc: .E, target_bb: bb_else)).expect(message: "jcc");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .MovImm(dst: vy, imm: 99u64, size: 8u8)).expect(message: "vy");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: vy, size: 8u8)).expect(message: "rety");
+    mf.emit(alloc: alloc, bb: bb_then, inst: .Ret).expect(message: "r1");
+    mf.emit(alloc: alloc, bb: bb_else, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: vx, size: 8u8)).expect(message: "retx");
+    mf.emit(alloc: alloc, bb: bb_else, inst: .Ret).expect(message: "r2");
+    _ = mmod.funcs.push(alloc: alloc, value: mf).expect(message: "push");
+
+    allocate_module(alloc: alloc, mmod: &mmod).expect(message: "regalloc");
+    const out_f = &mmod.funcs.as_slice()[0usize];
+    var rx = machir.REG_NONE;
+    var ry = machir.REG_NONE;
+    if let .MovImm(dst: d, imm: _, size: _) = out_f.blocks.as_slice()[0usize].insts.as_slice()[0usize] { rx = machir.phys_of(v: d); }
+    if let .MovImm(dst: d, imm: _, size: _) = out_f.blocks.as_slice()[1usize].insts.as_slice()[0usize] { ry = machir.phys_of(v: d); }
+    testing.expect_true(cond: rx != machir.REG_NONE && ry != machir.REG_NONE, message: "both assigned");
+    testing.expect_eq_u64(actual: UInt64(value: ry), expected: UInt64(value: rx), message: "vy reuses vx register inside lifetime hole");
+
+    // Verify pure two-pointer ranges_intersect directly
+    const ra: [2usize]LiveRange = [2usize]LiveRange{ LiveRange(start: 0i32, end: 5i32), LiveRange(start: 10i32, end: 15i32) };
+    const rb_hole: [1usize]LiveRange = [1usize]LiveRange{ LiveRange(start: 5i32, end: 10i32) };
+    const rb_hit: [1usize]LiveRange = [1usize]LiveRange{ LiveRange(start: 9i32, end: 11i32) };
+    testing.expect_true(cond: !ranges_intersect(a: ra[0usize:2usize], b: rb_hole[0usize:1usize]), message: "fits in hole");
+    testing.expect_true(cond: ranges_intersect(a: ra[0usize:2usize], b: rb_hit[0usize:1usize]), message: "overlaps second range");
+}
+
+function xmm_inv_all(xmm_owner: []UInt8, gpr_in_xmm: []UInt8) {
+    var i = 0usize;
+    for (i < 16usize) {
+        xmm_owner[i] = machir.REG_NONE;
+        gpr_in_xmm[i] = machir.REG_NONE;
+        i++;
+    }
+}
+
+function xmm_inv_gpr(xmm_owner: []UInt8, gpr_in_xmm: []UInt8, gpr: UInt8) {
+    if (gpr >= 16u8) { return; }
+    const x = gpr_in_xmm[USize(value: gpr)];
+    if (x < 16u8) {
+        xmm_owner[USize(value: x)] = machir.REG_NONE;
+    }
+    gpr_in_xmm[USize(value: gpr)] = machir.REG_NONE;
+}
+
+function xmm_inv_slot(xmm_owner: []UInt8, gpr_in_xmm: []UInt8, x: UInt8) {
+    if (x >= 16u8) { return; }
+    const g = xmm_owner[USize(value: x)];
+    if (g < 16u8) {
+        gpr_in_xmm[USize(value: g)] = machir.REG_NONE;
+    }
+    xmm_owner[USize(value: x)] = machir.REG_NONE;
+}
+
+function xmm_bind(xmm_owner: []UInt8, gpr_in_xmm: []UInt8, xmm_is_f32: []Bool, x: UInt8, gpr: UInt8, is_f32: Bool) {
+    if (x < 2u8 || x >= 16u8 || gpr >= 16u8) { return; }
+    xmm_inv_slot(xmm_owner: xmm_owner, gpr_in_xmm: gpr_in_xmm, x: x);
+    xmm_inv_gpr(xmm_owner: xmm_owner, gpr_in_xmm: gpr_in_xmm, gpr: gpr);
+    xmm_owner[USize(value: x)] = gpr;
+    gpr_in_xmm[USize(value: gpr)] = x;
+    xmm_is_f32[USize(value: x)] = is_f32;
+}
+
+function xmm_pick_slot(xmm_owner: []const UInt8, next_xmm: *UInt8, avoid0: UInt8, avoid1: UInt8): UInt8 {
+    // Prefer an empty register in XMM2..XMM15 first
+    var x: UInt8 = 2u8;
+    for (x < 16u8) {
+        if (x != avoid0 && x != avoid1 && xmm_owner[USize(value: x)] == machir.REG_NONE) {
+            return x;
+        }
+        x++;
+    }
+    // Otherwise evict round-robin skipping avoid0/avoid1
+    var tries = 0usize;
+    for (tries < 14usize) {
+        const cand = next_xmm.*;
+        next_xmm.* = if (cand >= 15u8) { 2u8 } else { cand + 1u8 };
+        if (cand != avoid0 && cand != avoid1) {
+            return cand;
+        }
+        tries++;
+    }
+    return 2u8;
+}
+
+function xmm_ensure_gpr(
+    alloc: mem.Allocator,
+    out: *collections.Vec<machir.MachInst>,
+    xmm_owner: []UInt8,
+    gpr_in_xmm: []UInt8,
+    xmm_is_f32: []Bool,
+    next_xmm: *UInt8,
+    gpr: UInt8,
+    is_f32: Bool,
+    avoid0: UInt8,
+    avoid1: UInt8,
+): result.Result<UInt8, mem.AllocError> {
+    if (gpr < 16u8) {
+        const cur = gpr_in_xmm[USize(value: gpr)];
+        if (cur >= 2u8 && cur < 16u8 && xmm_is_f32[USize(value: cur)] == is_f32) {
+            return .Ok(cur);
+        }
+    }
+    const slot = xmm_pick_slot(xmm_owner: xmm_owner, next_xmm: next_xmm, avoid0: avoid0, avoid1: avoid1);
+    _ = out.push(alloc: alloc, value: .MovGprToXmm(xmm: slot, src: machir.phys_vreg(reg: gpr), is_f32: is_f32))?;
+    xmm_bind(xmm_owner: xmm_owner, gpr_in_xmm: gpr_in_xmm, xmm_is_f32: xmm_is_f32, x: slot, gpr: gpr, is_f32: is_f32);
+    return .Ok(slot);
+}
+
+/// Allocates scalar IEEE-754 float values directly into XMM2-XMM15 within each basic block
+/// (XMM0-XMM1 reserved for scratch/ABI), eliminating redundant GPR<->XMM `movq` round-trips
+/// across chained float ops, comparisons, and ABI calls/returns while keeping GPR homes coherent.
+function allocate_func_xmm_cache(alloc: mem.Allocator, mf: *machir.MachFunc): result.Result<Void, mem.AllocError> {
+    var bi = 0usize;
+    for (bi < mf.blocks.len()) {
+        const old_len = mf.blocks.as_slice()[bi].insts.len();
+        var has_fpu = false;
+        var check_i = 0usize;
+        for (check_i < old_len) {
+            switch (mf.blocks.as_slice()[bi].insts.as_slice()[check_i]) {
+                case .FpuBinOp(_, _, _, _, _), .FpuCmp(_, _, _, _, _): { has_fpu = true; break; }
+                default: {}
+            }
+            check_i++;
+        }
+        if (!has_fpu) { bi++; continue; }
+
+        var new_insts = collections.vec_empty<machir.MachInst>();
+        errdefer new_insts.deinit(alloc: alloc);
+        var xmm_owner: [16usize]UInt8 = [16usize]UInt8{
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+        };
+        var gpr_in_xmm: [16usize]UInt8 = [16usize]UInt8{
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+            machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE,
+        };
+        var xmm_is_f32: [16usize]Bool = [16usize]Bool{
+            false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false,
+        };
+        var next_xmm: UInt8 = 2u8;
+
+        var ii = 0usize;
+        for (ii < old_len) {
+            const inst = mf.blocks.as_slice()[bi].insts.as_slice()[ii];
+            switch (inst) {
+                case .FpuBinOp(op: fop, dst: d, lhs: l, rhs: r, is_f32: f32): {
+                    const dr = machir.phys_of(v: d);
+                    const lr = machir.phys_of(v: l);
+                    const rr = machir.phys_of(v: r);
+                    const lx = xmm_ensure_gpr(alloc: alloc, out: &new_insts, xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], xmm_is_f32: xmm_is_f32[0usize:16usize], next_xmm: &next_xmm, gpr: lr, is_f32: f32, avoid0: machir.REG_NONE, avoid1: machir.REG_NONE)?;
+                    const rx = xmm_ensure_gpr(alloc: alloc, out: &new_insts, xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], xmm_is_f32: xmm_is_f32[0usize:16usize], next_xmm: &next_xmm, gpr: rr, is_f32: f32, avoid0: lx, avoid1: machir.REG_NONE)?;
+                    const dx = xmm_pick_slot(xmm_owner: xmm_owner[0usize:16usize], next_xmm: &next_xmm, avoid0: lx, avoid1: rx);
+                    if (dx != lx) {
+                        _ = new_insts.push(alloc: alloc, value: .XmmMovRR(dst: dx, src: lx))?;
+                    }
+                    _ = new_insts.push(alloc: alloc, value: .XmmBinOp(op: fop, dst: dx, src: rx, is_f32: f32))?;
+                    xmm_bind(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], xmm_is_f32: xmm_is_f32[0usize:16usize], x: dx, gpr: dr, is_f32: f32);
+                    _ = new_insts.push(alloc: alloc, value: .MovXmmToGpr(dst: d, xmm: dx, is_f32: f32))?;
+                }
+                case .FpuCmp(cc: cc, dst: d, lhs: l, rhs: r, is_f32: f32): {
+                    const lr = machir.phys_of(v: l);
+                    const rr = machir.phys_of(v: r);
+                    const lx = xmm_ensure_gpr(alloc: alloc, out: &new_insts, xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], xmm_is_f32: xmm_is_f32[0usize:16usize], next_xmm: &next_xmm, gpr: lr, is_f32: f32, avoid0: machir.REG_NONE, avoid1: machir.REG_NONE)?;
+                    const rx = xmm_ensure_gpr(alloc: alloc, out: &new_insts, xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], xmm_is_f32: xmm_is_f32[0usize:16usize], next_xmm: &next_xmm, gpr: rr, is_f32: f32, avoid0: lx, avoid1: machir.REG_NONE)?;
+                    _ = new_insts.push(alloc: alloc, value: .XmmCmp(cc: cc, dst: d, lhs: lx, rhs: rx, is_f32: f32))?;
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.phys_of(v: d));
+                }
+                case .MovGprToXmm(xmm: tx, src: s, is_f32: f32): {
+                    const sr = machir.phys_of(v: s);
+                    const cached = if (sr < 16u8) { gpr_in_xmm[USize(value: sr)] } else { machir.REG_NONE };
+                    if (cached >= 2u8 && cached < 16u8 && xmm_is_f32[USize(value: cached)] == f32) {
+                        if (tx != cached) {
+                            _ = new_insts.push(alloc: alloc, value: .XmmMovRR(dst: tx, src: cached))?;
+                        }
+                    } else {
+                        _ = new_insts.push(alloc: alloc, value: inst)?;
+                    }
+                    if (tx >= 2u8 && tx < 16u8) {
+                        xmm_bind(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], xmm_is_f32: xmm_is_f32[0usize:16usize], x: tx, gpr: sr, is_f32: f32);
+                    }
+                }
+                case .MovXmmToGpr(dst: d, xmm: sx, is_f32: f32): {
+                    const dr = machir.phys_of(v: d);
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: dr);
+                    _ = new_insts.push(alloc: alloc, value: inst)?;
+                    if (sx >= 2u8 && sx < 16u8) {
+                        xmm_bind(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], xmm_is_f32: xmm_is_f32[0usize:16usize], x: sx, gpr: dr, is_f32: f32);
+                    }
+                }
+                case .CallSym(_), .CallReg(_), .Syscall: {
+                    xmm_inv_all(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize]);
+                    _ = new_insts.push(alloc: alloc, value: inst)?;
+                }
+                case .MovRR(dst: d, src: _, size: _), .MovImm(dst: d, imm: _, size: _),
+                     .MovLoad(dst: d, base: _, disp: _, size: _), .MovLoadIdx(dst: d, base: _, idx: _, scale: _, size: _),
+                     .MovLoadStack(dst: d, rbp_off: _, size: _), .LeaStack(dst: d, rbp_off: _),
+                     .LeaRipSym(dst: d, sym: _), .LoadTlsTpoff(dst: d, sym: _),
+                     .AddRR(dst: d, src: _, size: _), .AddImm(dst: d, imm: _, size: _),
+                     .SubRR(dst: d, src: _, size: _), .SubImm(dst: d, imm: _, size: _),
+                     .IMulRR(dst: d, src: _, size: _), .AndRR(dst: d, src: _, size: _),
+                     .AndImm(dst: d, imm: _, size: _), .OrRR(dst: d, src: _, size: _),
+                     .OrImm(dst: d, imm: _, size: _), .XorRR(dst: d, src: _, size: _),
+                     .XorImm(dst: d, imm: _, size: _), .ShlCL(dst: d, size: _),
+                     .ShrCL(dst: d, size: _), .SarCL(dst: d, size: _),
+                     .ShlImm(dst: d, count: _, size: _), .ShrImm(dst: d, count: _, size: _),
+                     .SarImm(dst: d, count: _, size: _), .NegR(dst: d, size: _),
+                     .NotR(dst: d, size: _), .SetCC(cc: _, dst: d),
+                     .MovZX(dst: d, src: _, src_size: _), .MovSX(dst: d, src: _, src_size: _),
+                     .FpuConv(kind: _, dst: d, src: _), .LockXadd(base: _, src: d, size: _),
+                     .LockXchg(base: _, src: d, size: _): {
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.phys_of(v: d));
+                    _ = new_insts.push(alloc: alloc, value: inst)?;
+                }
+                case .PopR(reg: r): {
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: r);
+                    _ = new_insts.push(alloc: alloc, value: inst)?;
+                }
+                case .MulR(_, _), .CQO, .IDivR(_, _), .DivR(_, _), .LockCmpXchg(_, _, _): {
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.REG_RAX);
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.REG_RDX);
+                    _ = new_insts.push(alloc: alloc, value: inst)?;
+                }
+                case .RepMovsb, .RepMovsq, .RepStosb, .RepStosq: {
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.REG_RAX);
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.REG_RCX);
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.REG_RDI);
+                    xmm_inv_gpr(xmm_owner: xmm_owner[0usize:16usize], gpr_in_xmm: gpr_in_xmm[0usize:16usize], gpr: machir.REG_RSI);
+                    _ = new_insts.push(alloc: alloc, value: inst)?;
+                }
+                default: {
+                    _ = new_insts.push(alloc: alloc, value: inst)?;
+                }
+            }
+            ii++;
+        }
+        if let .Some(blk) = mf.blocks.get_mut_ptr(index: bi) {
+            blk.insts.deinit(alloc: alloc);
+            blk.insts = new_insts;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+@test
+function test_regalloc_xmm_chain_avoids_gpr_bounces(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var mmod = machir.MachModule.init();
+    defer mmod.deinit(alloc: alloc);
+
+    var mf = machir.MachFunc.init(alloc: alloc, name: "xmm_chain").expect(message: "mf");
+    const bb0 = mf.add_block(alloc: alloc).expect(message: "bb0");
+    const va = mf.alloc_vreg();
+    const vb = mf.alloc_vreg();
+    const vc = mf.alloc_vreg();
+    const vt = mf.alloc_vreg();
+    const vr = mf.alloc_vreg();
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: va, imm: 0x3ff0000000000000u64, size: 8u8)).expect(message: "a");
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: vb, imm: 0x4000000000000000u64, size: 8u8)).expect(message: "b");
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: vc, imm: 0x4008000000000000u64, size: 8u8)).expect(message: "c");
+    mf.emit(alloc: alloc, bb: bb0, inst: .FpuBinOp(op: 0u8, dst: vt, lhs: va, rhs: vb, is_f32: false)).expect(message: "add");
+    mf.emit(alloc: alloc, bb: bb0, inst: .FpuBinOp(op: 2u8, dst: vr, lhs: vt, rhs: vc, is_f32: false)).expect(message: "mul");
+    mf.emit(alloc: alloc, bb: bb0, inst: .MovGprToXmm(xmm: 0u8, src: vr, is_f32: false)).expect(message: "retxmm");
+    mf.emit(alloc: alloc, bb: bb0, inst: .Ret).expect(message: "ret");
+    _ = mmod.funcs.push(alloc: alloc, value: mf).expect(message: "push");
+
+    allocate_module(alloc: alloc, mmod: &mmod).expect(message: "regalloc");
+    const insts = mmod.funcs.as_slice()[0usize].blocks.as_slice()[0usize].insts.as_slice();
+    var xmm_ops = 0usize;
+    var gpr_to_xmm = 0usize;
+    var i = 0usize;
+    for (i < len(value: insts)) {
+        switch (insts[i]) {
+            case .XmmBinOp(op: _, dst: dx, src: sx, is_f32: _): {
+                testing.expect_true(cond: dx >= 2u8 && sx >= 2u8, message: "direct XMM2-XMM15 operands");
+                xmm_ops++;
+            }
+            case .MovGprToXmm(xmm: _, src: _, is_f32: _): { gpr_to_xmm++; }
+            default: {}
+        }
+        i++;
+    }
+    // 2 chained float ops + return: only 3 initial loads (va, vb, vc), ZERO reloads for vt or vr!
+    testing.expect_eq_usize(actual: xmm_ops, expected: 2usize, message: "both float ops execute directly on XMM2-XMM15");
+    testing.expect_eq_usize(actual: gpr_to_xmm, expected: 3usize, message: "zero intermediate GPR->XMM bounces");
 }

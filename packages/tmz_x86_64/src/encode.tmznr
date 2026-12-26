@@ -7,6 +7,7 @@ import std.collections;
 import std.fs;
 import std.io;
 import std.mem;
+import std.os;
 import std.process;
 import std.result;
 import std.testing;
@@ -133,6 +134,189 @@ function emit_sub_rsp(code: *collections.Vec<Byte>, alloc: mem.Allocator, amt: U
     return .Ok(());
 }
 
+function mach_reg_to_dwarf(r: UInt8): UInt64 {
+    if (r == machir.REG_RBX) { return 3u64; }
+    if (r == machir.REG_RBP) { return 6u64; }
+    if (r == machir.REG_R12) { return 12u64; }
+    if (r == machir.REG_R13) { return 13u64; }
+    if (r == machir.REG_R14) { return 14u64; }
+    if (r == machir.REG_R15) { return 15u64; }
+    return UInt64(value: r);
+}
+
+type EncodedFuncMeta struct {
+    fn_start: UInt64
+    fn_size: UInt64
+    is_start: Bool
+    push_rbp_end: UInt64
+    mov_rbp_end: UInt64
+}
+
+/// Shared function prologue, body, branch-fixup, and CFI emission used by both
+/// `encode_to_elf_object` and `encode_to_segmented_elf_bytes` (zero drift!).
+function encode_func_body(
+    alloc: mem.Allocator,
+    mmod: *const machir.MachModule,
+    mf: *const machir.MachFunc,
+    interner: *const tmz_core.intern.Interner,
+    code: *collections.Vec<Byte>,
+    relocs: *collections.Vec<tmz_binfmt.elf64.Reloc>,
+    cfi_procs: *collections.Vec<tmz_binfmt.dwarf5.CfiProc>,
+    cfi_names: *collections.Vec<collections.String>,
+): result.Result<EncodedFuncMeta, mem.AllocError> {
+    const fn_start = UInt64(value: code.len());
+    const is_start = mf.is_naked || mf.name.as_bytes() == "_start";
+    var push_rbp_end = fn_start;
+    var mov_rbp_end = fn_start;
+
+    var saved_regs = collections.vec_empty<UInt8>();
+    defer saved_regs.deinit(alloc: alloc);
+    var saved_push_ends = collections.vec_empty<UInt64>();
+    defer saved_push_ends.deinit(alloc: alloc);
+    var canary_off: Int32 = -8i32;
+
+    if (!is_start) {
+        if (mmod.emit_cet) {
+            _ = code.push(alloc: alloc, value: 0xf3u8)?;
+            _ = code.push(alloc: alloc, value: 0x0fu8)?;
+            _ = code.push(alloc: alloc, value: 0x1eu8)?;
+            _ = code.push(alloc: alloc, value: 0xfau8)?;
+        }
+        emit_push(code: code, alloc: alloc, reg: machir.REG_RBP)?;
+        push_rbp_end = UInt64(value: code.len());
+        _ = code.push(alloc: alloc, value: 0x48u8)?;
+        _ = code.push(alloc: alloc, value: 0x89u8)?;
+        _ = code.push(alloc: alloc, value: 0xe5u8)?;
+        mov_rbp_end = UInt64(value: code.len());
+
+        var r: UInt8 = 0u8;
+        for (r < 16u8) {
+            if ((mf.callee_saved_mask & (1u16 << UInt16(value: r))) != 0u16) {
+                emit_push(code: code, alloc: alloc, reg: r)?;
+                _ = saved_regs.push(alloc: alloc, value: r)?;
+                _ = saved_push_ends.push(alloc: alloc, value: UInt64(value: code.len()))?;
+            }
+            r++;
+        }
+        // Keep RSP 16-byte aligned when an odd number of callee-saved regs were pushed.
+        var frame = mf.frame_size;
+        if ((saved_regs.len() & 1usize) != 0usize) { frame += 8u64; }
+        emit_sub_rsp(code: code, alloc: alloc, amt: frame, emit_probe: mmod.emit_stack_clash)?;
+
+        const saved_shift_u64 = ((UInt64(value: saved_regs.len()) * 8u64) + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+        canary_off = 0i32 - Int32.truncate(value: saved_shift_u64) - 8i32;
+        if (mf.needs_canary) {
+            emit_canary_set(code: code, alloc: alloc, canary_off: canary_off)?;
+        }
+    }
+
+    var bb_offsets = collections.vec_empty<USize>();
+    defer bb_offsets.deinit(alloc: alloc);
+    var fixups = collections.vec_empty<BranchFixup>();
+    defer fixups.deinit(alloc: alloc);
+    var epilogue_offsets = collections.vec_empty<UInt64>();
+    defer epilogue_offsets.deinit(alloc: alloc);
+    var epilogue_ends = collections.vec_empty<UInt64>();
+    defer epilogue_ends.deinit(alloc: alloc);
+
+    var bi = 0usize;
+    for (bi < mf.blocks.len()) {
+        _ = bb_offsets.push(alloc: alloc, value: code.len())?;
+        const blk = &mf.blocks.as_slice()[bi];
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            const cur_inst = blk.insts.as_slice()[ii];
+            encode_inst(
+                alloc: alloc, inst: cur_inst, is_start: is_start,
+                saved_regs: saved_regs.as_slice(),
+                needs_canary: mf.needs_canary, canary_off: canary_off,
+                interner: interner, code: code, relocs: relocs, fixups: &fixups,
+            )?;
+            // Record epilogue CFI point right after `pop rbp` (before final 1-byte `ret` opcode 0xc3)
+            if (!is_start && (cur_inst is .Ret) && code.len() >= 2usize) {
+                const ret_end = UInt64(value: code.len());
+                _ = epilogue_offsets.push(alloc: alloc, value: ret_end - 1u64)?;
+                _ = epilogue_ends.push(alloc: alloc, value: ret_end)?;
+            }
+            ii++;
+        }
+        bi++;
+    }
+
+    var fxi = 0usize;
+    for (fxi < fixups.len()) {
+        const fx = fixups.as_slice()[fxi];
+        const target_off = bb_offsets.as_slice()[USize(value: fx.target_bb)];
+        const disp = Int64.bit_cast(value: UInt64(value: target_off)) - Int64.bit_cast(value: UInt64(value: fx.patch_off + 4usize));
+        const udisp = UInt32.truncate(value: UInt64.bit_cast(value: disp));
+        _ = code.set(index: fx.patch_off, value: Byte.truncate(value: udisp & 0xffu32));
+        _ = code.set(index: fx.patch_off + 1usize, value: Byte.truncate(value: (udisp >> 8u32) & 0xffu32));
+        _ = code.set(index: fx.patch_off + 2usize, value: Byte.truncate(value: (udisp >> 16u32) & 0xffu32));
+        _ = code.set(index: fx.patch_off + 3usize, value: Byte.truncate(value: (udisp >> 24u32) & 0xffu32));
+        fxi++;
+    }
+
+    const fn_size = UInt64(value: code.len()) - fn_start;
+    if (!is_start && fn_size > 0u64) {
+        const fn_end = fn_start + fn_size;
+        var proc = tmz_binfmt.dwarf5.CfiProc.init(sec_idx: 0u32, start_off: fn_start, end_off: fn_end);
+        errdefer proc.deinit(alloc: alloc);
+        _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: push_rbp_end, kind: .DefCfaOffset, reg: 0u64, val: 16i64))?;
+        _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: push_rbp_end, kind: .Offset, reg: 6u64, val: -16i64))?;
+        _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: mov_rbp_end, kind: .DefCfaRegister, reg: 6u64, val: 0i64))?;
+        var csi = 0usize;
+        for (csi < saved_regs.len()) {
+            const dreg = mach_reg_to_dwarf(r: saved_regs.as_slice()[csi]);
+            const cfa_off = -16i64 - Int64.bit_cast(value: UInt64(value: csi + 1usize)) * 8i64;
+            _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: saved_push_ends.as_slice()[csi], kind: .Offset, reg: dreg, val: cfa_off))?;
+            csi++;
+        }
+        // Emit complete epilogue CFI (`DW_CFA_remember_state`, `def_cfa rsp, 8`, `restore rbp`/callee-saved, `DW_CFA_restore_state`)
+        var epi = 0usize;
+        for (epi < epilogue_offsets.len()) {
+            const ep_off = epilogue_offsets.as_slice()[epi];
+            const ep_end = epilogue_ends.as_slice()[epi];
+            const has_more = ep_end < fn_end;
+            if (has_more) {
+                _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: ep_off, kind: .RememberState, reg: 0u64, val: 0i64))?;
+            }
+            _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: ep_off, kind: .DefCfa, reg: 7u64, val: 8i64))?;
+            _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: ep_off, kind: .Restore, reg: 6u64, val: 0i64))?;
+            var rsi = 0usize;
+            for (rsi < saved_regs.len()) {
+                _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: ep_off, kind: .Restore, reg: mach_reg_to_dwarf(r: saved_regs.as_slice()[rsi]), val: 0i64))?;
+                rsi++;
+            }
+            if (has_more) {
+                _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: ep_end, kind: .RestoreState, reg: 0u64, val: 0i64))?;
+            }
+            epi++;
+        }
+        _ = cfi_procs.push(alloc: alloc, value: proc)?;
+        const cname = collections.String.from_bytes(alloc: alloc, bytes: mf.name.as_bytes())?;
+        _ = cfi_names.push(alloc: alloc, value: cname)?;
+    }
+
+    return .Ok(EncodedFuncMeta(
+        fn_start: fn_start,
+        fn_size: fn_size,
+        is_start: is_start,
+        push_rbp_end: push_rbp_end,
+        mov_rbp_end: mov_rbp_end,
+    ));
+}
+
+function align_up_pow2(val: UInt64, al: UInt64): UInt64 {
+    return (val + al - 1u64) & (0xffffffffffffffffu64 ^ (al - 1u64));
+}
+
+function align_vec_zero(alloc: mem.Allocator, buf: *collections.Vec<Byte>, al: UInt64): result.Result<Void, mem.AllocError> {
+    for ((UInt64(value: buf.len()) & (al - 1u64)) != 0u64) {
+        _ = buf.push(alloc: alloc, value: 0u8)?;
+    }
+    return .Ok(());
+}
+
 public function encode_to_elf_object(
     alloc: mem.Allocator,
     mmod: *const machir.MachModule,
@@ -167,9 +351,7 @@ public function encode_to_elf_object(
         const al = if (g.align < 8u64) { 8u64 } else { g.align };
         if (g.is_thread_local) {
             if (g.init_bytes.len() > 0usize) {
-                for ((UInt64(value: obj.tdata.len()) & (al - 1u64)) != 0u64) {
-                    _ = obj.tdata.push(alloc: alloc, value: 0u8)?;
-                }
+                align_vec_zero(alloc: alloc, buf: &obj.tdata, al: al)?;
                 const base_off = UInt64(value: obj.tdata.len());
                 _ = obj.tdata.extend_from_slice(alloc: alloc, slice: g.init_bytes.as_slice())?;
                 const gname = collections.String.from_bytes(alloc: alloc, bytes: g.sym_name.as_bytes())?;
@@ -178,7 +360,7 @@ public function encode_to_elf_object(
                     global: true, weak: false, is_func: false,
                 ))?;
             } else {
-                obj.tbss_size = (obj.tbss_size + al - 1u64) & (0xffffffffffffffffu64 ^ (al - 1u64));
+                obj.tbss_size = align_up_pow2(val: obj.tbss_size, al: al);
                 const base_off = obj.tbss_size;
                 obj.tbss_size += g.size;
                 const gname = collections.String.from_bytes(alloc: alloc, bytes: g.sym_name.as_bytes())?;
@@ -188,9 +370,7 @@ public function encode_to_elf_object(
                 ))?;
             }
         } else if (!g.is_mut && g.init_bytes.len() > 0usize && g.relocs.len() == 0usize) {
-            for ((UInt64(value: obj.rodata.len()) & (al - 1u64)) != 0u64) {
-                _ = obj.rodata.push(alloc: alloc, value: 0u8)?;
-            }
+            align_vec_zero(alloc: alloc, buf: &obj.rodata, al: al)?;
             const base_off = UInt64(value: obj.rodata.len());
             _ = obj.rodata.extend_from_slice(alloc: alloc, slice: g.init_bytes.as_slice())?;
             const gname = collections.String.from_bytes(alloc: alloc, bytes: g.sym_name.as_bytes())?;
@@ -199,9 +379,7 @@ public function encode_to_elf_object(
                 global: true, weak: false, is_func: false,
             ))?;
         } else if (g.init_bytes.len() > 0usize || g.relocs.len() > 0usize) {
-            for ((UInt64(value: obj.data.len()) & (al - 1u64)) != 0u64) {
-                _ = obj.data.push(alloc: alloc, value: 0u8)?;
-            }
+            align_vec_zero(alloc: alloc, buf: &obj.data, al: al)?;
             const base_off = UInt64(value: obj.data.len());
             if (g.init_bytes.len() > 0usize) {
                 _ = obj.data.extend_from_slice(alloc: alloc, slice: g.init_bytes.as_slice())?;
@@ -228,7 +406,7 @@ public function encode_to_elf_object(
                 global: true, weak: false, is_func: false,
             ))?;
         } else {
-            obj.bss_size = (obj.bss_size + al - 1u64) & (0xffffffffffffffffu64 ^ (al - 1u64));
+            obj.bss_size = align_up_pow2(val: obj.bss_size, al: al);
             const base_off = obj.bss_size;
             obj.bss_size += g.size;
             const gname = collections.String.from_bytes(alloc: alloc, bytes: g.sym_name.as_bytes())?;
@@ -278,104 +456,13 @@ public function encode_to_elf_object(
         for ((obj.text.len() & 15usize) != 0usize) {
             _ = obj.text.push(alloc: alloc, value: 0x90u8)?;
         }
-        const fn_start = UInt64(value: obj.text.len());
-        const is_start = mf.is_naked || mf.name.as_bytes() == "_start";
-        var push_rbp_end = fn_start;
-        var mov_rbp_end = fn_start;
-
-        // Prologue for regular functions (not `_start`)
-        var saved_regs = collections.vec_empty<UInt8>();
-        defer saved_regs.deinit(alloc: alloc);
-        var canary_off: Int32 = -8i32;
-        if (!is_start) {
-            if (mmod.emit_cet) {
-                _ = obj.text.push(alloc: alloc, value: 0xf3u8)?;
-                _ = obj.text.push(alloc: alloc, value: 0x0fu8)?;
-                _ = obj.text.push(alloc: alloc, value: 0x1eu8)?;
-                _ = obj.text.push(alloc: alloc, value: 0xfau8)?;
-            }
-            emit_push(code: &obj.text, alloc: alloc, reg: machir.REG_RBP)?;
-            push_rbp_end = UInt64(value: obj.text.len());
-            // mov rbp, rsp
-            _ = obj.text.push(alloc: alloc, value: 0x48u8)?;
-            _ = obj.text.push(alloc: alloc, value: 0x89u8)?;
-            _ = obj.text.push(alloc: alloc, value: 0xe5u8)?;
-            mov_rbp_end = UInt64(value: obj.text.len());
-
-            // Push callee-saved registers used by regalloc
-            var r: UInt8 = 0u8;
-            for (r < 16u8) {
-                if ((mf.callee_saved_mask & (1u16 << UInt16(value: r))) != 0u16) {
-                    emit_push(code: &obj.text, alloc: alloc, reg: r)?;
-                    _ = saved_regs.push(alloc: alloc, value: r)?;
-                }
-                r++;
-            }
-            // Keep RSP 16-byte aligned when odd number of callee-saved regs were pushed
-            var frame = mf.frame_size;
-            if ((saved_regs.len() & 1usize) != 0usize) { frame += 8u64; }
-            emit_sub_rsp(code: &obj.text, alloc: alloc, amt: frame, emit_probe: mmod.emit_stack_clash)?;
-
-            // Stack Protector Canary store: mov r10, fs:[0x28]; mov [rbp + canary_off], r10
-            const saved_shift_u64 = ((UInt64(value: saved_regs.len()) * 8u64) + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
-            canary_off = 0i32 - Int32.truncate(value: saved_shift_u64) - 8i32;
-            if (mf.needs_canary) {
-                emit_canary_set(code: &obj.text, alloc: alloc, canary_off: canary_off)?;
-            }
-        }
-
-        // Encode all blocks and record branch fixups
-        var bb_offsets = collections.vec_empty<USize>();
-        defer bb_offsets.deinit(alloc: alloc);
-        var fixups = collections.vec_empty<BranchFixup>();
-        defer fixups.deinit(alloc: alloc);
-
-        var bi = 0usize;
-        for (bi < mf.blocks.len()) {
-            _ = bb_offsets.push(alloc: alloc, value: obj.text.len())?;
-            const blk = &mf.blocks.as_slice()[bi];
-            var ii = 0usize;
-            for (ii < blk.insts.len()) {
-                const inst = blk.insts.as_slice()[ii];
-                encode_inst(
-                    alloc: alloc, inst: inst, is_start: is_start,
-                    saved_regs: saved_regs.as_slice(),
-                    needs_canary: mf.needs_canary, canary_off: canary_off,
-                    interner: interner, code: &obj.text, relocs: &obj.relocs, fixups: &fixups,
-                )?;
-                ii++;
-            }
-            bi++;
-        }
-
-        // Patch relative branch displacements
-        var fxi = 0usize;
-        for (fxi < fixups.len()) {
-            const fx = fixups.as_slice()[fxi];
-            const target_off = bb_offsets.as_slice()[USize(value: fx.target_bb)];
-            const disp = Int64.bit_cast(value: UInt64(value: target_off)) - Int64.bit_cast(value: UInt64(value: fx.patch_off + 4usize));
-            const udisp = UInt32.truncate(value: UInt64.bit_cast(value: disp));
-            _ = obj.text.set(index: fx.patch_off, value: Byte.truncate(value: udisp & 0xffu32));
-            _ = obj.text.set(index: fx.patch_off + 1usize, value: Byte.truncate(value: (udisp >> 8u32) & 0xffu32));
-            _ = obj.text.set(index: fx.patch_off + 2usize, value: Byte.truncate(value: (udisp >> 16u32) & 0xffu32));
-            _ = obj.text.set(index: fx.patch_off + 3usize, value: Byte.truncate(value: (udisp >> 24u32) & 0xffu32));
-            fxi++;
-        }
-
-        const fn_size = UInt64(value: obj.text.len()) - fn_start;
-        if (!is_start && fn_size > 0u64) {
-            var proc = tmz_binfmt.dwarf5.CfiProc.init(sec_idx: 0u32, start_off: fn_start, end_off: fn_start + fn_size);
-            errdefer proc.deinit(alloc: alloc);
-            _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: push_rbp_end, kind: .DefCfaOffset, reg: 0u64, val: 16i64))?;
-            _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: push_rbp_end, kind: .Offset, reg: 6u64, val: -16i64))?;
-            _ = proc.events.push(alloc: alloc, value: tmz_binfmt.dwarf5.CfiEvent(offset: mov_rbp_end, kind: .DefCfaRegister, reg: 6u64, val: 0i64))?;
-            _ = cfi_procs.push(alloc: alloc, value: proc)?;
-            const cname = collections.String.from_bytes(alloc: alloc, bytes: mf.name.as_bytes())?;
-            _ = cfi_names.push(alloc: alloc, value: cname)?;
-        }
+        const meta = encode_func_body(
+            alloc: alloc, mmod: mmod, mf: mf, interner: interner,
+            code: &obj.text, relocs: &obj.relocs, cfi_procs: &cfi_procs, cfi_names: &cfi_names,
+        )?;
         const fname = collections.String.from_bytes(alloc: alloc, bytes: mf.name.as_bytes())?;
         _ = obj.symbols.push(alloc: alloc, value: tmz_binfmt.elf64.Symbol(
-            name: fname, section: .Text, offset: fn_start, size: fn_size,
+            name: fname, section: .Text, offset: meta.fn_start, size: meta.fn_size,
             global: mf.is_global, weak: false, is_func: true,
         ))?;
         fi++;
@@ -458,13 +545,13 @@ public function encode_to_segmented_elf_bytes(
         const al = if (g.align < 8u64) { 8u64 } else { g.align };
         if (g.is_thread_local) {
             if (g.init_bytes.len() > 0usize) {
-                for ((UInt64(value: tdata_sec.data.len()) & (al - 1u64)) != 0u64) { _ = tdata_sec.data.push(alloc: alloc, value: 0u8)?; }
+                align_vec_zero(alloc: alloc, buf: &tdata_sec.data, al: al)?;
                 const base_off = UInt64(value: tdata_sec.data.len());
                 _ = tdata_sec.data.extend_from_slice(alloc: alloc, slice: g.init_bytes.as_slice())?;
                 const gs = tmz_binfmt.elf64.SectionSymbol.init(alloc: alloc, name: g.sym_name.as_bytes(), offset: base_off, size: g.size, global: true, weak: false, is_func: false)?;
                 _ = tdata_sec.symbols.push(alloc: alloc, value: gs)?;
             } else {
-                tbss_sec.size = (tbss_sec.size + al - 1u64) & (0xffffffffffffffffu64 ^ (al - 1u64));
+                tbss_sec.size = align_up_pow2(val: tbss_sec.size, al: al);
                 const base_off = tbss_sec.size;
                 tbss_sec.size += g.size;
                 const gs = tmz_binfmt.elf64.SectionSymbol.init(alloc: alloc, name: g.sym_name.as_bytes(), offset: base_off, size: g.size, global: true, weak: false, is_func: false)?;
@@ -482,7 +569,7 @@ public function encode_to_segmented_elf_bytes(
             _ = gsec.symbols.push(alloc: alloc, value: gs)?;
             _ = secs.push(alloc: alloc, value: gsec)?;
         } else if (g.init_bytes.len() > 0usize || g.relocs.len() > 0usize) {
-            for ((UInt64(value: data_sec.data.len()) & (al - 1u64)) != 0u64) { _ = data_sec.data.push(alloc: alloc, value: 0u8)?; }
+            align_vec_zero(alloc: alloc, buf: &data_sec.data, al: al)?;
             const base_off = UInt64(value: data_sec.data.len());
             if (g.init_bytes.len() > 0usize) {
                 _ = data_sec.data.extend_from_slice(alloc: alloc, slice: g.init_bytes.as_slice())?;
@@ -503,7 +590,7 @@ public function encode_to_segmented_elf_bytes(
             const gs = tmz_binfmt.elf64.SectionSymbol.init(alloc: alloc, name: g.sym_name.as_bytes(), offset: base_off, size: g.size, global: true, weak: false, is_func: false)?;
             _ = data_sec.symbols.push(alloc: alloc, value: gs)?;
         } else {
-            bss_sec.size = (bss_sec.size + al - 1u64) & (0xffffffffffffffffu64 ^ (al - 1u64));
+            bss_sec.size = align_up_pow2(val: bss_sec.size, al: al);
             const base_off = bss_sec.size;
             bss_sec.size += g.size;
             const gs = tmz_binfmt.elf64.SectionSymbol.init(alloc: alloc, name: g.sym_name.as_bytes(), offset: base_off, size: g.size, global: true, weak: false, is_func: false)?;
@@ -519,7 +606,26 @@ public function encode_to_segmented_elf_bytes(
         _ = bss_sec.symbols.push(alloc: alloc, value: sps)?;
     }
 
-    // 3. Per-function `.text.<fn>` sections
+    // 3. Per-function `.text.<fn>` sections (plus CFI descriptors for `.eh_frame`)
+    var seg_cfi_procs = collections.vec_empty<tmz_binfmt.dwarf5.CfiProc>();
+    defer {
+        var cpi = 0usize;
+        for (cpi < seg_cfi_procs.len()) {
+            if let .Some(cp) = seg_cfi_procs.get_mut_ptr(index: cpi) { cp.deinit(alloc: alloc); }
+            cpi++;
+        }
+        seg_cfi_procs.deinit(alloc: alloc);
+    }
+    var seg_cfi_names = collections.vec_empty<collections.String>();
+    defer {
+        var cni = 0usize;
+        for (cni < seg_cfi_names.len()) {
+            if let .Some(cn) = seg_cfi_names.get_mut_ptr(index: cni) { cn.deinit(alloc: alloc); }
+            cni++;
+        }
+        seg_cfi_names.deinit(alloc: alloc);
+    }
+
     var fi = 0usize;
     for (fi < mmod.funcs.len()) {
         const mf = &mmod.funcs.as_slice()[fi];
@@ -530,73 +636,13 @@ public function encode_to_segmented_elf_bytes(
         var fsec = tmz_binfmt.elf64.OutputSection.init(alloc: alloc, name: sec_name.as_bytes(), kind: .Text, align: 16u64)?;
         errdefer fsec.deinit(alloc: alloc);
 
-        const is_start = mf.is_naked || mf.name.as_bytes() == "_start";
-        var saved_regs = collections.vec_empty<UInt8>();
-        defer saved_regs.deinit(alloc: alloc);
-        var canary_off: Int32 = -8i32;
-        if (!is_start) {
-            if (mmod.emit_cet) {
-                _ = fsec.data.push(alloc: alloc, value: 0xf3u8)?;
-                _ = fsec.data.push(alloc: alloc, value: 0x0fu8)?;
-                _ = fsec.data.push(alloc: alloc, value: 0x1eu8)?;
-                _ = fsec.data.push(alloc: alloc, value: 0xfau8)?;
-            }
-            emit_push(code: &fsec.data, alloc: alloc, reg: machir.REG_RBP)?;
-            _ = fsec.data.push(alloc: alloc, value: 0x48u8)?;
-            _ = fsec.data.push(alloc: alloc, value: 0x89u8)?;
-            _ = fsec.data.push(alloc: alloc, value: 0xe5u8)?;
-            var r: UInt8 = 0u8;
-            for (r < 16u8) {
-                if ((mf.callee_saved_mask & (1u16 << UInt16(value: r))) != 0u16) {
-                    emit_push(code: &fsec.data, alloc: alloc, reg: r)?;
-                    _ = saved_regs.push(alloc: alloc, value: r)?;
-                }
-                r++;
-            }
-            var frame = mf.frame_size;
-            if ((saved_regs.len() & 1usize) != 0usize) { frame += 8u64; }
-            emit_sub_rsp(code: &fsec.data, alloc: alloc, amt: frame, emit_probe: mmod.emit_stack_clash)?;
-            const saved_shift_u64 = ((UInt64(value: saved_regs.len()) * 8u64) + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
-            canary_off = 0i32 - Int32.truncate(value: saved_shift_u64) - 8i32;
-            if (mf.needs_canary) {
-                emit_canary_set(code: &fsec.data, alloc: alloc, canary_off: canary_off)?;
-            }
-        }
-        var bb_offsets = collections.vec_empty<USize>();
-        defer bb_offsets.deinit(alloc: alloc);
-        var fixups = collections.vec_empty<BranchFixup>();
-        defer fixups.deinit(alloc: alloc);
-        var bi = 0usize;
-        for (bi < mf.blocks.len()) {
-            _ = bb_offsets.push(alloc: alloc, value: fsec.data.len())?;
-            const blk = &mf.blocks.as_slice()[bi];
-            var ii = 0usize;
-            for (ii < blk.insts.len()) {
-                encode_inst(
-                    alloc: alloc, inst: blk.insts.as_slice()[ii], is_start: is_start,
-                    saved_regs: saved_regs.as_slice(),
-                    needs_canary: mf.needs_canary, canary_off: canary_off,
-                    interner: interner, code: &fsec.data, relocs: &fsec.relocs, fixups: &fixups,
-                )?;
-                ii++;
-            }
-            bi++;
-        }
-        var fxi = 0usize;
-        for (fxi < fixups.len()) {
-            const fx = fixups.as_slice()[fxi];
-            const target_off = bb_offsets.as_slice()[USize(value: fx.target_bb)];
-            const disp = Int64.bit_cast(value: UInt64(value: target_off)) - Int64.bit_cast(value: UInt64(value: fx.patch_off + 4usize));
-            const udisp = UInt32.truncate(value: UInt64.bit_cast(value: disp));
-            _ = fsec.data.set(index: fx.patch_off, value: Byte.truncate(value: udisp & 0xffu32));
-            _ = fsec.data.set(index: fx.patch_off + 1usize, value: Byte.truncate(value: (udisp >> 8u32) & 0xffu32));
-            _ = fsec.data.set(index: fx.patch_off + 2usize, value: Byte.truncate(value: (udisp >> 16u32) & 0xffu32));
-            _ = fsec.data.set(index: fx.patch_off + 3usize, value: Byte.truncate(value: (udisp >> 24u32) & 0xffu32));
-            fxi++;
-        }
+        const meta = encode_func_body(
+            alloc: alloc, mmod: mmod, mf: mf, interner: interner,
+            code: &fsec.data, relocs: &fsec.relocs, cfi_procs: &seg_cfi_procs, cfi_names: &seg_cfi_names,
+        )?;
         const fsym = tmz_binfmt.elf64.SectionSymbol.init(
             alloc: alloc, name: mf.name.as_bytes(), offset: 0u64,
-            size: UInt64(value: fsec.data.len()), global: mf.is_global, weak: false, is_func: true,
+            size: meta.fn_size, global: mf.is_global, weak: false, is_func: true,
         )?;
         _ = fsec.symbols.push(alloc: alloc, value: fsym)?;
         _ = secs.push(alloc: alloc, value: fsec)?;
@@ -617,6 +663,27 @@ public function encode_to_segmented_elf_bytes(
         defer payload.deinit(alloc: alloc);
         _ = cet_sec.data.extend_from_slice(alloc: alloc, slice: payload.as_slice())?;
         _ = secs.push(alloc: alloc, value: cet_sec)?;
+    }
+    if (!seg_cfi_procs.is_empty()) {
+        var eh = tmz_binfmt.dwarf5.build_eh_frame(alloc: alloc, procs: seg_cfi_procs.as_slice())?;
+        defer eh.deinit(alloc: alloc);
+        var eh_sec = tmz_binfmt.elf64.OutputSection.init(alloc: alloc, name: ".eh_frame", kind: .EhFrame, align: 8u64)?;
+        errdefer eh_sec.deinit(alloc: alloc);
+        _ = eh_sec.data.extend_from_slice(alloc: alloc, slice: eh.bytes.as_slice())?;
+        var eri = 0usize;
+        for (eri < eh.relocs.len() && eri < seg_cfi_names.len()) {
+            const er = eh.relocs.as_slice()[eri];
+            const rsym = collections.String.from_bytes(alloc: alloc, bytes: seg_cfi_names.as_slice()[eri].as_bytes())?;
+            _ = eh_sec.relocs.push(alloc: alloc, value: tmz_binfmt.elf64.Reloc(
+                offset: er.offset,
+                symbol: rsym,
+                rel_type: tmz_binfmt.elf64.R_X86_64_PC32,
+                addend: 0i64,
+                target_sec_idx: 0u32,
+            ))?;
+            eri++;
+        }
+        _ = secs.push(alloc: alloc, value: eh_sec)?;
     }
 
     return tmz_binfmt.elf64.write_segmented_object(alloc: alloc, sections: secs.as_slice());
@@ -667,6 +734,229 @@ function emit_canary_check(
         rel_type: tmz_binfmt.elf64.R_X86_64_PLT32, addend: -4i64,
         target_sec_idx: 0u32,
     ))?;
+    return .Ok(());
+}
+
+function emit_mov_gpr_to_xmm(code: *collections.Vec<Byte>, alloc: mem.Allocator, xmm: UInt8, src_reg: UInt8, is_f32: Bool): result.Result<Void, mem.AllocError> {
+    _ = code.push(alloc: alloc, value: 0x66u8)?;
+    emit_rex_opt(code: code, alloc: alloc, w: !is_f32, r: xmm, b: src_reg, force_byte_reg: false)?;
+    _ = code.push(alloc: alloc, value: 0x0fu8)?;
+    _ = code.push(alloc: alloc, value: 0x6eu8)?;
+    _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: xmm, rm: src_reg))?;
+    return .Ok(());
+}
+
+function emit_mov_xmm_to_gpr(code: *collections.Vec<Byte>, alloc: mem.Allocator, dst_reg: UInt8, xmm: UInt8, is_f32: Bool): result.Result<Void, mem.AllocError> {
+    _ = code.push(alloc: alloc, value: 0x66u8)?;
+    emit_rex_opt(code: code, alloc: alloc, w: !is_f32, r: xmm, b: dst_reg, force_byte_reg: false)?;
+    _ = code.push(alloc: alloc, value: 0x0fu8)?;
+    _ = code.push(alloc: alloc, value: 0x7eu8)?;
+    _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: xmm, rm: dst_reg))?;
+    return .Ok(());
+}
+
+function emit_lock_mem_r(code: *collections.Vec<Byte>, alloc: mem.Allocator, base: UInt32, src: UInt32, sz: UInt8, need_0f: Bool, op8: Byte, op: Byte): result.Result<Void, mem.AllocError> {
+    const br = machir.phys_of(v: base);
+    const sr = machir.phys_of(v: src);
+    _ = code.push(alloc: alloc, value: 0xf0u8)?; // lock
+    if (sz == 2u8) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
+    emit_rex_opt(code: code, alloc: alloc, w: sz == 8u8, r: sr, b: br, force_byte_reg: sz == 1u8)?;
+    if (need_0f) { _ = code.push(alloc: alloc, value: 0x0fu8)?; }
+    _ = code.push(alloc: alloc, value: if (sz == 1u8) { op8 } else { op })?;
+    emit_mem_modrm(code: code, alloc: alloc, reg: sr, base: br, disp: 0i32)?;
+    return .Ok(());
+}
+
+function encode_fpu_binop(code: *collections.Vec<Byte>, alloc: mem.Allocator, fop: UInt8, dst: UInt32, lhs: UInt32, rhs: UInt32, f32: Bool): result.Result<Void, mem.AllocError> {
+    const dr = machir.phys_of(v: dst);
+    const lr = machir.phys_of(v: lhs);
+    const rr = machir.phys_of(v: rhs);
+    emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 0u8, src_reg: lr, is_f32: f32)?;
+    emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 1u8, src_reg: rr, is_f32: f32)?;
+    _ = code.push(alloc: alloc, value: if (f32) { 0xf3u8 } else { 0xf2u8 })?;
+    _ = code.push(alloc: alloc, value: 0x0fu8)?;
+    const opc: Byte = if (fop == 0u8) { 0x58u8 } else if (fop == 1u8) { 0x5cu8 } else if (fop == 2u8) { 0x59u8 } else { 0x5eu8 };
+    _ = code.push(alloc: alloc, value: opc)?;
+    _ = code.push(alloc: alloc, value: 0xc1u8)?;
+    emit_mov_xmm_to_gpr(code: code, alloc: alloc, dst_reg: dr, xmm: 0u8, is_f32: f32)?;
+    return .Ok(());
+}
+
+function emit_ucomi_setcc(code: *collections.Vec<Byte>, alloc: mem.Allocator, cc: machir.CondCode, dr: UInt8, a_xmm: UInt8, b_xmm: UInt8, f32: Bool): result.Result<Void, mem.AllocError> {
+    var use_cc = cc;
+    var ax = a_xmm;
+    var bx = b_xmm;
+    // For `<` (B) and `<=` (BE), swap operands and use `A`/`AE` so NaN (CF=1,PF=1,ZF=1) yields false.
+    if (cc is .B) {
+        ax = b_xmm; bx = a_xmm; use_cc = .A;
+    } else if (cc is .BE) {
+        ax = b_xmm; bx = a_xmm; use_cc = .AE;
+    }
+    // Clear upper 56 bits of dst before comparing (does not clobber XMM regs).
+    emit_rex_opt(code: code, alloc: alloc, w: false, r: dr, b: dr, force_byte_reg: false)?;
+    _ = code.push(alloc: alloc, value: 0x31u8)?;
+    _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: dr))?;
+    // ucomisd/ucomiss ax, bx
+    if (!f32) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
+    emit_rex_opt(code: code, alloc: alloc, w: false, r: ax, b: bx, force_byte_reg: false)?;
+    _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2eu8)?;
+    _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: ax, rm: bx))?;
+    // setcc dr8
+    emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: dr, force_byte_reg: true)?;
+    _ = code.push(alloc: alloc, value: 0x0fu8)?;
+    _ = code.push(alloc: alloc, value: 0x90u8 + use_cc.encode_cc())?;
+    _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
+    // IEEE-754 unordered (PF=1) handling: `==` must be false (0), `!=` must be true (1).
+    if ((use_cc is .E) || (use_cc is .NE)) {
+        _ = code.push(alloc: alloc, value: 0x7bu8)?; // jnp .done
+        const patch_off = code.len();
+        _ = code.push(alloc: alloc, value: 0u8)?;
+        emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: dr, force_byte_reg: true)?;
+        _ = code.push(alloc: alloc, value: 0xc6u8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
+        _ = code.push(alloc: alloc, value: if (use_cc is .NE) { 1u8 } else { 0u8 })?;
+        _ = code.set(index: patch_off, value: Byte.truncate(value: code.len() - (patch_off + 1usize)));
+    }
+    return .Ok(());
+}
+
+function encode_fpu_cmp(code: *collections.Vec<Byte>, alloc: mem.Allocator, cc: machir.CondCode, dst: UInt32, lhs: UInt32, rhs: UInt32, f32: Bool): result.Result<Void, mem.AllocError> {
+    const dr = machir.phys_of(v: dst);
+    const lr = machir.phys_of(v: lhs);
+    const rr = machir.phys_of(v: rhs);
+    emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 0u8, src_reg: lr, is_f32: f32)?;
+    emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 1u8, src_reg: rr, is_f32: f32)?;
+    return emit_ucomi_setcc(code: code, alloc: alloc, cc: cc, dr: dr, a_xmm: 0u8, b_xmm: 1u8, f32: f32);
+}
+
+function encode_fpu_conv(code: *collections.Vec<Byte>, alloc: mem.Allocator, k: UInt8, dst: UInt32, src: UInt32): result.Result<Void, mem.AllocError> {
+    const dr = machir.phys_of(v: dst);
+    const sr = machir.phys_of(v: src);
+    if (k == 0u8 || k == 6u8) {
+        // i64 -> f64 (k==0) or i64 -> f32 (k==6)
+        const is_f32 = k == 6u8;
+        _ = code.push(alloc: alloc, value: if (is_f32) { 0xf3u8 } else { 0xf2u8 })?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2au8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
+        return emit_mov_xmm_to_gpr(code: code, alloc: alloc, dst_reg: dr, xmm: 0u8, is_f32: is_f32);
+    }
+    if (k == 1u8 || k == 7u8) {
+        // u64 -> f64 (k==1) or u64 -> f32 (k==7) with exact round-to-nearest-even for >= 2^63.
+        const is_f32 = k == 7u8;
+        const pfx: Byte = if (is_f32) { 0xf3u8 } else { 0xf2u8 };
+        const tmp: UInt8 = if (sr == 0u8) { 1u8 } else { 0u8 };
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: sr, b: sr, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x85u8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: sr, rm: sr))?;
+        _ = code.push(alloc: alloc, value: 0x78u8)?; // js
+        const js_off = code.len();
+        _ = code.push(alloc: alloc, value: 0u8)?;
+        _ = code.push(alloc: alloc, value: pfx)?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2au8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
+        _ = code.push(alloc: alloc, value: 0xebu8)?; // jmp .done
+        const jmp_off = code.len();
+        _ = code.push(alloc: alloc, value: 0u8)?;
+        _ = code.set(index: js_off, value: Byte.truncate(value: code.len() - (js_off + 1usize)));
+        if (sr >= 8u8) { _ = code.push(alloc: alloc, value: 0x41u8)?; }
+        _ = code.push(alloc: alloc, value: 0x50u8 + (sr & 7u8))?;
+        _ = code.push(alloc: alloc, value: 0x50u8 + tmp)?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: sr, b: tmp, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x89u8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: sr, rm: tmp))?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: tmp, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x83u8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 4u8, rm: tmp))?;
+        _ = code.push(alloc: alloc, value: 0x01u8)?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0xd1u8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 5u8, rm: sr))?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: tmp, b: sr, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x09u8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: tmp, rm: sr))?;
+        _ = code.push(alloc: alloc, value: pfx)?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2au8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
+        _ = code.push(alloc: alloc, value: pfx)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x58u8)?; _ = code.push(alloc: alloc, value: 0xc0u8)?;
+        _ = code.push(alloc: alloc, value: 0x58u8 + tmp)?;
+        if (sr >= 8u8) { _ = code.push(alloc: alloc, value: 0x41u8)?; }
+        _ = code.push(alloc: alloc, value: 0x58u8 + (sr & 7u8))?;
+        _ = code.set(index: jmp_off, value: Byte.truncate(value: code.len() - (jmp_off + 1usize)));
+        return emit_mov_xmm_to_gpr(code: code, alloc: alloc, dst_reg: dr, xmm: 0u8, is_f32: is_f32);
+    }
+    if (k == 2u8 || k == 8u8) {
+        // f64 -> i64 (k==2) or f32 -> i64 (k==8)
+        const is_f32 = k != 2u8;
+        emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 0u8, src_reg: sr, is_f32: is_f32)?;
+        _ = code.push(alloc: alloc, value: if (is_f32) { 0xf3u8 } else { 0xf2u8 })?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
+        return .Ok(());
+    }
+    if (k == 3u8 || k == 9u8) {
+        // f64 -> u64 (k==3) or f32 -> u64 (k==9) handling values >= 2^63 via threshold subtraction + btc dr, 63.
+        const is_f32 = k == 9u8;
+        const pfx: Byte = if (is_f32) { 0xf3u8 } else { 0xf2u8 };
+        const tmp: UInt8 = if (dr == 0u8) { 1u8 } else { 0u8 };
+        emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 0u8, src_reg: sr, is_f32: is_f32)?;
+        _ = code.push(alloc: alloc, value: 0x50u8 + tmp)?;
+        if (is_f32) {
+            _ = code.push(alloc: alloc, value: 0xb8u8 + tmp)?;
+            emit_le32(code: code, alloc: alloc, v: 0x5f000000u32)?;
+        } else {
+            _ = code.push(alloc: alloc, value: 0x48u8)?;
+            _ = code.push(alloc: alloc, value: 0xb8u8 + tmp)?;
+            emit_le64(code: code, alloc: alloc, v: 0x43e0000000000000u64)?;
+        }
+        emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 1u8, src_reg: tmp, is_f32: is_f32)?;
+        _ = code.push(alloc: alloc, value: 0x58u8 + tmp)?;
+        if (!is_f32) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2eu8)?; _ = code.push(alloc: alloc, value: 0xc1u8)?;
+        _ = code.push(alloc: alloc, value: 0x73u8)?; // jae
+        const jae_off = code.len();
+        _ = code.push(alloc: alloc, value: 0u8)?;
+        _ = code.push(alloc: alloc, value: pfx)?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
+        _ = code.push(alloc: alloc, value: 0xebu8)?; // jmp .done
+        const jmp_off = code.len();
+        _ = code.push(alloc: alloc, value: 0u8)?;
+        _ = code.set(index: jae_off, value: Byte.truncate(value: code.len() - (jae_off + 1usize)));
+        _ = code.push(alloc: alloc, value: pfx)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x5cu8)?; _ = code.push(alloc: alloc, value: 0xc1u8)?;
+        _ = code.push(alloc: alloc, value: pfx)?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
+        emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: dr, force_byte_reg: false)?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0xbau8)?;
+        _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 7u8, rm: dr))?;
+        _ = code.push(alloc: alloc, value: 63u8)?;
+        _ = code.set(index: jmp_off, value: Byte.truncate(value: code.len() - (jmp_off + 1usize)));
+        return .Ok(());
+    }
+    if (k == 4u8 || k == 5u8) {
+        // f32 -> f64 (k==4) or f64 -> f32 (k==5)
+        const src_f32 = k == 4u8;
+        emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 0u8, src_reg: sr, is_f32: src_f32)?;
+        _ = code.push(alloc: alloc, value: if (src_f32) { 0xf3u8 } else { 0xf2u8 })?;
+        _ = code.push(alloc: alloc, value: 0x0fu8)?;
+        _ = code.push(alloc: alloc, value: 0x5au8)?;
+        _ = code.push(alloc: alloc, value: 0xc0u8)?;
+        return emit_mov_xmm_to_gpr(code: code, alloc: alloc, dst_reg: dr, xmm: 0u8, is_f32: !src_f32);
+    }
+    // Fallback: f32 -> i64
+    emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: 0u8, src_reg: sr, is_f32: true)?;
+    _ = code.push(alloc: alloc, value: 0xf3u8)?;
+    emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
+    _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
+    _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
     return .Ok(());
 }
 
@@ -863,35 +1153,9 @@ function encode_inst(
             _ = code.push(alloc: alloc, value: 0xaeu8)?;
             _ = code.push(alloc: alloc, value: 0xf0u8)?;
         }
-        case .LockXadd(base: b, src: s, size: sz): {
-            const br = machir.phys_of(v: b);
-            const sr = machir.phys_of(v: s);
-            _ = code.push(alloc: alloc, value: 0xf0u8)?; // lock
-            if (sz == 2u8) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
-            emit_rex_opt(code: code, alloc: alloc, w: sz == 8u8, r: sr, b: br, force_byte_reg: sz == 1u8)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?;
-            _ = code.push(alloc: alloc, value: if (sz == 1u8) { 0xc0u8 } else { 0xc1u8 })?;
-            emit_mem_modrm(code: code, alloc: alloc, reg: sr, base: br, disp: 0i32)?;
-        }
-        case .LockXchg(base: b, src: s, size: sz): {
-            const br = machir.phys_of(v: b);
-            const sr = machir.phys_of(v: s);
-            _ = code.push(alloc: alloc, value: 0xf0u8)?; // lock
-            if (sz == 2u8) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
-            emit_rex_opt(code: code, alloc: alloc, w: sz == 8u8, r: sr, b: br, force_byte_reg: sz == 1u8)?;
-            _ = code.push(alloc: alloc, value: if (sz == 1u8) { 0x86u8 } else { 0x87u8 })?;
-            emit_mem_modrm(code: code, alloc: alloc, reg: sr, base: br, disp: 0i32)?;
-        }
-        case .LockCmpXchg(base: b, src: s, size: sz): {
-            const br = machir.phys_of(v: b);
-            const sr = machir.phys_of(v: s);
-            _ = code.push(alloc: alloc, value: 0xf0u8)?; // lock
-            if (sz == 2u8) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
-            emit_rex_opt(code: code, alloc: alloc, w: sz == 8u8, r: sr, b: br, force_byte_reg: sz == 1u8)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?;
-            _ = code.push(alloc: alloc, value: if (sz == 1u8) { 0xb0u8 } else { 0xb1u8 })?;
-            emit_mem_modrm(code: code, alloc: alloc, reg: sr, base: br, disp: 0i32)?;
-        }
+        case .LockXadd(base: b, src: s, size: sz): { emit_lock_mem_r(code: code, alloc: alloc, base: b, src: s, sz: sz, need_0f: true, op8: 0xc0u8, op: 0xc1u8)?; }
+        case .LockXchg(base: b, src: s, size: sz): { emit_lock_mem_r(code: code, alloc: alloc, base: b, src: s, sz: sz, need_0f: false, op8: 0x86u8, op: 0x87u8)?; }
+        case .LockCmpXchg(base: b, src: s, size: sz): { emit_lock_mem_r(code: code, alloc: alloc, base: b, src: s, sz: sz, need_0f: true, op8: 0xb0u8, op: 0xb1u8)?; }
         case .LoadTlsTpoff(dst: d, sym: s): {
             // mov dst, qword ptr fs:[0]  (64 48/4c 8b modrm(0, d, 4) 25 00000000)
             const dr = machir.phys_of(v: d);
@@ -914,256 +1178,39 @@ function encode_inst(
                 target_sec_idx: 0u32,
             ))?;
         }
-        case .FpuBinOp(op: fop, dst: d, lhs: l, rhs: r, is_f32: f32): {
-            const dr = machir.phys_of(v: d);
-            const lr = machir.phys_of(v: l);
-            const rr = machir.phys_of(v: r);
-            // movq xmm0, lr; movq xmm1, rr
-            _ = code.push(alloc: alloc, value: 0x66u8)?;
-            emit_rex_opt(code: code, alloc: alloc, w: !f32, r: 0u8, b: lr, force_byte_reg: false)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: lr))?;
-            _ = code.push(alloc: alloc, value: 0x66u8)?;
-            emit_rex_opt(code: code, alloc: alloc, w: !f32, r: 1u8, b: rr, force_byte_reg: false)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 1u8, rm: rr))?;
-            // addsd/subsd/mulsd/divsd (or ss) xmm0, xmm1
+        case .MovGprToXmm(xmm: x, src: s, is_f32: f32): {
+            emit_mov_gpr_to_xmm(code: code, alloc: alloc, xmm: x, src_reg: machir.phys_of(v: s), is_f32: f32)?;
+        }
+        case .MovXmmToGpr(dst: d, xmm: x, is_f32: f32): {
+            emit_mov_xmm_to_gpr(code: code, alloc: alloc, dst_reg: machir.phys_of(v: d), xmm: x, is_f32: f32)?;
+        }
+        case .XmmMovRR(dst: d, src: s): {
+            // movaps xmm_dst, xmm_src: [REX] 0F 28 /r
+            emit_rex_opt(code: code, alloc: alloc, w: false, r: d, b: s, force_byte_reg: false)?;
+            _ = code.push(alloc: alloc, value: 0x0fu8)?;
+            _ = code.push(alloc: alloc, value: 0x28u8)?;
+            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: d, rm: s))?;
+        }
+        case .XmmBinOp(op: fop, dst: d, src: s, is_f32: f32): {
+            // addsd/subsd/mulsd/divsd (or ss): F2/F3 [REX] 0F <op> /r
             _ = code.push(alloc: alloc, value: if (f32) { 0xf3u8 } else { 0xf2u8 })?;
+            emit_rex_opt(code: code, alloc: alloc, w: false, r: d, b: s, force_byte_reg: false)?;
             _ = code.push(alloc: alloc, value: 0x0fu8)?;
             const opc: Byte = if (fop == 0u8) { 0x58u8 } else if (fop == 1u8) { 0x5cu8 } else if (fop == 2u8) { 0x59u8 } else { 0x5eu8 };
             _ = code.push(alloc: alloc, value: opc)?;
-            _ = code.push(alloc: alloc, value: 0xc1u8)?;
-            // movq dr, xmm0
-            _ = code.push(alloc: alloc, value: 0x66u8)?;
-            emit_rex_opt(code: code, alloc: alloc, w: !f32, r: 0u8, b: dr, force_byte_reg: false)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x7eu8)?;
-            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
+            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: d, rm: s))?;
+        }
+        case .XmmCmp(cc: cc, dst: d, lhs: lx, rhs: rx, is_f32: f32): {
+            emit_ucomi_setcc(code: code, alloc: alloc, cc: cc, dr: machir.phys_of(v: d), a_xmm: lx, b_xmm: rx, f32: f32)?;
+        }
+        case .FpuBinOp(op: fop, dst: d, lhs: l, rhs: r, is_f32: f32): {
+            encode_fpu_binop(code: code, alloc: alloc, fop: fop, dst: d, lhs: l, rhs: r, f32: f32)?;
         }
         case .FpuCmp(cc: cc, dst: d, lhs: l, rhs: r, is_f32: f32): {
-            const dr = machir.phys_of(v: d);
-            const lr = machir.phys_of(v: l);
-            const rr = machir.phys_of(v: r);
-            // For `<` (B) and `<=` (BE), swap operands and use `A`/`AE` so NaN (CF=1,PF=1,ZF=1) yields false.
-            var use_cc = cc;
-            var a_reg = lr;
-            var b_reg = rr;
-            if (cc is .B) {
-                a_reg = rr; b_reg = lr; use_cc = .A;
-            } else if (cc is .BE) {
-                a_reg = rr; b_reg = lr; use_cc = .AE;
-            }
-            // movq/movd xmm0, a_reg
-            _ = code.push(alloc: alloc, value: 0x66u8)?;
-            emit_rex_opt(code: code, alloc: alloc, w: !f32, r: 0u8, b: a_reg, force_byte_reg: false)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: a_reg))?;
-            // movq/movd xmm1, b_reg
-            _ = code.push(alloc: alloc, value: 0x66u8)?;
-            emit_rex_opt(code: code, alloc: alloc, w: !f32, r: 1u8, b: b_reg, force_byte_reg: false)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 1u8, rm: b_reg))?;
-            // Clear upper 56 bits of dst before comparing (does not clobber xmm0/xmm1).
-            emit_rex_opt(code: code, alloc: alloc, w: false, r: dr, b: dr, force_byte_reg: false)?;
-            _ = code.push(alloc: alloc, value: 0x31u8)?;
-            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: dr))?;
-            // ucomisd/ucomiss xmm0, xmm1
-            if (!f32) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
-            _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2eu8)?; _ = code.push(alloc: alloc, value: 0xc1u8)?;
-            // setcc dr8
-            emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: dr, force_byte_reg: true)?;
-            _ = code.push(alloc: alloc, value: 0x0fu8)?;
-            _ = code.push(alloc: alloc, value: 0x90u8 + use_cc.encode_cc())?;
-            _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
-            // IEEE-754 unordered (PF=1) handling: `==` must be false (0), `!=` must be true (1).
-            if ((use_cc is .E) || (use_cc is .NE)) {
-                _ = code.push(alloc: alloc, value: 0x7bu8)?; // jnp .done
-                const patch_off = code.len();
-                _ = code.push(alloc: alloc, value: 0u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: dr, force_byte_reg: true)?;
-                _ = code.push(alloc: alloc, value: 0xc6u8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
-                _ = code.push(alloc: alloc, value: if (use_cc is .NE) { 1u8 } else { 0u8 })?;
-                _ = code.set(index: patch_off, value: Byte.truncate(value: code.len() - (patch_off + 1usize)));
-            }
+            encode_fpu_cmp(code: code, alloc: alloc, cc: cc, dst: d, lhs: l, rhs: r, f32: f32)?;
         }
         case .FpuConv(kind: k, dst: d, src: s): {
-            const dr = machir.phys_of(v: d);
-            const sr = machir.phys_of(v: s);
-            if (k == 0u8) {
-                // i64 -> f64: cvtsi2sd xmm0, sr; movq dr, xmm0
-                _ = code.push(alloc: alloc, value: 0xf2u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2au8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: dr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x7eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
-            } else if (k == 1u8 || k == 7u8) {
-                // u64 -> f64 (k==1) or u64 -> f32 (k==7) with exact round-to-nearest-even for >= 2^63.
-                const is_f32 = k == 7u8;
-                const pfx: Byte = if (is_f32) { 0xf3u8 } else { 0xf2u8 };
-                const tmp: UInt8 = if (sr == 0u8) { 1u8 } else { 0u8 };
-                // test sr, sr; js .large
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: sr, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x85u8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: sr, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0x78u8)?; // js
-                const js_off = code.len();
-                _ = code.push(alloc: alloc, value: 0u8)?;
-                // small path: cvtsi2sd/ss xmm0, sr; jmp .done
-                _ = code.push(alloc: alloc, value: pfx)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2au8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0xebu8)?; // jmp .done
-                const jmp_off = code.len();
-                _ = code.push(alloc: alloc, value: 0u8)?;
-                // .large:
-                _ = code.set(index: js_off, value: Byte.truncate(value: code.len() - (js_off + 1usize)));
-                if (sr >= 8u8) { _ = code.push(alloc: alloc, value: 0x41u8)?; }
-                _ = code.push(alloc: alloc, value: 0x50u8 + (sr & 7u8))?; // push sr
-                _ = code.push(alloc: alloc, value: 0x50u8 + tmp)?;        // push tmp
-                // mov tmp, sr
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: sr, b: tmp, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x89u8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: sr, rm: tmp))?;
-                // and tmp, 1
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: tmp, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x83u8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 4u8, rm: tmp))?;
-                _ = code.push(alloc: alloc, value: 0x01u8)?;
-                // shr sr, 1
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0xd1u8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 5u8, rm: sr))?;
-                // or sr, tmp
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: tmp, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x09u8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: tmp, rm: sr))?;
-                // cvtsi2sd/ss xmm0, sr; addsd/ss xmm0, xmm0
-                _ = code.push(alloc: alloc, value: pfx)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2au8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: pfx)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x58u8)?; _ = code.push(alloc: alloc, value: 0xc0u8)?;
-                _ = code.push(alloc: alloc, value: 0x58u8 + tmp)?;        // pop tmp
-                if (sr >= 8u8) { _ = code.push(alloc: alloc, value: 0x41u8)?; }
-                _ = code.push(alloc: alloc, value: 0x58u8 + (sr & 7u8))?; // pop sr
-                // .done: movq/movd dr, xmm0
-                _ = code.set(index: jmp_off, value: Byte.truncate(value: code.len() - (jmp_off + 1usize)));
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: !is_f32, r: 0u8, b: dr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x7eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
-            } else if (k == 2u8) {
-                // f64 -> i64: movq xmm0, sr; cvttsd2si dr, xmm0
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0xf2u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
-            } else if (k == 3u8 || k == 9u8) {
-                // f64 -> u64 (k==3) or f32 -> u64 (k==9) handling values >= 2^63 via threshold subtraction + btc dr, 63.
-                const is_f32 = k == 9u8;
-                const pfx: Byte = if (is_f32) { 0xf3u8 } else { 0xf2u8 };
-                const tmp: UInt8 = if (dr == 0u8) { 1u8 } else { 0u8 };
-                // movq/movd xmm0, sr
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: !is_f32, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                // Load 2^63 threshold into xmm1 using saved tmp
-                _ = code.push(alloc: alloc, value: 0x50u8 + tmp)?; // push tmp
-                if (is_f32) {
-                    _ = code.push(alloc: alloc, value: 0xb8u8 + tmp)?;
-                    emit_le32(code: code, alloc: alloc, v: 0x5f000000u32)?;
-                } else {
-                    _ = code.push(alloc: alloc, value: 0x48u8)?;
-                    _ = code.push(alloc: alloc, value: 0xb8u8 + tmp)?;
-                    emit_le64(code: code, alloc: alloc, v: 0x43e0000000000000u64)?;
-                }
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: !is_f32, r: 1u8, b: tmp, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 1u8, rm: tmp))?;
-                _ = code.push(alloc: alloc, value: 0x58u8 + tmp)?; // pop tmp
-                // ucomisd/ucomiss xmm0, xmm1; jae .large
-                if (!is_f32) { _ = code.push(alloc: alloc, value: 0x66u8)?; }
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2eu8)?; _ = code.push(alloc: alloc, value: 0xc1u8)?;
-                _ = code.push(alloc: alloc, value: 0x73u8)?; // jae
-                const jae_off = code.len();
-                _ = code.push(alloc: alloc, value: 0u8)?;
-                // small path: cvttsd2si/cvttss2si dr, xmm0; jmp .done
-                _ = code.push(alloc: alloc, value: pfx)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
-                _ = code.push(alloc: alloc, value: 0xebu8)?; // jmp .done
-                const jmp_off = code.len();
-                _ = code.push(alloc: alloc, value: 0u8)?;
-                // .large: subsd/subss xmm0, xmm1; cvttsd2si/cvttss2si dr, xmm0; btc dr, 63
-                _ = code.set(index: jae_off, value: Byte.truncate(value: code.len() - (jae_off + 1usize)));
-                _ = code.push(alloc: alloc, value: pfx)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x5cu8)?; _ = code.push(alloc: alloc, value: 0xc1u8)?;
-                _ = code.push(alloc: alloc, value: pfx)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: dr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0xbau8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 7u8, rm: dr))?;
-                _ = code.push(alloc: alloc, value: 63u8)?;
-                _ = code.set(index: jmp_off, value: Byte.truncate(value: code.len() - (jmp_off + 1usize)));
-            } else if (k == 4u8) {
-                // f32 -> f64
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0xf3u8)?; _ = code.push(alloc: alloc, value: 0x0fu8)?;
-                _ = code.push(alloc: alloc, value: 0x5au8)?; _ = code.push(alloc: alloc, value: 0xc0u8)?;
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: dr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x7eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
-            } else if (k == 5u8) {
-                // f64 -> f32
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0xf2u8)?; _ = code.push(alloc: alloc, value: 0x0fu8)?;
-                _ = code.push(alloc: alloc, value: 0x5au8)?; _ = code.push(alloc: alloc, value: 0xc0u8)?;
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: dr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x7eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
-            } else if (k == 6u8) {
-                // i64 -> f32: cvtsi2ss xmm0, sr; movd dr, xmm0
-                _ = code.push(alloc: alloc, value: 0xf3u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2au8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: dr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x7eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: dr))?;
-            } else {
-                // f32 -> i64: movd xmm0, sr; cvttss2si dr, xmm0
-                _ = code.push(alloc: alloc, value: 0x66u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: false, r: 0u8, b: sr, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x6eu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: 0u8, rm: sr))?;
-                _ = code.push(alloc: alloc, value: 0xf3u8)?;
-                emit_rex_opt(code: code, alloc: alloc, w: true, r: dr, b: 0u8, force_byte_reg: false)?;
-                _ = code.push(alloc: alloc, value: 0x0fu8)?; _ = code.push(alloc: alloc, value: 0x2cu8)?;
-                _ = code.push(alloc: alloc, value: modrm(mod_bits: 3u8, reg: dr, rm: 0u8))?;
-            }
+            encode_fpu_conv(code: code, alloc: alloc, k: k, dst: d, src: s)?;
         }
         case .IMulRR(dst: d, src: s, size: sz): {
             const dr = machir.phys_of(v: d);
@@ -1414,10 +1461,92 @@ function test_codegen_to_static_pie_elf_end_to_end(tc: *testing.TestContext) {
     // Actually execute the freshly generated Static-PIE Linux x86-64 executable and assert exit code == 42!
     var sys_io = io.SystemIo.init();
     const real_io = sys_io.io();
-    const tmp_path = "/tmp/tmz_x86_64_live_test_42";
+    var rand_bytes: [8usize]Byte;
+    _ = os.getrandom(buf: rand_bytes[0usize:8usize], flags: 0usize).expect(message: "getrandom");
+    var tmp_str = collections.String.init();
+    defer tmp_str.deinit(alloc: alloc);
+    _ = tmp_str.push_str(alloc: alloc, text: "/tmp/tmz_x86_64_live_").expect(message: "tmp");
+    const hex_chars = "0123456789abcdef";
+    var ri = 0usize;
+    for (ri < 8usize) {
+        const b = rand_bytes[ri];
+        _ = tmp_str.push_byte(alloc: alloc, b: hex_chars[USize(value: b >> 4u8)]).expect(message: "hex");
+        _ = tmp_str.push_byte(alloc: alloc, b: hex_chars[USize(value: b & 0xfu8)]).expect(message: "hex");
+        ri++;
+    }
+    const tmp_path = tmp_str.as_bytes();
     _ = fs.write_file_with_mode(ctx: real_io, path: tmp_path, data: exe, mode: 0o755usize).expect(message: "write exe");
     defer { _ = fs.remove_file(ctx: real_io, path: tmp_path); }
     const st = process.run_simple(ctx: real_io, program_path: tmp_path).expect(message: "run exe");
     testing.expect_true(cond: st.exited(), message: "exited cleanly");
     testing.expect_eq_i64(actual: Int64(value: st.code()), expected: 42i64, message: "exit code 20+22=42");
+}
+
+function assert_bytes_eq(got: []const Byte, expected: []const Byte, label: []const Byte) {
+    testing.expect_eq_u64(actual: UInt64(value: len(value: got)), expected: UInt64(value: len(value: expected)), message: label);
+    var i = 0usize;
+    for (i < len(value: expected)) {
+        testing.expect_eq_u64(actual: UInt64(value: got[i]), expected: UInt64(value: expected[i]), message: label);
+        i++;
+    }
+}
+
+function check_encode_bytes(
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    inst: machir.MachInst,
+    expected: []const Byte,
+    label: []const Byte,
+) {
+    var saved_empty: [0usize]UInt8 = [0usize]UInt8{};
+    var code = collections.vec_empty<Byte>();
+    defer code.deinit(alloc: alloc);
+    var relocs = collections.vec_empty<tmz_binfmt.elf64.Reloc>();
+    defer relocs.deinit(alloc: alloc);
+    var fixups = collections.vec_empty<BranchFixup>();
+    defer fixups.deinit(alloc: alloc);
+    encode_inst(
+        alloc: alloc, inst: inst, is_start: false, saved_regs: saved_empty[0usize:0usize],
+        needs_canary: false, canary_off: 0i32, interner: interner, code: &code, relocs: &relocs, fixups: &fixups,
+    ).expect(message: "encode");
+    assert_bytes_eq(got: code.as_slice(), expected: expected, label: label);
+}
+
+@test
+function test_encode_rex_sib_disp_and_xmm_bytes(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
+    defer interner.deinit(alloc: alloc);
+
+    const e0: [5usize]Byte = [5usize]Byte{0x66u8, 0x48u8, 0x0fu8, 0x6eu8, 0xc7u8};
+    const e1: [5usize]Byte = [5usize]Byte{0x66u8, 0x41u8, 0x0fu8, 0x6eu8, 0xc8u8};
+    const e2: [5usize]Byte = [5usize]Byte{0x66u8, 0x48u8, 0x0fu8, 0x7eu8, 0xc0u8};
+    const e3: [5usize]Byte = [5usize]Byte{0x66u8, 0x41u8, 0x0fu8, 0x7eu8, 0xd1u8};
+    const e4: [4usize]Byte = [4usize]Byte{0x48u8, 0x8bu8, 0x04u8, 0x24u8};
+    const e5: [4usize]Byte = [4usize]Byte{0x48u8, 0x8bu8, 0x45u8, 0x00u8};
+    const e6: [4usize]Byte = [4usize]Byte{0x48u8, 0x8bu8, 0x45u8, 0x80u8};
+    const e7: [4usize]Byte = [4usize]Byte{0x48u8, 0x8bu8, 0x45u8, 0x7fu8};
+    const e8: [7usize]Byte = [7usize]Byte{0x48u8, 0x8bu8, 0x85u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8};
+    const e9: [4usize]Byte = [4usize]Byte{0x49u8, 0x8bu8, 0x04u8, 0x24u8};
+    const e10: [4usize]Byte = [4usize]Byte{0x49u8, 0x8bu8, 0x45u8, 0x00u8};
+
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovGprToXmm(xmm: 0u8, src: machir.phys_vreg(reg: machir.REG_RDI), is_f32: false), expected: e0[0usize:5usize], label: "movq xmm0, rdi");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovGprToXmm(xmm: 1u8, src: machir.phys_vreg(reg: machir.REG_R8), is_f32: true), expected: e1[0usize:5usize], label: "movd xmm1, r8d");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovXmmToGpr(dst: machir.phys_vreg(reg: machir.REG_RAX), xmm: 0u8, is_f32: false), expected: e2[0usize:5usize], label: "movq rax, xmm0");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovXmmToGpr(dst: machir.phys_vreg(reg: machir.REG_R9), xmm: 2u8, is_f32: true), expected: e3[0usize:5usize], label: "movd r9d, xmm2");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_RSP), disp: 0i32, size: 8u8), expected: e4[0usize:4usize], label: "mov rax, [rsp]");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_RBP), disp: 0i32, size: 8u8), expected: e5[0usize:4usize], label: "mov rax, [rbp+0]");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_RBP), disp: -128i32, size: 8u8), expected: e6[0usize:4usize], label: "mov rax, [rbp-128]");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_RBP), disp: 127i32, size: 8u8), expected: e7[0usize:4usize], label: "mov rax, [rbp+127]");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_RBP), disp: 128i32, size: 8u8), expected: e8[0usize:7usize], label: "mov rax, [rbp+128]");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_R12), disp: 0i32, size: 8u8), expected: e9[0usize:4usize], label: "mov rax, [r12]");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_R13), disp: 0i32, size: 8u8), expected: e10[0usize:4usize], label: "mov rax, [r13+0]");
+
+    // Direct XMM2-XMM15 register encodings (REX.R / REX.B after mandatory SSE prefix!)
+    const ex0: [4usize]Byte = [4usize]Byte{0x45u8, 0x0fu8, 0x28u8, 0xcau8}; // movaps xmm9, xmm10
+    const ex1: [5usize]Byte = [5usize]Byte{0xf2u8, 0x45u8, 0x0fu8, 0x58u8, 0xd4u8}; // addsd xmm10, xmm12
+    const ex2: [5usize]Byte = [5usize]Byte{0xf3u8, 0x44u8, 0x0fu8, 0x59u8, 0xd2u8}; // mulss xmm10, xmm2
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .XmmMovRR(dst: 9u8, src: 10u8), expected: ex0[0usize:4usize], label: "movaps xmm9, xmm10");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .XmmBinOp(op: 0u8, dst: 10u8, src: 12u8, is_f32: false), expected: ex1[0usize:5usize], label: "addsd xmm10, xmm12");
+    check_encode_bytes(alloc: alloc, interner: &interner, inst: .XmmBinOp(op: 2u8, dst: 10u8, src: 2u8, is_f32: true), expected: ex2[0usize:5usize], label: "mulss xmm10, xmm2");
 }

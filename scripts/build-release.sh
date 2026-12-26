@@ -4,6 +4,7 @@
 # enforces 3-stage bit-for-bit fixed point (sha256(stage2) == sha256(stage3)),
 # and emits reproducible .tar.zst archives, SPDX 2.3 SBOM, and SHA256SUMS.
 set -eu
+umask 0022
 
 VERSION=""
 OUT_DIR="dist"
@@ -203,11 +204,19 @@ EOF
 	cd "${BUILD_SRC}"
 	"${BOOTSTRAP_BIN}" build packages/tmz_cli -o "${WORK_DIR}/s1/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
 
-	"${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
-	"${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+	"${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+	P2_CLI=$!
+	"${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+	P2_LSP=$!
+	wait "${P2_CLI}"
+	wait "${P2_LSP}"
 
-	"${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
-	"${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+	"${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+	P3_CLI=$!
+	"${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+	P3_LSP=$!
+	wait "${P3_CLI}"
+	wait "${P3_LSP}"
 )
 
 H2_CLI="$(sha256sum "${WORK_DIR}/s2/temzunari" | awk '{print $1}')"
@@ -227,7 +236,7 @@ printf '  [OK] 3-stage fixed point verified (temzunari=%s, temzunari-lsp=%s)\n' 
 
 cp "${WORK_DIR}/s3/temzunari" "${STAGE_DIR}/bin/temzunari"
 cp "${WORK_DIR}/s3/temzunari-lsp" "${STAGE_DIR}/bin/temzunari-lsp"
-chmod 0755 "${STAGE_DIR}/bin/temzunari" "${STAGE_DIR}/bin/temzunari-lsp"
+chmod 0755 "${STAGE_DIR}" "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/temzunari" "${STAGE_DIR}/bin/temzunari-lsp"
 
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 	GOT_VER="$("${STAGE_DIR}/bin/temzunari" version)"
@@ -258,6 +267,7 @@ tar --sort=name \
 SRC_STAGE="${WORK_DIR}/src-stage"
 SRC_ROOT="${SRC_STAGE}/temzunari-${VERSION}-src"
 mkdir -p "${SRC_ROOT}"
+chmod 0755 "${SRC_ROOT}"
 git archive --format=tar "${COMMIT}" | tar -xf - -C "${SRC_ROOT}"
 tar --sort=name \
 	--mtime="@${SOURCE_DATE_EPOCH}" \

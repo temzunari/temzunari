@@ -7,6 +7,7 @@ import std.collections;
 import std.mem;
 import std.option;
 import std.result;
+import std.testing;
 import builtin;
 import tmz_core;
 import tmz_front;
@@ -49,6 +50,12 @@ function scalar_ir_ty(alloc: mem.Allocator, prog: *tmz_sema.symbols.Program, lay
         default: {
             const sz = size_of_ty(alloc: alloc, prog: prog, lay: lay, ty: ty);
             if (sz == 0u64) { return .Void; }
+            if (sz <= 8u64) {
+                const info = tmz_sema.layout.classify_sysv_abi(eng: lay, alloc: alloc, prog: prog, ty: ty);
+                if (!info.is_memory && (info.lo is .Sse)) {
+                    return if (sz <= 4u64) { ir.IrTy.F32 } else { ir.IrTy.F64 };
+                }
+            }
             if (sz == 1u64) { return .I8; }
             if (sz == 2u64) { return .I16; }
             if (sz == 4u64) { return .I32; }
@@ -63,6 +70,25 @@ function hi_word_ir_ty(sz: UInt64): ir.IrTy {
     if (rem <= 2u64) { return .I16; }
     if (rem <= 4u64) { return .I32; }
     return .I64;
+}
+
+function sysv_pair_ir_tys(
+    alloc: mem.Allocator,
+    prog: *tmz_sema.symbols.Program,
+    lay: *tmz_sema.layout.LayoutEngine,
+    ty: UInt32,
+    sz: UInt64,
+): (ir.IrTy, ir.IrTy) {
+    const info = tmz_sema.layout.classify_sysv_abi(eng: lay, alloc: alloc, prog: prog, ty: ty);
+    var lo_t = ir.IrTy.I64;
+    if (!info.is_memory && (info.lo is .Sse)) {
+        lo_t = .F64;
+    }
+    var hi_t = hi_word_ir_ty(sz: sz);
+    if (!info.is_memory && (info.hi is .Sse)) {
+        hi_t = if (sz <= 12u64) { ir.IrTy.F32 } else { ir.IrTy.F64 };
+    }
+    return (lo_t, hi_t);
 }
 
 function size_of_ty(alloc: mem.Allocator, prog: *tmz_sema.symbols.Program, lay: *tmz_sema.layout.LayoutEngine, ty: UInt32): UInt64 {
@@ -105,7 +131,12 @@ function eval_rodata_scalar(
         case .IntLit(val: v, suffix: _): { return .Some(v); }
         case .ByteLit(val: b): { return .Some(UInt64(value: b)); }
         case .BoolLit(val: b): { return .Some(if (b) { 1u64 } else { 0u64 }); }
-        case .FloatLit(val: f, suffix: _): { return .Some(builtin.f64_to_bits(value: f)); }
+        case .FloatLit(val: f, suffix: suf): {
+            if (suf is .F32) {
+                return .Some(UInt64(value: builtin.f32_to_bits(value: Float32(value: f))));
+            }
+            return .Some(builtin.f64_to_bits(value: f));
+        }
         case .Paren(inner: inner): { return eval_rodata_scalar(prog: prog, cmod_id: cmod_id, expr_idx: inner, depth: depth + 1u32); }
         case .Unary(op: op, operand: o): {
             if let .Some(v) = eval_rodata_scalar(prog: prog, cmod_id: cmod_id, expr_idx: o, depth: depth + 1u32) {
@@ -343,6 +374,108 @@ public function lower_mir_to_ir(
     return .Ok(out);
 }
 
+/// Emit all incoming SysV AMD64 ABI `FuncParam` instructions before any Store/MemCopy
+/// so live argument registers (RDI..R9 / XMM0..XMM7) are never clobbered by copies.
+function emit_func_entry_params(
+    alloc: mem.Allocator,
+    prog: *tmz_sema.symbols.Program,
+    lay: *tmz_sema.layout.LayoutEngine,
+    mf: *const mir.MirFunc,
+    irf: *ir.IrFunc,
+    local_slots: []const UInt32,
+    is_sret: Bool,
+): result.Result<UInt32, mem.AllocError> {
+    var sret_ptr_val = ir.NO_VAL;
+    var pidx = 0u32;
+    if (is_sret) {
+        _ = irf.param_tys.push(alloc: alloc, value: .Ptr)?;
+        _ = irf.param_mem_sizes.push(alloc: alloc, value: 0u32)?;
+        sret_ptr_val = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .FuncParam(param_idx: 0u32))?;
+        pidx = 1u32;
+    }
+    var p_local_idx = collections.vec_empty<USize>();
+    var p_sz = collections.vec_empty<UInt64>();
+    var p_val0 = collections.vec_empty<UInt32>();
+    var p_val1 = collections.vec_empty<UInt32>();
+    var p_ir_ty = collections.vec_empty<ir.IrTy>();
+    defer p_local_idx.deinit(alloc: alloc);
+    defer p_sz.deinit(alloc: alloc);
+    defer p_val0.deinit(alloc: alloc);
+    defer p_val1.deinit(alloc: alloc);
+    defer p_ir_ty.deinit(alloc: alloc);
+
+    var k = 0usize;
+    for (k < mf.locals.len()) {
+        const loc = mf.locals.as_slice()[k];
+        if (loc.is_param) {
+            const psz = size_of_ty(alloc: alloc, prog: prog, lay: lay, ty: loc.ty);
+            if (psz == 0u64) {
+                // zero-sized parameter consumes no ABI register/slot
+            } else if (psz <= 8u64) {
+                const pty = scalar_ir_ty(alloc: alloc, prog: prog, lay: lay, ty: loc.ty);
+                _ = irf.param_tys.push(alloc: alloc, value: pty)?;
+                _ = irf.param_mem_sizes.push(alloc: alloc, value: 0u32)?;
+                const pval = irf.emit(alloc: alloc, bb: 0u32, ty: pty, op: .FuncParam(param_idx: pidx))?;
+                _ = p_local_idx.push(alloc: alloc, value: k)?;
+                _ = p_sz.push(alloc: alloc, value: psz)?;
+                _ = p_val0.push(alloc: alloc, value: pval)?;
+                _ = p_val1.push(alloc: alloc, value: ir.NO_VAL)?;
+                _ = p_ir_ty.push(alloc: alloc, value: pty)?;
+                pidx++;
+            } else if (psz <= 16u64) {
+                const pair = sysv_pair_ir_tys(alloc: alloc, prog: prog, lay: lay, ty: loc.ty, sz: psz);
+                const lo_t = pair.0;
+                const hi_t = pair.1;
+                _ = irf.param_tys.push(alloc: alloc, value: lo_t)?;
+                _ = irf.param_mem_sizes.push(alloc: alloc, value: 0u32)?;
+                _ = irf.param_tys.push(alloc: alloc, value: hi_t)?;
+                _ = irf.param_mem_sizes.push(alloc: alloc, value: 0u32)?;
+                const p0 = irf.emit(alloc: alloc, bb: 0u32, ty: lo_t, op: .FuncParam(param_idx: pidx))?;
+                const p1 = irf.emit(alloc: alloc, bb: 0u32, ty: hi_t, op: .FuncParam(param_idx: pidx + 1u32))?;
+                _ = p_local_idx.push(alloc: alloc, value: k)?;
+                _ = p_sz.push(alloc: alloc, value: psz)?;
+                _ = p_val0.push(alloc: alloc, value: p0)?;
+                _ = p_val1.push(alloc: alloc, value: p1)?;
+                _ = p_ir_ty.push(alloc: alloc, value: hi_t)?;
+                pidx += 2u32;
+            } else {
+                // SysV AMD64 ABI §3.2.3 MEMORY class: passed by value on caller stack
+                _ = irf.param_tys.push(alloc: alloc, value: .Ptr)?;
+                _ = irf.param_mem_sizes.push(alloc: alloc, value: UInt32.truncate(value: psz))?;
+                const psrc = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .FuncParam(param_idx: pidx))?;
+                _ = p_local_idx.push(alloc: alloc, value: k)?;
+                _ = p_sz.push(alloc: alloc, value: psz)?;
+                _ = p_val0.push(alloc: alloc, value: psrc)?;
+                _ = p_val1.push(alloc: alloc, value: ir.NO_VAL)?;
+                _ = p_ir_ty.push(alloc: alloc, value: .Ptr)?;
+                pidx++;
+            }
+        }
+        k++;
+    }
+
+    var pi_s = 0usize;
+    for (pi_s < p_local_idx.len()) {
+        const lk = p_local_idx.as_slice()[pi_s];
+        const psz = p_sz.as_slice()[pi_s];
+        const v0 = p_val0.as_slice()[pi_s];
+        const v1 = p_val1.as_slice()[pi_s];
+        const pty = p_ir_ty.as_slice()[pi_s];
+        const addr = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .StackAddr(slot: local_slots[lk], offset: 0i32))?;
+        if (psz <= 8u64) {
+            _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .Store(addr: addr, val: v0, val_ty: pty, is_volatile: false))?;
+        } else if (psz <= 16u64) {
+            _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .Store(addr: addr, val: v0, val_ty: .I64, is_volatile: false))?;
+            const a1 = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .StackAddr(slot: local_slots[lk], offset: 8i32))?;
+            _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .Store(addr: a1, val: v1, val_ty: pty, is_volatile: false))?;
+        } else {
+            _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .MemCopy(dst: addr, src: v0, size: psz))?;
+        }
+        pi_s++;
+    }
+    return .Ok(sret_ptr_val);
+}
+
 function lower_mir_func(
     alloc: mem.Allocator,
     prog: *tmz_sema.symbols.Program,
@@ -355,7 +488,19 @@ function lower_mir_func(
 ): result.Result<ir.IrFunc, mem.AllocError> {
     const ret_sz = size_of_ty(alloc: alloc, prog: prog, lay: lay, ty: mf.ret_ty);
     const is_sret = ret_sz > 16u64;
-    const rty = if (is_sret) { ir.IrTy.Ptr } else if (ret_sz == 0u64) { ir.IrTy.Void } else if (ret_sz > 8u64) { ir.IrTy.I64 } else { scalar_ir_ty(alloc: alloc, prog: prog, lay: lay, ty: mf.ret_ty) };
+    var rty = ir.IrTy.Void;
+    var rty2 = ir.IrTy.Void;
+    if (is_sret) {
+        rty = .Ptr;
+    } else if (ret_sz == 0u64) {
+        rty = .Void;
+    } else if (ret_sz > 8u64) {
+        const pair = sysv_pair_ir_tys(alloc: alloc, prog: prog, lay: lay, ty: mf.ret_ty, sz: ret_sz);
+        rty = pair.0;
+        rty2 = pair.1;
+    } else {
+        rty = scalar_ir_ty(alloc: alloc, prog: prog, lay: lay, ty: mf.ret_ty);
+    }
     var irf = ir.IrFunc.init(alloc: alloc, link_name: mf.link_name.as_bytes(), ret_ty: rty)?;
     errdefer irf.deinit(alloc: alloc);
     if (USize(value: mf.inst_id) < unit.instances.len()) {
@@ -366,9 +511,7 @@ function lower_mir_func(
         }
     }
     irf.has_sret = is_sret;
-    if (!is_sret && ret_sz > 8u64) {
-        irf.ret_ty2 = .I64;
-    }
+    irf.ret_ty2 = rty2;
 
     // Allocate stack slots for every MIR local (Mem2Reg/SROA promotes scalars in ir_opt!)
     var local_slots = collections.vec_empty<UInt32>();
@@ -390,92 +533,12 @@ function lower_mir_func(
         bi++;
     }
 
-    // Incoming parameter unpacking in block 0 (full SysV AMD64 ABI!):
-    // Emit ALL FuncParam instructions FIRST before any Store/MemCopy so live ABI arg registers
-    // (RDI, RSI, RDX, RCX, R8, R9) are never clobbered by MemCopy temporaries!
-    var sret_ptr_val = ir.NO_VAL;
-    if (mf.blocks.len() > 0usize) {
-        var pidx = 0u32;
-        if (is_sret) {
-            _ = irf.param_tys.push(alloc: alloc, value: .Ptr)?;
-            sret_ptr_val = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .FuncParam(param_idx: 0u32))?;
-            pidx = 1u32;
-        }
-        var p_local_idx = collections.vec_empty<USize>();
-        var p_sz = collections.vec_empty<UInt64>();
-        var p_val0 = collections.vec_empty<UInt32>();
-        var p_val1 = collections.vec_empty<UInt32>();
-        var p_ir_ty = collections.vec_empty<ir.IrTy>();
-        defer p_local_idx.deinit(alloc: alloc);
-        defer p_sz.deinit(alloc: alloc);
-        defer p_val0.deinit(alloc: alloc);
-        defer p_val1.deinit(alloc: alloc);
-        defer p_ir_ty.deinit(alloc: alloc);
-
-        var k = 0usize;
-        for (k < mf.locals.len()) {
-            const loc = mf.locals.as_slice()[k];
-            if (loc.is_param) {
-                const psz = size_of_ty(alloc: alloc, prog: prog, lay: lay, ty: loc.ty);
-                if (psz == 0u64) {
-                    // zero-sized parameter consumes no ABI register/slot
-                } else if (psz <= 8u64) {
-                    const pty = scalar_ir_ty(alloc: alloc, prog: prog, lay: lay, ty: loc.ty);
-                    _ = irf.param_tys.push(alloc: alloc, value: pty)?;
-                    const pval = irf.emit(alloc: alloc, bb: 0u32, ty: pty, op: .FuncParam(param_idx: pidx))?;
-                    _ = p_local_idx.push(alloc: alloc, value: k)?;
-                    _ = p_sz.push(alloc: alloc, value: psz)?;
-                    _ = p_val0.push(alloc: alloc, value: pval)?;
-                    _ = p_val1.push(alloc: alloc, value: ir.NO_VAL)?;
-                    _ = p_ir_ty.push(alloc: alloc, value: pty)?;
-                    pidx++;
-                } else if (psz <= 16u64) {
-                    const hi_t = hi_word_ir_ty(sz: psz);
-                    _ = irf.param_tys.push(alloc: alloc, value: .I64)?;
-                    _ = irf.param_tys.push(alloc: alloc, value: hi_t)?;
-                    const p0 = irf.emit(alloc: alloc, bb: 0u32, ty: .I64, op: .FuncParam(param_idx: pidx))?;
-                    const p1 = irf.emit(alloc: alloc, bb: 0u32, ty: hi_t, op: .FuncParam(param_idx: pidx + 1u32))?;
-                    _ = p_local_idx.push(alloc: alloc, value: k)?;
-                    _ = p_sz.push(alloc: alloc, value: psz)?;
-                    _ = p_val0.push(alloc: alloc, value: p0)?;
-                    _ = p_val1.push(alloc: alloc, value: p1)?;
-                    _ = p_ir_ty.push(alloc: alloc, value: hi_t)?;
-                    pidx += 2u32;
-                } else {
-                    _ = irf.param_tys.push(alloc: alloc, value: .Ptr)?;
-                    const psrc = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .FuncParam(param_idx: pidx))?;
-                    _ = p_local_idx.push(alloc: alloc, value: k)?;
-                    _ = p_sz.push(alloc: alloc, value: psz)?;
-                    _ = p_val0.push(alloc: alloc, value: psrc)?;
-                    _ = p_val1.push(alloc: alloc, value: ir.NO_VAL)?;
-                    _ = p_ir_ty.push(alloc: alloc, value: .Ptr)?;
-                    pidx++;
-                }
-            }
-            k++;
-        }
-
-        // Now store / MemCopy captured parameter values into their local stack slots
-        var pi_s = 0usize;
-        for (pi_s < p_local_idx.len()) {
-            const lk = p_local_idx.as_slice()[pi_s];
-            const psz = p_sz.as_slice()[pi_s];
-            const v0 = p_val0.as_slice()[pi_s];
-            const v1 = p_val1.as_slice()[pi_s];
-            const pty = p_ir_ty.as_slice()[pi_s];
-            const addr = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .StackAddr(slot: local_slots.as_slice()[lk], offset: 0i32))?;
-            if (psz <= 8u64) {
-                _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .Store(addr: addr, val: v0, val_ty: pty, is_volatile: false))?;
-            } else if (psz <= 16u64) {
-                _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .Store(addr: addr, val: v0, val_ty: .I64, is_volatile: false))?;
-                const a1 = irf.emit(alloc: alloc, bb: 0u32, ty: .Ptr, op: .StackAddr(slot: local_slots.as_slice()[lk], offset: 8i32))?;
-                _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .Store(addr: a1, val: v1, val_ty: pty, is_volatile: false))?;
-            } else {
-                _ = irf.emit(alloc: alloc, bb: 0u32, ty: .Void, op: .MemCopy(dst: addr, src: v0, size: psz))?;
-            }
-            pi_s++;
-        }
-    }
+    // Incoming parameter unpacking in block 0 (full SysV AMD64 ABI!)
+    const sret_ptr_val = if (mf.blocks.len() > 0usize) {
+        emit_func_entry_params(alloc: alloc, prog: prog, lay: lay, mf: mf, irf: &irf, local_slots: local_slots.as_slice(), is_sret: is_sret)?
+    } else {
+        ir.NO_VAL
+    };
 
     // Lower each MIR block
     bi = 0usize;
@@ -604,9 +667,11 @@ function lower_mir_func(
                                 if let .Ok(lid) = lay.layout_id_of(alloc: alloc, prog: prog, ty: agg_ty) {
                                     const tag_sz = lay.layouts_slice()[USize(value: lid)].tag_size;
                                     const p_off = lay.layouts_slice()[USize(value: lid)].payload_offset;
-                                    const tag_ir: ir.IrTy = if (tag_sz <= 1u64) { ir.IrTy.I8 } else if (tag_sz == 2u64) { ir.IrTy.I16 } else { ir.IrTy.I32 };
-                                    const tv = irf.emit(alloc: alloc, bb: cur_bb, ty: tag_ir, op: .ConstInt(val: UInt64(value: tag)))?;
-                                    _ = irf.emit(alloc: alloc, bb: cur_bb, ty: .Void, op: .Store(addr: dst_addr, val: tv, val_ty: tag_ir, is_volatile: false))?;
+                                    if (tag_sz > 0u64) {
+                                        const tag_ir: ir.IrTy = if (tag_sz == 1u64) { ir.IrTy.I8 } else if (tag_sz == 2u64) { ir.IrTy.I16 } else { ir.IrTy.I32 };
+                                        const tv = irf.emit(alloc: alloc, bb: cur_bb, ty: tag_ir, op: .ConstInt(val: UInt64(value: tag)))?;
+                                        _ = irf.emit(alloc: alloc, bb: cur_bb, ty: .Void, op: .Store(addr: dst_addr, val: tv, val_ty: tag_ir, is_volatile: false))?;
+                                    }
                                     if (USize(value: tag) < lay.layouts_slice()[USize(value: lid)].variants.len()) {
                                         const vfields_len = lay.layouts_slice()[USize(value: lid)].variants.as_slice()[USize(value: tag)].fields.len();
                                         var ei = 0usize;
@@ -700,9 +765,18 @@ function lower_mir_func(
                             if let .Ok(lid) = lay.layout_id_of(alloc: alloc, prog: prog, ty: pl.ty) {
                                 tag_sz = lay.layouts_slice()[USize(value: lid)].tag_size;
                             }
-                            const tir: ir.IrTy = if (tag_sz <= 1u64) { ir.IrTy.I8 } else if (tag_sz == 2u64) { ir.IrTy.I16 } else { ir.IrTy.I32 };
-                            const raw_tag = irf.emit(alloc: alloc, bb: cur_bb, ty: tir, op: .Load(addr: pa, is_volatile: false))?;
-                            const zext = if (tir is .I32) { raw_tag } else { irf.emit(alloc: alloc, bb: cur_bb, ty: .I32, op: .ZExt(a: raw_tag))? };
+                            var zext = ir.NO_VAL;
+                            if (tag_sz == 0u64) {
+                                zext = irf.emit(alloc: alloc, bb: cur_bb, ty: .I32, op: .ConstInt(val: 0u64))?;
+                            } else {
+                                const tir: ir.IrTy = if (tag_sz == 1u64) { ir.IrTy.I8 } else if (tag_sz == 2u64) { ir.IrTy.I16 } else { ir.IrTy.I32 };
+                                const raw_tag = irf.emit(alloc: alloc, bb: cur_bb, ty: tir, op: .Load(addr: pa, is_volatile: false))?;
+                                if (tir is .I32) {
+                                    zext = raw_tag;
+                                } else {
+                                    zext = irf.emit(alloc: alloc, bb: cur_bb, ty: .I32, op: .ZExt(a: raw_tag))?;
+                                }
+                            }
                             _ = irf.emit(alloc: alloc, bb: cur_bb, ty: .Void, op: .Store(addr: dst_addr, val: zext, val_ty: .I32, is_volatile: false))?;
                         }
                         case .MakeDyn(data_ptr: dp, vtable_idx: vidx, dst_ty: _): {
@@ -837,7 +911,7 @@ function lower_mir_func(
                     var rval2 = ir.NO_VAL;
                     if (ret_sz > 8u64) {
                         const raddr2 = irf.emit(alloc: alloc, bb: cur_bb, ty: .Ptr, op: .StackAddr(slot: local_slots.as_slice()[0usize], offset: 8i32))?;
-                        rval2 = irf.emit(alloc: alloc, bb: cur_bb, ty: hi_word_ir_ty(sz: ret_sz), op: .Load(addr: raddr2, is_volatile: false))?;
+                        rval2 = irf.emit(alloc: alloc, bb: cur_bb, ty: rty2, op: .Load(addr: raddr2, is_volatile: false))?;
                     }
                     if let .Some(b) = irf.blocks.get_mut_ptr(index: USize(value: cur_bb)) { b.term = .Ret(val: rval, val2: rval2); }
                 }
@@ -946,21 +1020,19 @@ function lower_call_term(
                     const v = lower_scalar_operand(alloc: alloc, prog: prog, lay: lay, unit: unit, irf: irf, mf: mf, mir_prog: mir_prog, ir_mod: ir_mod, local_slots: local_slots, interner: interner, bb: bb, op: aop)?;
                     _ = cargs.push(alloc: alloc, value: v)?;
                 } else if (asz <= 16u64) {
-                    // Pass 9..16B aggregate in TWO ABI register/stack slots
+                    // Pass 9..16B aggregate in TWO ABI register/stack slots (SysV §3.2.3)
+                    const apair = sysv_pair_ir_tys(alloc: alloc, prog: prog, lay: lay, ty: apl.ty, sz: asz);
                     const aa = lower_place_addr(alloc: alloc, prog: prog, lay: lay, unit: unit, irf: irf, mf: mf, local_slots: local_slots, interner: interner, bb: bb, place: apl)?;
-                    const w0 = irf.emit(alloc: alloc, bb: bb, ty: .I64, op: .Load(addr: aa, is_volatile: false))?;
+                    const w0 = irf.emit(alloc: alloc, bb: bb, ty: apair.0, op: .Load(addr: aa, is_volatile: false))?;
                     const aa1 = add_const_offset(alloc: alloc, irf: irf, bb: bb, base: aa, off: 8u64)?;
-                    const w1 = irf.emit(alloc: alloc, bb: bb, ty: hi_word_ir_ty(sz: asz), op: .Load(addr: aa1, is_volatile: false))?;
+                    const w1 = irf.emit(alloc: alloc, bb: bb, ty: apair.1, op: .Load(addr: aa1, is_volatile: false))?;
                     _ = cargs.push(alloc: alloc, value: w0)?;
                     _ = cargs.push(alloc: alloc, value: w1)?;
                 } else {
-                    // >16B aggregate: copy into temporary caller stack slot and pass pointer
-                    const al = align_of_ty(alloc: alloc, prog: prog, lay: lay, ty: apl.ty);
-                    const tmp_sl = irf.add_slot(alloc: alloc, size: asz, align: al, is_sret: false)?;
-                    const tmp_addr = irf.emit(alloc: alloc, bb: bb, ty: .Ptr, op: .StackAddr(slot: tmp_sl, offset: 0i32))?;
+                    // SysV AMD64 ABI §3.2.3 MEMORY class (>16B): copy value onto caller stack arg area
                     const src_addr = lower_place_addr(alloc: alloc, prog: prog, lay: lay, unit: unit, irf: irf, mf: mf, local_slots: local_slots, interner: interner, bb: bb, place: apl)?;
-                    _ = irf.emit(alloc: alloc, bb: bb, ty: .Void, op: .MemCopy(dst: tmp_addr, src: src_addr, size: asz))?;
-                    _ = cargs.push(alloc: alloc, value: tmp_addr)?;
+                    const bv = irf.emit(alloc: alloc, bb: bb, ty: .Ptr, op: .ByVal(addr: src_addr, size: UInt32.truncate(value: asz)))?;
+                    _ = cargs.push(alloc: alloc, value: bv)?;
                 }
             }
             case .Void: {}
@@ -973,15 +1045,19 @@ function lower_call_term(
     }
 
     const car = irf.push_args(alloc: alloc, vals: cargs.as_slice())?;
-    const r_ir = if (!has_dest || ret_sz == 0u64) {
-        ir.IrTy.Void
+    var r_ir = ir.IrTy.Void;
+    var r_ir2 = ir.IrTy.Void;
+    if (!has_dest || ret_sz == 0u64) {
+        r_ir = .Void;
     } else if (call_sret) {
-        ir.IrTy.Ptr
+        r_ir = .Ptr;
     } else if (ret_sz > 8u64) {
-        ir.IrTy.I64
+        const rpair = sysv_pair_ir_tys(alloc: alloc, prog: prog, lay: lay, ty: dest.ty, sz: ret_sz);
+        r_ir = rpair.0;
+        r_ir2 = rpair.1;
     } else {
-        scalar_ir_ty(alloc: alloc, prog: prog, lay: lay, ty: dest.ty)
-    };
+        r_ir = scalar_ir_ty(alloc: alloc, prog: prog, lay: lay, ty: dest.ty);
+    }
 
     var cres = ir.NO_VAL;
     if (is_indirect) {
@@ -996,12 +1072,11 @@ function lower_call_term(
         if (ret_sz <= 8u64) {
             _ = irf.emit(alloc: alloc, bb: bb, ty: .Void, op: .Store(addr: dst_addr, val: cres, val_ty: r_ir, is_volatile: false))?;
         } else {
-            // 9..16B return value in RAX + RDX! Extract RDX immediately via ExtractRet2!
-            const hi_t = hi_word_ir_ty(sz: ret_sz);
-            const cres2 = irf.emit(alloc: alloc, bb: bb, ty: hi_t, op: .ExtractRet2(call_val: cres))?;
-            _ = irf.emit(alloc: alloc, bb: bb, ty: .Void, op: .Store(addr: dst_addr, val: cres, val_ty: .I64, is_volatile: false))?;
+            // 9..16B return value in RAX/RDX and/or XMM0/XMM1! Extract 2nd eightbyte immediately via ExtractRet2!
+            const cres2 = irf.emit(alloc: alloc, bb: bb, ty: r_ir2, op: .ExtractRet2(call_val: cres))?;
+            _ = irf.emit(alloc: alloc, bb: bb, ty: .Void, op: .Store(addr: dst_addr, val: cres, val_ty: r_ir, is_volatile: false))?;
             const d2 = add_const_offset(alloc: alloc, irf: irf, bb: bb, base: dst_addr, off: 8u64)?;
-            _ = irf.emit(alloc: alloc, bb: bb, ty: .Void, op: .Store(addr: d2, val: cres2, val_ty: hi_t, is_volatile: false))?;
+            _ = irf.emit(alloc: alloc, bb: bb, ty: .Void, op: .Store(addr: d2, val: cres2, val_ty: r_ir2, is_volatile: false))?;
         }
     }
 
@@ -1367,4 +1442,28 @@ function lower_scalar_operand(
             return irf.emit(alloc: alloc, bb: bb, ty: .I64, op: .ConstInt(val: 0u64));
         }
     }
+}
+
+@test
+function test_ir_lower_sysv_pair_and_hi_word(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var prog = tmz_sema.symbols.Program.init(alloc: alloc).expect(message: "prog");
+    defer prog.deinit(alloc: alloc);
+    var lay = tmz_sema.layout.LayoutEngine.linux_amd64();
+    defer lay.deinit(alloc: alloc);
+
+    testing.expect_true(cond: hi_word_ir_ty(sz: 9u64) is .I8, message: "9B hi word is i8");
+    testing.expect_true(cond: hi_word_ir_ty(sz: 10u64) is .I16, message: "10B hi word is i16");
+    testing.expect_true(cond: hi_word_ir_ty(sz: 12u64) is .I32, message: "12B hi word is i32");
+    testing.expect_true(cond: hi_word_ir_ty(sz: 16u64) is .I64, message: "16B hi word is i64");
+
+    testing.expect_true(cond: sema_type_to_ir(prog: &prog, ty: tmz_sema.types.TY_VOID) is .Void, message: "Void");
+    testing.expect_true(cond: sema_type_to_ir(prog: &prog, ty: tmz_sema.types.TY_BOOL) is .I8, message: "Bool");
+    testing.expect_true(cond: sema_type_to_ir(prog: &prog, ty: tmz_sema.types.TY_I32) is .I32, message: "I32");
+    testing.expect_true(cond: sema_type_to_ir(prog: &prog, ty: tmz_sema.types.TY_I64) is .I64, message: "I64");
+    testing.expect_true(cond: sema_type_to_ir(prog: &prog, ty: tmz_sema.types.TY_F32) is .F32, message: "F32");
+    testing.expect_true(cond: sema_type_to_ir(prog: &prog, ty: tmz_sema.types.TY_F64) is .F64, message: "F64");
+
+    const p_i = sysv_pair_ir_tys(alloc: alloc, prog: &prog, lay: &lay, ty: tmz_sema.types.TY_I64, sz: 16u64);
+    testing.expect_true(cond: (p_i.0 is .I64) && (p_i.1 is .I64), message: "i64 pair fallback");
 }

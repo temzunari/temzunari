@@ -74,6 +74,68 @@ function align_up_checked(val: USize, align: USize): result.Result<USize, os.OsE
     return result.Result<USize, os.OsError>.Ok(value: val + pad);
 }
 
+const MAX_DETACHED_THREADS: USize = 256usize;
+var g_detached_lock: UInt32 = 0u32;
+var g_detached_stack_base: [256usize]USize;
+var g_detached_stack_size: [256usize]USize;
+var g_detached_tls_base: [256usize]USize;
+var g_detached_tls_size: [256usize]USize;
+var g_detached_ctid_addr: [256usize]USize;
+var g_detached_used: [256usize]UInt32;
+
+function lock_detached() {
+    for (true) {
+        const prev = builtin.atomic_xchg<UInt32>(
+            ptr: &g_detached_lock,
+            value: 1u32,
+            order: builtin.AtomicOrder.Acquire,
+        );
+        if (prev == 0u32) {
+            return;
+        }
+        os.sched_yield();
+    }
+}
+
+function unlock_detached() {
+    builtin.atomic_store<UInt32>(
+        ptr: &g_detached_lock,
+        value: 0u32,
+        order: builtin.AtomicOrder.Release,
+    );
+}
+
+// Reclaims stack and TLS mappings of detached threads whose kernel ctid has cleared to 0.
+public function reclaim_detached(): USize {
+    lock_detached();
+    var freed = 0usize;
+    var i = 0usize;
+    for (i < MAX_DETACHED_THREADS) {
+        if (g_detached_used[i] != 0u32) {
+            const ctid_mp = builtin.ptr_from_addr<UInt32>(addr: g_detached_ctid_addr[i]);
+            const cur = builtin.atomic_load<UInt32>(ptr: &ctid_mp[0usize], order: builtin.AtomicOrder.Acquire);
+            if (cur == 0u32) {
+                if (g_detached_stack_base[i] != 0usize && g_detached_stack_size[i] > 0usize) {
+                    _ = os.munmap_raw(addr: g_detached_stack_base[i], length: g_detached_stack_size[i]);
+                }
+                if (g_detached_tls_base[i] != 0usize && g_detached_tls_size[i] > 0usize) {
+                    _ = os.munmap_raw(addr: g_detached_tls_base[i], length: g_detached_tls_size[i]);
+                }
+                g_detached_stack_base[i] = 0usize;
+                g_detached_stack_size[i] = 0usize;
+                g_detached_tls_base[i] = 0usize;
+                g_detached_tls_size[i] = 0usize;
+                g_detached_ctid_addr[i] = 0usize;
+                g_detached_used[i] = 0u32;
+                freed++;
+            }
+        }
+        i++;
+    }
+    unlock_detached();
+    return freed;
+}
+
 public type JoinHandle struct {
     tid: Int32
     stack_base: USize
@@ -117,13 +179,61 @@ implement JoinHandle {
         self.tls_base = 0usize;
     }
 
-    // Marks this handle as detached; prevents future `join()` calls from waiting or unmapping.
+    // Marks this handle as detached and queues its stack/TLS mappings for deferred reclamation once exited.
     public function detach(self: *Self) {
-        _ = builtin.atomic_xchg<UInt32>(
+        const prev = builtin.atomic_xchg<UInt32>(
             ptr: &self.joined,
             value: 1u32,
             order: builtin.AtomicOrder.AcqRel,
         );
+        if (prev != 0u32) {
+            return;
+        }
+        const sbase = self.stack_base;
+        const ssize = self.stack_map_size;
+        const tbase = self.tls_base;
+        const tsize = self.tls_map_size;
+        const ctid = self.ctid_addr;
+        self.stack_base = 0usize;
+        self.tls_base = 0usize;
+        if (sbase == 0usize && tbase == 0usize) {
+            return;
+        }
+        _ = reclaim_detached();
+        lock_detached();
+        var i = 0usize;
+        var stored = false;
+        for (i < MAX_DETACHED_THREADS) {
+            if (g_detached_used[i] == 0u32) {
+                g_detached_stack_base[i] = sbase;
+                g_detached_stack_size[i] = ssize;
+                g_detached_tls_base[i] = tbase;
+                g_detached_tls_size[i] = tsize;
+                g_detached_ctid_addr[i] = ctid;
+                g_detached_used[i] = 1u32;
+                stored = true;
+                break;
+            }
+            i++;
+        }
+        unlock_detached();
+        if (!stored) {
+            // Queue full: wait for this thread to finish rather than leaking 2 MiB+ mappings forever.
+            const ctid_mp = builtin.ptr_from_addr<UInt32>(addr: ctid);
+            for (true) {
+                const cur = builtin.atomic_load<UInt32>(ptr: &ctid_mp[0usize], order: builtin.AtomicOrder.Acquire);
+                if (cur == 0u32) {
+                    break;
+                }
+                os.futex_wait_shared_addr(raw_addr: ctid, expected: cur);
+            }
+            if (sbase != 0usize && ssize > 0usize) {
+                _ = os.munmap_raw(addr: sbase, length: ssize);
+            }
+            if (tbase != 0usize && tsize > 0usize) {
+                _ = os.munmap_raw(addr: tbase, length: tsize);
+            }
+        }
     }
 }
 
@@ -136,6 +246,7 @@ public function spawn_with_stack_and_tls(
     const prot_rw = os.PROT_READ | os.PROT_WRITE;
     const map_flags = os.MAP_PRIVATE | os.MAP_ANONYMOUS;
     const max_u = 0usize.wrapping_sub(other: 1usize);
+    _ = reclaim_detached();
 
     var req_stack = stack_bytes;
     if (req_stack < 65536usize) {
@@ -180,7 +291,13 @@ public function spawn_with_stack_and_tls(
         }
     }
 
-    const aligned_memsz = align_up_checked(val: tls_memsz, align: tls_align)?;
+    const aligned_memsz = switch (align_up_checked(val: tls_memsz, align: tls_align)) {
+        case result.Result.Ok(v): v
+        case result.Result.Err(e): {
+            _ = os.munmap_raw(addr: stack_base, length: total_stack_map);
+            return result.Result<JoinHandle, os.OsError>.Err(error: e);
+        }
+    };
     var need_tls = tls_bytes;
     if (aligned_memsz > need_tls) {
         need_tls = aligned_memsz;
@@ -189,7 +306,13 @@ public function spawn_with_stack_and_tls(
         need_tls = PAGE_SIZE;
     }
     const tcb_align = if (tls_align > PAGE_SIZE) { tls_align } else { PAGE_SIZE };
-    const tcb_offset = align_up_checked(val: need_tls, align: tcb_align)?;
+    const tcb_offset = switch (align_up_checked(val: need_tls, align: tcb_align)) {
+        case result.Result.Ok(v): v
+        case result.Result.Err(e): {
+            _ = os.munmap_raw(addr: stack_base, length: total_stack_map);
+            return result.Result<JoinHandle, os.OsError>.Err(error: e);
+        }
+    };
     if (TCB_RESERVE_BYTES > max_u - tcb_offset) {
         _ = os.munmap_raw(addr: stack_base, length: total_stack_map);
         return result.Result<JoinHandle, os.OsError>.Err(error: os.OsError.NoMem);
@@ -329,6 +452,10 @@ implement Scope {
             return result.Result<USize, os.OsError>.Ok(value: self.cap);
         }
         const elem_sz = builtin.size_of<JoinHandle>();
+        const max_u = 0usize.wrapping_sub(other: 1usize);
+        if (self.buf_map_bytes > max_u / 2usize) {
+            return result.Result<USize, os.OsError>.Err(error: os.OsError.NoMem);
+        }
         var next_bytes = self.buf_map_bytes * 2usize;
         if (next_bytes < PAGE_SIZE) {
             next_bytes = PAGE_SIZE;

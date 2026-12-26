@@ -3,8 +3,10 @@
 //! `@expect_trap` verification, `benchstat`-compatible benchmarking, deterministic
 //! PRNG mutation fuzzing with crash hex reporting, and human / JSON / JUnit reports.
 
+import builtin;
 import std.collections;
 import std.fs;
+import std.heap;
 import std.io;
 import std.mem;
 import std.os;
@@ -12,7 +14,9 @@ import std.path;
 import std.process;
 import std.result;
 import std.slices;
+import std.start;
 import std.testing;
+import std.thread;
 import std.time;
 import tmz_core;
 import tmz_driver;
@@ -510,6 +514,42 @@ public function format_junit_report(
 // Harness Generators (Test, Bench, Fuzz)
 // =============================================================================
 
+function append_test_call_block(
+    out: *collections.String,
+    alloc: mem.Allocator,
+    indent: []const Byte,
+    callee_prefix: []const Byte,
+    func_name: []const Byte,
+    param_name: []const Byte,
+    takes_context: Bool,
+    allow_legacy: Bool,
+): result.Result<Void, mem.AllocError> {
+    if (takes_context) {
+        const pname = if (len(value: param_name) > 0usize) { param_name } else { "tc" };
+        _ = out.push_str(alloc: alloc, text: indent)?;
+        _ = out.push_str(alloc: alloc, text: "var __pa = __tmznr_test_heap.PageAllocator.init();\n")?;
+        _ = out.push_str(alloc: alloc, text: indent)?;
+        _ = out.push_str(alloc: alloc, text: "var __tc = __tmznr_test_testing.TestContext.init(backing: __pa.allocator());\n")?;
+        _ = out.push_str(alloc: alloc, text: indent)?;
+        _ = out.push_str(alloc: alloc, text: callee_prefix)?;
+        _ = out.push_str(alloc: alloc, text: func_name)?;
+        _ = out.push_byte(alloc: alloc, b: '(')?;
+        _ = out.push_str(alloc: alloc, text: pname)?;
+        _ = out.push_str(alloc: alloc, text: ": &__tc);\n")?;
+        _ = out.push_str(alloc: alloc, text: indent)?;
+        _ = out.push_str(alloc: alloc, text: "__tc.finish();\n")?;
+    } else if (allow_legacy) {
+        _ = out.push_str(alloc: alloc, text: indent)?;
+        _ = out.push_str(alloc: alloc, text: callee_prefix)?;
+        _ = out.push_str(alloc: alloc, text: func_name)?;
+        _ = out.push_str(alloc: alloc, text: "();\n")?;
+    } else {
+        _ = out.push_str(alloc: alloc, text: indent)?;
+        _ = out.push_str(alloc: alloc, text: "__tmznr_test_builtin.trap(message: \"ADR-11: @test function requires (tc: *testing.TestContext)\");\n")?;
+    }
+    return .Ok(());
+}
+
 function append_test_main_body(
     out: *collections.String,
     alloc: mem.Allocator,
@@ -520,25 +560,16 @@ function append_test_main_body(
     allow_legacy: Bool,
 ): result.Result<Void, mem.AllocError> {
     _ = out.push_str(alloc: alloc, text: "\nfunction main() {\n")?;
-    if (takes_context) {
-        const pname = if (len(value: param_name) > 0usize) { param_name } else { "tc" };
-        _ = out.push_str(alloc: alloc, text: "    var __pa = __tmznr_test_heap.PageAllocator.init();\n")?;
-        _ = out.push_str(alloc: alloc, text: "    var __tc = __tmznr_test_testing.TestContext.init(backing: __pa.allocator());\n")?;
-        _ = out.push_str(alloc: alloc, text: "    ")?;
-        _ = out.push_str(alloc: alloc, text: callee_prefix)?;
-        _ = out.push_str(alloc: alloc, text: func_name)?;
-        _ = out.push_byte(alloc: alloc, b: '(')?;
-        _ = out.push_str(alloc: alloc, text: pname)?;
-        _ = out.push_str(alloc: alloc, text: ": &__tc);\n")?;
-        _ = out.push_str(alloc: alloc, text: "    __tc.finish();\n")?;
-    } else if (allow_legacy) {
-        _ = out.push_str(alloc: alloc, text: "    ")?;
-        _ = out.push_str(alloc: alloc, text: callee_prefix)?;
-        _ = out.push_str(alloc: alloc, text: func_name)?;
-        _ = out.push_str(alloc: alloc, text: "();\n")?;
-    } else {
-        _ = out.push_str(alloc: alloc, text: "    __tmznr_test_builtin.trap(message: \"ADR-11: @test function requires (tc: *testing.TestContext)\");\n")?;
-    }
+    append_test_call_block(
+        out: out,
+        alloc: alloc,
+        indent: "    ",
+        callee_prefix: callee_prefix,
+        func_name: func_name,
+        param_name: param_name,
+        takes_context: takes_context,
+        allow_legacy: allow_legacy,
+    )?;
     _ = out.push_str(alloc: alloc, text: "}\n")?;
     return .Ok(());
 }
@@ -1190,8 +1221,342 @@ function describe_exit_failure(alloc: mem.Allocator, status: process.ExitStatus)
 // Public Runners (`run_tests`, `run_benchmarks`, `run_fuzz`)
 // =============================================================================
 
+type PreparedTest struct {
+    disp_name: collections.String
+    item_idx: USize
+    param_name: collections.String
+    invalid_msg: collections.String
+    valid: Bool
+    status: TestStatus
+    duration_ms: UInt64
+    result_msg: collections.String
+    done: Bool
+}
+
+implement PreparedTest {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.disp_name.deinit(alloc: alloc);
+        self.param_name.deinit(alloc: alloc);
+        self.invalid_msg.deinit(alloc: alloc);
+        self.result_msg.deinit(alloc: alloc);
+    }
+}
+
+type FileBatch struct {
+    file_path: collections.String
+    raw_bytes: collections.Vec<Byte>
+    prep_indices: collections.Vec<USize>
+}
+
+implement FileBatch {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.file_path.deinit(alloc: alloc);
+        self.raw_bytes.deinit(alloc: alloc);
+        self.prep_indices.deinit(alloc: alloc);
+    }
+}
+
+function synthesize_batch_test_source(
+    alloc: mem.Allocator,
+    raw_src: []const Byte,
+    all_items: []const discover.DiscoveredItem,
+    preps: []const PreparedTest,
+    prep_indices: []const USize,
+    allow_legacy: Bool,
+): result.Result<collections.String, mem.AllocError> {
+    const sb_end = discover.split_shebang(src: raw_src);
+    const shebang = raw_src[0usize:sb_end];
+    const rest = raw_src[sb_end:len(value: raw_src)];
+
+    var stripped = discover.strip_main_function(alloc: alloc, src: rest)?;
+    defer stripped.deinit(alloc: alloc);
+
+    var need_ctx = false;
+    var need_builtin = false;
+    var bi = 0usize;
+    for (bi < len(value: prep_indices)) {
+        const it = &all_items[preps[prep_indices[bi]].item_idx];
+        if (it.takes_context) { need_ctx = true; }
+        else if (!allow_legacy) { need_builtin = true; }
+        bi++;
+    }
+
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: shebang)?;
+    _ = out.push_str(alloc: alloc, text: "import std.start as __tmznr_test_start;\n")?;
+    if (need_ctx) {
+        _ = out.push_str(alloc: alloc, text: "import std.heap as __tmznr_test_heap;\n")?;
+        _ = out.push_str(alloc: alloc, text: "import std.testing as __tmznr_test_testing;\n")?;
+    }
+    if (need_builtin) {
+        _ = out.push_str(alloc: alloc, text: "import builtin as __tmznr_test_builtin;\n")?;
+    }
+    _ = out.push_str(alloc: alloc, text: stripped.as_bytes())?;
+    _ = out.push_str(alloc: alloc, text: "\nfunction main() {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const __init = __tmznr_test_start.get_init();\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if let .Some(__idx) = __init.arg(index: 1usize) {\n")?;
+    bi = 0usize;
+    for (bi < len(value: prep_indices)) {
+        const pr = &preps[prep_indices[bi]];
+        const it = &all_items[pr.item_idx];
+        if (bi == 0usize) {
+            _ = out.push_str(alloc: alloc, text: "        if (__idx == \"")?;
+        } else {
+            _ = out.push_str(alloc: alloc, text: "        } else if (__idx == \"")?;
+        }
+        append_u64(out: &out, alloc: alloc, val: UInt64(value: bi))?;
+        _ = out.push_str(alloc: alloc, text: "\") {\n")?;
+        append_test_call_block(
+            out: &out,
+            alloc: alloc,
+            indent: "            ",
+            callee_prefix: "",
+            func_name: it.name.as_bytes(),
+            param_name: pr.param_name.as_bytes(),
+            takes_context: it.takes_context,
+            allow_legacy: allow_legacy,
+        )?;
+        bi++;
+    }
+    if (len(value: prep_indices) > 0usize) {
+        _ = out.push_str(alloc: alloc, text: "        }\n")?;
+    }
+    _ = out.push_str(alloc: alloc, text: "    }\n}\n")?;
+    return .Ok(out);
+}
+
+function eval_test_binary_result(
+    alloc: mem.Allocator,
+    it: *const discover.DiscoveredItem,
+    proc_out: *const process.CommandOutput,
+    status_out: *TestStatus,
+    msg_out: *collections.String,
+): result.Result<Void, mem.AllocError> {
+    status_out.* = .Passed;
+    if (it.kind is .ExpectTrap) {
+        if (proc_out.status.success()) {
+            status_out.* = .Failed;
+            _ = msg_out.push_str(alloc: alloc, text: "expected trap, but test exited cleanly with code 0")?;
+        } else if (!it.expected_trap_msg.is_empty()) {
+            var combined = collections.String.init();
+            defer combined.deinit(alloc: alloc);
+            _ = combined.push_str(alloc: alloc, text: proc_out.stderr)?;
+            _ = combined.push_str(alloc: alloc, text: proc_out.stdout)?;
+            if (!slices.contains(haystack: combined.as_bytes(), needle: it.expected_trap_msg.as_bytes())) {
+                status_out.* = .Failed;
+                _ = msg_out.push_str(alloc: alloc, text: "trapped, but output did not contain expected message: ")?;
+                _ = msg_out.push_str(alloc: alloc, text: it.expected_trap_msg.as_bytes())?;
+            }
+        }
+    } else if (!proc_out.status.success()) {
+        status_out.* = .Failed;
+        const err_trim = slices.trim(s: proc_out.stderr);
+        if (len(value: err_trim) > 0usize) {
+            _ = msg_out.push_str(alloc: alloc, text: err_trim)?;
+        } else {
+            var desc = describe_exit_failure(alloc: alloc, status: proc_out.status)?;
+            defer desc.deinit(alloc: alloc);
+            _ = msg_out.push_str(alloc: alloc, text: desc.as_bytes())?;
+        }
+    }
+    return .Ok(());
+}
+
+type BatchExecSlot struct {
+    bin_path: []const Byte
+    arg_str: [24usize]Byte
+    arg_len: USize
+    use_arg: Bool
+    is_trap: Bool
+    expected_trap_msg: []const Byte
+    status: TestStatus
+    duration_ms: UInt64
+    msg_buf: [2048usize]Byte
+    msg_len: USize
+}
+
+function copy_msg_to_slot(slot: *BatchExecSlot, data: []const Byte) {
+    const cap = 2048usize;
+    const n = if (len(value: data) < cap) { len(value: data) } else { cap };
+    var i = 0usize;
+    for (i < n) {
+        slot.msg_buf[i] = data[i];
+        i++;
+    }
+    slot.msg_len = n;
+}
+
+function format_usize_buf(val: USize, buf: []Byte): USize {
+    if (val == 0usize) {
+        buf[0usize] = '0';
+        return 1usize;
+    }
+    var tmp: [24usize]Byte;
+    var n = 0usize;
+    var v = UInt64(value: val);
+    for (v > 0u64) {
+        tmp[n] = Byte.truncate(value: (v % 10u64) + 48u64);
+        v = v / 10u64;
+        n++;
+    }
+    var out = 0usize;
+    for (n > 0usize) {
+        n--;
+        buf[out] = tmp[n];
+        out++;
+    }
+    return out;
+}
+
+function batch_exec_worker(arg: USize) {
+    const slots_mp = builtin.ptr_from_addr<BatchExecSlot>(addr: arg);
+    var slot: *BatchExecSlot = &slots_mp[0usize];
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+    var pa = heap.PageAllocator.init();
+    const w_alloc = pa.allocator();
+
+    var cmd = process.Command.new(program: slot.bin_path);
+    if (slot.use_arg) {
+        cmd.arg(value: slot.arg_str[0usize:slot.arg_len]);
+    }
+    const t0 = time.Instant.now();
+    switch (cmd.output(ctx: real_io, alloc: w_alloc)) {
+        case .Ok(value: proc_out): {
+            var po = proc_out;
+            defer po.deinit(alloc: w_alloc);
+            slot.duration_ms = t0.elapsed().as_millis();
+            slot.status = .Passed;
+            if (slot.is_trap) {
+                if (po.status.success()) {
+                    slot.status = .Failed;
+                    copy_msg_to_slot(slot: slot, data: "expected trap, but test exited cleanly with code 0");
+                } else if (len(value: slot.expected_trap_msg) > 0usize) {
+                    var combined = collections.String.init();
+                    defer combined.deinit(alloc: w_alloc);
+                    _ = combined.push_str(alloc: w_alloc, text: po.stderr);
+                    _ = combined.push_str(alloc: w_alloc, text: po.stdout);
+                    if (!slices.contains(haystack: combined.as_bytes(), needle: slot.expected_trap_msg)) {
+                        slot.status = .Failed;
+                        var tmp = collections.String.init();
+                        defer tmp.deinit(alloc: w_alloc);
+                        _ = tmp.push_str(alloc: w_alloc, text: "trapped, but output did not contain expected message: ");
+                        _ = tmp.push_str(alloc: w_alloc, text: slot.expected_trap_msg);
+                        copy_msg_to_slot(slot: slot, data: tmp.as_bytes());
+                    }
+                }
+            } else if (!po.status.success()) {
+                slot.status = .Failed;
+                const err_trim = slices.trim(s: po.stderr);
+                if (len(value: err_trim) > 0usize) {
+                    copy_msg_to_slot(slot: slot, data: err_trim);
+                } else {
+                    if let .Ok(desc) = describe_exit_failure(alloc: w_alloc, status: po.status) {
+                        var d = desc;
+                        defer d.deinit(alloc: w_alloc);
+                        copy_msg_to_slot(slot: slot, data: d.as_bytes());
+                    }
+                }
+            }
+        }
+        case .Err(error: _): {
+            slot.duration_ms = t0.elapsed().as_millis();
+            slot.status = .Failed;
+            copy_msg_to_slot(slot: slot, data: "failed to spawn test binary");
+        }
+    }
+}
+
+function run_single_test_fallback(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    opts: *const TestOptions,
+    work_dir: []const Byte,
+    raw_bytes: []const Byte,
+    it: *const discover.DiscoveredItem,
+    pr: *PreparedTest,
+    bin_idx: USize,
+): result.Result<Void, tmz_driver.DriverError> {
+    var harness_src = synthesize_inline_test_source(
+        alloc: alloc,
+        raw_src: raw_bytes,
+        item: it,
+        param_name: pr.param_name.as_bytes(),
+        allow_legacy: opts.allow_legacy_tests,
+    )?;
+    defer harness_src.deinit(alloc: alloc);
+
+    var bin_path = build_bin_path(alloc: alloc, work_dir: work_dir, prefix: "test_", idx: bin_idx)?;
+    defer bin_path.deinit(alloc: alloc);
+
+    var comp_opts = tmz_driver.CompileOptions.init();
+    defer comp_opts.deinit(alloc: alloc);
+    comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
+    comp_opts.mode = opts.mode;
+    comp_opts.test_mode = true;
+    populate_compile_package_opts(
+        ctx: ctx,
+        alloc: alloc,
+        comp: &comp_opts,
+        target_path: target_path,
+        file_path: it.file_path.as_bytes(),
+        package_name: opts.package_name.as_bytes(),
+        package_root_dir: opts.package_root_dir.as_bytes(),
+        package_deps: opts.package_deps.as_slice(),
+    )?;
+
+    const t_start = time.Instant.now();
+    var comp_res = tmz_driver.compile_source(
+        ctx: ctx,
+        alloc: alloc,
+        file_path: it.file_path.as_bytes(),
+        source_bytes: harness_src.as_bytes(),
+        opts: &comp_opts,
+    )?;
+    defer comp_res.deinit(alloc: alloc);
+
+    if (!comp_res.ok) {
+        pr.duration_ms = t_start.elapsed().as_millis();
+        pr.status = .Failed;
+        const diag_trim = slices.trim(s: comp_res.diagnostics.as_bytes());
+        pr.result_msg.deinit(alloc: alloc);
+        if (len(value: diag_trim) > 0usize) {
+            pr.result_msg = collections.String.from_bytes(alloc: alloc, bytes: diag_trim)?;
+        } else {
+            pr.result_msg = collections.String.from_bytes(alloc: alloc, bytes: "failed to compile test harness")?;
+        }
+        pr.done = true;
+        return .Ok(());
+    }
+
+    defer { _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes()); }
+
+    var cmd = process.Command.new(program: bin_path.as_bytes());
+    switch (cmd.output(ctx: ctx, alloc: alloc)) {
+        case .Ok(value: o): {
+            var proc_out = o;
+            defer proc_out.deinit(alloc: alloc);
+            pr.duration_ms = t_start.elapsed().as_millis();
+            pr.result_msg.deinit(alloc: alloc);
+            pr.result_msg = collections.String.init();
+            eval_test_binary_result(alloc: alloc, it: it, proc_out: &proc_out, status_out: &pr.status, msg_out: &pr.result_msg)?;
+        }
+        case .Err(error: _): {
+            pr.duration_ms = t_start.elapsed().as_millis();
+            pr.status = .Failed;
+            pr.result_msg.deinit(alloc: alloc);
+            pr.result_msg = collections.String.from_bytes(alloc: alloc, bytes: "failed to spawn test binary")?;
+        }
+    }
+    pr.done = true;
+    return .Ok(());
+}
+
 /// Discovers and executes `@test` and `@expect_trap` functions using Process-Per-Test
-/// isolation via `tmz_driver.compile_source` + `std.process`, enforcing ADR-11
+/// isolation via batched per-file harnesses (compiling each file once with fallback to
+/// per-test compilation on error) and parallel child execution, enforcing ADR-11
 /// `TestContext` leak detection and rendering `human`, `json`, or `junit` reports.
 public function run_tests(
     ctx: io.Io,
@@ -1243,80 +1608,154 @@ public function run_tests(
             work_dir.deinit(alloc: alloc);
         }
 
+        var preps = collections.vec_empty<PreparedTest>();
+        defer {
+            var pi = 0usize;
+            for (pi < preps.len()) {
+                if let .Some(pr) = preps.get_mut_ptr(index: pi) { pr.deinit(alloc: alloc); }
+                pi++;
+            }
+            preps.deinit(alloc: alloc);
+        }
+
+        var batches = collections.vec_empty<FileBatch>();
+        defer {
+            var bi = 0usize;
+            for (bi < batches.len()) {
+                if let .Some(bt) = batches.get_mut_ptr(index: bi) { bt.deinit(alloc: alloc); }
+                bi++;
+            }
+            batches.deinit(alloc: alloc);
+        }
+
         var si = 0usize;
         for (si < selected.len()) {
-            const it = &all_items.as_slice()[selected.as_slice()[si]];
+            const item_idx = selected.as_slice()[si];
+            const it = &all_items.as_slice()[item_idx];
             var disp_name = it.display_name(alloc: alloc)?;
             errdefer disp_name.deinit(alloc: alloc);
 
-            var raw_bytes = collections.vec_empty<Byte>();
-            switch (fs.read_file(ctx: ctx, alloc: alloc, path: it.file_path.as_bytes())) {
-                case .Ok(value: b): { raw_bytes = b; }
-                case .Err(error: _): { return .Err(.IoError); }
+            // Locate or create FileBatch (also caches file contents per file!).
+            var batch_idx = batches.len();
+            var bsearch = 0usize;
+            for (bsearch < batches.len()) {
+                if (batches.as_slice()[bsearch].file_path.as_bytes() == it.file_path.as_bytes()) {
+                    batch_idx = bsearch;
+                    break;
+                }
+                bsearch++;
             }
-            defer raw_bytes.deinit(alloc: alloc);
+            if (batch_idx == batches.len()) {
+                var raw_bytes = collections.vec_empty<Byte>();
+                switch (fs.read_file(ctx: ctx, alloc: alloc, path: it.file_path.as_bytes())) {
+                    case .Ok(value: b): { raw_bytes = b; }
+                    case .Err(error: _): { return .Err(.IoError); }
+                }
+                errdefer raw_bytes.deinit(alloc: alloc);
+                var fp = collections.String.from_bytes(alloc: alloc, bytes: it.file_path.as_bytes())?;
+                errdefer fp.deinit(alloc: alloc);
+                _ = batches.push(alloc: alloc, value: FileBatch(
+                    file_path: fp,
+                    raw_bytes: raw_bytes,
+                    prep_indices: collections.vec_empty<USize>(),
+                ))?;
+            }
 
-            var sig = discover.inspect_func_sig(alloc: alloc, src: raw_bytes.as_slice(), func_name: it.name.as_bytes())?;
+            var sig = discover.inspect_func_sig(
+                alloc: alloc,
+                src: batches.as_slice()[batch_idx].raw_bytes.as_slice(),
+                func_name: it.name.as_bytes(),
+            )?;
             defer sig.deinit(alloc: alloc);
 
-            // ADR-11 validation
+            var invalid_msg = collections.String.init();
+            errdefer invalid_msg.deinit(alloc: alloc);
+            var valid = true;
             if (sig.param_count > 1usize) {
-                const msg = collections.String.from_bytes(
+                invalid_msg = collections.String.from_bytes(
                     alloc: alloc,
                     bytes: "invalid @test signature: accepts at most 1 parameter (`tc: *testing.TestContext`)",
                 )?;
-                _ = results.push(alloc: alloc, value: TestCaseResult(
-                    name: disp_name,
-                    status: .Failed,
-                    duration_ms: 0u64,
-                    message: msg,
-                ))?;
-                failed++;
-                si++;
-                continue;
-            }
-            if (sig.param_count == 1usize && !sig.is_mut_ptr) {
-                const msg = collections.String.from_bytes(
+                valid = false;
+            } else if (sig.param_count == 1usize && !sig.is_mut_ptr) {
+                invalid_msg = collections.String.from_bytes(
                     alloc: alloc,
                     bytes: "ADR-11: TestContext must be passed by mutable pointer (`*testing.TestContext`), not by value",
                 )?;
-                _ = results.push(alloc: alloc, value: TestCaseResult(
-                    name: disp_name,
-                    status: .Failed,
-                    duration_ms: 0u64,
-                    message: msg,
-                ))?;
-                failed++;
-                si++;
-                continue;
-            }
-            if (!it.takes_context && !opts.allow_legacy_tests) {
-                const msg = collections.String.from_bytes(
+                valid = false;
+            } else if (!it.takes_context && !opts.allow_legacy_tests) {
+                invalid_msg = collections.String.from_bytes(
                     alloc: alloc,
                     bytes: "ADR-11: @test function requires `(tc: *testing.TestContext)` (pass allow_legacy_tests to run legacy tests)",
                 )?;
-                _ = results.push(alloc: alloc, value: TestCaseResult(
-                    name: disp_name,
-                    status: .Failed,
-                    duration_ms: 0u64,
-                    message: msg,
-                ))?;
-                failed++;
-                si++;
+                valid = false;
+            }
+
+            var pname = collections.String.from_bytes(alloc: alloc, bytes: sig.param_name.as_bytes())?;
+            errdefer pname.deinit(alloc: alloc);
+            const prep_idx = preps.len();
+            _ = preps.push(alloc: alloc, value: PreparedTest(
+                disp_name: disp_name,
+                item_idx: item_idx,
+                param_name: pname,
+                invalid_msg: invalid_msg,
+                valid: valid,
+                status: if (valid) { .Passed } else { .Failed },
+                duration_ms: 0u64,
+                result_msg: collections.String.init(),
+                done: !valid,
+            ))?;
+            if (valid) {
+                if let .Some(bt) = batches.get_mut_ptr(index: batch_idx) {
+                    _ = bt.prep_indices.push(alloc: alloc, value: prep_idx)?;
+                }
+            }
+            si++;
+        }
+
+        var next_bin_idx = 0usize;
+        var bi = 0usize;
+        for (bi < batches.len()) {
+            const bt = &batches.as_slice()[bi];
+            const bcount = bt.prep_indices.len();
+            if (bcount == 0usize) {
+                bi++;
+                continue;
+            }
+            if (bcount == 1usize) {
+                const pidx = bt.prep_indices.as_slice()[0usize];
+                if let .Some(pr) = preps.get_mut_ptr(index: pidx) {
+                    run_single_test_fallback(
+                        ctx: ctx,
+                        alloc: alloc,
+                        target_path: target_path,
+                        opts: opts,
+                        work_dir: work_dir.as_bytes(),
+                        raw_bytes: bt.raw_bytes.as_slice(),
+                        it: &all_items.as_slice()[pr.item_idx],
+                        pr: pr,
+                        bin_idx: next_bin_idx,
+                    )?;
+                    next_bin_idx++;
+                }
+                bi++;
                 continue;
             }
 
-            var harness_src = synthesize_inline_test_source(
+            // Batch-compile all tests in this file into a single binary.
+            var batch_src = synthesize_batch_test_source(
                 alloc: alloc,
-                raw_src: raw_bytes.as_slice(),
-                item: it,
-                param_name: sig.param_name.as_bytes(),
+                raw_src: bt.raw_bytes.as_slice(),
+                all_items: all_items.as_slice(),
+                preps: preps.as_slice(),
+                prep_indices: bt.prep_indices.as_slice(),
                 allow_legacy: opts.allow_legacy_tests,
             )?;
-            defer harness_src.deinit(alloc: alloc);
+            defer batch_src.deinit(alloc: alloc);
 
-            var bin_path = build_bin_path(alloc: alloc, work_dir: work_dir.as_bytes(), prefix: "test_", idx: si)?;
+            var bin_path = build_bin_path(alloc: alloc, work_dir: work_dir.as_bytes(), prefix: "batch_", idx: next_bin_idx)?;
             defer bin_path.deinit(alloc: alloc);
+            next_bin_idx++;
 
             var comp_opts = tmz_driver.CompileOptions.init();
             defer comp_opts.deinit(alloc: alloc);
@@ -1328,116 +1767,151 @@ public function run_tests(
                 alloc: alloc,
                 comp: &comp_opts,
                 target_path: target_path,
-                file_path: it.file_path.as_bytes(),
+                file_path: bt.file_path.as_bytes(),
                 package_name: opts.package_name.as_bytes(),
                 package_root_dir: opts.package_root_dir.as_bytes(),
                 package_deps: opts.package_deps.as_slice(),
             )?;
 
-            const t_start = time.Instant.now();
+            const t_comp = time.Instant.now();
             var comp_res = tmz_driver.compile_source(
                 ctx: ctx,
                 alloc: alloc,
-                file_path: it.file_path.as_bytes(),
-                source_bytes: harness_src.as_bytes(),
+                file_path: bt.file_path.as_bytes(),
+                source_bytes: batch_src.as_bytes(),
                 opts: &comp_opts,
             )?;
             defer comp_res.deinit(alloc: alloc);
+            const comp_ms = t_comp.elapsed().as_millis();
 
             if (!comp_res.ok) {
-                const dur = t_start.elapsed().as_millis();
-                const diag_trim = slices.trim(s: comp_res.diagnostics.as_bytes());
-                const msg = if (len(value: diag_trim) > 0usize) {
-                    collections.String.from_bytes(alloc: alloc, bytes: diag_trim)?
-                } else {
-                    collections.String.from_bytes(alloc: alloc, bytes: "failed to compile test harness")?
-                };
-                _ = results.push(alloc: alloc, value: TestCaseResult(
-                    name: disp_name,
-                    status: .Failed,
-                    duration_ms: dur,
-                    message: msg,
-                ))?;
-                failed++;
-                si++;
+                // Fall back to per-test compilation so one broken test does not mask others.
+                var fi = 0usize;
+                for (fi < bcount) {
+                    const pidx = bt.prep_indices.as_slice()[fi];
+                    if let .Some(pr) = preps.get_mut_ptr(index: pidx) {
+                        run_single_test_fallback(
+                            ctx: ctx,
+                            alloc: alloc,
+                            target_path: target_path,
+                            opts: opts,
+                            work_dir: work_dir.as_bytes(),
+                            raw_bytes: bt.raw_bytes.as_slice(),
+                            it: &all_items.as_slice()[pr.item_idx],
+                            pr: pr,
+                            bin_idx: next_bin_idx,
+                        )?;
+                        next_bin_idx++;
+                    }
+                    fi++;
+                }
+                bi++;
                 continue;
             }
 
             defer { _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes()); }
 
-            var cmd = process.Command.new(program: bin_path.as_bytes());
-            var empty_out_v = collections.vec_empty<Byte>();
-            var empty_err_v = collections.vec_empty<Byte>();
-            var proc_out = process.CommandOutput(
-                status: process.ExitStatus(raw: 0i32),
-                stdout: empty_out_v.as_mut_slice(),
-                stderr: empty_err_v.as_mut_slice(),
-            );
-            switch (cmd.output(ctx: ctx, alloc: alloc)) {
-                case .Ok(value: o): { proc_out = o; }
-                case .Err(error: _): {
-                    const dur = t_start.elapsed().as_millis();
-                    const msg = collections.String.from_bytes(alloc: alloc, bytes: "failed to spawn test binary")?;
-                    _ = results.push(alloc: alloc, value: TestCaseResult(
-                        name: disp_name,
-                        status: .Failed,
-                        duration_ms: dur,
-                        message: msg,
-                    ))?;
-                    failed++;
-                    si++;
-                    continue;
-                }
+            // Execute each test in its own isolated child process, in parallel when not mock I/O.
+            var slots = collections.vec_empty<BatchExecSlot>();
+            defer slots.deinit(alloc: alloc);
+            var ei = 0usize;
+            for (ei < bcount) {
+                const pidx = bt.prep_indices.as_slice()[ei];
+                const it = &all_items.as_slice()[preps.as_slice()[pidx].item_idx];
+                var abuf: [24usize]Byte;
+                const alen = format_usize_buf(val: ei, buf: abuf[0usize:24usize]);
+                var mbuf: [2048usize]Byte;
+                _ = slots.push(alloc: alloc, value: BatchExecSlot(
+                    bin_path: bin_path.as_bytes(),
+                    arg_str: abuf,
+                    arg_len: alen,
+                    use_arg: true,
+                    is_trap: it.kind is .ExpectTrap,
+                    expected_trap_msg: it.expected_trap_msg.as_bytes(),
+                    status: .Passed,
+                    duration_ms: 0u64,
+                    msg_buf: mbuf,
+                    msg_len: 0usize,
+                ))?;
+                ei++;
             }
-            defer proc_out.deinit(alloc: alloc);
 
-            const dur_ms = t_start.elapsed().as_millis();
-            var case_status = TestStatus.Passed;
-            var case_msg = collections.String.init();
-            errdefer case_msg.deinit(alloc: alloc);
-
-            if (it.kind is .ExpectTrap) {
-                if (proc_out.status.success()) {
-                    case_status = .Failed;
-                    _ = case_msg.push_str(alloc: alloc, text: "expected trap, but test exited cleanly with code 0")?;
-                } else if (!it.expected_trap_msg.is_empty()) {
-                    var combined = collections.String.init();
-                    defer combined.deinit(alloc: alloc);
-                    _ = combined.push_str(alloc: alloc, text: proc_out.stderr)?;
-                    _ = combined.push_str(alloc: alloc, text: proc_out.stdout)?;
-                    if (!slices.contains(haystack: combined.as_bytes(), needle: it.expected_trap_msg.as_bytes())) {
-                        case_status = .Failed;
-                        _ = case_msg.push_str(alloc: alloc, text: "trapped, but output did not contain expected message: ")?;
-                        _ = case_msg.push_str(alloc: alloc, text: it.expected_trap_msg.as_bytes())?;
+            if (!ctx.is_mock && bcount > 1usize) {
+                var handles = collections.vec_empty<thread.JoinHandle>();
+                defer handles.deinit(alloc: alloc);
+                var wi = 0usize;
+                for (wi < bcount) {
+                    const slot_ptr = &slots.as_mut_slice()[wi];
+                    const slot_addr = builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: slot_ptr));
+                    switch (thread.spawn(entry: batch_exec_worker, arg: slot_addr)) {
+                        case .Ok(value: h): {
+                            _ = handles.push(alloc: alloc, value: h)?;
+                        }
+                        case .Err(error: _): {
+                            batch_exec_worker(arg: slot_addr);
+                        }
                     }
+                    // Cap concurrency at 8 threads per file batch.
+                    if (handles.len() >= 8usize) {
+                        var hi = 0usize;
+                        for (hi < handles.len()) {
+                            if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+                            hi++;
+                        }
+                        handles.clear();
+                    }
+                    wi++;
+                }
+                var hi = 0usize;
+                for (hi < handles.len()) {
+                    if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+                    hi++;
                 }
             } else {
-                if (!proc_out.status.success()) {
-                    case_status = .Failed;
-                    const err_trim = slices.trim(s: proc_out.stderr);
-                    if (len(value: err_trim) > 0usize) {
-                        _ = case_msg.push_str(alloc: alloc, text: err_trim)?;
-                    } else {
-                        var desc = describe_exit_failure(alloc: alloc, status: proc_out.status)?;
-                        defer desc.deinit(alloc: alloc);
-                        _ = case_msg.push_str(alloc: alloc, text: desc.as_bytes())?;
-                    }
+                var wi = 0usize;
+                for (wi < bcount) {
+                    const slot_ptr = &slots.as_mut_slice()[wi];
+                    const slot_addr = builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: slot_ptr));
+                    batch_exec_worker(arg: slot_addr);
+                    wi++;
                 }
             }
 
-            switch (case_status) {
+            ei = 0usize;
+            for (ei < bcount) {
+                const pidx = bt.prep_indices.as_slice()[ei];
+                const sl = &slots.as_slice()[ei];
+                if let .Some(pr) = preps.get_mut_ptr(index: pidx) {
+                    pr.status = sl.status;
+                    pr.duration_ms = if (ei == 0usize) { comp_ms + sl.duration_ms } else { sl.duration_ms };
+                    pr.result_msg.deinit(alloc: alloc);
+                    pr.result_msg = collections.String.from_bytes(alloc: alloc, bytes: sl.msg_buf[0usize:sl.msg_len])?;
+                    pr.done = true;
+                }
+                ei++;
+            }
+            bi++;
+        }
+
+        // Emit results in the original (possibly seeded/shuffled) selected order.
+        var ri = 0usize;
+        for (ri < preps.len()) {
+            const pr = &preps.as_slice()[ri];
+            const disp_copy = collections.String.from_bytes(alloc: alloc, bytes: pr.disp_name.as_bytes())?;
+            const msg_src = if (!pr.valid) { pr.invalid_msg.as_bytes() } else { pr.result_msg.as_bytes() };
+            const msg_copy = collections.String.from_bytes(alloc: alloc, bytes: msg_src)?;
+            switch (pr.status) {
                 case .Passed: { passed++; }
                 case .Failed: { failed++; }
                 case .Skipped: { skipped++; }
             }
-
             _ = results.push(alloc: alloc, value: TestCaseResult(
-                name: disp_name,
-                status: case_status,
-                duration_ms: dur_ms,
-                message: case_msg,
+                name: disp_copy,
+                status: pr.status,
+                duration_ms: pr.duration_ms,
+                message: msg_copy,
             ))?;
-            si++;
+            ri++;
         }
     }
 

@@ -7,6 +7,7 @@ import std.fs;
 import std.io;
 import std.mem;
 import std.option;
+import std.os;
 import std.path;
 import std.process;
 import std.result;
@@ -289,6 +290,17 @@ public function compile_source(
     defer unit.deinit(alloc: alloc);
     res.stats.mono_instances = unit.instances.len();
 
+    if (opts.emit is .Binary && !opts.check_only && !opts.no_require_main && !opts.test_mode && opts.extra_link_paths.len() == 0usize && unit.entry == tmz_sema.mono.NO_INSTANCE) {
+        _ = chk.bag.error(alloc: alloc, code: "E0322", span: tmz_core.source.Span.empty(), message: "binary target is missing a valid `main` entrypoint function")?;
+        if (opts.diag_json) {
+            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
+        } else {
+            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
+        }
+        res.ok = false;
+        return .Ok(res);
+    }
+
     // MIR build + verify + Capless escape analysis
     var mir_prog = tmz_middle.mir_build.build_mir(
         alloc: alloc, prog: &chk.prog, lay: &chk.lay, unit: &unit, interner: &chk.interner, mode: opts.mode,
@@ -297,7 +309,7 @@ public function compile_source(
     res.stats.mir_funcs = mir_prog.funcs.len();
 
     const mir_ok = tmz_middle.mir_verify.verify_program(alloc: alloc, prog: &mir_prog, bag: &chk.bag)?;
-    _ = tmz_middle.mir_escape.check_escapes(alloc: alloc, sema_prog: &chk.prog, prog: &mir_prog, bag: &chk.bag)?;
+    _ = tmz_middle.mir_escape.check_escapes_with_unit(alloc: alloc, sema_prog: &chk.prog, unit: &unit, prog: &mir_prog, bag: &chk.bag)?;
     if (!mir_ok || chk.bag.has_errors() || opts.check_only) {
         if (opts.diag_json) {
             res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
@@ -360,8 +372,8 @@ public function compile_source(
         emit_cet: emit_cet, emit_stack_clash: emit_stack_clash, emit_canary: emit_canary,
     )?;
     defer mmod.deinit(alloc: alloc);
-    tmz_x86_64.regalloc.allocate_module(alloc: alloc, mmod: &mmod)?;
-    _ = tmz_x86_64.peephole.run_peephole(alloc: alloc, mmod: &mmod)?;
+    tmz_x86_64.regalloc.allocate_module_parallel(alloc: alloc, mmod: &mmod, workers: 4usize)?;
+    _ = tmz_x86_64.peephole.run_peephole_parallel(alloc: alloc, mmod: &mmod, workers: 4usize)?;
     const t3 = time.Instant.now();
     res.timings.codegen_ns = t3.duration_since(earlier: t2).as_nanos();
 
@@ -371,9 +383,14 @@ public function compile_source(
         return .Ok(res);
     }
 
-    // Encode ELF64 .o object (segmented per-function/per-rodata when --gc-sections is enabled!)
-    var obj = tmz_x86_64.encode.encode_to_elf_object(alloc: alloc, mmod: &mmod, ir_mod: &ir_mod, interner: &chk.interner)?;
+    // Encode ELF64 .o object (single-pass segmented encode when --gc-sections is enabled without debug/sframe metadata!)
+    var obj = tmz_binfmt.elf64.Object.init();
     defer obj.deinit(alloc: alloc);
+    const need_obj_meta = !opts.gc_sections || opts.debug_level > 0u8 || opts.emit_sframe;
+    if (need_obj_meta) {
+        obj.deinit(alloc: alloc);
+        obj = tmz_x86_64.encode.encode_to_elf_object(alloc: alloc, mmod: &mmod, ir_mod: &ir_mod, interner: &chk.interner)?;
+    }
     var obj_bytes = collections.vec_empty<Byte>();
     if (opts.gc_sections) {
         switch (tmz_x86_64.encode.encode_to_segmented_elf_bytes(alloc: alloc, mmod: &mmod, ir_mod: &ir_mod, interner: &chk.interner)) {
@@ -530,42 +547,183 @@ public function compile_source(
     // Build DWARF 5 debug sections (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`, etc.)
     const want_dwarf = opts.debug_level > 0u8 && (!(opts.strip is .All)) && ((!(opts.strip is .Debug)) || !opts.split_debug_path.is_empty());
     if (want_dwarf) {
-        var unit = tmz_binfmt.dwarf5.Unit.init();
-        defer unit.deinit(alloc: alloc);
+        var dw_unit = tmz_binfmt.dwarf5.Unit.init();
+        defer dw_unit.deinit(alloc: alloc);
         var prod = collections.String.from_bytes(alloc: alloc, bytes: "temzunari ")?;
         errdefer prod.deinit(alloc: alloc);
         _ = prod.push_str(alloc: alloc, text: tmz_core.buildinfo.VERSION)?;
-        unit.producer = prod;
-        unit.comp_dir = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: ".", remaps: opts.remap_prefixes.as_slice())?;
-        unit.main_file = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice())?;
-        const f0 = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice())?;
-        _ = unit.files.push(alloc: alloc, value: f0)?;
-        unit.low_pc = 0u64;
-        unit.high_pc = UInt64(value: obj.text.len());
+        dw_unit.producer = prod;
+        dw_unit.comp_dir = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: ".", remaps: opts.remap_prefixes.as_slice())?;
+        dw_unit.main_file = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice())?;
+        const sm_cnt = chk.sm.count();
+        if (sm_cnt > 0usize) {
+            var fidx_i = 0usize;
+            for (fidx_i < sm_cnt) {
+                if let .Some(sf) = chk.sm.get(id: UInt32.truncate(value: fidx_i)) {
+                    const rem = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: sf.path_bytes(), remaps: opts.remap_prefixes.as_slice())?;
+                    _ = dw_unit.files.push(alloc: alloc, value: rem)?;
+                } else {
+                    const fb = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice())?;
+                    _ = dw_unit.files.push(alloc: alloc, value: fb)?;
+                }
+                fidx_i++;
+            }
+        } else {
+            const f0 = apply_path_remaps(ctx: ctx, alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice())?;
+            _ = dw_unit.files.push(alloc: alloc, value: f0)?;
+        }
+
+        // Populate fundamental base types in DWARF 5 DIE type table.
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Bool", byte_size: 1u64, enc: tmz_binfmt.dwarf5.DW_ATE_BOOLEAN)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int8", byte_size: 1u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int16", byte_size: 2u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int32", byte_size: 4u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int64", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt8", byte_size: 1u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt16", byte_size: 2u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt32", byte_size: 4u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt64", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Float32", byte_size: 4u64, enc: tmz_binfmt.dwarf5.DW_ATE_FLOAT)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Float64", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_FLOAT)?)?;
+        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Pointer", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_ADDRESS)?)?;
+
+        dw_unit.low_pc = 0u64;
+        dw_unit.high_pc = UInt64(value: obj.text.len());
         var syi = 0usize;
         for (syi < obj.symbols.len()) {
             const sym = &obj.symbols.as_slice()[syi];
             if (sym.is_func && sym.size > 0u64) {
+                var fn_file_idx = 0u64;
+                var fn_line = 1u64;
+                var fn_col = 1u64;
+                var fn_disp_name = sym.name.as_bytes();
+                var fn_ret_idx: Int32 = -1i32;
+                var matched_fdef: UInt32 = tmz_sema.symbols.NO_SYM;
+                var mi_i = 0usize;
+                for (mi_i < unit.instances.len()) {
+                    const inst = &unit.instances.as_slice()[mi_i];
+                    if (inst.link_name.as_bytes() == sym.name.as_bytes()) {
+                        matched_fdef = inst.func_def_id;
+                        break;
+                    }
+                    mi_i++;
+                }
+                if (matched_fdef != tmz_sema.symbols.NO_SYM && USize(value: matched_fdef) < chk.prog.funcs.len()) {
+                    const fdef = &chk.prog.funcs.as_slice()[USize(value: matched_fdef)];
+                    const dname = chk.interner.get(id: fdef.name);
+                    if (len(value: dname) > 0usize) { fn_disp_name = dname; }
+                    switch (chk.prog.types.get(id: fdef.ret_ty)) {
+                        case .Bool: { fn_ret_idx = 0i32; }
+                        case .Int(bits: b, signed: sgn, is_ptr_sized: ips): {
+                            if (ips) { fn_ret_idx = if (sgn) { 4i32 } else { 8i32 }; }
+                            else if (b == 8u8) { fn_ret_idx = if (sgn) { 1i32 } else { 5i32 }; }
+                            else if (b == 16u8) { fn_ret_idx = if (sgn) { 2i32 } else { 6i32 }; }
+                            else if (b == 32u8) { fn_ret_idx = if (sgn) { 3i32 } else { 7i32 }; }
+                            else { fn_ret_idx = if (sgn) { 4i32 } else { 8i32 }; }
+                        }
+                        case .Float(bits: b): { fn_ret_idx = if (b == 32u8) { 9i32 } else { 10i32 }; }
+                        case .Pointer(_, _), .MultiPointer(_, _), .Func(_, _, _, _): { fn_ret_idx = 11i32; }
+                        default: {}
+                    }
+                    const d_idx = fdef.ast_decl_idx;
+                    const fmod = fdef.mod_id;
+                    if (d_idx != 0xffffffffu32 && (d_idx & 0x80000000u32) == 0u32 && USize(value: fmod) < chk.prog.modules.len() && chk.prog.modules.as_slice()[USize(value: fmod)].has_ast) {
+                        const sp = chk.prog.modules.as_slice()[USize(value: fmod)].ast.decls.as_slice()[USize(value: d_idx)].span;
+                        if (USize(value: sp.file) < dw_unit.files.len()) {
+                            fn_file_idx = UInt64(value: sp.file);
+                            if let .Some(sf) = chk.sm.get(id: sp.file) {
+                                const pos = sf.pos_of(offset: sp.start);
+                                fn_line = UInt64(value: pos.line);
+                                fn_col = UInt64(value: pos.col);
+                            }
+                        }
+                    }
+                }
                 var finfo = tmz_binfmt.dwarf5.FuncInfo.init(
                     alloc: alloc,
-                    name: sym.name.as_bytes(),
+                    name: fn_disp_name,
                     linkage_name: sym.name.as_bytes(),
-                    file_idx: 0u64,
-                    line: 1u64,
+                    file_idx: fn_file_idx,
+                    line: fn_line,
                     low_pc: sym.offset,
                     high_pc: sym.offset + sym.size,
-                    ret_type_idx: -1i32,
+                    ret_type_idx: fn_ret_idx,
                 )?;
                 errdefer finfo.deinit(alloc: alloc);
+                if (matched_fdef != tmz_sema.symbols.NO_SYM && USize(value: matched_fdef) < chk.prog.funcs.len()) {
+                    const fdef = &chk.prog.funcs.as_slice()[USize(value: matched_fdef)];
+                    var gpr_i = 0usize;
+                    var xmm_i = 0usize;
+                    var stk_i = 0i64;
+                    var pi_i = 0usize;
+                    for (pi_i < fdef.params.len()) {
+                        const prm = fdef.params.as_slice()[pi_i];
+                        var pt_idx: Int32 = -1i32;
+                        var is_sse = false;
+                        switch (chk.prog.types.get(id: prm.ty)) {
+                            case .Bool: { pt_idx = 0i32; }
+                            case .Int(bits: b, signed: sgn, is_ptr_sized: ips): {
+                                if (ips) { pt_idx = if (sgn) { 4i32 } else { 8i32 }; }
+                                else if (b == 8u8) { pt_idx = if (sgn) { 1i32 } else { 5i32 }; }
+                                else if (b == 16u8) { pt_idx = if (sgn) { 2i32 } else { 6i32 }; }
+                                else if (b == 32u8) { pt_idx = if (sgn) { 3i32 } else { 7i32 }; }
+                                else { pt_idx = if (sgn) { 4i32 } else { 8i32 }; }
+                            }
+                            case .Float(bits: b): {
+                                is_sse = true;
+                                pt_idx = if (b == 32u8) { 9i32 } else { 10i32 };
+                            }
+                            case .Pointer(_, _), .MultiPointer(_, _), .Func(_, _, _, _): { pt_idx = 11i32; }
+                            default: {}
+                        }
+                        var in_reg = false;
+                        var dreg = 0u8;
+                        var foff = 0i64;
+                        if (is_sse) {
+                            if (xmm_i < 8usize) {
+                                in_reg = true;
+                                // DWARF x86-64 register numbers: xmm0..xmm7 = 17..24
+                                dreg = 17u8 + UInt8.truncate(value: xmm_i);
+                                xmm_i++;
+                            } else {
+                                foff = 16i64 + stk_i * 8i64;
+                                stk_i++;
+                            }
+                        } else if (gpr_i < 6usize) {
+                            in_reg = true;
+                            dreg = if (gpr_i == 0usize) { 5u8 } else if (gpr_i == 1usize) { 4u8 } else if (gpr_i == 2usize) { 1u8 } else if (gpr_i == 3usize) { 2u8 } else if (gpr_i == 4usize) { 8u8 } else { 9u8 };
+                            gpr_i++;
+                        } else {
+                            foff = 16i64 + stk_i * 8i64;
+                            stk_i++;
+                        }
+                        const pnm = chk.interner.get(id: prm.name);
+                        if (len(value: pnm) > 0usize) {
+                            const ps = collections.String.from_bytes(alloc: alloc, bytes: pnm)?;
+                            _ = finfo.vars.push(alloc: alloc, value: tmz_binfmt.dwarf5.VarInfo(
+                                name: ps,
+                                file_idx: fn_file_idx,
+                                line: fn_line,
+                                type_idx: pt_idx,
+                                is_param: true,
+                                in_reg: in_reg,
+                                dwarf_reg: dreg,
+                                frame_offset: foff,
+                                ranges: collections.vec_empty<tmz_binfmt.dwarf5.LocRange>(),
+                            ))?;
+                        }
+                        pi_i++;
+                    }
+                }
                 _ = finfo.lines.push(alloc: alloc, value: tmz_binfmt.dwarf5.LineRow(
-                    address: sym.offset, file_idx: 0u64, line: 1u64, column: 1u64, is_stmt: true,
+                    address: sym.offset, file_idx: fn_file_idx, line: fn_line, column: fn_col, is_stmt: true,
                 ))?;
-                _ = unit.funcs.push(alloc: alloc, value: finfo)?;
+                _ = dw_unit.funcs.push(alloc: alloc, value: finfo)?;
             }
             syi++;
         }
         const dlevel: tmz_binfmt.dwarf5.DebugLevel = if (opts.debug_level >= 2u8) { .Full } else { .Line };
-        var dsecs = tmz_binfmt.dwarf5.build_dwarf5(alloc: alloc, unit: &unit, level: dlevel)?;
+        var dsecs = tmz_binfmt.dwarf5.build_dwarf5(alloc: alloc, unit: &dw_unit, level: dlevel)?;
         defer dsecs.deinit(alloc: alloc);
         if (!dsecs.debug_info.is_empty()) {
             _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_info", data: dsecs.debug_info.as_slice(), align: 1u64)?)?;
@@ -607,11 +765,50 @@ public function compile_source(
             if (sym.is_func && sym.size > 0u64) {
                 var sf = tmz_binfmt.dwarf5.SFrameV3Func.init(start_off: sym.offset, func_size: UInt32.truncate(value: sym.size));
                 errdefer sf.deinit(alloc: alloc);
-                // Minimal 1-FRE frame-pointer entry: start_off=0 (1B), info=0x03 (1B), cfa_off=16 (1B)
-                _ = sf.fre_bytes.push(alloc: alloc, value: 0u8)?;
-                _ = sf.fre_bytes.push(alloc: alloc, value: 0x03u8)?;
-                _ = sf.fre_bytes.push(alloc: alloc, value: 16u8)?;
-                sf.fre_count = 1u32;
+                const text_sl = obj.text.as_slice();
+                const fn_off = USize(value: sym.offset);
+                const fn_len = USize(value: sym.size);
+                // Inspect actual emitted x86-64 prologue bytes (`endbr64`, `push rbp`, `mov rbp, rsp`)
+                // to emit real GNU SFrame `addr1` FRE entries matching `as --gsframe` byte layout:
+                //   FRE0: pc+0       -> CFA = sp+8
+                //   FRE1: push_end   -> CFA = sp+16, FP = cfa-16
+                //   FRE2: mov_end    -> CFA = fp+16, FP = cfa-16
+                var p = 0usize;
+                if (fn_off + 4usize <= len(value: text_sl) && fn_len >= 4usize &&
+                    text_sl[fn_off] == 0xf3u8 && text_sl[fn_off + 1usize] == 0x0fu8 &&
+                    text_sl[fn_off + 2usize] == 0x1eu8 && text_sl[fn_off + 3usize] == 0xfau8) {
+                    p = 4usize;
+                }
+                if (p < fn_len && fn_off + p < len(value: text_sl) && text_sl[fn_off + p] == 0x55u8) {
+                    const push_end = p + 1usize;
+                    // FRE 0: start=0, info=0x03 (SP-based, 1 offset), cfa_off=8
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 0u8)?;
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 0x03u8)?;
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 8u8)?;
+                    // FRE 1: start=push_end, info=0x05 (SP-based, 2 offsets), cfa_off=16, fp_off=-16
+                    _ = sf.fre_bytes.push(alloc: alloc, value: Byte.truncate(value: push_end))?;
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 0x05u8)?;
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 16u8)?;
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 0xf0u8)?;
+                    sf.fre_count = 2u32;
+                    if (push_end + 3usize <= fn_len && fn_off + push_end + 3usize <= len(value: text_sl) &&
+                        text_sl[fn_off + push_end] == 0x48u8 && text_sl[fn_off + push_end + 1usize] == 0x89u8 &&
+                        text_sl[fn_off + push_end + 2usize] == 0xe5u8) {
+                        const mov_end = push_end + 3usize;
+                        // FRE 2: start=mov_end, info=0x04 (FP-based, 2 offsets), cfa_off=16, fp_off=-16
+                        _ = sf.fre_bytes.push(alloc: alloc, value: Byte.truncate(value: mov_end))?;
+                        _ = sf.fre_bytes.push(alloc: alloc, value: 0x04u8)?;
+                        _ = sf.fre_bytes.push(alloc: alloc, value: 16u8)?;
+                        _ = sf.fre_bytes.push(alloc: alloc, value: 0xf0u8)?;
+                        sf.fre_count = 3u32;
+                    }
+                } else {
+                    // Leaf/naked function without frame pointer prologue: CFA = sp+8
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 0u8)?;
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 0x03u8)?;
+                    _ = sf.fre_bytes.push(alloc: alloc, value: 8u8)?;
+                    sf.fre_count = 1u32;
+                }
                 _ = sfuncs.push(alloc: alloc, value: sf)?;
             }
             syi++;
@@ -751,7 +948,20 @@ function test_driver_full_source_to_native_exe_live_42(tc: *testing.TestContext)
     var opts = CompileOptions.init();
     defer opts.deinit(alloc: alloc);
     opts.mode = .ReleaseSafe;
-    const out_path = "/tmp/tmz_driver_live_test_42";
+    var rand_bytes: [8usize]Byte;
+    _ = os.getrandom(buf: rand_bytes[0usize:8usize], flags: 0usize).expect(message: "getrandom");
+    var out_str = collections.String.init();
+    defer out_str.deinit(alloc: alloc);
+    _ = out_str.push_str(alloc: alloc, text: "/tmp/tmz_driver_live_").expect(message: "tmp");
+    const hex_chars = "0123456789abcdef";
+    var ri = 0usize;
+    for (ri < 8usize) {
+        const b = rand_bytes[ri];
+        _ = out_str.push_byte(alloc: alloc, b: hex_chars[USize(value: b >> 4u8)]).expect(message: "hex");
+        _ = out_str.push_byte(alloc: alloc, b: hex_chars[USize(value: b & 0xfu8)]).expect(message: "hex");
+        ri++;
+    }
+    const out_path = out_str.as_bytes();
     opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: out_path).expect(message: "out");
 
     var res = compile_source(ctx: real_io, alloc: alloc, file_path: "test_main.tmznr", source_bytes: src, opts: &opts).expect(message: "compile_source");
@@ -764,4 +974,82 @@ function test_driver_full_source_to_native_exe_live_42(tc: *testing.TestContext)
     const st = process.run_simple(ctx: real_io, program_path: out_path).expect(message: "run binary");
     testing.expect_true(cond: st.exited(), message: "exited cleanly");
     testing.expect_eq_i64(actual: Int64(value: st.code()), expected: 42i64, message: "add(20, 22) == 42");
+}
+
+@test
+function test_driver_emit_kinds_strip_and_split_debug(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+
+    const src = "function double_it(x: Int32): Int32 { return x + x; }\nfunction main(): Int32 { return double_it(x: 21i32); }\n";
+    var rand_bytes: [8usize]Byte;
+    _ = os.getrandom(buf: rand_bytes[0usize:8usize], flags: 0usize).expect(message: "getrandom");
+    var base = collections.String.init();
+    defer base.deinit(alloc: alloc);
+    _ = base.push_str(alloc: alloc, text: "/tmp/tmz_drv_emit_").expect(message: "tmp");
+    const hex_chars = "0123456789abcdef";
+    var ri = 0usize;
+    for (ri < 8usize) {
+        const b = rand_bytes[ri];
+        _ = base.push_byte(alloc: alloc, b: hex_chars[USize(value: b >> 4u8)]).expect(message: "hex");
+        _ = base.push_byte(alloc: alloc, b: hex_chars[USize(value: b & 0xfu8)]).expect(message: "hex");
+        ri++;
+    }
+
+    // --emit=mir, ir, asm, obj
+    const kinds: [4usize]tmz_core.target.EmitKind = [4usize]tmz_core.target.EmitKind{.Mir, .Ir, .Asm, .Obj};
+    var ki = 0usize;
+    for (ki < 4usize) {
+        var opts = CompileOptions.init();
+        defer opts.deinit(alloc: alloc);
+        opts.mode = .ReleaseSafe;
+        opts.emit = kinds[ki];
+        var res = compile_source(ctx: real_io, alloc: alloc, file_path: "emit_test.tmznr", source_bytes: src, opts: &opts).expect(message: "compile emit");
+        defer res.deinit(alloc: alloc);
+        testing.expect_true(cond: res.ok, message: "emit compile ok");
+        if (ki == 3usize) {
+            testing.expect_true(cond: res.output_bytes.len() > 0usize, message: "obj output non-empty");
+        } else {
+            testing.expect_true(cond: res.text_output.len() > 0usize, message: "text emit output non-empty");
+        }
+        ki++;
+    }
+
+    // --strip=debug + --split-debug (creates separate .debug file)
+    var exe_path = collections.String.from_bytes(alloc: alloc, bytes: base.as_bytes()).expect(message: "exe");
+    defer exe_path.deinit(alloc: alloc);
+    _ = exe_path.push_str(alloc: alloc, text: ".exe").expect(message: "exe ext");
+    var dbg_path = collections.String.from_bytes(alloc: alloc, bytes: base.as_bytes()).expect(message: "dbg");
+    defer dbg_path.deinit(alloc: alloc);
+    _ = dbg_path.push_str(alloc: alloc, text: ".debug").expect(message: "dbg ext");
+    defer {
+        _ = fs.remove_file(ctx: real_io, path: exe_path.as_bytes());
+        _ = fs.remove_file(ctx: real_io, path: dbg_path.as_bytes());
+    }
+
+    var opts2 = CompileOptions.init();
+    defer opts2.deinit(alloc: alloc);
+    opts2.mode = .Debug;
+    opts2.strip = .Debug;
+    opts2.debug_level = 2u8;
+    opts2.output_path = collections.String.from_bytes(alloc: alloc, bytes: exe_path.as_bytes()).expect(message: "o");
+    opts2.split_debug_path = collections.String.from_bytes(alloc: alloc, bytes: dbg_path.as_bytes()).expect(message: "d");
+    var res2 = compile_source(ctx: real_io, alloc: alloc, file_path: "strip_test.tmznr", source_bytes: src, opts: &opts2).expect(message: "compile strip");
+    defer res2.deinit(alloc: alloc);
+    testing.expect_true(cond: res2.ok, message: "strip=debug + split-debug ok");
+    testing.expect_true(cond: fs.exists(ctx: real_io, path: dbg_path.as_bytes()), message: "split debug file created");
+
+    const st = process.run_simple(ctx: real_io, program_path: exe_path.as_bytes()).expect(message: "run stripped");
+    testing.expect_true(cond: st.exited() && st.code() == 42i32, message: "stripped binary exits 42");
+
+    // --strip=all produces a smaller runnable executable
+    var opts3 = CompileOptions.init();
+    defer opts3.deinit(alloc: alloc);
+    opts3.mode = .Debug;
+    opts3.strip = .All;
+    var res3 = compile_source(ctx: real_io, alloc: alloc, file_path: "strip_all.tmznr", source_bytes: src, opts: &opts3).expect(message: "compile strip all");
+    defer res3.deinit(alloc: alloc);
+    testing.expect_true(cond: res3.ok, message: "strip=all ok");
+    testing.expect_true(cond: res3.output_bytes.len() > 256usize, message: "strip=all ELF non-empty");
 }

@@ -12,6 +12,7 @@ import std.path;
 import std.result;
 import std.slices;
 import std.testing;
+import std.thread;
 import tmz_project.manifest;
 
 public type WorkspaceError enum {
@@ -761,6 +762,203 @@ public function topo_sort_indices(
     return .Ok(ordered);
 }
 
+/// Groups DAG nodes `0..count-1` into deterministic topological levels (waves).
+/// Every node within a level has all dependencies satisfied by earlier levels, so
+/// members inside the same level can be compiled/processed in parallel.
+/// Node indices within each level are sorted ascending for reproducibility.
+public function topo_sort_levels(
+    alloc: mem.Allocator,
+    count: USize,
+    edges_from: []const USize,
+    edges_to: []const USize,
+): result.Result<collections.Vec<collections.Vec<USize>>, WorkspaceError> {
+    var levels = collections.vec_empty<collections.Vec<USize>>();
+    errdefer {
+        var li = 0usize;
+        for (li < levels.len()) {
+            if let .Some(lv) = levels.get_mut_ptr(index: li) { lv.deinit(alloc: alloc); }
+            li++;
+        }
+        levels.deinit(alloc: alloc);
+    }
+    if (count == 0usize) {
+        return .Ok(levels);
+    }
+
+    var in_deg = collections.vec_empty<USize>();
+    defer in_deg.deinit(alloc: alloc);
+    if (in_deg.resize(alloc: alloc, new_len: count, fill: 0usize).is_err()) {
+        return .Err(WorkspaceError.OutOfMemory);
+    }
+    const edge_count = len(value: edges_from);
+    const deg_mut = in_deg.as_mut_slice();
+    for (var i = 0usize; i < edge_count; i++) {
+        const to = edges_to[i];
+        if (to < count) {
+            deg_mut[to] += 1usize;
+        }
+    }
+
+    var cur_level = collections.vec_empty<USize>();
+    defer cur_level.deinit(alloc: alloc);
+    for (var i = 0usize; i < count; i++) {
+        if (deg_mut[i] == 0usize) {
+            if (cur_level.push(alloc: alloc, value: i).is_err()) {
+                return .Err(WorkspaceError.OutOfMemory);
+            }
+        }
+    }
+
+    var visited = 0usize;
+    for (cur_level.len() > 0usize) {
+        const csl = cur_level.as_mut_slice();
+        for (var a = 1usize; a < len(value: csl); a++) {
+            const key = csl[a];
+            var b = a;
+            for (b > 0usize && csl[b - 1usize] > key) {
+                csl[b] = csl[b - 1usize];
+                b--;
+            }
+            csl[b] = key;
+        }
+
+        var wave = collections.vec_empty<USize>();
+        if (wave.extend_from_slice(alloc: alloc, slice: cur_level.as_slice()).is_err()) {
+            wave.deinit(alloc: alloc);
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+        if (levels.push(alloc: alloc, value: wave).is_err()) {
+            wave.deinit(alloc: alloc);
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+
+        var next_level = collections.vec_empty<USize>();
+        defer next_level.deinit(alloc: alloc);
+        for (var k = 0usize; k < cur_level.len(); k++) {
+            const cur = cur_level.as_slice()[k];
+            visited++;
+            for (var e = 0usize; e < edge_count; e++) {
+                if (edges_from[e] == cur) {
+                    const nxt = edges_to[e];
+                    if (nxt < count && deg_mut[nxt] > 0usize) {
+                        deg_mut[nxt] -= 1usize;
+                        if (deg_mut[nxt] == 0usize) {
+                            if (next_level.push(alloc: alloc, value: nxt).is_err()) {
+                                return .Err(WorkspaceError.OutOfMemory);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cur_level.clear();
+        if (cur_level.extend_from_slice(alloc: alloc, slice: next_level.as_slice()).is_err()) {
+            return .Err(WorkspaceError.OutOfMemory);
+        }
+    }
+
+    if (visited != count) {
+        return .Err(WorkspaceError.CycleDetected);
+    }
+    return .Ok(levels);
+}
+
+type DagWaveWork struct {
+    nodes: []const USize
+    start: USize
+    stride: USize
+    ctx_addr: USize
+    task_fn: function(node_idx: USize, ctx_addr: USize)
+}
+
+function dag_wave_worker(arg: USize) {
+    const mp = builtin.ptr_from_addr<DagWaveWork>(addr: arg);
+    const w = mp[0usize];
+    var i = w.start;
+    const n = len(value: w.nodes);
+    for (i < n) {
+        const f = w.task_fn;
+        f(node_idx: w.nodes[i], ctx_addr: w.ctx_addr);
+        i += w.stride;
+    }
+}
+
+/// Executes `task_fn(node_idx, ctx_addr)` over DAG waves produced by `topo_sort_levels`.
+/// Nodes within the same wave run concurrently across up to `max_workers` OS threads;
+/// each wave completes with a join barrier before the next dependent wave starts.
+public function run_dag_levels_parallel(
+    alloc: mem.Allocator,
+    count: USize,
+    edges_from: []const USize,
+    edges_to: []const USize,
+    max_workers: USize,
+    ctx_addr: USize,
+    task_fn: function(node_idx: USize, ctx_addr: USize),
+): result.Result<USize, WorkspaceError> {
+    var levels = topo_sort_levels(alloc: alloc, count: count, edges_from: edges_from, edges_to: edges_to)?;
+    defer {
+        var li = 0usize;
+        for (li < levels.len()) {
+            if let .Some(lv) = levels.get_mut_ptr(index: li) { lv.deinit(alloc: alloc); }
+            li++;
+        }
+        levels.deinit(alloc: alloc);
+    }
+    const wave_count = levels.len();
+    var li = 0usize;
+    for (li < wave_count) {
+        const wave = levels.as_slice()[li].as_slice();
+        const wn = len(value: wave);
+        var nw = if (max_workers == 0usize) { 1usize } else { max_workers };
+        if (nw > wn) { nw = wn; }
+        if (nw <= 1usize) {
+            var k = 0usize;
+            for (k < wn) {
+                task_fn(node_idx: wave[k], ctx_addr: ctx_addr);
+                k++;
+            }
+        } else {
+            var works = collections.vec_empty<DagWaveWork>();
+            defer works.deinit(alloc: alloc);
+            var handles = collections.vec_empty<thread.JoinHandle>();
+            defer handles.deinit(alloc: alloc);
+            var wi = 0usize;
+            for (wi < nw) {
+                if (works.push(alloc: alloc, value: DagWaveWork(
+                    nodes: wave, start: wi, stride: nw, ctx_addr: ctx_addr, task_fn: task_fn,
+                )).is_err()) {
+                    return .Err(WorkspaceError.OutOfMemory);
+                }
+                wi++;
+            }
+            wi = 1usize;
+            for (wi < nw) {
+                const wptr = &works.as_mut_slice()[wi];
+                const waddr = builtin.ptr_to_addr<DagWaveWork>(ptr: builtin.multi_from_single<DagWaveWork>(ptr: wptr));
+                switch (thread.spawn(entry: dag_wave_worker, arg: waddr)) {
+                    case .Ok(value: h): {
+                        if (handles.push(alloc: alloc, value: h).is_err()) {
+                            return .Err(WorkspaceError.OutOfMemory);
+                        }
+                    }
+                    case .Err(error: _): { dag_wave_worker(arg: waddr); }
+                }
+                wi++;
+            }
+            const w0ptr = &works.as_mut_slice()[0usize];
+            dag_wave_worker(arg: builtin.ptr_to_addr<DagWaveWork>(ptr: builtin.multi_from_single<DagWaveWork>(ptr: w0ptr)));
+            var hi = 0usize;
+            for (hi < handles.len()) {
+                if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+                hi++;
+            }
+        }
+        li++;
+    }
+    return .Ok(wave_count);
+}
+
 function topo_sort_workspace_members(
     alloc: mem.Allocator,
     members: *collections.Vec<WorkspaceMember>,
@@ -1467,6 +1665,66 @@ function test_kahn_topo_sort_and_cycle_detection(tc: *testing.TestContext) {
         edges_to: to2[0usize:3usize],
     );
     testing.expect_true(cond: cyc.is_err(), message: "cycle detected");
+
+    // Wave levels for diamond DAG: 0 -> {1, 2} -> 3
+    const from3: [4usize]USize = [4usize]USize{0usize, 0usize, 1usize, 2usize};
+    const to3: [4usize]USize = [4usize]USize{1usize, 2usize, 3usize, 3usize};
+    var levels = topo_sort_levels(
+        alloc: alloc,
+        count: 4usize,
+        edges_from: from3[0usize:4usize],
+        edges_to: to3[0usize:4usize],
+    ).expect(message: "levels");
+    defer {
+        var li = 0usize;
+        for (li < levels.len()) {
+            if let .Some(lv) = levels.get_mut_ptr(index: li) { lv.deinit(alloc: alloc); }
+            li++;
+        }
+        levels.deinit(alloc: alloc);
+    }
+    testing.expect_eq_usize(actual: levels.len(), expected: 3usize, message: "3 diamond waves");
+    testing.expect_eq_usize(actual: levels.as_slice()[0usize].len(), expected: 1usize, message: "wave 0 len 1");
+    testing.expect_eq_usize(actual: levels.as_slice()[1usize].len(), expected: 2usize, message: "wave 1 len 2");
+    testing.expect_eq_usize(actual: levels.as_slice()[1usize].as_slice()[0usize], expected: 1usize, message: "wave 1 first 1");
+    testing.expect_eq_usize(actual: levels.as_slice()[1usize].as_slice()[1usize], expected: 2usize, message: "wave 1 second 2");
+    testing.expect_eq_usize(actual: levels.as_slice()[2usize].len(), expected: 1usize, message: "wave 2 len 1");
+}
+
+function record_dag_node(node_idx: USize, ctx_addr: USize) {
+    const out = builtin.ptr_from_addr<UInt64>(addr: ctx_addr);
+    if (node_idx == 3usize) {
+        // Wave 2 MUST observe both wave 1 nodes completed.
+        if (builtin.atomic_load<UInt64>(ptr: &out[1usize], order: builtin.AtomicOrder.Acquire) == 1u64
+            && builtin.atomic_load<UInt64>(ptr: &out[2usize], order: builtin.AtomicOrder.Acquire) == 1u64) {
+            builtin.atomic_store<UInt64>(ptr: &out[node_idx], value: 1u64, order: builtin.AtomicOrder.Release);
+        }
+        return;
+    }
+    builtin.atomic_store<UInt64>(ptr: &out[node_idx], value: 1u64, order: builtin.AtomicOrder.Release);
+}
+
+@test
+function test_run_dag_levels_parallel(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var flags: [4usize]UInt64 = [4usize]UInt64{0u64, 0u64, 0u64, 0u64};
+    const from_e: [4usize]USize = [4usize]USize{0usize, 0usize, 1usize, 2usize};
+    const to_e: [4usize]USize = [4usize]USize{1usize, 2usize, 3usize, 3usize};
+    const ctx_a = builtin.ptr_to_addr<UInt64>(ptr: builtin.multi_from_single<UInt64>(ptr: &flags[0usize]));
+    const waves = run_dag_levels_parallel(
+        alloc: alloc,
+        count: 4usize,
+        edges_from: from_e[0usize:4usize],
+        edges_to: to_e[0usize:4usize],
+        max_workers: 4usize,
+        ctx_addr: ctx_a,
+        task_fn: record_dag_node,
+    ).expect(message: "dag parallel");
+    testing.expect_eq_usize(actual: waves, expected: 3usize, message: "3 waves run");
+    testing.expect_eq_u64(actual: flags[0usize], expected: 1u64, message: "node 0 done");
+    testing.expect_eq_u64(actual: flags[1usize], expected: 1u64, message: "node 1 done");
+    testing.expect_eq_u64(actual: flags[2usize], expected: 1u64, message: "node 2 done");
+    testing.expect_eq_u64(actual: flags[3usize], expected: 1u64, message: "node 3 observed wave 1 barrier");
 }
 
 @test

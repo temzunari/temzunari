@@ -38,11 +38,26 @@ BIN="${REPO_ROOT}/target/temzunari"
 LSP="${REPO_ROOT}/target/temzunari-lsp"
 
 if [ "${SKIP_PACKAGE_TESTS}" != "1" ]; then
-	printf '==> [3/6] Running all 14 workspace package unit test suites\n'
-	for p in packages/*; do
-		printf '  -> %s\n' "${p}"
-		"${BIN}" test "${p}" --mode=release-safe
-	done
+	printf '==> [3/6] Running all 14 workspace package unit test suites (parallel)\n'
+	python3 - "${BIN}" <<'PYEOF'
+import concurrent.futures, glob, os, subprocess, sys
+BIN = sys.argv[1]
+pkgs = sorted(p for p in glob.glob("packages/*") if os.path.isdir(p))
+workers = max(1, min(os.cpu_count() or 4, len(pkgs)))
+def run_pkg(p):
+    r = subprocess.run([BIN, "test", p, "--mode=release-safe"], capture_output=True, text=True)
+    return (p, r.returncode, r.stdout + r.stderr)
+failed = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+    for p, rc, out in ex.map(run_pkg, pkgs):
+        if rc == 0:
+            print(f"  [PASS] {p}")
+        else:
+            print(f"  [FAIL] {p} (rc={rc})\n{out}")
+            failed.append(p)
+if failed:
+    sys.exit(1)
+PYEOF
 else
 	printf '==> [3/6] Skipping package unit tests (SKIP_PACKAGE_TESTS=1)\n'
 fi
@@ -137,12 +152,16 @@ def run_one(args):
         if os.path.exists(outp):
             os.unlink(outp)
 
-for mode in ["debug", "release-safe", "release-fast"]:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        res = list(ex.map(run_one, [(f, mode) for f in files]))
-    passed = sum(1 for s, *_ in res if s == "pass")
-    failed = [(p, msg) for s, p, _, msg in res if s == "fail"]
-    nodir = [p for s, p, _, _ in res if s == "skip_nodir"]
+modes = ["debug", "release-safe", "release-fast"]
+jobs = [(f, m) for m in modes for f in files]
+workers = max(1, os.cpu_count() or 4)
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+    res = list(ex.map(run_one, jobs))
+for mode in modes:
+    mres = [r for r in res if r[2] == mode]
+    passed = sum(1 for s, *_ in mres if s == "pass")
+    failed = [(p, msg) for s, p, _, msg in mres if s == "fail"]
+    nodir = [p for s, p, _, _ in mres if s == "skip_nodir"]
     note = f" ({len(nodir)} helper/no-directive files)" if nodir else ""
     print(f"  [{mode}] {passed}/{passed+len(failed)} PASS, {len(failed)} FAIL{note}")
     if failed:
@@ -332,11 +351,22 @@ finally:
     shutil.rmtree(TMP, ignore_errors=True)
 PYEOF
 
-printf '==> [6/6] Verifying examples/tmz-kvs (tests across 3 modes, benchmarks, live server smoke)\n'
-for m in debug release-safe release-fast; do
-	printf '  -> tmz-kvs tests (%s)\n' "${m}"
-	"${BIN}" test examples/tmz-kvs --mode="${m}"
-done
+printf '==> [6/6] Verifying examples/tmz-kvs (tests across 3 modes in parallel, benchmarks, live server smoke)\n'
+python3 - "${BIN}" <<'PYEOF'
+import concurrent.futures, subprocess, sys
+BIN = sys.argv[1]
+modes = ["debug", "release-safe", "release-fast"]
+def run_mode(m):
+    r = subprocess.run([BIN, "test", "examples/tmz-kvs", f"--mode={m}"], capture_output=True, text=True)
+    return (m, r.returncode, r.stdout + r.stderr)
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+    for m, rc, out in ex.map(run_mode, modes):
+        if rc == 0:
+            print(f"  [PASS] tmz-kvs tests ({m})")
+        else:
+            print(f"  [FAIL] tmz-kvs tests ({m}) rc={rc}\n{out}")
+            sys.exit(1)
+PYEOF
 
 printf '  -> tmz-kvs benchmarks\n'
 "${BIN}" bench examples/tmz-kvs

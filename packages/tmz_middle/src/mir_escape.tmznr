@@ -5,9 +5,11 @@
 
 import std.collections;
 import std.mem;
+import std.option;
 import std.result;
 import std.testing;
 import tmz_core;
+import tmz_front;
 import tmz_sema;
 import tmz_middle.mir;
 
@@ -38,8 +40,10 @@ function taint_eq(a: TaintSet, b: TaintSet): Bool {
 public type FuncEscapeSummary struct {
     public direct_to_ret: UInt64        // bit k: param k's direct value flows to return
     public deref_to_ret: UInt64         // bit k: *param k's contents flow to return
-    public direct_to_param: [8usize]UInt64 // [j] bit k: param k's direct value stored into *param j
-    public deref_to_param: [8usize]UInt64  // [j] bit k: *param k's contents stored into *param j
+    public direct_to_param: [8usize]UInt64 // [j] bit k: param k's direct value stored into *param j (0..7)
+    public deref_to_param: [8usize]UInt64  // [j] bit k: *param k's contents stored into *param j (0..7)
+    public direct_to_param_overflow: UInt64 // bit k: param k's direct value stored into *param j (j >= 8)
+    public deref_to_param_overflow: UInt64  // bit k: *param k's contents stored into *param j (j >= 8)
     public direct_to_global: UInt64
 }
 
@@ -49,12 +53,15 @@ function empty_summary(): FuncEscapeSummary {
         deref_to_ret: 0u64,
         direct_to_param: [8usize]UInt64{0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64},
         deref_to_param: [8usize]UInt64{0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64},
+        direct_to_param_overflow: 0u64,
+        deref_to_param_overflow: 0u64,
         direct_to_global: 0u64,
     );
 }
 
 function summary_eq(a: FuncEscapeSummary, b: FuncEscapeSummary): Bool {
-    if (a.direct_to_ret != b.direct_to_ret || a.deref_to_ret != b.deref_to_ret || a.direct_to_global != b.direct_to_global) {
+    if (a.direct_to_ret != b.direct_to_ret || a.deref_to_ret != b.deref_to_ret || a.direct_to_global != b.direct_to_global ||
+        a.direct_to_param_overflow != b.direct_to_param_overflow || a.deref_to_param_overflow != b.deref_to_param_overflow) {
         return false;
     }
     var i = 0usize;
@@ -67,14 +74,131 @@ function summary_eq(a: FuncEscapeSummary, b: FuncEscapeSummary): Bool {
     return true;
 }
 
-function place_has_deref(f: *const mir.MirFunc, pl: mir.MirPlace): Bool {
+function place_deref_count(f: *const mir.MirFunc, pl: mir.MirPlace): USize {
+    var count = 0usize;
     var i = 0usize;
     for (i < USize(value: pl.projs.count)) {
         const pr = f.projs.as_slice()[USize(value: pl.projs.start) + i];
-        if (pr is .Deref || pr is .Index(_, _)) { return true; }
+        if (pr is .Deref) { count++; }
+        else if (pr is .Index(_, _)) { if (count == 0usize) { count = 1usize; } }
         i++;
     }
-    return false;
+    return count;
+}
+
+function place_has_deref(f: *const mir.MirFunc, pl: mir.MirPlace): Bool {
+    return place_deref_count(f: f, pl: pl) > 0usize;
+}
+
+type RefEdge struct {
+    src: UInt32
+    dst: UInt32
+}
+
+type FieldTaint struct {
+    local: UInt32
+    field_idx: UInt32
+    taint: TaintSet
+}
+
+function place_single_field(f: *const mir.MirFunc, pl: mir.MirPlace): option.Option<UInt32> {
+    if (pl.projs.count != 1u32) { return .None; }
+    const idx = USize(value: pl.projs.start);
+    if (idx >= f.projs.len()) { return .None; }
+    if let .Field(field_idx: fi, offset: _, field_ty: _) = f.projs.as_slice()[idx] {
+        return .Some(fi);
+    }
+    return .None;
+}
+
+function get_field_taint(fts: []const FieldTaint, local: UInt32, field_idx: UInt32): TaintSet {
+    var i = 0usize;
+    for (i < len(value: fts)) {
+        const ft = fts[i];
+        if (ft.local == local && ft.field_idx == field_idx) {
+            return ft.taint;
+        }
+        i++;
+    }
+    return taint_empty();
+}
+
+function merge_field_taint(
+    alloc: mem.Allocator,
+    fts: *collections.Vec<FieldTaint>,
+    local: UInt32,
+    field_idx: UInt32,
+    rhs: TaintSet,
+): result.Result<Bool, mem.AllocError> {
+    var i = 0usize;
+    for (i < fts.len()) {
+        if let .Some(ft) = fts.get_mut_ptr(index: i) {
+            if (ft.local == local && ft.field_idx == field_idx) {
+                const merged = taint_merge(a: ft.taint, b: rhs);
+                if (!taint_eq(a: merged, b: ft.taint)) {
+                    ft.taint = merged;
+                    return .Ok(true);
+                }
+                return .Ok(false);
+            }
+        }
+        i++;
+    }
+    if (!taint_eq(a: rhs, b: taint_empty())) {
+        _ = fts.push(alloc: alloc, value: FieldTaint(local: local, field_idx: field_idx, taint: rhs))?;
+        return .Ok(true);
+    }
+    return .Ok(false);
+}
+
+function add_ref_edge(alloc: mem.Allocator, edges: *collections.Vec<RefEdge>, src: UInt32, dst: UInt32): result.Result<Bool, mem.AllocError> {
+    if (dst == mir.NO_LOCAL) { return .Ok(false); }
+    var i = 0usize;
+    for (i < edges.len()) {
+        const e = edges.as_slice()[i];
+        if (e.src == src && e.dst == dst) { return .Ok(false); }
+        i++;
+    }
+    _ = edges.push(alloc: alloc, value: RefEdge(src: src, dst: dst))?;
+    return .Ok(true);
+}
+
+function copy_ref_edges(alloc: mem.Allocator, edges: *collections.Vec<RefEdge>, from_local: UInt32, to_local: UInt32): result.Result<Bool, mem.AllocError> {
+    if (from_local == to_local) { return .Ok(false); }
+    var any = false;
+    const snap_len = edges.len();
+    var i = 0usize;
+    for (i < snap_len) {
+        const e = edges.as_slice()[i];
+        if (e.src == from_local) {
+            if (add_ref_edge(alloc: alloc, edges: edges, src: to_local, dst: e.dst)?) {
+                any = true;
+            }
+        }
+        i++;
+    }
+    return .Ok(any);
+}
+
+function collect_deref_taint(f: *const mir.MirFunc, local: UInt32, derefs: USize, taints: []const TaintSet, edges: []const RefEdge): TaintSet {
+    if (USize(value: local) >= len(value: taints)) { return taint_empty(); }
+    const base = taints[USize(value: local)];
+    var out = TaintSet(has_local: false, param_direct: 0u64, param_deref: base.param_direct | base.param_deref);
+    // Walk `ref_edges` from `local` to resolve `*p` / `**pp` when targets are known stack locals.
+    // If `p = &x` and `pp = &p`, then reading `pp.*` yields `taints[p]` which has `has_local = true`!
+    var i = 0usize;
+    for (i < len(value: edges)) {
+        const e = edges[i];
+        if (e.src == local && USize(value: e.dst) < len(value: taints)) {
+            if (derefs <= 1usize) {
+                out = taint_merge(a: out, b: taints[USize(value: e.dst)]);
+            } else {
+                out = taint_merge(a: out, b: collect_deref_taint(f: f, local: e.dst, derefs: derefs - 1usize, taints: taints, edges: edges));
+            }
+        }
+        i++;
+    }
+    return out;
 }
 
 function type_may_hold_ptr(sema_prog: *const tmz_sema.symbols.Program, ty: UInt32, depth: UInt8): Bool {
@@ -124,19 +248,294 @@ function type_may_hold_ptr(sema_prog: *const tmz_sema.symbols.Program, ty: UInt3
     }
 }
 
-function op_taint(sema_prog: *const tmz_sema.symbols.Program, f: *const mir.MirFunc, op: mir.MirOperand, taints: []const TaintSet): TaintSet {
+function op_taint(
+    sema_prog: *const tmz_sema.symbols.Program,
+    f: *const mir.MirFunc,
+    op: mir.MirOperand,
+    taints: []const TaintSet,
+    edges: []const RefEdge,
+    field_taints: []const FieldTaint,
+    field_dirty: []const Bool,
+): TaintSet {
     switch (op) {
         case .Copy(place: pl), .Move(place: pl): {
             if (!type_may_hold_ptr(sema_prog: sema_prog, ty: pl.ty, depth: 0u8)) { return taint_empty(); }
             if (USize(value: pl.local) >= len(value: taints)) { return taint_empty(); }
-            const base = taints[USize(value: pl.local)];
-            if (place_has_deref(f: f, pl: pl)) {
-                return TaintSet(has_local: false, param_direct: 0u64, param_deref: base.param_direct | base.param_deref);
+            const dc = place_deref_count(f: f, pl: pl);
+            if (dc > 0usize) {
+                return collect_deref_taint(f: f, local: pl.local, derefs: dc, taints: taints, edges: edges);
             }
-            return base;
+            if let .Some(fi) = place_single_field(f: f, pl: pl) {
+                if (USize(value: pl.local) < len(value: field_dirty) && !field_dirty[USize(value: pl.local)]) {
+                    return get_field_taint(fts: field_taints, local: pl.local, field_idx: fi);
+                }
+            }
+            return taints[USize(value: pl.local)];
         }
         default: { return taint_empty(); }
     }
+}
+
+// Iterative Tarjan SCC decomposition over the direct call graph (returns SCCs in reverse topological order: callees first).
+function compute_callgraph_sccs(
+    alloc: mem.Allocator,
+    prog: *const mir.MirProgram,
+    scc_nodes: *collections.Vec<UInt32>,
+    scc_offsets: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const n = prog.funcs.len();
+    if (n == 0usize) { return .Ok(()); }
+
+    // Build CSR adjacency list of direct call targets
+    var edge_off = collections.vec_empty<USize>();
+    defer edge_off.deinit(alloc: alloc);
+    var edges = collections.vec_empty<UInt32>();
+    defer edges.deinit(alloc: alloc);
+    _ = edge_off.push(alloc: alloc, value: 0usize)?;
+    var fi = 0usize;
+    for (fi < n) {
+        const f = &prog.funcs.as_slice()[fi];
+        var bi = 0usize;
+        for (bi < f.blocks.len()) {
+            if let .Call(callee_inst: cid, args: _, dest: _, has_dest: _, next_bb: _) = f.blocks.as_slice()[bi].term.kind {
+                if (USize(value: cid) < n) {
+                    _ = edges.push(alloc: alloc, value: cid)?;
+                }
+            }
+            bi++;
+        }
+        _ = edge_off.push(alloc: alloc, value: edges.len())?;
+        fi++;
+    }
+
+    var index_arr = collections.vec_empty<Int32>();
+    defer index_arr.deinit(alloc: alloc);
+    var low_arr = collections.vec_empty<Int32>();
+    defer low_arr.deinit(alloc: alloc);
+    var on_stack = collections.vec_empty<Bool>();
+    defer on_stack.deinit(alloc: alloc);
+    _ = index_arr.resize(alloc: alloc, new_len: n, fill: -1i32)?;
+    _ = low_arr.resize(alloc: alloc, new_len: n, fill: 0i32)?;
+    _ = on_stack.resize(alloc: alloc, new_len: n, fill: false)?;
+
+    var tarjan_stk = collections.vec_empty<UInt32>();
+    defer tarjan_stk.deinit(alloc: alloc);
+    var call_v = collections.vec_empty<UInt32>();
+    defer call_v.deinit(alloc: alloc);
+    var call_e = collections.vec_empty<USize>();
+    defer call_e.deinit(alloc: alloc);
+    var cur_idx: Int32 = 0i32;
+
+    _ = scc_offsets.push(alloc: alloc, value: 0u32)?;
+    var root = 0usize;
+    for (root < n) {
+        if (index_arr.as_slice()[root] >= 0i32) { root++; continue; }
+        _ = index_arr.set(index: root, value: cur_idx);
+        _ = low_arr.set(index: root, value: cur_idx);
+        cur_idx++;
+        _ = tarjan_stk.push(alloc: alloc, value: UInt32.truncate(value: root))?;
+        _ = on_stack.set(index: root, value: true);
+        _ = call_v.push(alloc: alloc, value: UInt32.truncate(value: root))?;
+        _ = call_e.push(alloc: alloc, value: edge_off.as_slice()[root])?;
+
+        for (call_v.len() > 0usize) {
+            const top = call_v.len() - 1usize;
+            const v = USize(value: call_v.as_slice()[top]);
+            const ei = call_e.as_slice()[top];
+            const e_end = edge_off.as_slice()[v + 1usize];
+            if (ei < e_end) {
+                _ = call_e.set(index: top, value: ei + 1usize);
+                const w = USize(value: edges.as_slice()[ei]);
+                if (index_arr.as_slice()[w] < 0i32) {
+                    _ = index_arr.set(index: w, value: cur_idx);
+                    _ = low_arr.set(index: w, value: cur_idx);
+                    cur_idx++;
+                    _ = tarjan_stk.push(alloc: alloc, value: UInt32.truncate(value: w))?;
+                    _ = on_stack.set(index: w, value: true);
+                    _ = call_v.push(alloc: alloc, value: UInt32.truncate(value: w))?;
+                    _ = call_e.push(alloc: alloc, value: edge_off.as_slice()[w])?;
+                } else if (on_stack.as_slice()[w]) {
+                    const lv = low_arr.as_slice()[v];
+                    const iw = index_arr.as_slice()[w];
+                    if (iw < lv) { _ = low_arr.set(index: v, value: iw); }
+                }
+            } else {
+                _ = call_v.pop();
+                _ = call_e.pop();
+                if (call_v.len() > 0usize) {
+                    const p = USize(value: call_v.as_slice()[call_v.len() - 1usize]);
+                    const lv = low_arr.as_slice()[v];
+                    const lp = low_arr.as_slice()[p];
+                    if (lv < lp) { _ = low_arr.set(index: p, value: lv); }
+                }
+                if (low_arr.as_slice()[v] == index_arr.as_slice()[v]) {
+                    for (true) {
+                        if let .Some(w_id) = tarjan_stk.pop() {
+                            const wu = USize(value: w_id);
+                            _ = on_stack.set(index: wu, value: false);
+                            _ = scc_nodes.push(alloc: alloc, value: w_id)?;
+                            if (wu == v) { break; }
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = scc_offsets.push(alloc: alloc, value: UInt32.truncate(value: scc_nodes.len()))?;
+                }
+            }
+        }
+        root++;
+    }
+    return .Ok(());
+}
+
+function collect_ast_ret_capture_mask(
+    sema_prog: *const tmz_sema.symbols.Program,
+    mod_id: UInt32,
+    fdef_id: UInt32,
+    ty_idx: UInt32,
+    found_any: *Bool,
+    allowed_mask: *UInt64,
+) {
+    if (ty_idx == tmz_front.ast.NO_IDX || USize(value: mod_id) >= sema_prog.modules.len()) { return; }
+    const mast = &sema_prog.modules.as_slice()[USize(value: mod_id)].ast;
+    if (USize(value: ty_idx) >= mast.types.len()) { return; }
+    const te = mast.types.as_slice()[USize(value: ty_idx)];
+    switch (te.kind) {
+        case .Capturing(base: b, caps: cr): {
+            found_any.* = true;
+            const params = sema_prog.funcs.as_slice()[USize(value: fdef_id)].params.as_slice();
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                const raw = mast.idx_pool.as_slice()[USize(value: cr.start) + ci];
+                const cap_sid = raw & 0x7fffffffu32;
+                var found_p = false;
+                var pi = 0usize;
+                for (pi < len(value: params)) {
+                    if (params[pi].name == cap_sid) {
+                        found_p = true;
+                        if (pi < 60usize) {
+                            allowed_mask.* |= (1u64 << UInt64(value: pi));
+                        } else {
+                            allowed_mask.* = 0xffffffffffffffffu64;
+                        }
+                        break;
+                    }
+                    pi++;
+                }
+                if (!found_p) {
+                    // Unknown capture names are already diagnosed as E0304 by the checker.
+                    allowed_mask.* = 0xffffffffffffffffu64;
+                }
+                ci++;
+            }
+            collect_ast_ret_capture_mask(sema_prog: sema_prog, mod_id: mod_id, fdef_id: fdef_id, ty_idx: b, found_any: found_any, allowed_mask: allowed_mask);
+        }
+        case .Named(path: _, type_args: tar, assoc_bindings: _): {
+            var ti = 0usize;
+            for (ti < USize(value: tar.count)) {
+                const arg_ty = mast.idx_pool.as_slice()[USize(value: tar.start) + ti];
+                collect_ast_ret_capture_mask(sema_prog: sema_prog, mod_id: mod_id, fdef_id: fdef_id, ty_idx: arg_ty, found_any: found_any, allowed_mask: allowed_mask);
+                ti++;
+            }
+        }
+        case .Pointer(elem: e, is_const: _), .MultiPointer(elem: e, is_const: _), .Slice(elem: e, is_const: _), .Array(len_expr: _, elem: e): {
+            collect_ast_ret_capture_mask(sema_prog: sema_prog, mod_id: mod_id, fdef_id: fdef_id, ty_idx: e, found_any: found_any, allowed_mask: allowed_mask);
+        }
+        case .Tuple(elems: er): {
+            var ti = 0usize;
+            for (ti < USize(value: er.count)) {
+                const elem_ty = mast.idx_pool.as_slice()[USize(value: er.start) + ti];
+                collect_ast_ret_capture_mask(sema_prog: sema_prog, mod_id: mod_id, fdef_id: fdef_id, ty_idx: elem_ty, found_any: found_any, allowed_mask: allowed_mask);
+                ti++;
+            }
+        }
+        default: {}
+    }
+}
+
+function verify_ret_capture_bounds(
+    alloc: mem.Allocator,
+    sema_prog: *const tmz_sema.symbols.Program,
+    unit: *const tmz_sema.mono.MonoUnit,
+    f: *const mir.MirFunc,
+    sum: FuncEscapeSummary,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Void, mem.AllocError> {
+    if (USize(value: f.inst_id) >= unit.instances.len()) { return .Ok(()); }
+    const fdef_id = unit.instances.as_slice()[USize(value: f.inst_id)].func_def_id;
+    if (USize(value: fdef_id) >= sema_prog.funcs.len()) { return .Ok(()); }
+    const fdef = &sema_prog.funcs.as_slice()[USize(value: fdef_id)];
+    const d_idx = fdef.ast_decl_idx;
+    if (d_idx == tmz_front.ast.NO_IDX || (d_idx & 0x80000000u32) != 0u32) { return .Ok(()); }
+    if (USize(value: fdef.mod_id) >= sema_prog.modules.len()) { return .Ok(()); }
+    const decl = sema_prog.modules.as_slice()[USize(value: fdef.mod_id)].ast.decls.as_slice()[USize(value: d_idx)];
+    if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: _, ret_type: rt_ast, where_preds: _, body: _) = decl.kind {
+        var found_any = false;
+        var allowed_mask = 0u64;
+        collect_ast_ret_capture_mask(sema_prog: sema_prog, mod_id: fdef.mod_id, fdef_id: fdef_id, ty_idx: rt_ast, found_any: &found_any, allowed_mask: &allowed_mask);
+        if (found_any) {
+            const actual = sum.direct_to_ret | sum.deref_to_ret;
+            const forbidden = actual & (0xffffffffffffffffu64 ^ allowed_mask);
+            if (forbidden != 0u64) {
+                const sp = if (f.locals.len() > 0usize) { f.locals.as_slice()[0usize].span } else { decl.span };
+                _ = bag.error(alloc: alloc, code: "E0325", span: sp, message: "returned reference captures parameter not listed in declared capture set")?;
+            }
+        }
+    }
+    return .Ok(());
+}
+
+public function check_escapes_with_unit(
+    alloc: mem.Allocator,
+    sema_prog: *const tmz_sema.symbols.Program,
+    unit: *const tmz_sema.mono.MonoUnit,
+    prog: *const mir.MirProgram,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Bool, mem.AllocError> {
+    const fcount = prog.funcs.len();
+    var summaries = collections.vec_empty<FuncEscapeSummary>();
+    defer summaries.deinit(alloc: alloc);
+    _ = summaries.resize(alloc: alloc, new_len: fcount, fill: empty_summary())?;
+
+    var scc_nodes = collections.vec_empty<UInt32>();
+    defer scc_nodes.deinit(alloc: alloc);
+    var scc_offsets = collections.vec_empty<UInt32>();
+    defer scc_offsets.deinit(alloc: alloc);
+    compute_callgraph_sccs(alloc: alloc, prog: prog, scc_nodes: &scc_nodes, scc_offsets: &scc_offsets)?;
+
+    const nsccs = if (scc_offsets.len() > 0usize) { scc_offsets.len() - 1usize } else { 0usize };
+    var si = 0usize;
+    for (si < nsccs) {
+        const start = USize(value: scc_offsets.as_slice()[si]);
+        const end = USize(value: scc_offsets.as_slice()[si + 1usize]);
+        var changed = true;
+        for (changed) {
+            changed = false;
+            var k = start;
+            for (k < end) {
+                const fi = USize(value: scc_nodes.as_slice()[k]);
+                const f = &prog.funcs.as_slice()[fi];
+                const prev = summaries.as_slice()[fi];
+                const next = analyze_func(alloc: alloc, sema_prog: sema_prog, f: f, summaries: summaries.as_slice(), bag: bag, report_errors: false)?;
+                if (!summary_eq(a: next, b: prev)) {
+                    _ = summaries.set(index: fi, value: next);
+                    changed = true;
+                }
+                k++;
+            }
+        }
+        si++;
+    }
+
+    const before_errs = bag.error_count;
+    var fi = 0usize;
+    for (fi < fcount) {
+        const f = &prog.funcs.as_slice()[fi];
+        const final_sum = analyze_func(alloc: alloc, sema_prog: sema_prog, f: f, summaries: summaries.as_slice(), bag: bag, report_errors: true)?;
+        verify_ret_capture_bounds(alloc: alloc, sema_prog: sema_prog, unit: unit, f: f, sum: final_sum, bag: bag)?;
+        fi++;
+    }
+    return .Ok(bag.error_count == before_errs);
 }
 
 public function check_escapes(
@@ -150,22 +549,35 @@ public function check_escapes(
     defer summaries.deinit(alloc: alloc);
     _ = summaries.resize(alloc: alloc, new_len: fcount, fill: empty_summary())?;
 
-    var iter = 0usize;
-    var changed = true;
-    for (changed && iter < 16usize) {
-        changed = false;
-        var fi = 0usize;
-        for (fi < fcount) {
-            const f = &prog.funcs.as_slice()[fi];
-            const prev = summaries.as_slice()[fi];
-            const next = analyze_func(alloc: alloc, sema_prog: sema_prog, f: f, summaries: summaries.as_slice(), bag: bag, report_errors: false)?;
-            if (!summary_eq(a: next, b: prev)) {
-                _ = summaries.set(index: fi, value: next);
-                changed = true;
+    // Compute Tarjan SCCs in callee-first bottom-up order and iterate each SCC to true fixpoint.
+    var scc_nodes = collections.vec_empty<UInt32>();
+    defer scc_nodes.deinit(alloc: alloc);
+    var scc_offsets = collections.vec_empty<UInt32>();
+    defer scc_offsets.deinit(alloc: alloc);
+    compute_callgraph_sccs(alloc: alloc, prog: prog, scc_nodes: &scc_nodes, scc_offsets: &scc_offsets)?;
+
+    const nsccs = if (scc_offsets.len() > 0usize) { scc_offsets.len() - 1usize } else { 0usize };
+    var si = 0usize;
+    for (si < nsccs) {
+        const start = USize(value: scc_offsets.as_slice()[si]);
+        const end = USize(value: scc_offsets.as_slice()[si + 1usize]);
+        var changed = true;
+        for (changed) {
+            changed = false;
+            var k = start;
+            for (k < end) {
+                const fi = USize(value: scc_nodes.as_slice()[k]);
+                const f = &prog.funcs.as_slice()[fi];
+                const prev = summaries.as_slice()[fi];
+                const next = analyze_func(alloc: alloc, sema_prog: sema_prog, f: f, summaries: summaries.as_slice(), bag: bag, report_errors: false)?;
+                if (!summary_eq(a: next, b: prev)) {
+                    _ = summaries.set(index: fi, value: next);
+                    changed = true;
+                }
+                k++;
             }
-            fi++;
         }
-        iter++;
+        si++;
     }
 
     const before_errs = bag.error_count;
@@ -190,10 +602,16 @@ function analyze_func(
     var taints = collections.vec_empty<TaintSet>();
     defer taints.deinit(alloc: alloc);
     _ = taints.resize(alloc: alloc, new_len: lcount, fill: taint_empty())?;
-    // Track which local a `Ref` temp directly points to (`NO_LOCAL` if not a direct `&local` pointer)
-    var ref_target = collections.vec_empty<UInt32>();
-    defer ref_target.deinit(alloc: alloc);
-    _ = ref_target.resize(alloc: alloc, new_len: lcount, fill: mir.NO_LOCAL)?;
+    // Track set of locals a pointer local may point to (flow-insensitive union across branches)
+    var ref_edges = collections.vec_empty<RefEdge>();
+    defer ref_edges.deinit(alloc: alloc);
+    // Field-sensitive taint tracking: when a local is only written per-field (`!field_dirty[l]`),
+    // reads of `l.f` return only field `f`'s taint (eliminating false positives on sibling fields).
+    var field_taints = collections.vec_empty<FieldTaint>();
+    defer field_taints.deinit(alloc: alloc);
+    var field_dirty = collections.vec_empty<Bool>();
+    defer field_dirty.deinit(alloc: alloc);
+    _ = field_dirty.resize(alloc: alloc, new_len: lcount, fill: false)?;
 
     var li = 0usize;
     var p_idx = 0u64;
@@ -201,6 +619,7 @@ function analyze_func(
         const loc = f.locals.as_slice()[li];
         if (loc.is_param && p_idx < 60u64) {
             _ = taints.set(index: li, value: TaintSet(has_local: false, param_direct: 1u64 << p_idx, param_deref: 0u64));
+            _ = field_dirty.set(index: li, value: true);
             p_idx++;
         }
         li++;
@@ -208,8 +627,7 @@ function analyze_func(
 
     var sum = empty_summary();
     var changed = true;
-    var rounds = 0usize;
-    for (changed && rounds < 24usize) {
+    for (changed) {
         changed = false;
         var bi = 0usize;
         for (bi < f.blocks.len()) {
@@ -220,28 +638,26 @@ function analyze_func(
                 if let .Assign(dest: dst, rval: rv) = st.kind {
                     var rhs = taint_empty();
                     var dst_ref_tgt = mir.NO_LOCAL;
+                    var copy_edges_from = mir.NO_LOCAL;
                     switch (rv) {
                         case .Use(op: o): {
-                            rhs = op_taint(sema_prog: sema_prog, f: f, op: o, taints: taints.as_slice());
+                            rhs = op_taint(sema_prog: sema_prog, f: f, op: o, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
                             if let .Copy(place: pl) = o {
                                 if (pl.projs.count == 0u32 && USize(value: pl.local) < lcount) {
-                                    dst_ref_tgt = ref_target.as_slice()[USize(value: pl.local)];
+                                    copy_edges_from = pl.local;
                                 }
                             } else if let .Move(place: pl) = o {
                                 if (pl.projs.count == 0u32 && USize(value: pl.local) < lcount) {
-                                    dst_ref_tgt = ref_target.as_slice()[USize(value: pl.local)];
+                                    copy_edges_from = pl.local;
                                 }
                             }
                         }
                         case .Ref(place: pl, is_mut: _): {
                             if (USize(value: pl.local) < lcount) {
-                                const loc = f.locals.as_slice()[USize(value: pl.local)];
                                 if (place_has_deref(f: f, pl: pl)) {
                                     // `&(*p).field` or `&slice[i]`: keeps `p`'s pointer provenance (does NOT create a new local stack address!)
                                     rhs = taints.as_slice()[USize(value: pl.local)];
-                                } else if (!loc.is_param) {
-                                    rhs = TaintSet(has_local: true, param_direct: 0u64, param_deref: 0u64);
-                                    dst_ref_tgt = pl.local;
+                                    copy_edges_from = pl.local;
                                 } else {
                                     rhs = TaintSet(has_local: true, param_direct: 0u64, param_deref: 0u64);
                                     dst_ref_tgt = pl.local;
@@ -249,23 +665,56 @@ function analyze_func(
                             }
                         }
                         case .Slice(base: b, lo: _, hi: _, elem_ty: _): {
-                            rhs = op_taint(sema_prog: sema_prog, f: f, op: b, taints: taints.as_slice());
-                            if let .Copy(place: pl) = b {
-                                if (USize(value: pl.local) < lcount && (sema_prog.types.get(id: pl.ty) is .Array(_, _))) {
-                                    rhs.has_local = true;
+                            rhs = op_taint(sema_prog: sema_prog, f: f, op: b, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                            switch (b) {
+                                case .Copy(place: pl): {
+                                    if (USize(value: pl.local) < lcount && (sema_prog.types.get(id: pl.ty) is .Array(_, _))) {
+                                        rhs.has_local = true;
+                                    }
                                 }
+                                case .Move(place: pl): {
+                                    if (USize(value: pl.local) < lcount && (sema_prog.types.get(id: pl.ty) is .Array(_, _))) {
+                                        rhs.has_local = true;
+                                    }
+                                }
+                                default: {}
                             }
                         }
                         case .Aggregate(agg_kind: _, tag: _, elems: er, ty: _): {
                             var ei = 0usize;
                             for (ei < USize(value: er.count)) {
                                 const op = f.op_pool.as_slice()[USize(value: er.start) + ei];
-                                rhs = taint_merge(a: rhs, b: op_taint(sema_prog: sema_prog, f: f, op: op, taints: taints.as_slice()));
+                                rhs = taint_merge(a: rhs, b: op_taint(sema_prog: sema_prog, f: f, op: op, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice()));
                                 ei++;
                             }
                         }
                         case .MakeDyn(data_ptr: dp, vtable_idx: _, dst_ty: _): {
-                            rhs = op_taint(sema_prog: sema_prog, f: f, op: dp, taints: taints.as_slice());
+                            rhs = op_taint(sema_prog: sema_prog, f: f, op: dp, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                        }
+                        case .Cast(operand: co, to_ty: _, kind: _): {
+                            rhs = op_taint(sema_prog: sema_prog, f: f, op: co, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                            if let .Copy(place: pl) = co {
+                                if (pl.projs.count == 0u32 && USize(value: pl.local) < lcount) { copy_edges_from = pl.local; }
+                            } else if let .Move(place: pl) = co {
+                                if (pl.projs.count == 0u32 && USize(value: pl.local) < lcount) { copy_edges_from = pl.local; }
+                            }
+                        }
+                        case .Builtin(bid: _, args: bar, type_arg: _): {
+                            var bi2 = 0usize;
+                            for (bi2 < USize(value: bar.count)) {
+                                const bop = f.op_pool.as_slice()[USize(value: bar.start) + bi2];
+                                rhs = taint_merge(a: rhs, b: op_taint(sema_prog: sema_prog, f: f, op: bop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice()));
+                                if let .Copy(place: bpl) = bop {
+                                    if (bpl.projs.count == 0u32 && USize(value: bpl.local) < lcount && copy_edges_from == mir.NO_LOCAL) {
+                                        copy_edges_from = bpl.local;
+                                    }
+                                } else if let .Move(place: bpl) = bop {
+                                    if (bpl.projs.count == 0u32 && USize(value: bpl.local) < lcount && copy_edges_from == mir.NO_LOCAL) {
+                                        copy_edges_from = bpl.local;
+                                    }
+                                }
+                                bi2++;
+                            }
                         }
                         default: {}
                     }
@@ -274,28 +723,46 @@ function analyze_func(
                         if (rhs.has_local && report_errors) {
                             _ = bag.error(alloc: alloc, code: "E0325", span: st.span, message: "reference to stack local cannot escape into global variable")?;
                         }
+                        sum.direct_to_global = sum.direct_to_global | rhs.param_direct | rhs.param_deref;
                     } else if (place_has_deref(f: f, pl: dst) && USize(value: dst.local) < lcount) {
                         const dt = taints.as_slice()[USize(value: dst.local)];
-                        if (dt.param_direct != 0u64) {
+                        if ((dt.param_direct | dt.param_deref) != 0u64) {
                             if (rhs.has_local && report_errors) {
                                 _ = bag.error(alloc: alloc, code: "E0325", span: st.span, message: "reference to stack local cannot escape through external pointer")?;
                             }
+                            const dmask = dt.param_direct | dt.param_deref;
                             var pj = 0usize;
                             for (pj < 8usize) {
-                                if ((dt.param_direct & (1u64 << UInt64(value: pj))) != 0u64) {
-                                    sum.direct_to_param[pj] = sum.direct_to_param[pj] | (rhs.param_direct & (0xffffffffffffffffu64 ^ dt.param_direct));
-                                    sum.deref_to_param[pj] = sum.deref_to_param[pj] | (rhs.param_deref & (0xffffffffffffffffu64 ^ dt.param_direct));
+                                if ((dmask & (1u64 << UInt64(value: pj))) != 0u64) {
+                                    sum.direct_to_param[pj] = sum.direct_to_param[pj] | (rhs.param_direct & (0xffffffffffffffffu64 ^ dmask));
+                                    sum.deref_to_param[pj] = sum.deref_to_param[pj] | (rhs.param_deref & (0xffffffffffffffffu64 ^ dmask));
                                 }
                                 pj++;
                             }
-                        } else if (ref_target.as_slice()[USize(value: dst.local)] != mir.NO_LOCAL) {
-                            const tgt_l = USize(value: ref_target.as_slice()[USize(value: dst.local)]);
-                            const old_t = taints.as_slice()[tgt_l];
-                            const m_t = taint_merge(a: old_t, b: rhs);
-                            if (!taint_eq(a: m_t, b: old_t)) {
-                                _ = taints.set(index: tgt_l, value: m_t);
-                                changed = true;
+                            if ((dmask >> 8u64) != 0u64) {
+                                sum.direct_to_param_overflow = sum.direct_to_param_overflow | (rhs.param_direct & (0xffffffffffffffffu64 ^ dmask));
+                                sum.deref_to_param_overflow = sum.deref_to_param_overflow | (rhs.param_deref & (0xffffffffffffffffu64 ^ dmask));
                             }
+                        }
+                        var ei = 0usize;
+                        for (ei < ref_edges.len()) {
+                            const re = ref_edges.as_slice()[ei];
+                            if (re.src == dst.local && USize(value: re.dst) < lcount) {
+                                const tgt_l = USize(value: re.dst);
+                                const old_t = taints.as_slice()[tgt_l];
+                                const m_t = taint_merge(a: old_t, b: rhs);
+                                if (!taint_eq(a: m_t, b: old_t)) {
+                                    _ = taints.set(index: tgt_l, value: m_t);
+                                    _ = field_dirty.set(index: tgt_l, value: true);
+                                    changed = true;
+                                }
+                                if (dst_ref_tgt != mir.NO_LOCAL) {
+                                    if (add_ref_edge(alloc: alloc, edges: &ref_edges, src: re.dst, dst: dst_ref_tgt)?) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            ei++;
                         }
                     } else if (USize(value: dst.local) < lcount) {
                         const dty = f.locals.as_slice()[USize(value: dst.local)].ty;
@@ -306,8 +773,29 @@ function analyze_func(
                                 _ = taints.set(index: USize(value: dst.local), value: merged);
                                 changed = true;
                             }
-                            if (dst_ref_tgt != mir.NO_LOCAL && dst.projs.count == 0u32) {
-                                _ = ref_target.set(index: USize(value: dst.local), value: dst_ref_tgt);
+                            if let .Some(fi) = place_single_field(f: f, pl: dst) {
+                                if (!field_dirty.as_slice()[USize(value: dst.local)]) {
+                                    if (merge_field_taint(alloc: alloc, fts: &field_taints, local: dst.local, field_idx: fi, rhs: rhs)?) {
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                if (!field_dirty.as_slice()[USize(value: dst.local)]) {
+                                    _ = field_dirty.set(index: USize(value: dst.local), value: true);
+                                    changed = true;
+                                }
+                            }
+                            if (dst.projs.count == 0u32) {
+                                if (dst_ref_tgt != mir.NO_LOCAL) {
+                                    if (add_ref_edge(alloc: alloc, edges: &ref_edges, src: dst.local, dst: dst_ref_tgt)?) {
+                                        changed = true;
+                                    }
+                                }
+                                if (copy_edges_from != mir.NO_LOCAL) {
+                                    if (copy_ref_edges(alloc: alloc, edges: &ref_edges, from_local: copy_edges_from, to_local: dst.local)?) {
+                                        changed = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -322,16 +810,23 @@ function analyze_func(
                     var ai = 0usize;
                     for (ai < USize(value: ar.count) && ai < 60usize) {
                         const aop = f.op_pool.as_slice()[USize(value: ar.start) + ai];
-                        const at_direct = op_taint(sema_prog: sema_prog, f: f, op: aop, taints: taints.as_slice());
-                        // What is the taint of `*arg_i`? If arg_i is `&local_x`, it is `taints[local_x]`!
+                        const at_direct = op_taint(sema_prog: sema_prog, f: f, op: aop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                        // What is the taint of `*arg_i`? If arg_i points to local_x in `ref_edges`, merge `taints[local_x]`!
                         var at_deref = TaintSet(has_local: false, param_direct: 0u64, param_deref: at_direct.param_direct | at_direct.param_deref);
+                        var arg_local = mir.NO_LOCAL;
                         if let .Copy(place: apl) = aop {
-                            if (apl.projs.count == 0u32 && USize(value: apl.local) < lcount && ref_target.as_slice()[USize(value: apl.local)] != mir.NO_LOCAL) {
-                                at_deref = taints.as_slice()[USize(value: ref_target.as_slice()[USize(value: apl.local)])];
-                            }
+                            if (apl.projs.count == 0u32 && USize(value: apl.local) < lcount) { arg_local = apl.local; }
                         } else if let .Move(place: apl) = aop {
-                            if (apl.projs.count == 0u32 && USize(value: apl.local) < lcount && ref_target.as_slice()[USize(value: apl.local)] != mir.NO_LOCAL) {
-                                at_deref = taints.as_slice()[USize(value: ref_target.as_slice()[USize(value: apl.local)])];
+                            if (apl.projs.count == 0u32 && USize(value: apl.local) < lcount) { arg_local = apl.local; }
+                        }
+                        if (arg_local != mir.NO_LOCAL) {
+                            var ei = 0usize;
+                            for (ei < ref_edges.len()) {
+                                const re = ref_edges.as_slice()[ei];
+                                if (re.src == arg_local && USize(value: re.dst) < lcount) {
+                                    at_deref = taint_merge(a: at_deref, b: taints.as_slice()[USize(value: re.dst)]);
+                                }
+                                ei++;
                             }
                         }
                         const bit = 1u64 << UInt64(value: ai);
@@ -345,7 +840,7 @@ function analyze_func(
                         }
                         ai++;
                     }
-                    // Propagate `direct_to_param[j]` / `deref_to_param[j]` into arg j's referent
+                    // Propagate `direct_to_param[j]` / `deref_to_param[j]` into arg j's referent(s)
                     var dj = 0usize;
                     for (dj < 8usize && dj < USize(value: ar.count)) {
                         const dm = csum.direct_to_param[dj];
@@ -357,17 +852,24 @@ function analyze_func(
                                 const bit = 1u64 << UInt64(value: sk);
                                 if ((dm & bit) != 0u64 || (rm & bit) != 0u64) {
                                     const sop = f.op_pool.as_slice()[USize(value: ar.start) + sk];
-                                    const sd = op_taint(sema_prog: sema_prog, f: f, op: sop, taints: taints.as_slice());
+                                    const sd = op_taint(sema_prog: sema_prog, f: f, op: sop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
                                     if ((dm & bit) != 0u64) { flow = taint_merge(a: flow, b: sd); }
                                     if ((rm & bit) != 0u64) {
                                         var sr = TaintSet(has_local: false, param_direct: 0u64, param_deref: sd.param_direct | sd.param_deref);
+                                        var s_local = mir.NO_LOCAL;
                                         if let .Copy(place: spl) = sop {
-                                            if (spl.projs.count == 0u32 && USize(value: spl.local) < lcount && ref_target.as_slice()[USize(value: spl.local)] != mir.NO_LOCAL) {
-                                                sr = taints.as_slice()[USize(value: ref_target.as_slice()[USize(value: spl.local)])];
-                                            }
+                                            if (spl.projs.count == 0u32 && USize(value: spl.local) < lcount) { s_local = spl.local; }
                                         } else if let .Move(place: spl) = sop {
-                                            if (spl.projs.count == 0u32 && USize(value: spl.local) < lcount && ref_target.as_slice()[USize(value: spl.local)] != mir.NO_LOCAL) {
-                                                sr = taints.as_slice()[USize(value: ref_target.as_slice()[USize(value: spl.local)])];
+                                            if (spl.projs.count == 0u32 && USize(value: spl.local) < lcount) { s_local = spl.local; }
+                                        }
+                                        if (s_local != mir.NO_LOCAL) {
+                                            var ei = 0usize;
+                                            for (ei < ref_edges.len()) {
+                                                const re = ref_edges.as_slice()[ei];
+                                                if (re.src == s_local && USize(value: re.dst) < lcount) {
+                                                    sr = taint_merge(a: sr, b: taints.as_slice()[USize(value: re.dst)]);
+                                                }
+                                                ei++;
                                             }
                                         }
                                         flow = taint_merge(a: flow, b: sr);
@@ -376,7 +878,7 @@ function analyze_func(
                                 sk++;
                             }
                             const dop = f.op_pool.as_slice()[USize(value: ar.start) + dj];
-                            const dt = op_taint(sema_prog: sema_prog, f: f, op: dop, taints: taints.as_slice());
+                            const dt = op_taint(sema_prog: sema_prog, f: f, op: dop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
                             if (dt.param_direct != 0u64) {
                                 if (flow.has_local && report_errors) {
                                     _ = bag.error(alloc: alloc, code: "E0325", span: blk.term.span, message: "reference to stack local escapes through parameter pointer")?;
@@ -389,25 +891,66 @@ function analyze_func(
                                     }
                                     oj++;
                                 }
-                            } else {
-                                // Arg j points to a local variable `&x`: merge `flow` into `taints[x]`!
-                                var tgt_x = mir.NO_LOCAL;
-                                if let .Copy(place: dpl) = dop {
-                                    if (dpl.projs.count == 0u32 && USize(value: dpl.local) < lcount) { tgt_x = ref_target.as_slice()[USize(value: dpl.local)]; }
-                                } else if let .Move(place: dpl) = dop {
-                                    if (dpl.projs.count == 0u32 && USize(value: dpl.local) < lcount) { tgt_x = ref_target.as_slice()[USize(value: dpl.local)]; }
+                                if ((dt.param_direct >> 8u64) != 0u64) {
+                                    sum.direct_to_param_overflow = sum.direct_to_param_overflow | (flow.param_direct & (0xffffffffffffffffu64 ^ dt.param_direct));
+                                    sum.deref_to_param_overflow = sum.deref_to_param_overflow | (flow.param_deref & (0xffffffffffffffffu64 ^ dt.param_direct));
                                 }
-                                if (tgt_x != mir.NO_LOCAL) {
-                                    const old_x = taints.as_slice()[USize(value: tgt_x)];
-                                    const m_x = taint_merge(a: old_x, b: flow);
-                                    if (!taint_eq(a: m_x, b: old_x)) {
-                                        _ = taints.set(index: USize(value: tgt_x), value: m_x);
-                                        changed = true;
+                            } else {
+                                // Arg j may point to local variable(s) `&x`: merge `flow` into all targets!
+                                var d_local = mir.NO_LOCAL;
+                                if let .Copy(place: dpl) = dop {
+                                    if (dpl.projs.count == 0u32 && USize(value: dpl.local) < lcount) { d_local = dpl.local; }
+                                } else if let .Move(place: dpl) = dop {
+                                    if (dpl.projs.count == 0u32 && USize(value: dpl.local) < lcount) { d_local = dpl.local; }
+                                }
+                                if (d_local != mir.NO_LOCAL) {
+                                    var ei = 0usize;
+                                    for (ei < ref_edges.len()) {
+                                        const re = ref_edges.as_slice()[ei];
+                                        if (re.src == d_local && USize(value: re.dst) < lcount) {
+                                            const old_x = taints.as_slice()[USize(value: re.dst)];
+                                            const m_x = taint_merge(a: old_x, b: flow);
+                                            if (!taint_eq(a: m_x, b: old_x)) {
+                                                _ = taints.set(index: USize(value: re.dst), value: m_x);
+                                                changed = true;
+                                            }
+                                        }
+                                        ei++;
                                     }
                                 }
                             }
                         }
                         dj++;
+                    }
+                    // Also propagate `direct_to_param_overflow` / `deref_to_param_overflow` for args >= 8
+                    if ((csum.direct_to_param_overflow != 0u64 || csum.deref_to_param_overflow != 0u64) && USize(value: ar.count) > 8usize) {
+                        var oflow = taint_empty();
+                        var sk = 0usize;
+                        for (sk < USize(value: ar.count) && sk < 60usize) {
+                            const bit = 1u64 << UInt64(value: sk);
+                            if ((csum.direct_to_param_overflow & bit) != 0u64 || (csum.deref_to_param_overflow & bit) != 0u64) {
+                                const sop = f.op_pool.as_slice()[USize(value: ar.start) + sk];
+                                const sd = op_taint(sema_prog: sema_prog, f: f, op: sop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                                if ((csum.direct_to_param_overflow & bit) != 0u64) { oflow = taint_merge(a: oflow, b: sd); }
+                                if ((csum.deref_to_param_overflow & bit) != 0u64) {
+                                    oflow = taint_merge(a: oflow, b: TaintSet(has_local: false, param_direct: 0u64, param_deref: sd.param_direct | sd.param_deref));
+                                }
+                            }
+                            sk++;
+                        }
+                        var hj = 8usize;
+                        for (hj < USize(value: ar.count) && hj < 60usize) {
+                            const hop = f.op_pool.as_slice()[USize(value: ar.start) + hj];
+                            const ht = op_taint(sema_prog: sema_prog, f: f, op: hop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                            if (ht.param_direct != 0u64) {
+                                if (oflow.has_local && report_errors) {
+                                    _ = bag.error(alloc: alloc, code: "E0325", span: blk.term.span, message: "reference to stack local escapes through parameter pointer")?;
+                                }
+                                sum.direct_to_param_overflow = sum.direct_to_param_overflow | (oflow.param_direct & (0xffffffffffffffffu64 ^ ht.param_direct));
+                                sum.deref_to_param_overflow = sum.deref_to_param_overflow | (oflow.param_deref & (0xffffffffffffffffu64 ^ ht.param_direct));
+                            }
+                            hj++;
+                        }
                     }
                     if (has_d && USize(value: dst.local) < lcount) {
                         const dty = f.locals.as_slice()[USize(value: dst.local)].ty;
@@ -418,13 +961,62 @@ function analyze_func(
                                 _ = taints.set(index: USize(value: dst.local), value: merged);
                                 changed = true;
                             }
+                            if let .Some(fi) = place_single_field(f: f, pl: dst) {
+                                if (!field_dirty.as_slice()[USize(value: dst.local)]) {
+                                    if (merge_field_taint(alloc: alloc, fts: &field_taints, local: dst.local, field_idx: fi, rhs: ret_t)?) {
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                if (!field_dirty.as_slice()[USize(value: dst.local)]) {
+                                    _ = field_dirty.set(index: USize(value: dst.local), value: true);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let .IndirectCall(callee_op: cop, args: ar, dest: dst, has_dest: has_d, next_bb: _) = blk.term.kind {
+                if (has_d && USize(value: dst.local) < lcount) {
+                    const dty = f.locals.as_slice()[USize(value: dst.local)].ty;
+                    if (type_may_hold_ptr(sema_prog: sema_prog, ty: dty, depth: 0u8)) {
+                        var ret_t = op_taint(sema_prog: sema_prog, f: f, op: cop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                        var ai = 0usize;
+                        for (ai < USize(value: ar.count)) {
+                            const aop = f.op_pool.as_slice()[USize(value: ar.start) + ai];
+                            ret_t = taint_merge(a: ret_t, b: op_taint(sema_prog: sema_prog, f: f, op: aop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice()));
+                            ai++;
+                        }
+                        const old = taints.as_slice()[USize(value: dst.local)];
+                        const merged = taint_merge(a: old, b: ret_t);
+                        if (!taint_eq(a: merged, b: old)) {
+                            _ = taints.set(index: USize(value: dst.local), value: merged);
+                            changed = true;
+                        }
+                    }
+                }
+            } else if let .DynCall(receiver: rec, trait_def: _, vtable_slot: _, args: ar, dest: dst, has_dest: has_d, next_bb: _) = blk.term.kind {
+                if (has_d && USize(value: dst.local) < lcount) {
+                    const dty = f.locals.as_slice()[USize(value: dst.local)].ty;
+                    if (type_may_hold_ptr(sema_prog: sema_prog, ty: dty, depth: 0u8)) {
+                        var ret_t = op_taint(sema_prog: sema_prog, f: f, op: rec, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice());
+                        var ai = 0usize;
+                        for (ai < USize(value: ar.count)) {
+                            const aop = f.op_pool.as_slice()[USize(value: ar.start) + ai];
+                            ret_t = taint_merge(a: ret_t, b: op_taint(sema_prog: sema_prog, f: f, op: aop, taints: taints.as_slice(), edges: ref_edges.as_slice(), field_taints: field_taints.as_slice(), field_dirty: field_dirty.as_slice()));
+                            ai++;
+                        }
+                        const old = taints.as_slice()[USize(value: dst.local)];
+                        const merged = taint_merge(a: old, b: ret_t);
+                        if (!taint_eq(a: merged, b: old)) {
+                            _ = taints.set(index: USize(value: dst.local), value: merged);
+                            changed = true;
                         }
                     }
                 }
             }
             bi++;
         }
-        rounds++;
     }
 
     if (lcount > 0usize && f.locals.as_slice()[0usize].is_ret) {
@@ -469,4 +1061,195 @@ function test_escape_analysis_catches_return_local_ref(tc: *testing.TestContext)
     defer bag.deinit(alloc: alloc);
     const ok = check_escapes(alloc: alloc, sema_prog: &sema_prog, prog: &prog, bag: &bag).expect(message: "check");
     testing.expect_true(cond: !ok && bag.has_errors(), message: "E0325 caught");
+}
+
+@test
+function test_escape_analysis_catches_global_store_and_cast(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var prog = mir.MirProgram.init();
+    defer prog.deinit(alloc: alloc);
+
+    var fn0 = mir.MirFunc.init(alloc: alloc, inst_id: 0u32, link_name: "bad_global_escape", ret_ty: 1u32).expect(message: "fn");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 0u32, name: 0u32, ty: 1u32, is_mut: true, is_param: false, is_ret: true, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "l0");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 1u32, name: 0u32, ty: 6u32, is_mut: false, is_param: false, is_ret: false, is_addr_taken: true, span: tmz_core.source.Span.empty(),
+    )).expect(message: "l1");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 2u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: false, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "l2");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 3u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: false, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "l3");
+    const bb0 = fn0.add_block(alloc: alloc).expect(message: "bb0");
+    if let .Some(b) = fn0.blocks.get_mut_ptr(index: USize(value: bb0)) {
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(dest: mir.MirPlace.of_local(local: 2u32, ty: 20u32), rval: .Ref(place: mir.MirPlace.of_local(local: 1u32, ty: 6u32), is_mut: false)),
+        )).expect(message: "ref");
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace.of_local(local: 3u32, ty: 20u32),
+                rval: .Cast(operand: .Copy(place: mir.MirPlace.of_local(local: 2u32, ty: 20u32)), to_ty: 20u32, kind: 2u8),
+            ),
+        )).expect(message: "cast");
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace.of_local(local: 0x80000000u32, ty: 20u32),
+                rval: .Use(op: .Copy(place: mir.MirPlace.of_local(local: 3u32, ty: 20u32))),
+            ),
+        )).expect(message: "global_store");
+        b.term = mir.MirTerm(span: tmz_core.source.Span.empty(), kind: .Return);
+        b.has_term = true;
+    }
+    _ = prog.funcs.push(alloc: alloc, value: fn0).expect(message: "push");
+
+    var sema_prog = tmz_sema.symbols.Program.init(alloc: alloc).expect(message: "sp");
+    defer sema_prog.deinit(alloc: alloc);
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    const ok = check_escapes(alloc: alloc, sema_prog: &sema_prog, prog: &prog, bag: &bag).expect(message: "check");
+    testing.expect_true(cond: !ok && bag.has_errors(), message: "global escape via cast caught");
+}
+
+@test
+function test_escape_analysis_catches_double_deref(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var prog = mir.MirProgram.init();
+    defer prog.deinit(alloc: alloc);
+
+    // var x: Int32; var p = &x; var pp = &p; return pp.*;
+    var fn0 = mir.MirFunc.init(alloc: alloc, inst_id: 0u32, link_name: "bad_double_deref", ret_ty: 20u32).expect(message: "fn");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 0u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: true, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "l0");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 1u32, name: 0u32, ty: 6u32, is_mut: false, is_param: false, is_ret: false, is_addr_taken: true, span: tmz_core.source.Span.empty(),
+    )).expect(message: "x");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 2u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: false, is_addr_taken: true, span: tmz_core.source.Span.empty(),
+    )).expect(message: "p");
+    _ = fn0.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 3u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: false, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "pp");
+    _ = fn0.projs.push(alloc: alloc, value: .Deref).expect(message: "proj");
+    const bb0 = fn0.add_block(alloc: alloc).expect(message: "bb0");
+    if let .Some(b) = fn0.blocks.get_mut_ptr(index: USize(value: bb0)) {
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(dest: mir.MirPlace.of_local(local: 2u32, ty: 20u32), rval: .Ref(place: mir.MirPlace.of_local(local: 1u32, ty: 6u32), is_mut: false)),
+        )).expect(message: "p=&x");
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(dest: mir.MirPlace.of_local(local: 3u32, ty: 20u32), rval: .Ref(place: mir.MirPlace.of_local(local: 2u32, ty: 20u32), is_mut: false)),
+        )).expect(message: "pp=&p");
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace.of_local(local: 0u32, ty: 20u32),
+                rval: .Use(op: .Copy(place: mir.MirPlace(local: 3u32, projs: tmz_front.ast.IdxRange(start: 0u32, count: 1u32), ty: 20u32))),
+            ),
+        )).expect(message: "ret=pp.*");
+        b.term = mir.MirTerm(span: tmz_core.source.Span.empty(), kind: .Return);
+        b.has_term = true;
+    }
+    _ = prog.funcs.push(alloc: alloc, value: fn0).expect(message: "push");
+
+    var sema_prog = tmz_sema.symbols.Program.init(alloc: alloc).expect(message: "sp");
+    defer sema_prog.deinit(alloc: alloc);
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    const ok = check_escapes(alloc: alloc, sema_prog: &sema_prog, prog: &prog, bag: &bag).expect(message: "check");
+    testing.expect_true(cond: !ok && bag.has_errors(), message: "double deref escape caught");
+}
+
+@test
+function test_escape_analysis_field_sensitivity(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // Case 1: s.field0 = &local; return s.field1; -> MUST PASS (no false positive)
+    var prog_ok = mir.MirProgram.init();
+    defer prog_ok.deinit(alloc: alloc);
+    var fn_ok = mir.MirFunc.init(alloc: alloc, inst_id: 0u32, link_name: "ok_sibling_field", ret_ty: 20u32).expect(message: "fn");
+    _ = fn_ok.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 0u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: true, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "ret");
+    _ = fn_ok.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 1u32, name: 0u32, ty: 6u32, is_mut: false, is_param: false, is_ret: false, is_addr_taken: true, span: tmz_core.source.Span.empty(),
+    )).expect(message: "x");
+    _ = fn_ok.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 2u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: false, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "s");
+    _ = fn_ok.projs.push(alloc: alloc, value: .Field(field_idx: 0u32, offset: 0u64, field_ty: 20u32)).expect(message: "f0");
+    _ = fn_ok.projs.push(alloc: alloc, value: .Field(field_idx: 1u32, offset: 8u64, field_ty: 20u32)).expect(message: "f1");
+    const bb_ok = fn_ok.add_block(alloc: alloc).expect(message: "bb0");
+    if let .Some(b) = fn_ok.blocks.get_mut_ptr(index: USize(value: bb_ok)) {
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace(local: 2u32, projs: tmz_front.ast.IdxRange(start: 0u32, count: 1u32), ty: 20u32),
+                rval: .Ref(place: mir.MirPlace.of_local(local: 1u32, ty: 6u32), is_mut: false),
+            ),
+        )).expect(message: "s.f0=&x");
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace.of_local(local: 0u32, ty: 20u32),
+                rval: .Use(op: .Copy(place: mir.MirPlace(local: 2u32, projs: tmz_front.ast.IdxRange(start: 1u32, count: 1u32), ty: 20u32))),
+            ),
+        )).expect(message: "ret=s.f1");
+        b.term = mir.MirTerm(span: tmz_core.source.Span.empty(), kind: .Return);
+        b.has_term = true;
+    }
+    _ = prog_ok.funcs.push(alloc: alloc, value: fn_ok).expect(message: "push");
+
+    var sema_prog = tmz_sema.symbols.Program.init(alloc: alloc).expect(message: "sp");
+    defer sema_prog.deinit(alloc: alloc);
+    var bag_ok = tmz_core.diag.Bag.init();
+    defer bag_ok.deinit(alloc: alloc);
+    const ok1 = check_escapes(alloc: alloc, sema_prog: &sema_prog, prog: &prog_ok, bag: &bag_ok).expect(message: "check1");
+    testing.expect_true(cond: ok1 && !bag_ok.has_errors(), message: "sibling field does not false-positive");
+
+    // Case 2: s.field0 = &local; return s.field0; -> MUST FAIL (E0325)
+    var prog_bad = mir.MirProgram.init();
+    defer prog_bad.deinit(alloc: alloc);
+    var fn_bad = mir.MirFunc.init(alloc: alloc, inst_id: 0u32, link_name: "bad_same_field", ret_ty: 20u32).expect(message: "fn");
+    _ = fn_bad.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 0u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: true, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "ret");
+    _ = fn_bad.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 1u32, name: 0u32, ty: 6u32, is_mut: false, is_param: false, is_ret: false, is_addr_taken: true, span: tmz_core.source.Span.empty(),
+    )).expect(message: "x");
+    _ = fn_bad.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 2u32, name: 0u32, ty: 20u32, is_mut: true, is_param: false, is_ret: false, is_addr_taken: false, span: tmz_core.source.Span.empty(),
+    )).expect(message: "s");
+    _ = fn_bad.projs.push(alloc: alloc, value: .Field(field_idx: 0u32, offset: 0u64, field_ty: 20u32)).expect(message: "f0");
+    const bb_bad = fn_bad.add_block(alloc: alloc).expect(message: "bb0");
+    if let .Some(b) = fn_bad.blocks.get_mut_ptr(index: USize(value: bb_bad)) {
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace(local: 2u32, projs: tmz_front.ast.IdxRange(start: 0u32, count: 1u32), ty: 20u32),
+                rval: .Ref(place: mir.MirPlace.of_local(local: 1u32, ty: 6u32), is_mut: false),
+            ),
+        )).expect(message: "s.f0=&x");
+        _ = b.stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace.of_local(local: 0u32, ty: 20u32),
+                rval: .Use(op: .Copy(place: mir.MirPlace(local: 2u32, projs: tmz_front.ast.IdxRange(start: 0u32, count: 1u32), ty: 20u32))),
+            ),
+        )).expect(message: "ret=s.f0");
+        b.term = mir.MirTerm(span: tmz_core.source.Span.empty(), kind: .Return);
+        b.has_term = true;
+    }
+    _ = prog_bad.funcs.push(alloc: alloc, value: fn_bad).expect(message: "push");
+
+    var bag_bad = tmz_core.diag.Bag.init();
+    defer bag_bad.deinit(alloc: alloc);
+    const ok2 = check_escapes(alloc: alloc, sema_prog: &sema_prog, prog: &prog_bad, bag: &bag_bad).expect(message: "check2");
+    testing.expect_true(cond: !ok2 && bag_bad.has_errors(), message: "same field escape caught");
 }
