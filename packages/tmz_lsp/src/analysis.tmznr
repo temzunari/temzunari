@@ -12,6 +12,7 @@ import std.testing;
 import std.utf8;
 import tmz_core;
 import tmz_front;
+import tmz_project;
 import tmz_sema;
 import tmz_tools;
 
@@ -104,12 +105,21 @@ public type LspDocumentSymbol struct {
     public kind: Int64
     public range: LspRange
     public selection_range: LspRange
+    public children: collections.Vec<LspDocumentSymbol>
 }
 
 implement LspDocumentSymbol {
     public function deinit(self: *Self, alloc: mem.Allocator) {
         self.name.deinit(alloc: alloc);
         self.detail.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.children.len()) {
+            if let .Some(c) = self.children.get_mut_ptr(index: i) {
+                c.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.children.deinit(alloc: alloc);
     }
 }
 
@@ -300,6 +310,13 @@ public function uri_to_path(alloc: mem.Allocator, uri: []const Byte): result.Res
     return .Ok(out);
 }
 
+function is_uri_path_unreserved(ch: Byte): Bool {
+    return (ch >= 'A' && ch <= 'Z')
+        || (ch >= 'a' && ch <= 'z')
+        || (ch >= '0' && ch <= '9')
+        || ch == '-' || ch == '.' || ch == '_' || ch == '~' || ch == '/';
+}
+
 public function path_to_uri(alloc: mem.Allocator, p: []const Byte): result.Result<collections.String, mem.AllocError> {
     if (slices.starts_with(haystack: p, prefix: "file://")) {
         return collections.String.from_bytes(alloc: alloc, bytes: p);
@@ -310,7 +327,17 @@ public function path_to_uri(alloc: mem.Allocator, p: []const Byte): result.Resul
     if (len(value: p) == 0usize || p[0usize] != '/') {
         _ = out.push_byte(alloc: alloc, b: '/')?;
     }
-    _ = out.push_str(alloc: alloc, text: p)?;
+    const hex = "0123456789ABCDEF";
+    for (var i = 0usize; i < len(value: p); i++) {
+        const ch = p[i];
+        if (is_uri_path_unreserved(ch: ch)) {
+            _ = out.push_byte(alloc: alloc, b: ch)?;
+        } else {
+            _ = out.push_byte(alloc: alloc, b: '%')?;
+            _ = out.push_byte(alloc: alloc, b: hex[USize(value: ch >> 4u8)])?;
+            _ = out.push_byte(alloc: alloc, b: hex[USize(value: ch & 0xfu8)])?;
+        }
+    }
     return .Ok(out);
 }
 
@@ -343,32 +370,11 @@ public function apply_incremental_edit(
 // --- Type & Symbol Formatting ---
 
 function append_u64_dec(out: *collections.String, alloc: mem.Allocator, val: UInt64): result.Result<Void, mem.AllocError> {
-    if (val == 0u64) {
-        _ = out.push_byte(alloc: alloc, b: '0')?;
-        return .Ok(());
-    }
-    var buf: [24usize]Byte;
-    var n = 0usize;
-    var v = val;
-    for (v > 0u64) {
-        buf[n] = Byte.truncate(value: (v % 10u64) + 48u64);
-        v = v / 10u64;
-        n++;
-    }
-    for (n > 0usize) {
-        n--;
-        _ = out.push_byte(alloc: alloc, b: buf[n])?;
-    }
-    return .Ok(());
+    return tmz_core.diag.append_u64_dec(out: out, alloc: alloc, val: val);
 }
 
 function append_i64_dec(out: *collections.String, alloc: mem.Allocator, val: Int64): result.Result<Void, mem.AllocError> {
-    if (val < 0i64) {
-        _ = out.push_byte(alloc: alloc, b: '-')?;
-        const abs_v = UInt64.bit_cast(value: 0i64 - val);
-        return append_u64_dec(out: out, alloc: alloc, val: abs_v);
-    }
-    return append_u64_dec(out: out, alloc: alloc, val: UInt64.bit_cast(value: val));
+    return tmz_core.diag.append_i64_dec(out: out, alloc: alloc, val: val);
 }
 
 public function append_type_name(
@@ -779,6 +785,27 @@ implement DocumentAnalysis {
         )?;
         defer mod_loader.deinit(alloc: alloc);
 
+        // Load workspace/package dependencies from `temzunari.toml` when present so cross-package imports resolve in IDE.
+        if (!io_ctx.is_mock) {
+            if let .Ok(m0) = tmz_project.manifest.load_manifest(ctx: io_ctx, alloc: alloc, dir: loader_root) {
+                var m = m0;
+                defer m.deinit(alloc: alloc);
+                if let .Ok(dm0) = tmz_project.workspace.resolve_package_dep_map(ctx: io_ctx, alloc: alloc, root_manifest: &m) {
+                    var dm = dm0;
+                    defer dm.deinit(alloc: alloc);
+                    const ents = dm.entries.as_slice();
+                    for (var ei = 0usize; ei < len(value: ents); ei++) {
+                        mod_loader.add_package_root(
+                            alloc: alloc,
+                            name: ents[ei].name.as_bytes(),
+                            src_dir: ents[ei].root_dir.as_bytes(),
+                            entry_file: ents[ei].entry_path.as_bytes(),
+                        )?;
+                    }
+                }
+            }
+        }
+
         var chk = tmz_sema.checker.Checker.init(alloc: alloc)?;
         errdefer chk.deinit(alloc: alloc);
 
@@ -959,13 +986,35 @@ implement DocumentAnalysis {
                         k++;
                     }
                 }
-                // Search local/file symbols by name (closest before offset)
+                // Search local/file symbols by name respecting enclosing top-level declaration scope
+                var encl_start = 0u32;
+                var encl_end = 0xffffffffu32;
+                var found_encl = false;
+                const decls = entry.ast.decls.as_slice();
+                const top_decls = entry.ast.idx_slice(r: entry.ast.top_decls);
+                var di = 0usize;
+                for (di < len(value: top_decls)) {
+                    const didx = USize(value: top_decls[di]);
+                    if (didx < len(value: decls)) {
+                        const dsp = decls[didx].span;
+                        if (span_contains(sp: dsp, file_id: self.entry_file_id, offset: offset)) {
+                            encl_start = dsp.start;
+                            encl_end = dsp.end;
+                            found_encl = true;
+                            break;
+                        }
+                    }
+                    di++;
+                }
                 var fallback_sid = tmz_sema.symbols.NO_SYM;
                 var fi = 0usize;
                 for (fi < len(value: syms)) {
                     if (syms[fi].mod_id == self.entry_mod_id && self.chk.interner.get(id: syms[fi].name) == word) {
-                        if (fallback_sid == tmz_sema.symbols.NO_SYM || syms[fi].span.start <= offset) {
-                            fallback_sid = syms[fi].id;
+                        const in_scope = syms[fi].is_global || (found_encl && syms[fi].span.start >= encl_start && syms[fi].span.end <= encl_end);
+                        if (in_scope) {
+                            if (fallback_sid == tmz_sema.symbols.NO_SYM || syms[fi].span.start <= offset) {
+                                fallback_sid = syms[fi].id;
+                            }
                         }
                     }
                     fi++;
@@ -1029,6 +1078,46 @@ implement DocumentAnalysis {
         _ = md.push_str(alloc: alloc, text: "\n```")?;
         sig.deinit(alloc: alloc);
 
+        if (target.sym_id != tmz_sema.symbols.NO_SYM && USize(value: target.sym_id) < len(value: syms)) {
+            const dsym = &syms[USize(value: target.sym_id)];
+            if (dsym.span.is_valid()) {
+                if let .Some(def_sf) = self.chk.sm.get(id: dsym.span.file) {
+                    const dsrc = def_sf.bytes();
+                    const dstart = USize(value: dsym.span.start);
+                    if (dstart <= len(value: dsrc)) {
+                        var line_start = dstart;
+                        for (line_start > 0usize && dsrc[line_start - 1usize] != '\n') { line_start--; }
+                        var doc_lines = collections.vec_empty<[]const Byte>();
+                        defer doc_lines.deinit(alloc: alloc);
+                        var scan_end = line_start;
+                        for (scan_end > 0usize) {
+                            const prev_end = scan_end - 1usize;
+                            var prev_start = prev_end;
+                            for (prev_start > 0usize && dsrc[prev_start - 1usize] != '\n') { prev_start--; }
+                            const trimmed = slices.trim_left(s: dsrc[prev_start:prev_end]);
+                            if (slices.starts_with(haystack: trimmed, prefix: "///")) {
+                                var body = trimmed[3usize:len(value: trimmed)];
+                                if (len(value: body) > 0usize && body[0usize] == ' ') { body = body[1usize:len(value: body)]; }
+                                _ = doc_lines.push(alloc: alloc, value: body)?;
+                                scan_end = prev_start;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (doc_lines.len() > 0usize) {
+                            _ = md.push_str(alloc: alloc, text: "\n\n")?;
+                            var di = doc_lines.len();
+                            for (di > 0usize) {
+                                di--;
+                                _ = md.push_str(alloc: alloc, text: doc_lines.as_slice()[di])?;
+                                if (di > 0usize) { _ = md.push_byte(alloc: alloc, b: '\n')?; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         const rng = span_to_lsp_range(sm: &self.chk.sm, sp: target.span);
         return .Ok(.Some(LspHover(markdown: md, range: rng)));
     }
@@ -1069,6 +1158,64 @@ implement DocumentAnalysis {
             return .Ok(.None);
         }
         return .Ok(.Some(LspLocation(uri: loc_uri, range: rng)));
+    }
+
+    public function compute_type_definition(
+        self: *const Self,
+        alloc: mem.Allocator,
+        pos: LspPos,
+    ): result.Result<option.Option<LspLocation>, mem.AllocError> {
+        const sf_opt = self.chk.sm.get(id: self.entry_file_id);
+        if (sf_opt.is_none()) {
+            return .Ok(.None);
+        }
+        const sf = sf_opt.expect(message: "sf");
+        const offset = lsp_pos_to_byte_offset(sf: sf, pos: pos);
+        const target = self.resolve_at_offset(offset: offset);
+        const syms = self.chk.prog.symbols.as_slice();
+        var ty_id = target.ty_id;
+        if (ty_id == tmz_sema.types.TY_INVALID && target.sym_id != tmz_sema.symbols.NO_SYM && USize(value: target.sym_id) < len(value: syms)) {
+            ty_id = syms[USize(value: target.sym_id)].ty;
+        }
+        if (ty_id == tmz_sema.types.TY_INVALID) {
+            return .Ok(.None);
+        }
+        const base_ty = self.deref_single_ptr(ty_id: ty_id);
+        var def_sym = tmz_sema.symbols.NO_SYM;
+        switch (self.chk.prog.types.get(id: base_ty)) {
+            case .Struct(def_id: sdid, type_args: _): {
+                if (USize(value: sdid) < self.chk.prog.structs.len()) {
+                    def_sym = self.chk.prog.structs.as_slice()[USize(value: sdid)].sym_id;
+                }
+            }
+            case .Enum(def_id: edid, type_args: _): {
+                if (USize(value: edid) < self.chk.prog.enums.len()) {
+                    def_sym = self.chk.prog.enums.as_slice()[USize(value: edid)].sym_id;
+                }
+            }
+            case .DynTrait(trait_def: tdid, type_args: _): {
+                if (USize(value: tdid) < self.chk.prog.traits.len()) {
+                    def_sym = self.chk.prog.traits.as_slice()[USize(value: tdid)].sym_id;
+                }
+            }
+            default: { return .Ok(.None); }
+        }
+        if (def_sym == tmz_sema.symbols.NO_SYM || USize(value: def_sym) >= len(value: syms)) {
+            return .Ok(.None);
+        }
+        const sym = &syms[USize(value: def_sym)];
+        if (!sym.span.is_valid()) { return .Ok(.None); }
+        const rng_opt = span_to_lsp_range(sm: &self.chk.sm, sp: sym.span);
+        if (rng_opt.is_none()) { return .Ok(.None); }
+        var loc_uri = collections.String.init();
+        if (sym.span.file == self.entry_file_id) {
+            loc_uri = collections.String.from_bytes(alloc: alloc, bytes: self.doc_uri.as_bytes())?;
+        } else if let .Some(target_sf) = self.chk.sm.get(id: sym.span.file) {
+            loc_uri = path_to_uri(alloc: alloc, p: target_sf.path_bytes())?;
+        } else {
+            return .Ok(.None);
+        }
+        return .Ok(.Some(LspLocation(uri: loc_uri, range: rng_opt.expect(message: "rng"))));
     }
 
     function deref_single_ptr(self: *const Self, ty_id: UInt32): UInt32 {
@@ -1358,16 +1505,37 @@ implement DocumentAnalysis {
             return .Ok(items);
         }
 
-        // Non-dot completion: in-scope symbols (locals + module scope) + keywords
+        // Non-dot completion: in-scope symbols (locals inside enclosing function + module scope) + keywords
         if (USize(value: self.entry_mod_id) < len(value: mods)) {
             const entry = &mods[USize(value: self.entry_mod_id)];
-            // Symbols declared in this module (including local vars/params before cursor)
+            // Find enclosing function span so locals/params from other functions do not leak into completions.
+            var encl_start = n;
+            var encl_end = 0usize;
+            const decls = entry.ast.decls.as_slice();
+            var di = 0usize;
+            for (di < len(value: decls)) {
+                const d = &decls[di];
+                if (d.kind is .Function) {
+                    const ds = USize(value: d.span.start);
+                    const de = USize(value: d.span.end);
+                    if (ds <= offset && offset <= de) {
+                        if (encl_start == n || (de - ds) < (encl_end - encl_start)) {
+                            encl_start = ds;
+                            encl_end = de;
+                        }
+                    }
+                }
+                di++;
+            }
+            // Symbols declared in this module (including local vars/params in enclosing function before cursor)
             var si = 0usize;
             for (si < len(value: syms)) {
                 const s = &syms[si];
                 if (s.mod_id == self.entry_mod_id) {
-                    const is_local = (s.kind is .Var || s.kind is .Param) && !s.is_global;
-                    if (!is_local || USize(value: s.span.start) <= offset) {
+                    const is_local = (s.kind is .Var || s.kind is .Param || s.kind is .Const) && !s.is_global;
+                    const s_start = USize(value: s.span.start);
+                    const local_ok = encl_start < n && s_start >= encl_start && s_start <= offset;
+                    if (!is_local || local_ok) {
                         var det = format_symbol_signature(alloc: alloc, prog: &self.chk.prog, interner: &self.chk.interner, sym: s)?;
                         defer det.deinit(alloc: alloc);
                         add_completion_dedup(
@@ -1406,14 +1574,15 @@ implement DocumentAnalysis {
             }
         }
 
-        const keywords = [29usize][]const Byte{
+        const keywords = [35usize][]const Byte{
             "function", "type", "struct", "enum", "trait", "implement",
-            "public", "package", "const", "var", "if", "else", "for", "while",
+            "public", "package", "const", "var", "if", "else", "for",
             "let", "switch", "case", "default", "return", "break", "continue",
             "defer", "errdefer", "import", "macro", "quote", "static", "where", "dyn",
+            "true", "false", "self", "Self", "extern", "is", "as",
         };
         var ki = 0usize;
-        for (ki < 29usize) {
+        for (ki < 35usize) {
             add_completion_dedup(
                 items: &items,
                 alloc: alloc,
@@ -1451,6 +1620,7 @@ implement DocumentAnalysis {
         const ast_types = entry.ast.types.as_slice();
         const top = entry.ast.idx_slice(r: entry.ast.top_decls);
 
+        // First pass: emit top-level declarations (functions, types, traits, consts, vars)
         var i = 0usize;
         for (i < len(value: top)) {
             const didx = USize(value: top[i]);
@@ -1476,6 +1646,7 @@ implement DocumentAnalysis {
                         kind: LSP_SYMBOL_FUNCTION,
                         range: rng,
                         selection_range: rng,
+                        children: collections.vec_empty<LspDocumentSymbol>(),
                     ))?;
                 }
                 case .TypeDecl(vis: _, name: name_id, type_params: _, body: body_ty): {
@@ -1504,6 +1675,7 @@ implement DocumentAnalysis {
                         kind: skind,
                         range: rng,
                         selection_range: rng,
+                        children: collections.vec_empty<LspDocumentSymbol>(),
                     ))?;
                 }
                 case .TraitDecl(vis: _, name: name_id, type_params: _, supers: _, where_preds: _, items: _): {
@@ -1517,6 +1689,7 @@ implement DocumentAnalysis {
                         kind: LSP_SYMBOL_INTERFACE,
                         range: rng,
                         selection_range: rng,
+                        children: collections.vec_empty<LspDocumentSymbol>(),
                     ))?;
                 }
                 case .Const(vis: _, name: name_id, ty: _, init: _): {
@@ -1530,6 +1703,7 @@ implement DocumentAnalysis {
                         kind: LSP_SYMBOL_CONSTANT,
                         range: rng,
                         selection_range: rng,
+                        children: collections.vec_empty<LspDocumentSymbol>(),
                     ))?;
                 }
                 case .Var(vis: _, name: name_id, ty: _, init: _): {
@@ -1543,37 +1717,80 @@ implement DocumentAnalysis {
                         kind: LSP_SYMBOL_VARIABLE,
                         range: rng,
                         selection_range: rng,
+                        children: collections.vec_empty<LspDocumentSymbol>(),
                     ))?;
                 }
-                case .Implement(type_params: _, target_a: _, target_b: _, where_preds: _, items: impl_items): {
-                    const mitems = entry.ast.idx_slice(r: impl_items);
-                    var mi = 0usize;
-                    for (mi < len(value: mitems)) {
-                        const midx = USize(value: mitems[mi]);
-                        if (midx < len(value: decls)) {
-                            const md = &decls[midx];
-                            if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: mname_id, type_params: _, params: _, ret_type: _, where_preds: _, body: _) = md.kind {
-                                const mrng = switch (span_to_lsp_range(sm: &self.chk.sm, sp: md.span)) {
-                                    case .Some(r): r
-                                    case .None: zero_range()
-                                };
-                                var nm = collections.String.from_bytes(alloc: alloc, bytes: self.chk.interner.get(id: mname_id))?;
-                                errdefer nm.deinit(alloc: alloc);
-                                var det = collections.String.from_bytes(alloc: alloc, bytes: "method")?;
-                                errdefer det.deinit(alloc: alloc);
-                                _ = out.push(alloc: alloc, value: LspDocumentSymbol(
-                                    name: nm,
-                                    detail: det,
-                                    kind: LSP_SYMBOL_METHOD,
-                                    range: mrng,
-                                    selection_range: mrng,
-                                ))?;
+                default: {}
+            }
+            i++;
+        }
+
+        // Second pass: attach `implement` methods as children of their matching type symbol (or top-level if external).
+        i = 0usize;
+        for (i < len(value: top)) {
+            const didx = USize(value: top[i]);
+            if (didx >= len(value: decls)) {
+                i++;
+                continue;
+            }
+            const d = &decls[didx];
+            if let .Implement(type_params: _, target_a: target_a, target_b: target_b, where_preds: _, items: impl_items) = d.kind {
+                // In `implement T { ... }`, target_a is T; in `implement Trait for T { ... }`, target_b is T.
+                const ty_idx = if (target_b != tmz_front.ast.NO_IDX) { target_b } else { target_a };
+                var parent_idx_opt: option.Option<USize> = .None;
+                if (ty_idx != tmz_front.ast.NO_IDX && USize(value: ty_idx) < len(value: ast_types)) {
+                    if let .Named(path: tpath, type_args: _, assoc_bindings: _) = ast_types[USize(value: ty_idx)].kind {
+                        const segs = entry.ast.idx_slice(r: tpath);
+                        if (len(value: segs) == 1usize) {
+                            const tname = self.chk.interner.get(id: segs[0usize]);
+                            var pi = 0usize;
+                            for (pi < out.len()) {
+                                const psym = &out.as_slice()[pi];
+                                if ((psym.kind == LSP_SYMBOL_STRUCT || psym.kind == LSP_SYMBOL_ENUM) && psym.name.as_bytes() == tname) {
+                                    parent_idx_opt = .Some(pi);
+                                    break;
+                                }
+                                pi++;
                             }
                         }
-                        mi++;
                     }
                 }
-                default: {}
+                const mitems = entry.ast.idx_slice(r: impl_items);
+                var mi = 0usize;
+                for (mi < len(value: mitems)) {
+                    const midx = USize(value: mitems[mi]);
+                    if (midx < len(value: decls)) {
+                        const md = &decls[midx];
+                        if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: mname_id, type_params: _, params: _, ret_type: _, where_preds: _, body: _) = md.kind {
+                            const mrng = switch (span_to_lsp_range(sm: &self.chk.sm, sp: md.span)) {
+                                case .Some(r): r
+                                case .None: zero_range()
+                            };
+                            var nm = collections.String.from_bytes(alloc: alloc, bytes: self.chk.interner.get(id: mname_id))?;
+                            errdefer nm.deinit(alloc: alloc);
+                            var det = collections.String.from_bytes(alloc: alloc, bytes: "method")?;
+                            errdefer det.deinit(alloc: alloc);
+                            const msym = LspDocumentSymbol(
+                                name: nm,
+                                detail: det,
+                                kind: LSP_SYMBOL_METHOD,
+                                range: mrng,
+                                selection_range: mrng,
+                                children: collections.vec_empty<LspDocumentSymbol>(),
+                            );
+                            if let .Some(pidx) = parent_idx_opt {
+                                if let .Some(parent_mut) = out.get_mut_ptr(index: pidx) {
+                                    _ = parent_mut.children.push(alloc: alloc, value: msym)?;
+                                } else {
+                                    _ = out.push(alloc: alloc, value: msym)?;
+                                }
+                            } else {
+                                _ = out.push(alloc: alloc, value: msym)?;
+                            }
+                        }
+                    }
+                    mi++;
+                }
             }
             i++;
         }
@@ -1595,46 +1812,92 @@ implement DocumentAnalysis {
         var offset = USize(value: lsp_pos_to_byte_offset(sf: sf, pos: pos));
         if (offset > n) { offset = n; }
 
-        // Scan backward to find enclosing unclosed '(' and count top-level commas
-        var paren_depth = 0usize;
-        var bracket_depth = 0usize;
-        var brace_depth = 0usize;
-        var commas: Int64 = 0i64;
-        var open_paren = n;
-        var last_arg_start = offset;
-        var idx = offset;
-        for (idx > 0usize) {
-            idx--;
-            const ch = bytes[idx];
-            if (ch == ')') {
-                paren_depth++;
-            } else if (ch == '(') {
-                if (paren_depth == 0usize && bracket_depth == 0usize && brace_depth == 0usize) {
-                    open_paren = idx;
-                    if (commas == 0i64) {
-                        last_arg_start = idx + 1usize;
-                    }
-                    break;
-                }
-                if (paren_depth > 0usize) { paren_depth--; }
-            } else if (ch == ']') {
-                bracket_depth++;
-            } else if (ch == '[') {
-                if (bracket_depth > 0usize) { bracket_depth--; }
-            } else if (ch == '}') {
-                brace_depth++;
-            } else if (ch == '{') {
-                if (brace_depth > 0usize) { brace_depth--; }
-            } else if (ch == ',' && paren_depth == 0usize && bracket_depth == 0usize && brace_depth == 0usize) {
-                if (commas == 0i64) {
-                    last_arg_start = idx + 1usize;
-                }
-                commas++;
+        // Forward lex-aware scan from 0..offset skipping strings and comments to find enclosing '('
+        var paren_stack = collections.vec_empty<USize>();
+        defer paren_stack.deinit(alloc: alloc);
+        var comma_stack = collections.vec_empty<Int64>();
+        defer comma_stack.deinit(alloc: alloc);
+        var arg_start_stack = collections.vec_empty<USize>();
+        defer arg_start_stack.deinit(alloc: alloc);
+        var depth_kind_stack = collections.vec_empty<Byte>();
+        defer depth_kind_stack.deinit(alloc: alloc);
+
+        var si = 0usize;
+        for (si < offset) {
+            const ch = bytes[si];
+            if (ch == '/' && si + 1usize < offset && bytes[si + 1usize] == '/') {
+                si += 2usize;
+                for (si < offset && bytes[si] != '\n') { si++; }
+                continue;
             }
+            if (ch == '/' && si + 1usize < offset && bytes[si + 1usize] == '*') {
+                si += 2usize;
+                var bdepth = 1usize;
+                for (si < offset && bdepth > 0usize) {
+                    if (si + 1usize < offset && bytes[si] == '/' && bytes[si + 1usize] == '*') {
+                        bdepth++;
+                        si += 2usize;
+                    } else if (si + 1usize < offset && bytes[si] == '*' && bytes[si + 1usize] == '/') {
+                        bdepth--;
+                        si += 2usize;
+                    } else {
+                        si++;
+                    }
+                }
+                continue;
+            }
+            if (ch == '"' || ch == '\'') {
+                const qch = ch;
+                si++;
+                for (si < offset) {
+                    if (bytes[si] == '\\' && si + 1usize < offset) {
+                        si += 2usize;
+                        continue;
+                    }
+                    if (bytes[si] == qch) {
+                        si++;
+                        break;
+                    }
+                    si++;
+                }
+                continue;
+            }
+            if (ch == '(') {
+                _ = paren_stack.push(alloc: alloc, value: si)?;
+                _ = comma_stack.push(alloc: alloc, value: 0i64)?;
+                _ = arg_start_stack.push(alloc: alloc, value: si + 1usize)?;
+                _ = depth_kind_stack.push(alloc: alloc, value: '(')?;
+            } else if (ch == '[' || ch == '{') {
+                _ = depth_kind_stack.push(alloc: alloc, value: ch)?;
+            } else if (ch == ')') {
+                if (depth_kind_stack.len() > 0usize && depth_kind_stack.as_slice()[depth_kind_stack.len() - 1usize] == '(') {
+                    _ = depth_kind_stack.pop();
+                    _ = paren_stack.pop();
+                    _ = comma_stack.pop();
+                    _ = arg_start_stack.pop();
+                }
+            } else if (ch == ']' || ch == '}') {
+                const want: Byte = if (ch == ']') { '[' } else { '{' };
+                if (depth_kind_stack.len() > 0usize && depth_kind_stack.as_slice()[depth_kind_stack.len() - 1usize] == want) {
+                    _ = depth_kind_stack.pop();
+                }
+            } else if (ch == ',') {
+                if (depth_kind_stack.len() > 0usize && depth_kind_stack.as_slice()[depth_kind_stack.len() - 1usize] == '(') {
+                    const top_i = comma_stack.len() - 1usize;
+                    if let .Some(cp) = comma_stack.get_mut_ptr(index: top_i) { cp.* += 1i64; }
+                    if let .Some(ap) = arg_start_stack.get_mut_ptr(index: top_i) { ap.* = si + 1usize; }
+                }
+            }
+            si++;
         }
-        if (open_paren == n) {
+        // Only show signature help when innermost open delimiter is '('
+        if (paren_stack.len() == 0usize || depth_kind_stack.len() == 0usize || depth_kind_stack.as_slice()[depth_kind_stack.len() - 1usize] != '(') {
             return .Ok(.None);
         }
+        const top_idx = paren_stack.len() - 1usize;
+        const open_paren = paren_stack.as_slice()[top_idx];
+        const commas = comma_stack.as_slice()[top_idx];
+        const last_arg_start = arg_start_stack.as_slice()[top_idx];
 
         // Extract optional active argument label (`name: ...`)
         var active_label: []const Byte = "";
@@ -1868,8 +2131,35 @@ implement DocumentAnalysis {
                             const vname = self.chk.interner.get(id: var_name_id);
                             const stmt_text = sf.slice_span(sp: st.span);
                             var name_end_off = st.span.start;
-                            if let .Some(rel_pos) = slices.index_of(haystack: stmt_text, needle: vname) {
-                                name_end_off = st.span.start + UInt32.truncate(value: rel_pos + len(value: vname));
+                            // Skip leading `var`/`const` keyword and match identifier boundary so
+                            // 1-char names like `a` or `c` never match inside `var`/`const`.
+                            var search_from = 0usize;
+                            if (slices.starts_with(haystack: stmt_text, prefix: "var ")) {
+                                search_from = 4usize;
+                            } else if (slices.starts_with(haystack: stmt_text, prefix: "const ")) {
+                                search_from = 6usize;
+                            } else if (slices.starts_with(haystack: stmt_text, prefix: "var\t")) {
+                                search_from = 4usize;
+                            } else if (slices.starts_with(haystack: stmt_text, prefix: "const\t")) {
+                                search_from = 6usize;
+                            }
+                            var pos = search_from;
+                            const st_n = len(value: stmt_text);
+                            const vn_n = len(value: vname);
+                            for (pos + vn_n <= st_n) {
+                                if let .Some(rel) = slices.index_of(haystack: stmt_text[pos:st_n], needle: vname) {
+                                    const cand = pos + rel;
+                                    const end_c = cand + vn_n;
+                                    const left_ok = cand == search_from || !is_ident_byte(ch: stmt_text[cand - 1usize]);
+                                    const right_ok = end_c >= st_n || !is_ident_byte(ch: stmt_text[end_c]);
+                                    if (left_ok && right_ok) {
+                                        name_end_off = st.span.start + UInt32.truncate(value: end_c);
+                                        break;
+                                    }
+                                    pos = cand + 1usize;
+                                } else {
+                                    break;
+                                }
                             }
                             var lbl = collections.String.init();
                             errdefer lbl.deinit(alloc: alloc);
@@ -1984,10 +2274,33 @@ public function compute_formatting_edits(
     var sf = tmz_core.source.SourceFile.create(alloc: alloc, id: 1u32, path: doc_path.as_bytes(), content: content)?;
     defer sf.deinit(alloc: alloc);
 
-    const end_pos = byte_offset_to_lsp_pos(sf: &sf, offset: sf.size());
+    // Emit a minimal line-aligned common-prefix / common-suffix edit (UTF-8 & editor safe).
+    const fb = formatted.as_bytes();
+    const old_n = len(value: content);
+    const new_n = len(value: fb);
+    const min_n = if (old_n < new_n) { old_n } else { new_n };
+    var pfx = 0usize;
+    for (pfx < min_n && content[pfx] == fb[pfx]) {
+        pfx++;
+    }
+    for (pfx > 0usize && content[pfx - 1usize] != '\n') {
+        pfx--;
+    }
+    var sfx = 0usize;
+    for (sfx < old_n - pfx && sfx < new_n - pfx && content[old_n - 1usize - sfx] == fb[new_n - 1usize - sfx]) {
+        sfx++;
+    }
+    for (sfx > 0usize && content[old_n - sfx] != '\n') {
+        sfx--;
+    }
+    const start_pos = byte_offset_to_lsp_pos(sf: &sf, offset: UInt32.truncate(value: pfx));
+    const end_pos = byte_offset_to_lsp_pos(sf: &sf, offset: UInt32.truncate(value: old_n - sfx));
+    var repl = collections.String.from_bytes(alloc: alloc, bytes: fb[pfx:new_n - sfx])?;
+    formatted.deinit(alloc: alloc);
+    errdefer repl.deinit(alloc: alloc);
     _ = edits.push(alloc: alloc, value: LspTextEdit(
-        range: LspRange(start: LspPos(line: 0u32, character: 0u32), end: end_pos),
-        new_text: formatted,
+        range: LspRange(start: start_pos, end: end_pos),
+        new_text: repl,
     ))?;
     return .Ok(edits);
 }

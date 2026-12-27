@@ -438,6 +438,60 @@ PYEOF
 printf '  -> tmz-kvs benchmarks\n'
 "${BIN}" bench examples/tmz-kvs
 
+printf '  -> tmz-kvs fuzz smoke\n'
+"${BIN}" fuzz examples/tmz-kvs --iters=200
+
+printf '  -> compiler std/parser/tools/binfmt/lsp fuzz smoke\n'
+"${BIN}" fuzz packages/tmz_core --iters=200
+"${BIN}" fuzz packages/tmz_front --iters=200
+"${BIN}" fuzz packages/tmz_tools --iters=200
+"${BIN}" fuzz packages/tmz_binfmt --iters=200
+"${BIN}" fuzz packages/tmz_lsp --iters=200
+
+printf '  -> editors JSON & Tree-sitter query hygiene\n'
+python3 - <<'PYEOF'
+import json, os, sys
+for path, req_keys in [
+    ("editors/vscode/syntaxes/temzunari.tmLanguage.json", ["scopeName", "patterns", "repository"]),
+    ("editors/vscode/language-configuration.json", ["comments", "brackets"]),
+]:
+    with open(path, "r", encoding="utf-8") as f:
+        obj = json.load(f)
+    for k in req_keys:
+        if k not in obj:
+            print(f"  [FAIL] {path} missing key {k}")
+            sys.exit(1)
+for scm in ["highlights.scm", "locals.scm", "indents.scm", "folds.scm", "textobjects.scm"]:
+    p = os.path.join("editors/tree-sitter-temzunari/queries", scm)
+    with open(p, "r", encoding="utf-8") as f:
+        text = f.read()
+    depth = 0
+    in_str = False
+    esc = False
+    in_cmt = False
+    for ch in text:
+        if in_cmt:
+            if ch == "\n": in_cmt = False
+            continue
+        if in_str:
+            if esc: esc = False
+            elif ch == "\\": esc = True
+            elif ch == '"': in_str = False
+            continue
+        if ch == ";": in_cmt = True
+        elif ch == '"': in_str = True
+        elif ch == "(": depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                print(f"  [FAIL] unbalanced ')' in {p}")
+                sys.exit(1)
+    if depth != 0 or in_str:
+        print(f"  [FAIL] unbalanced parens/string in {p} depth={depth} in_str={in_str}")
+        sys.exit(1)
+print("  [OK] editors JSON & Tree-sitter query checks passed")
+PYEOF
+
 KVS_TMP="$(mktemp -d "${TMPDIR:-/tmp}/tmz-kvs-smoke-XXXXXX")"
 trap 'rm -rf "${KVS_TMP}"' EXIT INT TERM
 "${BIN}" build examples/tmz-kvs/packages/server -o "${KVS_TMP}/tmz-kvs-server" --mode=release-fast

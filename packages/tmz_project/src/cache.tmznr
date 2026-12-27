@@ -202,8 +202,16 @@ public function write_file_atomic(
             }
         }
     }
+    const sync_res = os.fsync(fd: tfd);
     const chm_res = os.fchmod(fd: tfd, mode: mode);
     _ = os.close(fd: tfd);
+    switch (sync_res) {
+        case .Ok(value: _): {}
+        case .Err(error: e): {
+            _ = fs.remove_file(ctx: ctx, path: tmp_path_buf);
+            return .Err(e);
+        }
+    }
     switch (chm_res) {
         case .Ok(value: _): {}
         case .Err(error: e): {
@@ -213,7 +221,32 @@ public function write_file_atomic(
     }
 
     switch (fs.rename(ctx: ctx, old_path: tmp_path_buf, new_path: file_path)) {
-        case .Ok(value: _): { return .Ok(true); }
+        case .Ok(value: _): {
+            const parent = path.dirname(p: file_path);
+            if (len(value: parent) > 0usize && len(value: parent) < 4095usize) {
+                var pbuf: [4096usize]Byte;
+                var pi = 0usize;
+                var valid_p = true;
+                for (pi < len(value: parent)) {
+                    if (parent[pi] == 0u8) { valid_p = false; break; }
+                    pbuf[pi] = parent[pi];
+                    pi++;
+                }
+                if (valid_p) {
+                    pbuf[pi] = 0u8;
+                    if let .Ok(dfd) = os.openat_cstr(
+                        dirfd: os.AT_FDCWD,
+                        path_addr: builtin.slice_ptr<Byte>(slice: pbuf[0usize:4096usize]),
+                        flags: os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+                        mode: 0usize,
+                    ) {
+                        _ = os.fsync(fd: dfd);
+                        _ = os.close(fd: dfd);
+                    }
+                }
+            }
+            return .Ok(true);
+        }
         case .Err(error: e): {
             _ = fs.remove_file(ctx: ctx, path: tmp_path_buf);
             return .Err(e);
@@ -261,8 +294,31 @@ public function cache_dir(alloc: mem.Allocator): result.Result<collections.Strin
             }
         }
     }
-    switch (collections.String.from_bytes(alloc: alloc, bytes: "/tmp/temzunari-cache")) {
-        case .Ok(value: s): { return .Ok(s); }
+    // UID-scoped /tmp fallback to prevent cross-user cache poisoning.
+    const uid_raw = builtin.syscall0(num: 102usize); // SYS_getuid
+    switch (collections.String.from_bytes(alloc: alloc, bytes: "/tmp/temzunari-cache-")) {
+        case .Ok(value: s0): {
+            var s = s0;
+            var uv = UInt64.bit_cast(value: uid_raw);
+            var dbuf: [24usize]Byte;
+            var dn = 0usize;
+            if (uv == 0u64) { dbuf[0usize] = '0'; dn = 1usize; }
+            else {
+                for (uv > 0u64) {
+                    dbuf[dn] = Byte.truncate(value: 48u64 + (uv % 10u64));
+                    uv = uv / 10u64;
+                    dn++;
+                }
+            }
+            for (dn > 0usize) {
+                dn--;
+                if (s.push_byte(alloc: alloc, b: dbuf[dn]).is_err()) {
+                    s.deinit(alloc: alloc);
+                    return .Err(CacheError.OutOfMemory);
+                }
+            }
+            return .Ok(s);
+        }
         case .Err(error: _): { return .Err(CacheError.OutOfMemory); }
     }
 }
@@ -451,7 +507,8 @@ implement BuildCache {
                     var sig_path = collections.String.from_bytes(alloc: alloc, bytes: p.as_bytes())?;
                     defer sig_path.deinit(alloc: alloc);
                     _ = sig_path.push_str(alloc: alloc, text: ".sha256")?;
-                    var intact = true;
+                    // Fail-closed: missing or corrupted `.sha256` sidecar rejects the cached entry.
+                    var intact = false;
                     if let .Ok(sig_bytes) = fs.read_file(ctx: ctx, alloc: alloc, path: sig_path.as_bytes()) {
                         var sb = sig_bytes;
                         defer sb.deinit(alloc: alloc);
@@ -461,14 +518,10 @@ implement BuildCache {
                                 defer d.deinit(alloc: alloc);
                                 var actual = sha256_hex(alloc: alloc, data: d.as_slice())?;
                                 defer actual.deinit(alloc: alloc);
-                                if (actual.as_bytes() != sb.as_slice()) {
-                                    intact = false;
+                                if (actual.as_bytes() == sb.as_slice()) {
+                                    intact = true;
                                 }
-                            } else {
-                                intact = false;
                             }
-                        } else {
-                            intact = false;
                         }
                     }
                     if (intact) {
@@ -508,7 +561,13 @@ implement BuildCache {
                     var sig_path = collections.String.from_bytes(alloc: alloc, bytes: dest.as_bytes())?;
                     defer sig_path.deinit(alloc: alloc);
                     _ = sig_path.push_str(alloc: alloc, text: ".sha256")?;
-                    _ = write_file_atomic(ctx: ctx, alloc: alloc, file_path: sig_path.as_bytes(), data: digest.as_bytes(), mode: 0o644usize);
+                    switch (write_file_atomic(ctx: ctx, alloc: alloc, file_path: sig_path.as_bytes(), data: digest.as_bytes(), mode: 0o644usize)) {
+                        case .Ok(value: _): {}
+                        case .Err(error: se): {
+                            _ = fs.remove_file(ctx: ctx, path: dest.as_bytes());
+                            return .Err(CacheError.IoError(err: se));
+                        }
+                    }
                 }
                 return .Ok(dest);
             }
@@ -1070,10 +1129,20 @@ public function compute_dir_sha256(
         }
         defer data.deinit(alloc: alloc);
 
+        var rlen_buf: [8usize]Byte;
+        var dlen_buf: [8usize]Byte;
+        var rl = UInt64(value: len(value: rel));
+        var dl = UInt64(value: data.len());
+        var li = 0usize;
+        for (li < 8usize) {
+            rlen_buf[li] = Byte.truncate(value: rl & 0xffu64); rl = rl >> 8u64;
+            dlen_buf[li] = Byte.truncate(value: dl & 0xffu64); dl = dl >> 8u64;
+            li++;
+        }
+        hasher.update(data: rlen_buf[0usize:8usize]);
         hasher.update(data: rel);
-        hasher.update(data: nul[0usize:1usize]);
+        hasher.update(data: dlen_buf[0usize:8usize]);
         hasher.update(data: data.as_slice());
-        hasher.update(data: nul[0usize:1usize]);
     }
 
     const digest = hasher.finalize();

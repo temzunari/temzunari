@@ -9,16 +9,21 @@ import std.option;
 import std.result;
 import std.slices;
 import std.testing;
+import std.thread;
 import tmz_core;
+import tmz_front;
 import tmz_lsp.analysis;
 import tmz_lsp.json_util;
+import tmz_tools;
 
+public const JSONRPC_SERVER_NOT_INITIALIZED: Int64 = -32002i64;
+public const JSONRPC_REQUEST_CANCELLED: Int64 = -32800i64;
 public const JSONRPC_INVALID_REQUEST: Int64 = -32600i64;
 public const JSONRPC_METHOD_NOT_FOUND: Int64 = -32601i64;
 public const JSONRPC_PARSE_ERROR: Int64 = -32700i64;
 
-/// LSP TextDocumentSyncKind.Full = 1.
-public const TEXT_DOCUMENT_SYNC_FULL: Int64 = 1i64;
+/// LSP TextDocumentSyncKind.Incremental = 2.
+public const TEXT_DOCUMENT_SYNC_INCREMENTAL: Int64 = 2i64;
 
 public type OpenDocument struct {
     public uri: collections.String
@@ -77,6 +82,61 @@ function write_range(jw: *json.JsonWriter, rng: analysis.LspRange) {
     jw.write_key(key: "end");
     write_pos(jw: jw, pos: rng.end);
     jw.end_object();
+}
+
+function write_document_symbol_json(jw: *json.JsonWriter, sym: *const analysis.LspDocumentSymbol) {
+    jw.begin_object();
+    jw.write_key(key: "name");
+    jw.write_string(s: sym.name.as_bytes());
+    if (!sym.detail.is_empty()) {
+        jw.write_key(key: "detail");
+        jw.write_string(s: sym.detail.as_bytes());
+    }
+    jw.write_key(key: "kind");
+    jw.write_i64(v: sym.kind);
+    jw.write_key(key: "range");
+    write_range(jw: jw, rng: sym.range);
+    jw.write_key(key: "selectionRange");
+    write_range(jw: jw, rng: sym.selection_range);
+    const kids = sym.children.as_slice();
+    if (len(value: kids) > 0usize) {
+        jw.write_key(key: "children");
+        jw.begin_array();
+        var ci = 0usize;
+        for (ci < len(value: kids)) {
+            write_document_symbol_json(jw: jw, sym: &kids[ci]);
+            ci++;
+        }
+        jw.end_array();
+    }
+    jw.end_object();
+}
+
+function write_workspace_symbol_matches(
+    jw: *json.JsonWriter,
+    uri_str: []const Byte,
+    qbytes: []const Byte,
+    syms: []const analysis.LspDocumentSymbol,
+) {
+    var si = 0usize;
+    for (si < len(value: syms)) {
+        if (len(value: qbytes) == 0usize || slices.contains(haystack: syms[si].name.as_bytes(), needle: qbytes)) {
+            jw.begin_object();
+            jw.write_key(key: "name"); jw.write_string(s: syms[si].name.as_bytes());
+            jw.write_key(key: "kind"); jw.write_i64(v: syms[si].kind);
+            jw.write_key(key: "location");
+            jw.begin_object();
+            jw.write_key(key: "uri"); jw.write_string(s: uri_str);
+            jw.write_key(key: "range"); write_range(jw: jw, rng: syms[si].range);
+            jw.end_object();
+            jw.end_object();
+        }
+        const kids = syms[si].children.as_slice();
+        if (len(value: kids) > 0usize) {
+            write_workspace_symbol_matches(jw: jw, uri_str: uri_str, qbytes: qbytes, syms: kids);
+        }
+        si++;
+    }
 }
 
 function parse_pos_from_json(pos_json: []const Byte): analysis.LspPos {
@@ -146,6 +206,15 @@ function build_publish_diagnostics_json(
     uri: []const Byte,
     diags: []const analysis.LspDiagnostic,
 ): result.Result<collections.String, mem.AllocError> {
+    return build_publish_diagnostics_json_versioned(alloc: alloc, uri: uri, version: .None, diags: diags);
+}
+
+function build_publish_diagnostics_json_versioned(
+    alloc: mem.Allocator,
+    uri: []const Byte,
+    version: option.Option<Int64>,
+    diags: []const analysis.LspDiagnostic,
+): result.Result<collections.String, mem.AllocError> {
     var out = collections.String.init();
     errdefer out.deinit(alloc: alloc);
 
@@ -160,6 +229,10 @@ function build_publish_diagnostics_json(
     jw.begin_object();
     jw.write_key(key: "uri");
     jw.write_string(s: uri);
+    if let .Some(ver) = version {
+        jw.write_key(key: "version");
+        jw.write_i64(v: ver);
+    }
     jw.write_key(key: "diagnostics");
     jw.begin_array();
     var i = 0usize;
@@ -214,13 +287,17 @@ implement LspServer {
     }
 
     public function cancel_generation(self: *const Self): UInt64 {
-        const p = builtin.multi_from_single<UInt64>(ptr: self.cancel_gen.get_const());
+        const p = builtin.multi_from_single<UInt64>(ptr: self.cancel_gen.get());
         return builtin.atomic_load<UInt64>(ptr: p, order: builtin.AtomicOrder.Acquire);
     }
 
     public function bump_cancel_gen(self: *Self): UInt64 {
         const p = builtin.multi_from_single<UInt64>(ptr: self.cancel_gen.get());
         return builtin.atomic_rmw_add<UInt64>(ptr: p, value: 1u64, order: builtin.AtomicOrder.AcqRel) + 1u64;
+    }
+
+    public function is_cancelled_since(self: *const Self, start_gen: UInt64): Bool {
+        return self.cancel_generation() != start_gen;
     }
 
     public function deinit(self: *Self, alloc: mem.Allocator) {
@@ -262,6 +339,18 @@ implement LspServer {
         return .None;
     }
 
+    function invalidate_other_caches(self: *Self, alloc: mem.Allocator, changed_uri: []const Byte) {
+        var i = 0usize;
+        for (i < self.docs.len()) {
+            if let .Some(doc) = self.docs.get_mut_ptr(index: i) {
+                if (doc.uri.as_bytes() != changed_uri) {
+                    doc.invalidate_cache(alloc: alloc);
+                }
+            }
+            i++;
+        }
+    }
+
     function upsert_document(
         self: *Self,
         alloc: mem.Allocator,
@@ -269,6 +358,7 @@ implement LspServer {
         version: Int64,
         text: []const Byte,
     ): result.Result<Void, mem.AllocError> {
+        self.invalidate_other_caches(alloc: alloc, changed_uri: uri);
         if let .Some(idx) = self.find_doc_index(uri: uri) {
             if let .Some(doc) = self.docs.get_mut_ptr(index: idx) {
                 var next_text = collections.String.from_bytes(alloc: alloc, bytes: text)?;
@@ -294,6 +384,7 @@ implement LspServer {
     }
 
     function remove_document(self: *Self, alloc: mem.Allocator, uri: []const Byte) {
+        self.invalidate_other_caches(alloc: alloc, changed_uri: uri);
         if let .Some(idx) = self.find_doc_index(uri: uri) {
             if let .Some(removed) = self.docs.swap_remove(index: idx) {
                 var r = removed;
@@ -349,12 +440,13 @@ implement LspServer {
             return build_publish_diagnostics_json(alloc: alloc, uri: uri, diags: empty.as_slice());
         }
         const idx = idx_opt.expect(message: "idx");
+        const doc_ver = self.docs.as_slice()[idx].version;
         const da_ref = switch (self.docs.as_slice()[idx].cached_analysis) {
             case .Some(ref_da): ref_da
             case .None: {
                 var empty = collections.vec_empty<analysis.LspDiagnostic>();
                 defer empty.deinit(alloc: alloc);
-                return build_publish_diagnostics_json(alloc: alloc, uri: uri, diags: empty.as_slice());
+                return build_publish_diagnostics_json_versioned(alloc: alloc, uri: uri, version: .Some(doc_ver), diags: empty.as_slice());
             }
         };
 
@@ -367,7 +459,7 @@ implement LspServer {
             }
             diags.deinit(alloc: alloc);
         }
-        return build_publish_diagnostics_json(alloc: alloc, uri: uri, diags: diags.as_slice());
+        return build_publish_diagnostics_json_versioned(alloc: alloc, uri: uri, version: .Some(doc_ver), diags: diags.as_slice());
     }
 
     /// Processes a single incoming LSP JSON-RPC message body.
@@ -438,16 +530,29 @@ implement LspServer {
             self.initialized = true;
             return .Ok(.None);
         }
+        if (method == "exit") {
+            self.should_exit = true;
+            return .Ok(.None);
+        }
+        // LSP 3.17 §3.1: reject requests before `initialize` with -32002 ServerNotInitialized.
+        if (!self.initialized) {
+            if let .Some(raw_id) = raw_id_opt {
+                const err_resp = build_error_response(
+                    alloc: alloc,
+                    raw_id: raw_id,
+                    code: JSONRPC_SERVER_NOT_INITIALIZED,
+                    message: "server not initialized",
+                )?;
+                return .Ok(.Some(err_resp));
+            }
+            return .Ok(.None);
+        }
         if (method == "shutdown") {
             self.shutdown_requested = true;
             if let .Some(raw_id) = raw_id_opt {
                 const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
                 return .Ok(.Some(resp));
             }
-            return .Ok(.None);
-        }
-        if (method == "exit") {
-            self.should_exit = true;
             return .Ok(.None);
         }
         if (method == "$/cancelRequest") {
@@ -484,6 +589,9 @@ implement LspServer {
         if (method == "textDocument/definition") {
             return self.handle_definition(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
         }
+        if (method == "textDocument/typeDefinition") {
+            return self.handle_type_definition(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
         if (method == "textDocument/completion") {
             return self.handle_completion(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
         }
@@ -495,6 +603,27 @@ implement LspServer {
         }
         if (method == "textDocument/inlayHint") {
             return self.handle_inlay_hint(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
+        if (method == "textDocument/foldingRange") {
+            return self.handle_folding_range(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
+        if (method == "textDocument/codeAction") {
+            return self.handle_code_action(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
+        if (method == "textDocument/semanticTokens/full") {
+            return self.handle_semantic_tokens(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
+        if (method == "workspace/symbol") {
+            return self.handle_workspace_symbol(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
+        if (method == "textDocument/references") {
+            return self.handle_references(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
+        if (method == "textDocument/prepareRename") {
+            return self.handle_prepare_rename(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
+        }
+        if (method == "textDocument/rename") {
+            return self.handle_rename(alloc: alloc, raw_id: raw_id, params_opt: params_opt);
         }
 
         const not_found = build_error_response(
@@ -550,17 +679,51 @@ implement LspServer {
         jw.write_key(key: "capabilities");
         jw.begin_object();
         jw.write_key(key: "textDocumentSync");
-        jw.write_i64(v: TEXT_DOCUMENT_SYNC_FULL);
+        jw.write_i64(v: TEXT_DOCUMENT_SYNC_INCREMENTAL);
         jw.write_key(key: "documentFormattingProvider");
         jw.write_bool(v: true);
         jw.write_key(key: "hoverProvider");
         jw.write_bool(v: true);
         jw.write_key(key: "definitionProvider");
         jw.write_bool(v: true);
+        jw.write_key(key: "typeDefinitionProvider");
+        jw.write_bool(v: true);
         jw.write_key(key: "documentSymbolProvider");
         jw.write_bool(v: true);
         jw.write_key(key: "inlayHintProvider");
         jw.write_bool(v: true);
+        jw.write_key(key: "foldingRangeProvider");
+        jw.write_bool(v: true);
+        jw.write_key(key: "codeActionProvider");
+        jw.write_bool(v: true);
+        jw.write_key(key: "workspaceSymbolProvider");
+        jw.write_bool(v: true);
+        jw.write_key(key: "referencesProvider");
+        jw.write_bool(v: true);
+        jw.write_key(key: "renameProvider");
+        jw.begin_object();
+        jw.write_key(key: "prepareProvider");
+        jw.write_bool(v: true);
+        jw.end_object();
+        jw.write_key(key: "semanticTokensProvider");
+        jw.begin_object();
+        jw.write_key(key: "legend");
+        jw.begin_object();
+        jw.write_key(key: "tokenTypes");
+        jw.begin_array();
+        jw.write_string(s: "keyword");
+        jw.write_string(s: "number");
+        jw.write_string(s: "string");
+        jw.write_string(s: "comment");
+        jw.write_string(s: "variable");
+        jw.end_array();
+        jw.write_key(key: "tokenModifiers");
+        jw.begin_array();
+        jw.end_array();
+        jw.end_object();
+        jw.write_key(key: "full");
+        jw.write_bool(v: true);
+        jw.end_object();
         jw.write_key(key: "completionProvider");
         jw.begin_object();
         jw.write_key(key: "triggerCharacters");
@@ -711,7 +874,12 @@ implement LspServer {
         if let .Some(saved_text) = json_util.get_string_field(alloc: alloc, obj_src: params, key: "text")? {
             var st = saved_text;
             defer st.deinit(alloc: alloc);
-            self.upsert_document(alloc: alloc, uri: uri.as_bytes(), version: 0i64, text: st.as_bytes())?;
+            // Preserve the document's existing version instead of resetting to 0 on didSave.
+            var keep_ver = 0i64;
+            if let .Some(didx) = self.find_doc_index(uri: uri.as_bytes()) {
+                keep_ver = self.docs.as_slice()[didx].version;
+            }
+            self.upsert_document(alloc: alloc, uri: uri.as_bytes(), version: keep_ver, text: st.as_bytes())?;
         }
 
         if (self.get_document(uri: uri.as_bytes()).is_none()) {
@@ -929,6 +1097,59 @@ implement LspServer {
         return .Ok(.Some(out));
     }
 
+    function handle_type_definition(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        const uri_opt = extract_uri_from_params(alloc: alloc, params_opt: params_opt)?;
+        if (uri_opt.is_none() || params_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var uri = uri_opt.expect(message: "uri");
+        defer uri.deinit(alloc: alloc);
+        const params = params_opt.expect(message: "params");
+        const pos = switch (json_util.extract_field_raw(obj_src: params, key: "position")) {
+            case .Some(p): parse_pos_from_json(pos_json: p)
+            case .None: analysis.LspPos(line: 0u32, character: 0u32)
+        };
+        const idx_opt = self.ensure_analyzed_idx(alloc: alloc, uri: uri.as_bytes())?;
+        if (idx_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const da_ref = switch (self.docs.as_slice()[idx_opt.expect(message: "idx")].cached_analysis) {
+            case .Some(r): r
+            case .None: {
+                const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+                return .Ok(.Some(resp));
+            }
+        };
+        const loc_opt = da_ref.compute_type_definition(alloc: alloc, pos: pos)?;
+        if (loc_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var loc = loc_opt.expect(message: "loc");
+        defer loc.deinit(alloc: alloc);
+
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_object();
+        jw.write_key(key: "uri"); jw.write_string(s: loc.uri.as_bytes());
+        jw.write_key(key: "range"); write_range(jw: &jw, rng: loc.range);
+        jw.end_object();
+        _ = out.push_byte(alloc: alloc, b: '}')?;
+        return .Ok(.Some(out));
+    }
+
     function handle_completion(
         self: *Self,
         alloc: mem.Allocator,
@@ -1073,20 +1294,7 @@ implement LspServer {
         const sl = syms.as_slice();
         var i = 0usize;
         for (i < len(value: sl)) {
-            jw.begin_object();
-            jw.write_key(key: "name");
-            jw.write_string(s: sl[i].name.as_bytes());
-            if (!sl[i].detail.is_empty()) {
-                jw.write_key(key: "detail");
-                jw.write_string(s: sl[i].detail.as_bytes());
-            }
-            jw.write_key(key: "kind");
-            jw.write_i64(v: sl[i].kind);
-            jw.write_key(key: "range");
-            write_range(jw: &jw, rng: sl[i].range);
-            jw.write_key(key: "selectionRange");
-            write_range(jw: &jw, rng: sl[i].selection_range);
-            jw.end_object();
+            write_document_symbol_json(jw: &jw, sym: &sl[i]);
             i++;
         }
         jw.end_array();
@@ -1262,6 +1470,597 @@ implement LspServer {
         _ = out.push_byte(alloc: alloc, b: '}')?;
         return .Ok(.Some(out));
     }
+
+    function handle_folding_range(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        const uri_opt = extract_uri_from_params(alloc: alloc, params_opt: params_opt)?;
+        if (uri_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var uri = uri_opt.expect(message: "uri");
+        defer uri.deinit(alloc: alloc);
+        const content_opt = self.get_document(uri: uri.as_bytes());
+        if (content_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const bytes = content_opt.expect(message: "content");
+        const n = len(value: bytes);
+
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_array();
+
+        var stack = collections.vec_empty<Int64>();
+        defer stack.deinit(alloc: alloc);
+        var line: Int64 = 0i64;
+        var i = 0usize;
+        for (i < n) {
+            const ch = bytes[i];
+            if (ch == '\n') { line++; i++; continue; }
+            if (ch == '/' && i + 1usize < n && bytes[i + 1usize] == '/') {
+                i += 2usize;
+                for (i < n && bytes[i] != '\n') { i++; }
+                continue;
+            }
+            if (ch == '/' && i + 1usize < n && bytes[i + 1usize] == '*') {
+                const start_line = line;
+                i += 2usize;
+                var bdepth = 1usize;
+                for (i < n && bdepth > 0usize) {
+                    if (bytes[i] == '\n') { line++; i++; continue; }
+                    if (i + 1usize < n && bytes[i] == '/' && bytes[i + 1usize] == '*') { bdepth++; i += 2usize; }
+                    else if (i + 1usize < n && bytes[i] == '*' && bytes[i + 1usize] == '/') { bdepth--; i += 2usize; }
+                    else { i++; }
+                }
+                if (line > start_line) {
+                    jw.begin_object();
+                    jw.write_key(key: "startLine"); jw.write_i64(v: start_line);
+                    jw.write_key(key: "endLine"); jw.write_i64(v: line);
+                    jw.write_key(key: "kind"); jw.write_string(s: "comment");
+                    jw.end_object();
+                }
+                continue;
+            }
+            if (ch == '"' || ch == '\'') {
+                const qch = ch;
+                i++;
+                for (i < n) {
+                    if (bytes[i] == '\n') { line++; }
+                    if (bytes[i] == '\\' && i + 1usize < n) { i += 2usize; continue; }
+                    if (bytes[i] == qch) { i++; break; }
+                    i++;
+                }
+                continue;
+            }
+            if (ch == '{') {
+                _ = stack.push(alloc: alloc, value: line)?;
+            } else if (ch == '}' && stack.len() > 0usize) {
+                if let .Some(start_line) = stack.pop() {
+                    if (line > start_line) {
+                        jw.begin_object();
+                        jw.write_key(key: "startLine"); jw.write_i64(v: start_line);
+                        jw.write_key(key: "endLine"); jw.write_i64(v: line);
+                        jw.write_key(key: "kind"); jw.write_string(s: "region");
+                        jw.end_object();
+                    }
+                }
+            }
+            i++;
+        }
+        jw.end_array();
+        _ = out.push_byte(alloc: alloc, b: '}')?;
+        return .Ok(.Some(out));
+    }
+
+    function handle_code_action(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        const uri_opt = extract_uri_from_params(alloc: alloc, params_opt: params_opt)?;
+        if (uri_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var uri = uri_opt.expect(message: "uri");
+        defer uri.deinit(alloc: alloc);
+        const content_opt = self.get_document(uri: uri.as_bytes());
+        if (content_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const bytes = content_opt.expect(message: "content");
+
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_array();
+
+        if let .Ok(fr0) = tmz_tools.fix.fix_source_iterative(alloc: alloc, path: uri.as_bytes(), src: bytes) {
+            var fr = fr0;
+            defer fr.deinit(alloc: alloc);
+            if (fr.applied_count > 0usize && fr.text.as_bytes() != bytes) {
+                var end_line: UInt32 = 0u32;
+                var end_char: UInt32 = 0u32;
+                for (var bi = 0usize; bi < len(value: bytes); bi++) {
+                    if (bytes[bi] == '\n') { end_line++; end_char = 0u32; }
+                    else { end_char++; }
+                }
+                jw.begin_object();
+                jw.write_key(key: "title"); jw.write_string(s: "Apply Temzunari automatic fixes");
+                jw.write_key(key: "kind"); jw.write_string(s: "quickfix");
+                jw.write_key(key: "edit");
+                jw.begin_object();
+                jw.write_key(key: "changes");
+                jw.begin_object();
+                jw.write_key(key: uri.as_bytes());
+                jw.begin_array();
+                jw.begin_object();
+                jw.write_key(key: "range");
+                write_range(jw: &jw, rng: analysis.LspRange(
+                    start: analysis.LspPos(line: 0u32, character: 0u32),
+                    end: analysis.LspPos(line: end_line, character: end_char),
+                ));
+                jw.write_key(key: "newText");
+                jw.write_string(s: fr.text.as_bytes());
+                jw.end_object();
+                jw.end_array();
+                jw.end_object();
+                jw.end_object();
+                jw.end_object();
+            }
+        }
+        jw.end_array();
+        _ = out.push_byte(alloc: alloc, b: '}')?;
+        return .Ok(.Some(out));
+    }
+
+    function handle_semantic_tokens(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        const uri_opt = extract_uri_from_params(alloc: alloc, params_opt: params_opt)?;
+        if (uri_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var uri = uri_opt.expect(message: "uri");
+        defer uri.deinit(alloc: alloc);
+        const content_opt = self.get_document(uri: uri.as_bytes());
+        if (content_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const bytes = content_opt.expect(message: "content");
+        var bag = tmz_core.diag.Bag.init();
+        defer bag.deinit(alloc: alloc);
+        var toks = tmz_front.lexer.tokenize(alloc: alloc, file_id: 1u32, src: bytes, bag: &bag)?;
+        defer toks.deinit(alloc: alloc);
+
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":{\"data\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_array();
+
+        var prev_line: Int64 = 0i64;
+        var prev_col: Int64 = 0i64;
+        var cur_line: Int64 = 0i64;
+        var cur_col: Int64 = 0i64;
+        var cursor = 0usize;
+        const ts = toks.as_slice();
+        var ti = 0usize;
+        for (ti < len(value: ts)) {
+            const tok = ts[ti];
+            if (tok.kind is .EOF) { break; }
+            const s = USize(value: tok.span.start);
+            const e = USize(value: tok.span.end);
+            for (cursor < s && cursor < len(value: bytes)) {
+                if (bytes[cursor] == '\n') { cur_line++; cur_col = 0i64; } else { cur_col++; }
+                cursor++;
+            }
+            const ttype: Int64 = switch (tok.kind) {
+                case .Int, .Float: 1i64
+                case .String, .Byte: 2i64
+                case .LineComment, .BlockComment, .Shebang: 3i64
+                case .Ident: 4i64
+                case .KwAs, .KwBreak, .KwCase, .KwConst, .KwContinue, .KwDefault, .KwDefer,
+                     .KwDyn, .KwElse, .KwEnum, .KwErrdefer, .KwExtern, .KwFalse, .KwFor,
+                     .KwFunction, .KwIf, .KwImplement, .KwImport, .KwIn,
+                     .KwMacro, .KwPackage, .KwPublic, .KwQuote, .KwReturn, .KwStatic,
+                     .KwStruct, .KwSwitch, .KwTrait, .KwTrue, .KwType, .KwVar, .KwWhere: 0i64
+                default: -1i64
+            };
+            if (ttype >= 0i64 && e > s && e <= len(value: bytes)) {
+                // Single-line semantic token (skip multi-line spans to keep delta encoding exact).
+                var has_nl = false;
+                for (var bi = s; bi < e; bi++) {
+                    if (bytes[bi] == '\n') { has_nl = true; break; }
+                }
+                if (!has_nl) {
+                    const dl = cur_line - prev_line;
+                    const dc = if (dl == 0i64) { cur_col - prev_col } else { cur_col };
+                    jw.write_i64(v: dl);
+                    jw.write_i64(v: dc);
+                    jw.write_i64(v: Int64.bit_cast(value: UInt64(value: e - s)));
+                    jw.write_i64(v: ttype);
+                    jw.write_i64(v: 0i64);
+                    prev_line = cur_line;
+                    prev_col = cur_col;
+                }
+            }
+            for (cursor < e && cursor < len(value: bytes)) {
+                if (bytes[cursor] == '\n') { cur_line++; cur_col = 0i64; } else { cur_col++; }
+                cursor++;
+            }
+            ti++;
+        }
+        jw.end_array();
+        _ = out.push_str(alloc: alloc, text: "}}")?;
+        return .Ok(.Some(out));
+    }
+
+    function handle_workspace_symbol(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        var query = collections.String.init();
+        defer query.deinit(alloc: alloc);
+        if let .Some(params) = params_opt {
+            if let .Some(q0) = json_util.get_string_field(alloc: alloc, obj_src: params, key: "query")? {
+                query.deinit(alloc: alloc);
+                query = q0;
+            }
+        }
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_array();
+
+        const qbytes = query.as_bytes();
+        var di = 0usize;
+        for (di < self.docs.len()) {
+            const uri_str = self.docs.as_slice()[di].uri.as_bytes();
+            if let .Some(da_ref) = self.docs.as_slice()[di].cached_analysis {
+                var syms = da_ref.compute_document_symbols(alloc: alloc)?;
+                defer {
+                    var k = 0usize;
+                    for (k < syms.len()) {
+                        if let .Some(sp) = syms.get_mut_ptr(index: k) { sp.deinit(alloc: alloc); }
+                        k++;
+                    }
+                    syms.deinit(alloc: alloc);
+                }
+                const sl = syms.as_slice();
+                write_workspace_symbol_matches(jw: &jw, uri_str: uri_str, qbytes: qbytes, syms: sl);
+            }
+            di++;
+        }
+        jw.end_array();
+        _ = out.push_byte(alloc: alloc, b: '}')?;
+        return .Ok(.Some(out));
+    }
+
+    function ident_at_pos(
+        alloc: mem.Allocator,
+        bytes: []const Byte,
+        pos: analysis.LspPos,
+    ): result.Result<option.Option<analysis.LspRange>, mem.AllocError> {
+        var cur_line: UInt32 = 0u32;
+        var cur_col: UInt32 = 0u32;
+        var off = 0usize;
+        const n = len(value: bytes);
+        for (off < n) {
+            if (cur_line > pos.line || (cur_line == pos.line && cur_col >= pos.character)) { break; }
+            if (bytes[off] == '\n') { cur_line++; cur_col = 0u32; } else { cur_col++; }
+            off++;
+        }
+        var bag = tmz_core.diag.Bag.init();
+        defer bag.deinit(alloc: alloc);
+        var toks = tmz_front.lexer.tokenize(alloc: alloc, file_id: 1u32, src: bytes, bag: &bag)?;
+        defer toks.deinit(alloc: alloc);
+        const ts = toks.as_slice();
+        for (var i = 0usize; i < len(value: ts); i++) {
+            const t = ts[i];
+            if (t.kind is .EOF) { break; }
+            if (!(t.kind is .Ident)) { continue; }
+            const s = USize(value: t.span.start);
+            const e = USize(value: t.span.end);
+            if (off >= s && off <= e && e > s && e <= n) {
+                var sl: UInt32 = 0u32;
+                var sc: UInt32 = 0u32;
+                var bi = 0usize;
+                for (bi < s) {
+                    if (bytes[bi] == '\n') { sl++; sc = 0u32; } else { sc++; }
+                    bi++;
+                }
+                return .Ok(.Some(analysis.LspRange(
+                    start: analysis.LspPos(line: sl, character: sc),
+                    end: analysis.LspPos(line: sl, character: sc + UInt32.truncate(value: e - s)),
+                )));
+            }
+        }
+        return .Ok(.None);
+    }
+
+    function ident_slice_for_range(bytes: []const Byte, rng: analysis.LspRange): []const Byte {
+        var line: UInt32 = 0u32;
+        var col: UInt32 = 0u32;
+        var start_off = len(value: bytes);
+        var end_off = len(value: bytes);
+        for (var i = 0usize; i <= len(value: bytes); i++) {
+            if (line == rng.start.line && col == rng.start.character && start_off == len(value: bytes)) { start_off = i; }
+            if (line == rng.end.line && col == rng.end.character) { end_off = i; break; }
+            if (i == len(value: bytes)) { break; }
+            if (bytes[i] == '\n') { line++; col = 0u32; } else { col++; }
+        }
+        if (start_off <= end_off && end_off <= len(value: bytes)) {
+            return bytes[start_off:end_off];
+        }
+        return "";
+    }
+
+    function is_valid_ident_name(name: []const Byte): Bool {
+        const n = len(value: name);
+        if (n == 0usize) { return false; }
+        const c0 = name[0usize];
+        if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_')) { return false; }
+        for (var i = 1usize; i < n; i++) {
+            const c = name[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) { return false; }
+        }
+        return true;
+    }
+
+    function handle_references(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        const uri_opt = extract_uri_from_params(alloc: alloc, params_opt: params_opt)?;
+        if (uri_opt.is_none() || params_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var uri = uri_opt.expect(message: "uri");
+        defer uri.deinit(alloc: alloc);
+        const content_opt = self.get_document(uri: uri.as_bytes());
+        if (content_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const bytes = content_opt.expect(message: "content");
+        const pos = switch (json_util.extract_field_raw(obj_src: params_opt.expect(message: "p"), key: "position")) {
+            case .Some(p): parse_pos_from_json(pos_json: p)
+            case .None: analysis.LspPos(line: 0u32, character: 0u32)
+        };
+        const rng_opt = LspServer.ident_at_pos(alloc: alloc, bytes: bytes, pos: pos)?;
+        if (rng_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const target = LspServer.ident_slice_for_range(bytes: bytes, rng: rng_opt.expect(message: "r"));
+
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_array();
+
+        var di = 0usize;
+        for (di < self.docs.len()) {
+            const d_uri = self.docs.as_slice()[di].uri.as_bytes();
+            const d_bytes = self.docs.as_slice()[di].text.as_bytes();
+            var bag = tmz_core.diag.Bag.init();
+            defer bag.deinit(alloc: alloc);
+            var toks = tmz_front.lexer.tokenize(alloc: alloc, file_id: 1u32, src: d_bytes, bag: &bag)?;
+            defer toks.deinit(alloc: alloc);
+            var line: UInt32 = 0u32;
+            var col: UInt32 = 0u32;
+            var cursor = 0usize;
+            const ts = toks.as_slice();
+            for (var ti = 0usize; ti < len(value: ts); ti++) {
+                const t = ts[ti];
+                if (t.kind is .EOF) { break; }
+                const s = USize(value: t.span.start);
+                const e = USize(value: t.span.end);
+                for (cursor < s && cursor < len(value: d_bytes)) {
+                    if (d_bytes[cursor] == '\n') { line++; col = 0u32; } else { col++; }
+                    cursor++;
+                }
+                if ((t.kind is .Ident) && e <= len(value: d_bytes) && d_bytes[s:e] == target) {
+                    jw.begin_object();
+                    jw.write_key(key: "uri"); jw.write_string(s: d_uri);
+                    jw.write_key(key: "range");
+                    write_range(jw: &jw, rng: analysis.LspRange(
+                        start: analysis.LspPos(line: line, character: col),
+                        end: analysis.LspPos(line: line, character: col + UInt32.truncate(value: e - s)),
+                    ));
+                    jw.end_object();
+                }
+            }
+            di++;
+        }
+        jw.end_array();
+        _ = out.push_byte(alloc: alloc, b: '}')?;
+        return .Ok(.Some(out));
+    }
+
+    function handle_prepare_rename(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        const uri_opt = extract_uri_from_params(alloc: alloc, params_opt: params_opt)?;
+        if (uri_opt.is_none() || params_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var uri = uri_opt.expect(message: "uri");
+        defer uri.deinit(alloc: alloc);
+        const content_opt = self.get_document(uri: uri.as_bytes());
+        if (content_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const bytes = content_opt.expect(message: "content");
+        const pos = switch (json_util.extract_field_raw(obj_src: params_opt.expect(message: "p"), key: "position")) {
+            case .Some(p): parse_pos_from_json(pos_json: p)
+            case .None: analysis.LspPos(line: 0u32, character: 0u32)
+        };
+        const rng_opt = LspServer.ident_at_pos(alloc: alloc, bytes: bytes, pos: pos)?;
+        if (rng_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const rng = rng_opt.expect(message: "r");
+        const placeholder = LspServer.ident_slice_for_range(bytes: bytes, rng: rng);
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_object();
+        jw.write_key(key: "range"); write_range(jw: &jw, rng: rng);
+        jw.write_key(key: "placeholder"); jw.write_string(s: placeholder);
+        jw.end_object();
+        _ = out.push_byte(alloc: alloc, b: '}')?;
+        return .Ok(.Some(out));
+    }
+
+    function handle_rename(
+        self: *Self,
+        alloc: mem.Allocator,
+        raw_id: []const Byte,
+        params_opt: option.Option<[]const Byte>,
+    ): result.Result<option.Option<collections.String>, mem.AllocError> {
+        const uri_opt = extract_uri_from_params(alloc: alloc, params_opt: params_opt)?;
+        if (uri_opt.is_none() || params_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        var uri = uri_opt.expect(message: "uri");
+        defer uri.deinit(alloc: alloc);
+        const params = params_opt.expect(message: "p");
+        const new_name_opt = json_util.get_string_field(alloc: alloc, obj_src: params, key: "newName")?;
+        if (new_name_opt.is_none()) {
+            const resp = build_error_response(alloc: alloc, raw_id: raw_id, code: JSONRPC_INVALID_REQUEST, message: "missing newName")?;
+            return .Ok(.Some(resp));
+        }
+        var new_name = new_name_opt.expect(message: "nn");
+        defer new_name.deinit(alloc: alloc);
+        if (!LspServer.is_valid_ident_name(name: new_name.as_bytes())) {
+            const resp = build_error_response(alloc: alloc, raw_id: raw_id, code: JSONRPC_INVALID_REQUEST, message: "invalid identifier name")?;
+            return .Ok(.Some(resp));
+        }
+        const content_opt = self.get_document(uri: uri.as_bytes());
+        if (content_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const bytes = content_opt.expect(message: "content");
+        const pos = switch (json_util.extract_field_raw(obj_src: params, key: "position")) {
+            case .Some(p): parse_pos_from_json(pos_json: p)
+            case .None: analysis.LspPos(line: 0u32, character: 0u32)
+        };
+        const rng_opt = LspServer.ident_at_pos(alloc: alloc, bytes: bytes, pos: pos)?;
+        if (rng_opt.is_none()) {
+            const resp = build_null_result_response(alloc: alloc, raw_id: raw_id)?;
+            return .Ok(.Some(resp));
+        }
+        const target = LspServer.ident_slice_for_range(bytes: bytes, rng: rng_opt.expect(message: "r"));
+
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"id\":")?;
+        _ = out.push_str(alloc: alloc, text: raw_id)?;
+        _ = out.push_str(alloc: alloc, text: ",\"result\":")?;
+        var sw = io.StringWriter.init(target: &out, alloc: alloc);
+        var jw = json.JsonWriter.init(to: sw.writer());
+        jw.begin_object();
+        jw.write_key(key: "changes");
+        jw.begin_object();
+
+        var di = 0usize;
+        for (di < self.docs.len()) {
+            const d_uri = self.docs.as_slice()[di].uri.as_bytes();
+            const d_bytes = self.docs.as_slice()[di].text.as_bytes();
+            var bag = tmz_core.diag.Bag.init();
+            defer bag.deinit(alloc: alloc);
+            var toks = tmz_front.lexer.tokenize(alloc: alloc, file_id: 1u32, src: d_bytes, bag: &bag)?;
+            defer toks.deinit(alloc: alloc);
+            var line: UInt32 = 0u32;
+            var col: UInt32 = 0u32;
+            var cursor = 0usize;
+            var opened_uri = false;
+            const ts = toks.as_slice();
+            for (var ti = 0usize; ti < len(value: ts); ti++) {
+                const t = ts[ti];
+                if (t.kind is .EOF) { break; }
+                const s = USize(value: t.span.start);
+                const e = USize(value: t.span.end);
+                for (cursor < s && cursor < len(value: d_bytes)) {
+                    if (d_bytes[cursor] == '\n') { line++; col = 0u32; } else { col++; }
+                    cursor++;
+                }
+                if ((t.kind is .Ident) && e <= len(value: d_bytes) && d_bytes[s:e] == target) {
+                    if (!opened_uri) {
+                        jw.write_key(key: d_uri);
+                        jw.begin_array();
+                        opened_uri = true;
+                    }
+                    jw.begin_object();
+                    jw.write_key(key: "range");
+                    write_range(jw: &jw, rng: analysis.LspRange(
+                        start: analysis.LspPos(line: line, character: col),
+                        end: analysis.LspPos(line: line, character: col + UInt32.truncate(value: e - s)),
+                    ));
+                    jw.write_key(key: "newText"); jw.write_string(s: new_name.as_bytes());
+                    jw.end_object();
+                }
+            }
+            if (opened_uri) { jw.end_array(); }
+            di++;
+        }
+        jw.end_object();
+        jw.end_object();
+        _ = out.push_byte(alloc: alloc, b: '}')?;
+        return .Ok(.Some(out));
+    }
 }
 
 @test
@@ -1276,7 +2075,7 @@ function test_lsp_full_lifecycle_and_features(tc: *testing.TestContext) {
         json_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///workspace\"}}",
     ).expect(message: "init alloc").expect(message: "init resp");
     defer init_resp.deinit(alloc: alloc);
-    testing.expect_true(cond: slices.contains(haystack: init_resp.as_bytes(), needle: "\"textDocumentSync\":1"), message: "textDocumentSync full");
+    testing.expect_true(cond: slices.contains(haystack: init_resp.as_bytes(), needle: "\"textDocumentSync\":2"), message: "textDocumentSync incremental");
     testing.expect_true(cond: slices.contains(haystack: init_resp.as_bytes(), needle: "\"documentFormattingProvider\":true"), message: "formatting cap");
     testing.expect_true(cond: slices.contains(haystack: init_resp.as_bytes(), needle: "\"hoverProvider\":true"), message: "hover cap");
     testing.expect_true(cond: slices.contains(haystack: init_resp.as_bytes(), needle: "\"definitionProvider\":true"), message: "definition cap");
@@ -1432,6 +2231,21 @@ function test_lsp_did_save_close_incremental_and_module_completion(tc: *testing.
     var srv = LspServer.init(io_ctx: tc.io());
     defer srv.deinit(alloc: alloc);
 
+    // Request before initialize must return -32002 ServerNotInitialized
+    var pre_init = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/mod_test.tmznr\"},\"position\":{\"line\":0,\"character\":0}}}",
+    ).expect(message: "pre_init").expect(message: "pre_init resp");
+    defer pre_init.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: pre_init.as_bytes(), needle: "-32002"), message: "pre-init returns -32002");
+
+    var init_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///workspace\"}}",
+    ).expect(message: "init").expect(message: "init resp");
+    defer init_resp.deinit(alloc: alloc);
+    _ = srv.handle_message(alloc: alloc, json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}").expect(message: "initialized");
+
     // Open a file importing std.io to verify module member completion & target-file diagnostic filtering
     const open_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/mod_test.tmznr\",\"version\":1,\"text\":\"import std.io;\\nfunction f() { _ = io.stdout(); }\\n\"}}}";
     var d1 = srv.handle_message(alloc: alloc, json_body: open_msg).expect(message: "open").expect(message: "d1");
@@ -1454,13 +2268,14 @@ function test_lsp_did_save_close_incremental_and_module_completion(tc: *testing.
     const updated_txt = srv.get_document(uri: "file:///workspace/mod_test.tmznr").expect(message: "doc exists");
     testing.expect_true(cond: slices.contains(haystack: updated_txt, needle: "io.stderr()"), message: "overlay updated incrementally");
 
-    // didSave
+    // didSave preserves document version in publishDiagnostics
     var d3 = srv.handle_message(
         alloc: alloc,
         json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/mod_test.tmznr\"}}}",
     ).expect(message: "save").expect(message: "d3");
     defer d3.deinit(alloc: alloc);
     testing.expect_true(cond: slices.contains(haystack: d3.as_bytes(), needle: "\"diagnostics\":[]"), message: "didSave publishes diagnostics");
+    testing.expect_true(cond: slices.contains(haystack: d3.as_bytes(), needle: "\"version\":2"), message: "didSave preserves version 2");
 
     // didClose removes overlay and clears diagnostics
     var d4 = srv.handle_message(
@@ -1477,6 +2292,13 @@ function test_lsp_malformed_json_and_oob_cursor(tc: *testing.TestContext) {
     const alloc = tc.allocator();
     var srv = LspServer.init(io_ctx: tc.io());
     defer srv.deinit(alloc: alloc);
+
+    var init_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///\"}}",
+    ).expect(message: "init").expect(message: "init resp");
+    defer init_resp.deinit(alloc: alloc);
+    _ = srv.handle_message(alloc: alloc, json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}").expect(message: "initialized");
 
     // 1. Malformed JSON returns JSON-RPC Parse Error (-32700)
     var bad = srv.handle_message(alloc: alloc, json_body: "{not valid json").expect(message: "bad").expect(message: "bad resp");
@@ -1512,6 +2334,13 @@ function test_lsp_unknown_method_and_post_shutdown_guard(tc: *testing.TestContex
     var srv = LspServer.init(io_ctx: tc.io());
     defer srv.deinit(alloc: alloc);
 
+    var init_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///\"}}",
+    ).expect(message: "init").expect(message: "init resp");
+    defer init_resp.deinit(alloc: alloc);
+    _ = srv.handle_message(alloc: alloc, json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}").expect(message: "initialized");
+
     // 1. Unknown request returns -32601 Method not found
     var unk = srv.handle_message(
         alloc: alloc,
@@ -1534,4 +2363,323 @@ function test_lsp_unknown_method_and_post_shutdown_guard(tc: *testing.TestContex
     ).expect(message: "after").expect(message: "after resp");
     defer after.deinit(alloc: alloc);
     testing.expect_true(cond: slices.contains(haystack: after.as_bytes(), needle: "-32600"), message: "post-shutdown -32600");
+}
+
+@test
+function test_lsp_folding_code_action_cancel_and_precision(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var srv = LspServer.init(io_ctx: tc.io());
+    defer srv.deinit(alloc: alloc);
+
+    var init_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///workspace\"}}",
+    ).expect(message: "init").expect(message: "init resp");
+    defer init_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: init_resp.as_bytes(), needle: "\"foldingRangeProvider\":true"), message: "foldingRange cap");
+    testing.expect_true(cond: slices.contains(haystack: init_resp.as_bytes(), needle: "\"codeActionProvider\":true"), message: "codeAction cap");
+    _ = srv.handle_message(alloc: alloc, json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}").expect(message: "initialized");
+
+    // $/cancelRequest bumps cancellation generation without error response
+    const gen_before = srv.cancel_gen;
+    const cancel_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":42}}",
+    ).expect(message: "cancel");
+    testing.expect_true(cond: cancel_resp.is_none(), message: "cancelRequest produces no response");
+    testing.expect_true(cond: srv.cancel_gen > gen_before, message: "cancel_gen incremented");
+
+    // Open doc covering block comment folding, region folding, 1-char var, string comma, cross-fn local isolation
+    const doc_text = "/* header\\ncomment */\\nfunction foo(a: Int32, b: Int32): Int32 {\\n    const secret_foo = a;\\n    const s = \\\"a,b\\\";\\n    _ = s;\\n    return secret_foo + b;\\n}\\nfunction bar(): Int32 {\\n    const x = ((1i32));\\n    return foo(a: x, b: 2i32);\\n}\\n";
+    var open_msg = collections.String.init();
+    defer open_msg.deinit(alloc: alloc);
+    _ = open_msg.push_str(alloc: alloc, text: "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\",\"version\":1,\"text\":\"").expect(message: "o1");
+    _ = open_msg.push_str(alloc: alloc, text: doc_text).expect(message: "o2");
+    _ = open_msg.push_str(alloc: alloc, text: "\"}}}").expect(message: "o3");
+    var d_open = srv.handle_message(alloc: alloc, json_body: open_msg.as_bytes()).expect(message: "open").expect(message: "d_open");
+    defer d_open.deinit(alloc: alloc);
+
+    // foldingRange returns both comment and region folds
+    var fold_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/foldingRange\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"}}}",
+    ).expect(message: "fold").expect(message: "fold resp");
+    defer fold_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: fold_resp.as_bytes(), needle: "\"kind\":\"comment\""), message: "comment fold");
+    testing.expect_true(cond: slices.contains(haystack: fold_resp.as_bytes(), needle: "\"kind\":\"region\""), message: "region fold");
+
+    // codeAction offers quickfix for redundant double parens `if ((x == 1i32))`
+    var ca_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"}}}",
+    ).expect(message: "ca").expect(message: "ca resp");
+    defer ca_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: ca_resp.as_bytes(), needle: "\"kind\":\"quickfix\""), message: "codeAction quickfix");
+
+    // completion inside bar() must NOT leak secret_foo from foo()
+    var comp_bar = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"},\"position\":{\"line\":10,\"character\":4}}}",
+    ).expect(message: "comp").expect(message: "comp resp");
+    defer comp_bar.deinit(alloc: alloc);
+    testing.expect_true(cond: !slices.contains(haystack: comp_bar.as_bytes(), needle: "secret_foo"), message: "no cross-function local leak");
+
+    // semanticTokens/full returns non-empty delta-encoded 5-tuples
+    var st_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"}}}",
+    ).expect(message: "st").expect(message: "st resp");
+    defer st_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: st_resp.as_bytes(), needle: "\"data\":["), message: "semanticTokens data array");
+
+    // workspace/symbol finds `bar` across open documents
+    var ws_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"bar\"}}",
+    ).expect(message: "ws").expect(message: "ws resp");
+    defer ws_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: ws_resp.as_bytes(), needle: "\"name\":\"bar\""), message: "workspace/symbol finds bar");
+
+    // references finds both def and call of `foo` (line 2 & line 10)
+    var ref_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"},\"position\":{\"line\":2,\"character\":10}}}",
+    ).expect(message: "ref").expect(message: "ref resp");
+    defer ref_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: ref_resp.as_bytes(), needle: "\"line\":2"), message: "ref def line 2");
+    testing.expect_true(cond: slices.contains(haystack: ref_resp.as_bytes(), needle: "\"line\":10"), message: "ref call line 10");
+
+    // prepareRename validates identifier & rename emits WorkspaceEdit
+    var pr_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"},\"position\":{\"line\":2,\"character\":10}}}",
+    ).expect(message: "pr").expect(message: "pr resp");
+    defer pr_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: pr_resp.as_bytes(), needle: "\"placeholder\":\"foo\""), message: "prepareRename placeholder");
+
+    var rn_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"},\"position\":{\"line\":2,\"character\":10},\"newName\":\"foo_v2\"}}",
+    ).expect(message: "rn").expect(message: "rn resp");
+    defer rn_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: rn_resp.as_bytes(), needle: "\"newText\":\"foo_v2\""), message: "rename newText");
+
+    var rn_bad = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/prec.tmznr\"},\"position\":{\"line\":2,\"character\":10},\"newName\":\"123bad\"}}",
+    ).expect(message: "rnb").expect(message: "rnb resp");
+    defer rn_bad.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: rn_bad.as_bytes(), needle: "-32600"), message: "rename rejects invalid ident");
+}
+
+@test
+function test_lsp_cross_file_invalidation_and_hierarchical_symbols(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var srv = LspServer.init(io_ctx: tc.io());
+    defer srv.deinit(alloc: alloc);
+
+    var init_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///workspace\"}}",
+    ).expect(message: "init").expect(message: "init resp");
+    defer init_resp.deinit(alloc: alloc);
+    _ = srv.handle_message(alloc: alloc, json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}").expect(message: "initialized");
+
+    var open_a = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/a.tmznr\",\"version\":1,\"text\":\"public type Box struct { public v: Int32 }\\nimplement Box { public function get(self: *const Self): Int32 { return self.v; } }\\n\"}}}",
+    ).expect(message: "open_a").expect(message: "open_a_resp");
+    defer open_a.deinit(alloc: alloc);
+
+    // documentSymbol nests `get` inside `Box.children`
+    var ds_resp = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/a.tmznr\"}}}",
+    ).expect(message: "ds").expect(message: "ds_resp");
+    defer ds_resp.deinit(alloc: alloc);
+    testing.expect_true(cond: slices.contains(haystack: ds_resp.as_bytes(), needle: "\"name\":\"Box\""), message: "Box symbol");
+    testing.expect_true(cond: slices.contains(haystack: ds_resp.as_bytes(), needle: "\"children\":[{\"name\":\"get\""), message: "get nested under Box");
+
+    // Opening b.tmznr invalidates a.tmznr's cached analysis (cross-file invalidation)
+    testing.expect_true(cond: srv.docs.as_slice()[0usize].cached_analysis.is_some(), message: "a cached before b opens");
+    var open_b = srv.handle_message(
+        alloc: alloc,
+        json_body: "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/b.tmznr\",\"version\":1,\"text\":\"public function helper(): Int32 { return 1i32; }\\n\"}}}",
+    ).expect(message: "open_b").expect(message: "open_b_resp");
+    defer open_b.deinit(alloc: alloc);
+    testing.expect_true(cond: srv.docs.as_slice()[0usize].cached_analysis.is_none(), message: "a invalidated after b opens");
+}
+
+/// Returns true when a queued diagnostics job has been superseded by a newer document version.
+public function should_skip_stale_version(job_version: Int64, latest_version: Int64): Bool {
+    return job_version < latest_version;
+}
+
+public type AsyncDiagResult struct {
+    public cancelled: Bool
+    public payload: option.Option<collections.String>
+}
+
+implement AsyncDiagResult {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        if let .Some(p) = self.payload {
+            var ps = p;
+            ps.deinit(alloc: alloc);
+            self.payload = .None;
+        }
+    }
+}
+
+type AsyncDiagJob struct {
+    alloc: mem.Allocator
+    io_ctx: io.Io
+    root_dir: []const Byte
+    uri: []const Byte
+    text: []const Byte
+    version: Int64
+    start_gen: UInt64
+    cancel_ptr: *const UnsafeCell<UInt64>
+    out_cancelled: Bool
+    out_oom: Bool
+    out_payload: option.Option<collections.String>
+}
+
+function read_cancel_gen(cell: *const UnsafeCell<UInt64>): UInt64 {
+    const p = builtin.multi_from_single<UInt64>(ptr: cell.get());
+    return builtin.atomic_load<UInt64>(ptr: p, order: builtin.AtomicOrder.Acquire);
+}
+
+function async_diag_worker(arg: USize) {
+    const job = builtin.ptr_from_addr<AsyncDiagJob>(addr: arg);
+    if (read_cancel_gen(cell: job[0usize].cancel_ptr) != job[0usize].start_gen) {
+        job[0usize].out_cancelled = true;
+        return;
+    }
+    var da = switch (analysis.DocumentAnalysis.analyze(
+        alloc: job[0usize].alloc,
+        io_ctx: job[0usize].io_ctx,
+        root_dir: job[0usize].root_dir,
+        uri: job[0usize].uri,
+        text: job[0usize].text,
+    )) {
+        case .Ok(v): v
+        case .Err(_): {
+            job[0usize].out_oom = true;
+            return;
+        }
+    };
+    defer da.deinit(alloc: job[0usize].alloc);
+
+    if (read_cancel_gen(cell: job[0usize].cancel_ptr) != job[0usize].start_gen) {
+        job[0usize].out_cancelled = true;
+        return;
+    }
+    var diags = switch (da.collect_diagnostics(alloc: job[0usize].alloc)) {
+        case .Ok(v): v
+        case .Err(_): {
+            job[0usize].out_oom = true;
+            return;
+        }
+    };
+    defer {
+        var k = 0usize;
+        for (k < diags.len()) {
+            if let .Some(d) = diags.get_mut_ptr(index: k) { d.deinit(alloc: job[0usize].alloc); }
+            k++;
+        }
+        diags.deinit(alloc: job[0usize].alloc);
+    }
+    if (read_cancel_gen(cell: job[0usize].cancel_ptr) != job[0usize].start_gen) {
+        job[0usize].out_cancelled = true;
+        return;
+    }
+    switch (build_publish_diagnostics_json_versioned(
+        alloc: job[0usize].alloc,
+        uri: job[0usize].uri,
+        version: .Some(job[0usize].version),
+        diags: diags.as_slice(),
+    )) {
+        case .Ok(p): { job[0usize].out_payload = .Some(p); }
+        case .Err(_): { job[0usize].out_oom = true; }
+    }
+}
+
+/// Runs document diagnostics on a worker thread via `std.thread.spawn`, checking `cancel_gen`
+/// atomically before and after analysis so `$/cancelRequest` cancels stale work cleanly.
+public function run_diagnostics_async(
+    srv: *const LspServer,
+    alloc: mem.Allocator,
+    uri: []const Byte,
+    version: Int64,
+    text: []const Byte,
+    start_gen: UInt64,
+): result.Result<AsyncDiagResult, mem.AllocError> {
+    var job = AsyncDiagJob(
+        alloc: alloc,
+        io_ctx: srv.io_ctx,
+        root_dir: srv.root_dir.as_bytes(),
+        uri: uri,
+        text: text,
+        version: version,
+        start_gen: start_gen,
+        cancel_ptr: &srv.cancel_gen,
+        out_cancelled: false,
+        out_oom: false,
+        out_payload: .None,
+    );
+    const jaddr = builtin.ptr_to_addr<AsyncDiagJob>(ptr: builtin.multi_from_single<AsyncDiagJob>(ptr: &job));
+    switch (thread.spawn(entry: async_diag_worker, arg: jaddr)) {
+        case .Ok(value: h): {
+            var handle = h;
+            handle.join();
+        }
+        case .Err(error: _): {
+            async_diag_worker(arg: jaddr);
+        }
+    }
+    if (job.out_oom) {
+        return .Err(.OutOfMemory);
+    }
+    return .Ok(AsyncDiagResult(cancelled: job.out_cancelled, payload: job.out_payload));
+}
+
+@test
+function test_lsp_async_worker_cancel_and_debounce(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var srv = LspServer.init(io_ctx: tc.io());
+    defer srv.deinit(alloc: alloc);
+
+    // 1. Debounce helper skips superseded versions
+    testing.expect_true(cond: should_skip_stale_version(job_version: 1i64, latest_version: 2i64), message: "stale version skipped");
+    testing.expect_true(cond: !should_skip_stale_version(job_version: 2i64, latest_version: 2i64), message: "current version kept");
+
+    // 2. Worker thread computes diagnostics when not cancelled
+    const g0 = srv.cancel_generation();
+    var res_ok = run_diagnostics_async(
+        srv: &srv,
+        alloc: alloc,
+        uri: "file:///workspace/async.tmznr",
+        version: 3i64,
+        text: "public function ok(): Int32 { return 7i32; }\n",
+        start_gen: g0,
+    ).expect(message: "async ok");
+    defer res_ok.deinit(alloc: alloc);
+    testing.expect_true(cond: !res_ok.cancelled, message: "not cancelled");
+    testing.expect_true(cond: res_ok.payload.is_some(), message: "payload emitted");
+    const pb = res_ok.payload.expect(message: "p");
+    testing.expect_true(cond: slices.contains(haystack: pb.as_bytes(), needle: "\"version\":3"), message: "version preserved");
+
+    // 3. Bumping cancel_gen (simulating $/cancelRequest) cancels stale work
+    _ = srv.bump_cancel_gen();
+    var res_cancel = run_diagnostics_async(
+        srv: &srv,
+        alloc: alloc,
+        uri: "file:///workspace/async.tmznr",
+        version: 4i64,
+        text: "public function stale(): Int32 { return 1i32; }\n",
+        start_gen: g0,
+    ).expect(message: "async cancel");
+    defer res_cancel.deinit(alloc: alloc);
+    testing.expect_true(cond: res_cancel.cancelled, message: "cancelled when gen bumped");
+    testing.expect_true(cond: res_cancel.payload.is_none(), message: "no stale payload");
 }

@@ -27,11 +27,12 @@ public const IN_MOVED_FROM: UInt32 = 0x00000040u32;
 public const IN_MOVED_TO: UInt32 = 0x00000080u32;
 public const IN_CREATE: UInt32 = 0x00000100u32;
 public const IN_DELETE: UInt32 = 0x00000200u32;
+public const IN_MOVE_SELF: UInt32 = 0x00000400u32;
 public const IN_Q_OVERFLOW: UInt32 = 0x00004000u32;
 public const IN_IGNORED: UInt32 = 0x00008000u32;
 public const IN_ISDIR: UInt32 = 0x40000000u32;
 
-public const INOTIFY_WATCH_MASK: UInt32 = IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM;
+public const INOTIFY_WATCH_MASK: UInt32 = IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_MOVE_SELF;
 public const SIZEOF_INOTIFY_EVENT: USize = 16usize;
 public const DEFAULT_WATCH_DEBOUNCE_MS: UInt64 = 80u64;
 
@@ -313,6 +314,12 @@ implement InotifyWatcher {
                 res.overflow = true;
                 continue;
             }
+            if ((mask & IN_MOVE_SELF) != 0u32) {
+                self.remove_watch_entry(alloc: alloc, wd: wd);
+                res.changed = true;
+                res.overflow = true;
+                continue;
+            }
             if ((mask & IN_IGNORED) != 0u32) {
                 self.remove_watch_entry(alloc: alloc, wd: wd);
                 continue;
@@ -386,8 +393,77 @@ implement InotifyWatcher {
     }
 }
 
+function hash_dir_snapshot(ctx: io.Io, alloc: mem.Allocator, root_dir: []const Byte, acc: *UInt64) {
+    var entries = switch (fs.read_dir(ctx: ctx, alloc: alloc, path: root_dir)) {
+        case .Ok(value: v): v
+        case .Err(error: _): { return; }
+    };
+    defer deinit_dir_entries(entries: &entries, alloc: alloc);
+    const sl = entries.as_slice();
+    for (var i = 0usize; i < len(value: sl); i++) {
+        const ename = sl[i].name.as_bytes();
+        if (sl[i].is_dir()) {
+            if (is_ignored_dir(name: ename)) { continue; }
+            if let .Ok(sub) = path.join(alloc: alloc, a: root_dir, b: ename) {
+                defer alloc.free<Byte>(slice: sub);
+                hash_dir_snapshot(ctx: ctx, alloc: alloc, root_dir: sub, acc: acc);
+            }
+        } else if (is_watched_file(name: ename)) {
+            if let .Ok(full) = path.join(alloc: alloc, a: root_dir, b: ename) {
+                defer alloc.free<Byte>(slice: full);
+                if let .Ok(st) = fs.stat(ctx: ctx, path: full) {
+                    var h = acc.* ^ 0x9e3779b97f4a7c15u64;
+                    for (var j = 0usize; j < len(value: full); j++) {
+                        h = (h ^ UInt64(value: full[j])).wrapping_mul(other: 0x100000001b3u64);
+                    }
+                    h = (h ^ st.size).wrapping_mul(other: 0x100000001b3u64);
+                    h = (h ^ UInt64.bit_cast(value: st.mtime_sec)).wrapping_mul(other: 0x100000001b3u64);
+                    h = (h ^ UInt64.bit_cast(value: st.mtime_nsec)).wrapping_mul(other: 0x100000001b3u64);
+                    acc.* = h;
+                }
+            }
+        }
+    }
+}
+
+function watch_loop_polling(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    root_dir: []const Byte,
+    debounce_ms: UInt64,
+    max_events: USize,
+    on_change: function(user_data: USize),
+    user_data: USize,
+): result.Result<USize, WatchError> {
+    var triggers = 0usize;
+    var last_sig = 0xcbf29ce484222325u64;
+    hash_dir_snapshot(ctx: ctx, alloc: alloc, root_dir: root_dir, acc: &last_sig);
+    on_change(user_data: user_data);
+    triggers++;
+    if (max_events > 0usize && triggers >= max_events) {
+        return .Ok(triggers);
+    }
+    var sleep_ms = if (debounce_ms > 200u64) { debounce_ms } else { 500u64 };
+    var pfd: [0usize]os.PollFd = [0usize]os.PollFd{};
+    for (true) {
+        _ = os.poll(fds: pfd[0usize:0usize], timeout_ms: Int32.truncate(value: sleep_ms));
+        var sig = 0xcbf29ce484222325u64;
+        hash_dir_snapshot(ctx: ctx, alloc: alloc, root_dir: root_dir, acc: &sig);
+        if (sig != last_sig) {
+            last_sig = sig;
+            on_change(user_data: user_data);
+            triggers++;
+            if (max_events > 0usize && triggers >= max_events) {
+                return .Ok(triggers);
+            }
+        }
+    }
+    return .Ok(triggers);
+}
+
 /// Runs a debounced recursive inotify watch loop on `root_dir`, invoking `on_change(user_data)`
 /// initially and after each debounced batch of file changes.
+/// Falls back to stat-based polling on `ENOSPC` (`WatchLimitExceeded`).
 /// If `max_events > 0`, returns after `max_events` total invocations (including initial run).
 public function watch_loop(
     ctx: io.Io,
@@ -398,10 +474,22 @@ public function watch_loop(
     on_change: function(user_data: USize),
     user_data: USize,
 ): result.Result<USize, WatchError> {
-    var watcher = InotifyWatcher.init(ctx: ctx)?;
+    var watcher = switch (InotifyWatcher.init(ctx: ctx)) {
+        case .Ok(value: w): w
+        case .Err(error: WatchError.WatchLimitExceeded): {
+            return watch_loop_polling(ctx: ctx, alloc: alloc, root_dir: root_dir, debounce_ms: debounce_ms, max_events: max_events, on_change: on_change, user_data: user_data);
+        }
+        case .Err(error: e): { return .Err(e); }
+    };
     defer watcher.deinit(alloc: alloc);
 
-    _ = watcher.add_recursive(ctx: ctx, alloc: alloc, root_dir: root_dir)?;
+    switch (watcher.add_recursive(ctx: ctx, alloc: alloc, root_dir: root_dir)) {
+        case .Ok(value: _): {}
+        case .Err(error: WatchError.WatchLimitExceeded): {
+            return watch_loop_polling(ctx: ctx, alloc: alloc, root_dir: root_dir, debounce_ms: debounce_ms, max_events: max_events, on_change: on_change, user_data: user_data);
+        }
+        case .Err(error: e): { return .Err(e); }
+    }
 
     var triggers = 0usize;
     on_change(user_data: user_data);
@@ -414,7 +502,7 @@ public function watch_loop(
     var last_event = time.Instant.now();
 
     for (true) {
-        const poll_ms: Int32 = if (dirty) { 20i32 } else { 50i32 };
+        const poll_ms: Int32 = if (dirty) { 20i32 } else { 500i32 };
         const pr = watcher.poll_events(ctx: ctx, alloc: alloc, timeout_ms: poll_ms)?;
         if (pr.overflow) {
             // Re-sync recursive watches on kernel queue overflow so no directories are missed.

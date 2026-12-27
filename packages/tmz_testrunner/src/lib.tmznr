@@ -43,6 +43,7 @@ public type TestOptions struct {
     public package_name: collections.String
     public package_root_dir: collections.String
     public package_deps: collections.Vec<tmz_driver.PackageDep>
+    public timeout_ms: UInt64
 }
 
 implement TestOptions {
@@ -58,6 +59,7 @@ implement TestOptions {
             package_name: collections.String.init(),
             package_root_dir: collections.String.init(),
             package_deps: collections.vec_empty<tmz_driver.PackageDep>(),
+            timeout_ms: 0u64,
         );
     }
 
@@ -127,6 +129,7 @@ public type FuzzOptions struct {
     public package_name: collections.String
     public package_root_dir: collections.String
     public package_deps: collections.Vec<tmz_driver.PackageDep>
+    public timeout_ms: UInt64
 }
 
 implement FuzzOptions {
@@ -140,6 +143,7 @@ implement FuzzOptions {
             package_name: collections.String.init(),
             package_root_dir: collections.String.init(),
             package_deps: collections.vec_empty<tmz_driver.PackageDep>(),
+            timeout_ms: 0u64,
         );
     }
 
@@ -1326,6 +1330,13 @@ function synthesize_batch_test_source(
     return .Ok(out);
 }
 
+function is_trap_status(status: process.ExitStatus): Bool {
+    if let .Some(sig) = status.signal() {
+        return sig == 4i32 || sig == 5i32 || sig == 6i32 || sig == 7i32 || sig == 8i32 || sig == 11i32;
+    }
+    return false;
+}
+
 function eval_test_binary_result(
     alloc: mem.Allocator,
     it: *const discover.DiscoveredItem,
@@ -1338,6 +1349,9 @@ function eval_test_binary_result(
         if (proc_out.status.success()) {
             status_out.* = .Failed;
             _ = msg_out.push_str(alloc: alloc, text: "expected trap, but test exited cleanly with code 0")?;
+        } else if (!is_trap_status(status: proc_out.status)) {
+            status_out.* = .Failed;
+            _ = msg_out.push_str(alloc: alloc, text: "expected trap signal (SIGILL/SIGFPE/SIGSEGV/SIGABRT/SIGTRAP/SIGBUS), but process exited normally with non-zero code")?;
         } else if (!it.expected_trap_msg.is_empty()) {
             var combined = collections.String.init();
             defer combined.deinit(alloc: alloc);
@@ -1363,6 +1377,180 @@ function eval_test_binary_result(
     return .Ok(());
 }
 
+const TR_O_NONBLOCK: USize = 0x800usize;
+
+type TimedExecResult struct {
+    status: process.ExitStatus
+    stdout: collections.Vec<Byte>
+    stderr: collections.Vec<Byte>
+    timed_out: Bool
+}
+
+function append_fd_nonblock(alloc: mem.Allocator, fd: UInt32, dst: *collections.Vec<Byte>): Bool {
+    var chunk: [4096usize]Byte;
+    for (true) {
+        switch (os.read(fd: fd, buf: chunk[0usize:4096usize])) {
+            case .Ok(value: n): {
+                if (n == 0usize) { return true; } // EOF
+                if (dst.len() < 1048576usize) {
+                    _ = dst.extend_from_slice(alloc: alloc, slice: chunk[0usize:n]);
+                }
+            }
+            case .Err(error: os.OsError.Again): { return false; }
+            case .Err(error: os.OsError.Intr): { continue; }
+            case .Err(error: _): { return true; }
+        }
+    }
+    return true;
+}
+
+function wait4_retry_eintr(pid: Int32, status_ptr: USize, options: USize): result.Result<Int32, os.OsError> {
+    for (true) {
+        switch (os.wait4(pid: pid, status_ptr: status_ptr, options: options)) {
+            case .Err(error: os.OsError.Intr): { continue; }
+            case .Ok(value: r): { return .Ok(r); }
+            case .Err(error: e): { return .Err(e); }
+        }
+    }
+    return .Err(os.OsError.Io);
+}
+
+/// Runs `bin_path` (with optional single `arg`) enforcing `timeout_ms` (0 = unlimited)
+/// via non-blocking pipe `poll(2)`, `SIGKILL` on deadline, and `EINTR`-safe `wait4(2)`.
+function run_bin_with_timeout(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    bin_path: []const Byte,
+    arg: []const Byte,
+    use_arg: Bool,
+    timeout_ms: UInt64,
+): result.Result<TimedExecResult, os.OsError> {
+    if (timeout_ms == 0u64) {
+        var cmd = process.Command.new(program: bin_path);
+        if (use_arg) { cmd.arg(value: arg); }
+        var po = cmd.output(ctx: ctx, alloc: alloc)?;
+        defer po.deinit(alloc: alloc);
+        var out_v = collections.vec_empty<Byte>();
+        var err_v = collections.vec_empty<Byte>();
+        _ = out_v.extend_from_slice(alloc: alloc, slice: po.stdout);
+        _ = err_v.extend_from_slice(alloc: alloc, slice: po.stderr);
+        return .Ok(TimedExecResult(status: po.status, stdout: out_v, stderr: err_v, timed_out: false));
+    }
+
+    var prog_buf: [4096usize]Byte;
+    const plen = len(value: bin_path);
+    if (plen == 0usize || plen >= 4096usize) { return .Err(os.OsError.Inval); }
+    for (var i = 0usize; i < plen; i++) { prog_buf[i] = bin_path[i]; }
+    prog_buf[plen] = 0u8;
+    const prog_addr = builtin.slice_ptr<Byte>(slice: prog_buf[0usize:plen + 1usize]);
+
+    var arg_buf: [256usize]Byte;
+    var arg_addr = 0usize;
+    if (use_arg) {
+        const alen = len(value: arg);
+        if (alen >= 256usize) { return .Err(os.OsError.Inval); }
+        for (var i = 0usize; i < alen; i++) { arg_buf[i] = arg[i]; }
+        arg_buf[alen] = 0u8;
+        arg_addr = builtin.slice_ptr<Byte>(slice: arg_buf[0usize:alen + 1usize]);
+    }
+
+    var argv: [3usize]USize = [3usize]USize{ prog_addr, arg_addr, 0usize };
+    var envp: [1usize]USize = [1usize]USize{ 0usize };
+
+    const out_pipe = os.pipe2(flags: os.O_CLOEXEC | TR_O_NONBLOCK)?;
+    const err_pipe_res = os.pipe2(flags: os.O_CLOEXEC | TR_O_NONBLOCK);
+    var err_pipe = os.PipeFds(read_fd: 0u32, write_fd: 0u32);
+    switch (err_pipe_res) {
+        case .Ok(value: p): { err_pipe = p; }
+        case .Err(error: e): {
+            _ = os.close(fd: out_pipe.read_fd);
+            _ = os.close(fd: out_pipe.write_fd);
+            return .Err(e);
+        }
+    }
+
+    const fork_res = os.fork();
+    var child_pid = 0i32;
+    switch (fork_res) {
+        case .Ok(value: pid_v): { child_pid = pid_v; }
+        case .Err(error: e): {
+            _ = os.close(fd: out_pipe.read_fd);
+            _ = os.close(fd: out_pipe.write_fd);
+            _ = os.close(fd: err_pipe.read_fd);
+            _ = os.close(fd: err_pipe.write_fd);
+            return .Err(e);
+        }
+    }
+    if (child_pid == 0i32) {
+        _ = os.close(fd: out_pipe.read_fd);
+        _ = os.close(fd: err_pipe.read_fd);
+        var ow = out_pipe.write_fd;
+        var ew = err_pipe.write_fd;
+        if (ew == 1u32 && ow != 1u32) {
+            if let .Ok(nfd) = os.fcntl(fd: ew, cmd: 1030usize, arg: 3usize) {
+                ew = UInt32.truncate(value: nfd);
+            } else { os.exit_group(status: 126i32); }
+        }
+        _ = os.dup2(oldfd: ow, newfd: 1u32);
+        _ = os.dup2(oldfd: ew, newfd: 2u32);
+        if (ow != 1u32 && ow != 2u32) { _ = os.close(fd: ow); }
+        if (ew != 1u32 && ew != 2u32 && ew != ow) { _ = os.close(fd: ew); }
+        _ = builtin.syscall3(
+            num: os.SYS_EXECVE,
+            a1: prog_addr,
+            a2: builtin.slice_ptr<USize>(slice: argv[0usize:3usize]),
+            a3: builtin.slice_ptr<USize>(slice: envp[0usize:1usize]),
+        );
+        os.exit_group(status: 127i32);
+    }
+
+    _ = os.close(fd: out_pipe.write_fd);
+    _ = os.close(fd: err_pipe.write_fd);
+    defer _ = os.close(fd: out_pipe.read_fd);
+    defer _ = os.close(fd: err_pipe.read_fd);
+
+    var out_v = collections.vec_empty<Byte>();
+    var err_v = collections.vec_empty<Byte>();
+    var out_eof = false;
+    var err_eof = false;
+    var timed_out = false;
+    const t0 = time.Instant.now();
+    var status = 0i32;
+    const status_addr = os.addr_of<Int32>(ptr: &status);
+    var reaped = false;
+
+    for (!reaped || !out_eof || !err_eof) {
+        if (!out_eof) { out_eof = append_fd_nonblock(alloc: alloc, fd: out_pipe.read_fd, dst: &out_v); }
+        if (!err_eof) { err_eof = append_fd_nonblock(alloc: alloc, fd: err_pipe.read_fd, dst: &err_v); }
+        if (!reaped) {
+            if let .Ok(wp) = wait4_retry_eintr(pid: child_pid, status_ptr: status_addr, options: os.WNOHANG) {
+                if (wp == child_pid) { reaped = true; continue; }
+            }
+            const elapsed = t0.elapsed().as_millis();
+            if (elapsed >= timeout_ms) {
+                timed_out = true;
+                _ = os.kill(pid: child_pid, sig: 9i32);
+                _ = wait4_retry_eintr(pid: child_pid, status_ptr: status_addr, options: 0usize);
+                reaped = true;
+                break;
+            }
+            const rem = timeout_ms - elapsed;
+            const wait_ms: Int32 = if (rem > 50u64) { 50i32 } else { Int32.truncate(value: rem) };
+            var pfds: [2usize]os.PollFd = [2usize]os.PollFd{
+                os.PollFd(fd: if (out_eof) { -1i32 } else { Int32.bit_cast(value: out_pipe.read_fd) }, events: os.POLLIN, revents: 0i16),
+                os.PollFd(fd: if (err_eof) { -1i32 } else { Int32.bit_cast(value: err_pipe.read_fd) }, events: os.POLLIN, revents: 0i16),
+            };
+            _ = os.poll(fds: pfds[0usize:2usize], timeout_ms: wait_ms);
+        } else {
+            break;
+        }
+    }
+    if (!reaped) {
+        _ = wait4_retry_eintr(pid: child_pid, status_ptr: status_addr, options: 0usize);
+    }
+    return .Ok(TimedExecResult(status: process.ExitStatus(raw: status), stdout: out_v, stderr: err_v, timed_out: timed_out));
+}
+
 type BatchExecSlot struct {
     bin_path: []const Byte
     arg_str: [24usize]Byte
@@ -1370,6 +1558,7 @@ type BatchExecSlot struct {
     use_arg: Bool
     is_trap: Bool
     expected_trap_msg: []const Byte
+    timeout_ms: UInt64
     status: TestStatus
     duration_ms: UInt64
     msg_buf: [2048usize]Byte
@@ -1417,26 +1606,30 @@ function batch_exec_worker(arg: USize) {
     var pa = heap.PageAllocator.init();
     const w_alloc = pa.allocator();
 
-    var cmd = process.Command.new(program: slot.bin_path);
-    if (slot.use_arg) {
-        cmd.arg(value: slot.arg_str[0usize:slot.arg_len]);
-    }
     const t0 = time.Instant.now();
-    switch (cmd.output(ctx: real_io, alloc: w_alloc)) {
+    const arg_sl: []const Byte = if (slot.use_arg) { slot.arg_str[0usize:slot.arg_len] } else { "" };
+    switch (run_bin_with_timeout(ctx: real_io, alloc: w_alloc, bin_path: slot.bin_path, arg: arg_sl, use_arg: slot.use_arg, timeout_ms: slot.timeout_ms)) {
         case .Ok(value: proc_out): {
             var po = proc_out;
-            defer po.deinit(alloc: w_alloc);
+            defer po.stdout.deinit(alloc: w_alloc);
+            defer po.stderr.deinit(alloc: w_alloc);
             slot.duration_ms = t0.elapsed().as_millis();
             slot.status = .Passed;
-            if (slot.is_trap) {
+            if (po.timed_out) {
+                slot.status = .Failed;
+                copy_msg_to_slot(slot: slot, data: "test timed out");
+            } else if (slot.is_trap) {
                 if (po.status.success()) {
                     slot.status = .Failed;
                     copy_msg_to_slot(slot: slot, data: "expected trap, but test exited cleanly with code 0");
+                } else if (!is_trap_status(status: po.status)) {
+                    slot.status = .Failed;
+                    copy_msg_to_slot(slot: slot, data: "expected trap signal (SIGILL/SIGFPE/SIGSEGV/SIGABRT/SIGTRAP/SIGBUS), but process exited normally with non-zero code");
                 } else if (len(value: slot.expected_trap_msg) > 0usize) {
                     var combined = collections.String.init();
                     defer combined.deinit(alloc: w_alloc);
-                    _ = combined.push_str(alloc: w_alloc, text: po.stderr);
-                    _ = combined.push_str(alloc: w_alloc, text: po.stdout);
+                    _ = combined.push_str(alloc: w_alloc, text: po.stderr.as_slice());
+                    _ = combined.push_str(alloc: w_alloc, text: po.stdout.as_slice());
                     if (!slices.contains(haystack: combined.as_bytes(), needle: slot.expected_trap_msg)) {
                         slot.status = .Failed;
                         var tmp = collections.String.init();
@@ -1448,7 +1641,7 @@ function batch_exec_worker(arg: USize) {
                 }
             } else if (!po.status.success()) {
                 slot.status = .Failed;
-                const err_trim = slices.trim(s: po.stderr);
+                const err_trim = slices.trim(s: po.stderr.as_slice());
                 if (len(value: err_trim) > 0usize) {
                     copy_msg_to_slot(slot: slot, data: err_trim);
                 } else {
@@ -1533,15 +1726,21 @@ function run_single_test_fallback(
 
     defer { _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes()); }
 
-    var cmd = process.Command.new(program: bin_path.as_bytes());
-    switch (cmd.output(ctx: ctx, alloc: alloc)) {
+    switch (run_bin_with_timeout(ctx: ctx, alloc: alloc, bin_path: bin_path.as_bytes(), arg: "", use_arg: false, timeout_ms: opts.timeout_ms)) {
         case .Ok(value: o): {
-            var proc_out = o;
-            defer proc_out.deinit(alloc: alloc);
+            var po = o;
+            defer po.stdout.deinit(alloc: alloc);
+            defer po.stderr.deinit(alloc: alloc);
             pr.duration_ms = t_start.elapsed().as_millis();
             pr.result_msg.deinit(alloc: alloc);
             pr.result_msg = collections.String.init();
-            eval_test_binary_result(alloc: alloc, it: it, proc_out: &proc_out, status_out: &pr.status, msg_out: &pr.result_msg)?;
+            if (po.timed_out) {
+                pr.status = .Failed;
+                pr.result_msg = collections.String.from_bytes(alloc: alloc, bytes: "test timed out")?;
+            } else {
+                const fake_po = process.CommandOutput(status: po.status, stdout: po.stdout.as_mut_slice(), stderr: po.stderr.as_mut_slice());
+                eval_test_binary_result(alloc: alloc, it: it, proc_out: &fake_po, status_out: &pr.status, msg_out: &pr.result_msg)?;
+            }
         }
         case .Err(error: _): {
             pr.duration_ms = t_start.elapsed().as_millis();
@@ -1828,6 +2027,7 @@ public function run_tests(
                     use_arg: true,
                     is_trap: it.kind is .ExpectTrap,
                     expected_trap_msg: it.expected_trap_msg.as_bytes(),
+                    timeout_ms: opts.timeout_ms,
                     status: .Passed,
                     duration_ms: 0u64,
                     msg_buf: mbuf,
@@ -1845,7 +2045,16 @@ public function run_tests(
                     const slot_addr = builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: slot_ptr));
                     switch (thread.spawn(entry: batch_exec_worker, arg: slot_addr)) {
                         case .Ok(value: h): {
-                            _ = handles.push(alloc: alloc, value: h)?;
+                            var hv = h;
+                            if (handles.push(alloc: alloc, value: hv).is_err()) {
+                                hv.join();
+                                var hj = 0usize;
+                                for (hj < handles.len()) {
+                                    if let .Some(hp) = handles.get_mut_ptr(index: hj) { hp.join(); }
+                                    hj++;
+                                }
+                                return .Err(.OutOfMemory);
+                            }
                         }
                         case .Err(error: _): {
                             batch_exec_worker(arg: slot_addr);
@@ -2295,16 +2504,18 @@ public function run_fuzz(
             }
             defer { _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes()); }
 
-            var cmd = process.Command.new(program: bin_path.as_bytes());
-            var empty_out_v = collections.vec_empty<Byte>();
-            var empty_err_v = collections.vec_empty<Byte>();
-            var proc_out = process.CommandOutput(
-                status: process.ExitStatus(raw: 0i32),
-                stdout: empty_out_v.as_mut_slice(),
-                stderr: empty_err_v.as_mut_slice(),
-            );
-            switch (cmd.output(ctx: ctx, alloc: alloc)) {
-                case .Ok(value: o): { proc_out = o; }
+            var timed_out = false;
+            var status = process.ExitStatus(raw: 0i32);
+            var err_bytes = collections.vec_empty<Byte>();
+            defer err_bytes.deinit(alloc: alloc);
+            switch (run_bin_with_timeout(ctx: ctx, alloc: alloc, bin_path: bin_path.as_bytes(), arg: "", use_arg: false, timeout_ms: opts.timeout_ms)) {
+                case .Ok(value: o): {
+                    var ov = o;
+                    ov.stdout.deinit(alloc: alloc);
+                    status = ov.status;
+                    timed_out = ov.timed_out;
+                    err_bytes = ov.stderr;
+                }
                 case .Err(error: _): {
                     failed++;
                     _ = report.push_str(alloc: alloc, text: "fuzz ")?;
@@ -2314,9 +2525,13 @@ public function run_fuzz(
                     continue;
                 }
             }
-            defer proc_out.deinit(alloc: alloc);
 
-            if (proc_out.status.success()) {
+            if (timed_out) {
+                failed++;
+                _ = report.push_str(alloc: alloc, text: "fuzz ")?;
+                _ = report.push_str(alloc: alloc, text: disp.as_bytes())?;
+                _ = report.push_str(alloc: alloc, text: ": TIMEOUT\n")?;
+            } else if (status.success()) {
                 passed++;
                 if (!opts.quiet) {
                     _ = report.push_str(alloc: alloc, text: "fuzz ")?;
@@ -2330,7 +2545,7 @@ public function run_fuzz(
                 _ = report.push_str(alloc: alloc, text: "fuzz ")?;
                 _ = report.push_str(alloc: alloc, text: disp.as_bytes())?;
                 _ = report.push_str(alloc: alloc, text: ": CRASH")?;
-                const err_trim = slices.trim(s: proc_out.stderr);
+                const err_trim = slices.trim(s: err_bytes.as_slice());
                 if (len(value: err_trim) > 0usize) {
                     _ = report.push_str(alloc: alloc, text: " -> ")?;
                     _ = report.push_str(alloc: alloc, text: err_trim)?;
@@ -2576,4 +2791,36 @@ function test_validation_options_and_adr11_enforcement(tc: *testing.TestContext)
         testing.expect_eq_usize(actual: a[k], expected: b[k], message: "same seed identical order");
         k++;
     }
+}
+
+@test
+function test_timeout_and_strict_expect_trap_signal(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+
+    var dir = make_temp_work_dir(ctx: real_io, alloc: alloc, tag: "to_trap").expect(message: "tmpdir");
+    defer {
+        _ = fs.remove_dir_all(ctx: real_io, alloc: alloc, path: dir.as_bytes());
+        dir.deinit(alloc: alloc);
+    }
+
+    var src_path = collections.String.init();
+    defer src_path.deinit(alloc: alloc);
+    _ = src_path.push_str(alloc: alloc, text: dir.as_bytes()).expect(message: "p1");
+    _ = src_path.push_str(alloc: alloc, text: "/timeout_trap_test.tmznr").expect(message: "p2");
+
+    // 1. Infinite loop must be killed by timeout_ms;
+    // 2. @expect_trap calling exit_group(1) instead of trapping must FAIL.
+    const sample_src = "import std.os;\n@test\nfunction test_spin() {\n    for (true) {}\n}\n@expect_trap\nfunction test_exit_not_trap() {\n    os.exit_group(code: 1i32);\n}\nfunction main() {}\n";
+    _ = fs.write_file(ctx: real_io, path: src_path.as_bytes(), data: sample_src).expect(message: "write");
+
+    var topts = TestOptions.init();
+    defer topts.deinit(alloc: alloc);
+    topts.allow_legacy_tests = true;
+    topts.timeout_ms = 200u64;
+    var sum = run_tests(ctx: real_io, alloc: alloc, target_path: src_path.as_bytes(), opts: &topts).expect(message: "run_tests");
+    defer sum.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: sum.passed, expected: 0usize, message: "neither spin nor exit(1) passes");
+    testing.expect_eq_usize(actual: sum.failed, expected: 2usize, message: "both spin and exit(1) fail");
 }

@@ -90,19 +90,27 @@ implement<T> Mutex<T> {
 
 public type RwLock<T> struct {
     state: UnsafeCell<UInt32>
-    waiters: UnsafeCell<UInt32>
+    reader_waiters: UnsafeCell<UInt32>
+    writer_waiters: UnsafeCell<UInt32>
     value: UnsafeCell<T>
 }
 
 implement<T> Send for RwLock<T> where T: Send {}
 implement<T> Sync for RwLock<T> where T: Send, T: Sync {}
 
-const RW_WRITER: UInt32 = 0xffffffffu32;
+// Bit layout of `RwLock.state`:
+//   bit 31: writer holds lock
+//   bit 30: at least one writer is waiting (blocks new readers to prevent writer starvation)
+//   bits 0..29: active reader count
+const RW_WRITER_BIT: UInt32 = 0x80000000u32;
+const RW_WRITER_WAITING_BIT: UInt32 = 0x40000000u32;
+const RW_READER_MASK: UInt32 = 0x3fffffffu32;
 
 public function rwlock_init<T>(value: T): RwLock<T> {
     return RwLock<T>(
         state: UnsafeCell.new(value: 0u32),
-        waiters: UnsafeCell.new(value: 0u32),
+        reader_waiters: UnsafeCell.new(value: 0u32),
+        writer_waiters: UnsafeCell.new(value: 0u32),
         value: UnsafeCell.new(value: value),
     );
 }
@@ -110,11 +118,15 @@ public function rwlock_init<T>(value: T): RwLock<T> {
 implement<T> RwLock<T> {
     public function read_lock(self: *const Self): *const T {
         const state_ptr = self.state.get();
-        const waiters_ptr = self.waiters.get();
+        const rwait_ptr = self.reader_waiters.get();
         var spins = 0usize;
         for (true) {
             const s = builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.Acquire);
-            if (s != RW_WRITER && s < RW_WRITER - 1u32) {
+            if ((s & (RW_WRITER_BIT | RW_WRITER_WAITING_BIT)) == 0u32) {
+                const readers = s & RW_READER_MASK;
+                if (readers == RW_READER_MASK) {
+                    builtin.trap(message: "RwLock reader count overflow");
+                }
                 const prev = builtin.atomic_cmpxchg<UInt32>(
                     ptr: state_ptr,
                     expected: s,
@@ -125,14 +137,15 @@ implement<T> RwLock<T> {
                 if (prev == s) {
                     return self.value.get();
                 }
-            } else if (s == RW_WRITER - 1u32) {
-                builtin.trap(message: "RwLock reader count overflow");
             } else if (spins < 64usize) {
                 spins++;
             } else {
-                _ = builtin.atomic_rmw_add<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
-                os.futex_wait(addr: state_ptr, expected: RW_WRITER);
-                _ = builtin.atomic_rmw_sub<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+                _ = builtin.atomic_rmw_add<UInt32>(ptr: rwait_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+                const cur = builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.SeqCst);
+                if ((cur & (RW_WRITER_BIT | RW_WRITER_WAITING_BIT)) != 0u32) {
+                    os.futex_wait(addr: state_ptr, expected: cur);
+                }
+                _ = builtin.atomic_rmw_sub<UInt32>(ptr: rwait_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
                 spins = 0usize;
             }
         }
@@ -141,18 +154,19 @@ implement<T> RwLock<T> {
 
     public function read_unlock(self: *const Self) {
         const state_ptr = self.state.get();
-        const waiters_ptr = self.waiters.get();
+        const wwait_ptr = self.writer_waiters.get();
         const prev = builtin.atomic_rmw_sub<UInt32>(
             ptr: state_ptr,
             value: 1u32,
             order: builtin.AtomicOrder.SeqCst,
         );
-        if (prev == 0u32 || prev == RW_WRITER) {
+        const prev_readers = prev & RW_READER_MASK;
+        if (prev_readers == 0u32 || (prev & RW_WRITER_BIT) != 0u32) {
             builtin.trap(message: "RwLock.read_unlock underflow or writer held");
         }
-        if (prev == 1u32) {
-            // Only invoke futex_wake when a writer/reader is actually waiting (avoids uncontended syscall).
-            if (builtin.atomic_load<UInt32>(ptr: waiters_ptr, order: builtin.AtomicOrder.SeqCst) > 0u32) {
+        if (prev_readers == 1u32) {
+            // Wake a single waiting writer when the last reader exits (avoids thundering herd).
+            if ((prev & RW_WRITER_WAITING_BIT) != 0u32 || builtin.atomic_load<UInt32>(ptr: wwait_ptr, order: builtin.AtomicOrder.SeqCst) > 0u32) {
                 _ = os.futex_wake(addr: state_ptr, count: 1u32);
             }
         }
@@ -160,26 +174,61 @@ implement<T> RwLock<T> {
 
     public function write_lock(self: *const Self): *T {
         const state_ptr = self.state.get();
-        const waiters_ptr = self.waiters.get();
+        const wwait_ptr = self.writer_waiters.get();
         var spins = 0usize;
         for (true) {
-            const s = builtin.atomic_cmpxchg<UInt32>(
-                ptr: state_ptr,
-                expected: 0u32,
-                desired: RW_WRITER,
-                success_order: builtin.AtomicOrder.Acquire,
-                failure_order: builtin.AtomicOrder.Monotonic,
-            );
-            if (s == 0u32) {
-                return self.value.get();
+            const s = builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.Acquire);
+            if ((s & (RW_WRITER_BIT | RW_READER_MASK)) == 0u32) {
+                const prev = builtin.atomic_cmpxchg<UInt32>(
+                    ptr: state_ptr,
+                    expected: s,
+                    desired: (s & RW_WRITER_WAITING_BIT) | RW_WRITER_BIT,
+                    success_order: builtin.AtomicOrder.Acquire,
+                    failure_order: builtin.AtomicOrder.Monotonic,
+                );
+                if (prev == s) {
+                    return self.value.get();
+                }
+                continue;
             }
             if (spins < 64usize) {
                 spins++;
                 continue;
             }
-            _ = builtin.atomic_rmw_add<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
-            os.futex_wait(addr: state_ptr, expected: s);
-            _ = builtin.atomic_rmw_sub<UInt32>(ptr: waiters_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+            _ = builtin.atomic_rmw_add<UInt32>(ptr: wwait_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel);
+            // Set writer-waiting bit so new readers queue behind this writer.
+            var cur = builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.SeqCst);
+            for ((cur & (RW_WRITER_BIT | RW_READER_MASK)) != 0u32) {
+                if ((cur & RW_WRITER_WAITING_BIT) == 0u32) {
+                    const prev = builtin.atomic_cmpxchg<UInt32>(
+                        ptr: state_ptr,
+                        expected: cur,
+                        desired: cur | RW_WRITER_WAITING_BIT,
+                        success_order: builtin.AtomicOrder.SeqCst,
+                        failure_order: builtin.AtomicOrder.Monotonic,
+                    );
+                    if (prev != cur) {
+                        cur = prev;
+                        continue;
+                    }
+                    cur = cur | RW_WRITER_WAITING_BIT;
+                }
+                os.futex_wait(addr: state_ptr, expected: cur);
+                cur = builtin.atomic_load<UInt32>(ptr: state_ptr, order: builtin.AtomicOrder.SeqCst);
+            }
+            const remaining = builtin.atomic_rmw_sub<UInt32>(ptr: wwait_ptr, value: 1u32, order: builtin.AtomicOrder.AcqRel) - 1u32;
+            // Clear writer-waiting bit only if no other writers are queued.
+            const keep_wait: UInt32 = if (remaining > 0u32) { RW_WRITER_WAITING_BIT } else { 0u32 };
+            const acquired = builtin.atomic_cmpxchg<UInt32>(
+                ptr: state_ptr,
+                expected: cur,
+                desired: keep_wait | RW_WRITER_BIT,
+                success_order: builtin.AtomicOrder.Acquire,
+                failure_order: builtin.AtomicOrder.Monotonic,
+            );
+            if (acquired == cur && (cur & (RW_WRITER_BIT | RW_READER_MASK)) == 0u32) {
+                return self.value.get();
+            }
             spins = 0usize;
         }
         return self.value.get();
@@ -187,11 +236,20 @@ implement<T> RwLock<T> {
 
     public function write_unlock(self: *const Self) {
         const state_ptr = self.state.get();
-        const waiters_ptr = self.waiters.get();
-        // Use atomic_xchg (SeqCst full barrier) instead of plain Release store so the
-        // subsequent load of `waiters` cannot be reordered ahead of clearing `state`.
+        const rwait_ptr = self.reader_waiters.get();
+        const wwait_ptr = self.writer_waiters.get();
+        const has_writers = builtin.atomic_load<UInt32>(ptr: wwait_ptr, order: builtin.AtomicOrder.SeqCst) > 0u32;
+        if (has_writers) {
+            // Preserve writer-waiting bit and wake exactly one queued writer to avoid thundering herd.
+            _ = builtin.atomic_xchg<UInt32>(ptr: state_ptr, value: RW_WRITER_WAITING_BIT, order: builtin.AtomicOrder.SeqCst);
+            _ = os.futex_wake(addr: state_ptr, count: 1u32);
+            return;
+        }
+        // Full barrier ensures subsequent waiter check cannot reorder ahead of clearing state.
         _ = builtin.atomic_xchg<UInt32>(ptr: state_ptr, value: 0u32, order: builtin.AtomicOrder.SeqCst);
-        if (builtin.atomic_load<UInt32>(ptr: waiters_ptr, order: builtin.AtomicOrder.Acquire) > 0u32) {
+        if (builtin.atomic_load<UInt32>(ptr: wwait_ptr, order: builtin.AtomicOrder.SeqCst) > 0u32) {
+            _ = os.futex_wake(addr: state_ptr, count: 1u32);
+        } else if (builtin.atomic_load<UInt32>(ptr: rwait_ptr, order: builtin.AtomicOrder.Acquire) > 0u32) {
             _ = os.futex_wake(addr: state_ptr, count: 0x7fffffffu32);
         }
     }

@@ -5,6 +5,7 @@ import std.iter;
 import std.mem;
 import std.option;
 import std.result;
+import std.slices;
 import std.utf8;
 
 // Alloc Layer collections (ADR-10 Unmanaged Default):
@@ -372,22 +373,29 @@ implement String {
             return String.from_bytes(alloc: alloc, bytes: src);
         }
         var out = String.with_capacity(alloc: alloc, capacity: n)?;
-        var i = 0usize;
-        for (i < n) {
-            if (i + flen <= n && src[i:i + flen] == from) {
-                const p = out.push_str(alloc: alloc, text: to);
-                if (p.is_err()) {
+        var pos = 0usize;
+        for (pos < n) {
+            if let .Some(rel) = slices.index_of(haystack: src[pos:n], needle: from) {
+                if (rel > 0usize) {
+                    const p1 = out.push_str(alloc: alloc, text: src[pos:pos + rel]);
+                    if (p1.is_err()) {
+                        out.deinit(alloc: alloc);
+                        return result.Result<String, mem.AllocError>.Err(error: mem.AllocError.OutOfMemory);
+                    }
+                }
+                const p2 = out.push_str(alloc: alloc, text: to);
+                if (p2.is_err()) {
                     out.deinit(alloc: alloc);
                     return result.Result<String, mem.AllocError>.Err(error: mem.AllocError.OutOfMemory);
                 }
-                i += flen;
+                pos = pos + rel + flen;
             } else {
-                const p = out.push_byte(alloc: alloc, b: src[i]);
-                if (p.is_err()) {
+                const p3 = out.push_str(alloc: alloc, text: src[pos:n]);
+                if (p3.is_err()) {
                     out.deinit(alloc: alloc);
                     return result.Result<String, mem.AllocError>.Err(error: mem.AllocError.OutOfMemory);
                 }
-                i++;
+                break;
             }
         }
         return result.Result<String, mem.AllocError>.Ok(value: out);
@@ -497,14 +505,7 @@ const SWAR_LO: UInt64 = 0x0101010101010101u64;
 const SWAR_HI: UInt64 = 0x8080808080808080u64;
 
 function load_ctrl_u64(ctrl: []const Byte, offset: USize): UInt64 {
-    return UInt64(value: ctrl[offset])
-        | (UInt64(value: ctrl[offset + 1usize]) << 8u64)
-        | (UInt64(value: ctrl[offset + 2usize]) << 16u64)
-        | (UInt64(value: ctrl[offset + 3usize]) << 24u64)
-        | (UInt64(value: ctrl[offset + 4usize]) << 32u64)
-        | (UInt64(value: ctrl[offset + 5usize]) << 40u64)
-        | (UInt64(value: ctrl[offset + 6usize]) << 48u64)
-        | (UInt64(value: ctrl[offset + 7usize]) << 56u64);
+    return builtin.ptr_from_addr<UInt64>(addr: builtin.slice_ptr<Byte>(slice: ctrl) + offset)[0usize];
 }
 
 function swar_match_byte(word: UInt64, needle: Byte): UInt64 {
@@ -932,18 +933,108 @@ where K: HashEq {
         return result.Result<Bool, mem.AllocError>.Ok(value: self.insert_unchecked(key: key, value: value));
     }
 
+    // Single-probe insert returning the resulting slot index (avoids re-probing in `get_or_insert`).
+    function insert_slot_unchecked(self: *Self, key: K, value: V, inserted: *Bool): USize {
+        const k_local = key;
+        const hash = k_local.hash_key(seed: self.seed);
+        const h2 = Byte.truncate(value: hash & 0x7fu64);
+        const groups = self.cap_val / GROUP_SIZE;
+        const group_mask = groups - 1usize;
+        var g = USize.truncate(value: hash >> 7u64) & group_mask;
+        var stride = 0usize;
+        var first_del = self.cap_val;
+
+        for (stride < groups) {
+            const base = g * GROUP_SIZE;
+            const w0 = load_ctrl_u64(ctrl: self.ctrl, offset: base);
+            const w1 = load_ctrl_u64(ctrl: self.ctrl, offset: base + 8usize);
+
+            var m0 = swar_match_byte(word: w0, needle: h2);
+            for (m0 != 0u64) {
+                const lane = USize(value: bits.ctz64(x: m0) >> 3u32);
+                const slot = base + lane;
+                if (self.keys[slot].eq_key(other: &k_local)) {
+                    self.vals[slot] = value;
+                    inserted.* = false;
+                    return slot;
+                }
+                m0 = m0 & (m0 - 1u64);
+            }
+
+            var m1 = swar_match_byte(word: w1, needle: h2);
+            for (m1 != 0u64) {
+                const lane = USize(value: bits.ctz64(x: m1) >> 3u32);
+                const slot = base + 8usize + lane;
+                if (self.keys[slot].eq_key(other: &k_local)) {
+                    self.vals[slot] = value;
+                    inserted.* = false;
+                    return slot;
+                }
+                m1 = m1 & (m1 - 1u64);
+            }
+
+            if (first_del == self.cap_val) {
+                const d0 = swar_match_byte(word: w0, needle: CTRL_DELETED);
+                if (d0 != 0u64) {
+                    first_del = base + USize(value: bits.ctz64(x: d0) >> 3u32);
+                } else {
+                    const d1 = swar_match_byte(word: w1, needle: CTRL_DELETED);
+                    if (d1 != 0u64) {
+                        first_del = base + 8usize + USize(value: bits.ctz64(x: d1) >> 3u32);
+                    }
+                }
+            }
+
+            const e0 = swar_match_byte(word: w0, needle: CTRL_EMPTY);
+            const e1 = swar_match_byte(word: w1, needle: CTRL_EMPTY);
+            if ((e0 | e1) != 0u64) {
+                var target = self.cap_val;
+                if (first_del < self.cap_val) {
+                    target = first_del;
+                } else {
+                    if (e0 != 0u64) {
+                        target = base + USize(value: bits.ctz64(x: e0) >> 3u32);
+                    } else {
+                        target = base + 8usize + USize(value: bits.ctz64(x: e1) >> 3u32);
+                    }
+                    self.used_val++;
+                }
+                self.ctrl[target] = h2;
+                self.keys[target] = k_local;
+                self.vals[target] = value;
+                self.len_val++;
+                inserted.* = true;
+                return target;
+            }
+
+            stride++;
+            g = (g + stride) & group_mask;
+        }
+
+        if (first_del < self.cap_val) {
+            self.ctrl[first_del] = h2;
+            self.keys[first_del] = k_local;
+            self.vals[first_del] = value;
+            self.len_val++;
+            inserted.* = true;
+            return first_del;
+        }
+        inserted.* = false;
+        return self.cap_val;
+    }
+
     // Entry API: inserts `default_value` if `key` is absent, then returns a mutable pointer to the value slot.
     public function get_or_insert(self: *Self, alloc: mem.Allocator, key: K, default_value: V): result.Result<*V^{self}, mem.AllocError> {
         const k_local = key;
         if (self.cap_val > 0usize) {
-            const slot = self.find_slot(key_ptr: &k_local);
-            if (slot < self.cap_val) {
-                return result.Result<*V^{self}, mem.AllocError>.Ok(value: &self.vals[slot]);
+            const existing = self.find_slot(key_ptr: &k_local);
+            if (existing < self.cap_val) {
+                return result.Result<*V^{self}, mem.AllocError>.Ok(value: &self.vals[existing]);
             }
         }
         _ = self.ensure_insert_cap(alloc: alloc)?;
-        _ = self.insert_unchecked(key: k_local, value: default_value);
-        const slot = self.find_slot(key_ptr: &k_local);
+        var did_insert = false;
+        const slot = self.insert_slot_unchecked(key: k_local, value: default_value, inserted: &did_insert);
         if (slot >= self.cap_val) {
             return result.Result<*V^{self}, mem.AllocError>.Err(error: mem.AllocError.OutOfMemory);
         }
@@ -982,6 +1073,22 @@ where K: HashEq {
         return self.find_slot(key_ptr: &k_local) < self.cap_val;
     }
 
+    function clear_slot(self: *Self, slot: USize) {
+        // SwissTable optimization: write CTRL_EMPTY directly when the slot's group already contains an EMPTY byte.
+        const gbase = (slot / GROUP_SIZE) * GROUP_SIZE;
+        const w0 = load_ctrl_u64(ctrl: self.ctrl, offset: gbase);
+        const w1 = load_ctrl_u64(ctrl: self.ctrl, offset: gbase + 8usize);
+        const e0 = swar_match_byte(word: w0, needle: CTRL_EMPTY);
+        const e1 = swar_match_byte(word: w1, needle: CTRL_EMPTY);
+        if ((e0 | e1) != 0u64) {
+            self.ctrl[slot] = CTRL_EMPTY;
+            self.used_val--;
+        } else {
+            self.ctrl[slot] = CTRL_DELETED;
+        }
+        self.len_val--;
+    }
+
     public function remove(self: *Self, key: K): option.Option<V> {
         if (self.cap_val == 0usize) {
             return option.Option<V>.None;
@@ -992,8 +1099,7 @@ where K: HashEq {
             return option.Option<V>.None;
         }
         const removed = self.vals[slot];
-        self.ctrl[slot] = CTRL_DELETED;
-        self.len_val--;
+        self.clear_slot(slot: slot);
         return option.Option<V>.Some(value: removed);
     }
 
@@ -1008,8 +1114,7 @@ where K: HashEq {
             return option.Option<KeyValue<K, V>>.None;
         }
         const out = KeyValue<K, V>(key: self.keys[slot], value: self.vals[slot]);
-        self.ctrl[slot] = CTRL_DELETED;
-        self.len_val--;
+        self.clear_slot(slot: slot);
         return option.Option<KeyValue<K, V>>.Some(value: out);
     }
 

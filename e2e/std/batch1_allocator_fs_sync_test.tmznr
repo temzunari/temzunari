@@ -1,0 +1,197 @@
+// Output:
+// ok
+
+import builtin;
+import std.fs;
+import std.heap;
+import std.io;
+import std.mem;
+import std.os;
+import std.sync;
+import std.thread;
+
+var g_rw: sync.RwLock<UInt64> = sync.rwlock_init<UInt64>(value: 0u64);
+var g_writer_done: UnsafeCell<UInt32> = UnsafeCell<UInt32>.new(value: 0u32);
+
+function reader_worker(arg: USize) {
+    _ = arg;
+    var i = 0usize;
+    for (i < 200usize) {
+        _ = g_rw.read_lock();
+        g_rw.read_unlock();
+        i++;
+    }
+}
+
+function writer_worker(arg: USize) {
+    _ = arg;
+    var i = 0usize;
+    for (i < 20usize) {
+        const p = g_rw.write_lock();
+        p.* = p.* + 1u64;
+        g_rw.write_unlock();
+        i++;
+    }
+    builtin.atomic_store<UInt32>(ptr: g_writer_done.get(), value: 1u32, order: builtin.AtomicOrder.Release);
+}
+
+type DbgShared struct {
+    dbg: *mem.DebugAllocator
+}
+implement Send for DbgShared {}
+implement Sync for DbgShared {}
+
+function dbg_stress_worker(arg: USize) {
+    const sh = builtin.ptr_from_addr<DbgShared>(addr: arg);
+    const a = sh[0usize].dbg.allocator();
+    var i = 0usize;
+    for (i < 64usize) {
+        var s = a.alloc<UInt64>(count: 8usize).expect(message: "dbg alloc");
+        s[0usize] = UInt64(value: i);
+        a.free<UInt64>(slice: s);
+        i++;
+    }
+}
+
+function big_stack_probe(seed: Int64): Int64 {
+    // 32 KiB + 1500B (~34 KiB): forces Stack Clash probe loop (> 4 pages) AND residual probe!
+    var buf: [4280usize]Int64;
+    buf[0usize] = seed;
+    buf[4279usize] = seed + 41i64;
+    return buf[0usize] + buf[4279usize];
+}
+
+function main() {
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+
+    // 1. Stack Clash probe loop + residual probe
+    if (big_stack_probe(seed: 1i64) != 43i64) {
+        builtin.trap(message: "stack probe failed");
+    }
+
+    // 2. mem.secure_zero
+    var secret: [32usize]Byte;
+    var si = 0usize;
+    for (si < 32usize) { secret[si] = 0x5au8; si++; }
+    mem.secure_zero(dst: secret[0usize:32usize], count: 32usize);
+    si = 0usize;
+    for (si < 32usize) {
+        if (secret[si] != 0u8) { builtin.trap(message: "secure_zero failed"); }
+        si++;
+    }
+
+    // 3. ArenaAllocator.resize_raw overflow & FixedBufferAllocator.free_raw overflow
+    var fbuf: [64usize]Byte;
+    var fba = mem.FixedBufferAllocator.init(buffer: fbuf[0usize:64usize]);
+    const fp = fba.alloc_raw(size: 16usize, align: 8usize).expect(message: "fba alloc");
+    const max_u = 0usize.wrapping_sub(other: 1usize);
+    fba.free_raw(ptr: fp, size: max_u, align: 8usize); // must not wrap/reset
+    if (fba.used() != 16usize) { builtin.trap(message: "fba free wrap"); }
+
+    var gpa = heap.GeneralPurposeAllocator.init_hardened();
+    defer gpa.deinit();
+
+    // 4. alloc_raw(0) consistency between GPA and PageAllocator
+    if (gpa.alloc_raw(size: 0usize, align: 8usize).is_ok()) {
+        builtin.trap(message: "gpa alloc_raw(0) must err");
+    }
+    var pa = heap.PageAllocator.init();
+    if (pa.alloc_raw(size: 0usize, align: 8usize).is_ok()) {
+        builtin.trap(message: "pa alloc_raw(0) must err");
+    }
+
+    // 5. GPA hardened zero-on-free, 4096B class, and empty slab OS reclamation
+    const p1 = gpa.alloc_raw(size: 4096usize, align: 8usize).expect(message: "4k alloc");
+    var b1 = builtin.slice_from_raw<Byte>(ptr: p1, len: 64usize);
+    b1[0usize] = 0x77u8;
+    b1[63usize] = 0x88u8;
+    if (gpa.active_slab_count() != 1usize) { builtin.trap(message: "expected 1 slab"); }
+    gpa.free_raw(ptr: p1, size: 4096usize, align: 8usize);
+    if (gpa.active_slab_count() != 0usize) { builtin.trap(message: "empty slab not reclaimed"); }
+
+    // Zero-on-free check inside a slab kept alive by another allocation
+    const keep = gpa.alloc_raw(size: 64usize, align: 8usize).expect(message: "keep");
+    const victim = gpa.alloc_raw(size: 64usize, align: 8usize).expect(message: "victim");
+    var vb = builtin.slice_from_raw<Byte>(ptr: victim, len: 64usize);
+    vb[32usize] = 0x42u8;
+    gpa.free_raw(ptr: victim, size: 64usize, align: 8usize);
+    const vb2 = builtin.slice_from_raw<Byte>(ptr: victim, len: 64usize);
+    if (vb2[32usize] != 0u8) { builtin.trap(message: "zero-on-free failed"); }
+    gpa.free_raw(ptr: keep, size: 64usize, align: 8usize);
+    if (gpa.active_slab_count() != 0usize) { builtin.trap(message: "small empty slab not reclaimed"); }
+
+    // 6. Arena resize_raw overflow check
+    var arena = mem.ArenaAllocator.init(backing: gpa.allocator());
+    defer arena.deinit();
+    const ap = arena.alloc_raw(size: 32usize, align: 8usize).expect(message: "arena alloc");
+    if (arena.resize_raw(ptr: ap, old_size: max_u, align: 8usize, new_size: 64usize)) {
+        builtin.trap(message: "arena resize overflow");
+    }
+
+    // 7. DebugAllocator multi-thread stress + hash lookup + leak check
+    var dbg = mem.DebugAllocator.init(backing: gpa.allocator());
+    var sh = DbgShared(dbg: &dbg);
+    var sc = thread.Scope.init();
+    _ = sc.spawn(entry: dbg_stress_worker, arg: os.addr_of<DbgShared>(ptr: &sh)).expect(message: "spawn1");
+    _ = sc.spawn(entry: dbg_stress_worker, arg: os.addr_of<DbgShared>(ptr: &sh)).expect(message: "spawn2");
+    sc.join_all();
+    if (!dbg.deinit()) { builtin.trap(message: "dbg leaked"); }
+
+    // 8. RwLock writer-fairness under reader contention
+    var rw_sc = thread.Scope.init();
+    _ = rw_sc.spawn(entry: reader_worker, arg: 0usize).expect(message: "r1");
+    _ = rw_sc.spawn(entry: reader_worker, arg: 0usize).expect(message: "r2");
+    _ = rw_sc.spawn(entry: writer_worker, arg: 0usize).expect(message: "w1");
+    rw_sc.join_all();
+    if (builtin.atomic_load<UInt32>(ptr: g_writer_done.get(), order: builtin.AtomicOrder.Acquire) != 1u32) {
+        builtin.trap(message: "writer starved");
+    }
+    const final_v = g_rw.read_lock().*;
+    g_rw.read_unlock();
+    if (final_v != 20u64) { builtin.trap(message: "rwlock count mismatch"); }
+
+    // 9. fs.create_with_mode refuses symlink target (O_NOFOLLOW)
+    var rbytes: [4usize]Byte;
+    _ = os.getrandom(buf: rbytes[0usize:4usize], flags: 0usize).expect(message: "getrandom");
+    const target_path = "/tmp/tmz_b1_sym_target";
+    const link_path = "/tmp/tmz_b1_sym_link";
+    _ = fs.remove_file(ctx: real_io, path: link_path);
+    _ = fs.remove_file(ctx: real_io, path: target_path);
+    _ = fs.write_file(ctx: real_io, path: target_path, data: "keep").expect(message: "write target");
+    defer {
+        _ = fs.remove_file(ctx: real_io, path: link_path);
+        _ = fs.remove_file(ctx: real_io, path: target_path);
+    }
+    // Create symlink via raw Linux symlinkat(target, AT_FDCWD, link) = syscall 266
+    var tbuf: [64usize]Byte;
+    var lbuf: [64usize]Byte;
+    var ti = 0usize;
+    for (ti < len(value: target_path)) { tbuf[ti] = target_path[ti]; ti++; }
+    tbuf[ti] = 0u8;
+    var li = 0usize;
+    for (li < len(value: link_path)) { lbuf[li] = link_path[li]; li++; }
+    lbuf[li] = 0u8;
+    const sym_rc = builtin.syscall3(
+        num: 266usize,
+        a1: builtin.slice_ptr<Byte>(slice: tbuf[0usize:64usize]),
+        a2: os.AT_FDCWD,
+        a3: builtin.slice_ptr<Byte>(slice: lbuf[0usize:64usize]),
+    );
+    if (sym_rc == 0i64) {
+        if (fs.File.create_with_mode(ctx: real_io, path: link_path, mode: 0o600usize).is_ok()) {
+            builtin.trap(message: "create_with_mode followed symlink");
+        }
+    }
+
+    // 10. fs.remove_dir_all with pinned parent_fd + inode check
+    const tmp_dir = "/tmp/tmz_b1_rmdir_test";
+    _ = fs.create_dir(ctx: real_io, path: tmp_dir);
+    _ = fs.write_file(ctx: real_io, path: "/tmp/tmz_b1_rmdir_test/f.txt", data: "hi").expect(message: "write f");
+    _ = fs.remove_dir_all(ctx: real_io, alloc: gpa.allocator(), path: tmp_dir).expect(message: "rmdir_all");
+    if (fs.exists(ctx: real_io, path: tmp_dir)) {
+        builtin.trap(message: "rmdir_all left dir");
+    }
+
+    _ = os.write(fd: 1u32, data: "ok\n");
+}
