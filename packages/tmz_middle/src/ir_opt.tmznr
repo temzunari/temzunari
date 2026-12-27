@@ -19,6 +19,61 @@ public type OptStats struct {
     public folds: USize
 }
 
+function ir_range_in_bounds(start: UInt32, count: UInt32, total: USize): Bool {
+    const s = USize(value: start);
+    const c = USize(value: count);
+    return s <= total && c <= total - s;
+}
+
+function is_float_ir_ty(ty: ir.IrTy): Bool {
+    return (ty is .F32) || (ty is .F64);
+}
+
+function is_int_or_ptr_ir_ty(ty: ir.IrTy): Bool {
+    switch (ty) {
+        case .I8, .I16, .I32, .I64, .Ptr: { return true; }
+        default: { return false; }
+    }
+}
+
+function dom_intersect(idom: []const UInt32, rpo_idx: []const UInt32, b1_in: UInt32, b2_in: UInt32): UInt32 {
+    var b1 = b1_in;
+    var b2 = b2_in;
+    var steps = 0usize;
+    const limit = len(value: idom) * 2usize + 4usize;
+    for (b1 != b2 && steps < limit) {
+        for (rpo_idx[USize(value: b1)] > rpo_idx[USize(value: b2)] && steps < limit) {
+            const nxt = idom[USize(value: b1)];
+            if (nxt == b1 || nxt == 0xffffffffu32) { return b1; }
+            b1 = nxt;
+            steps++;
+        }
+        for (rpo_idx[USize(value: b2)] > rpo_idx[USize(value: b1)] && steps < limit) {
+            const nxt = idom[USize(value: b2)];
+            if (nxt == b2 || nxt == 0xffffffffu32) { return b2; }
+            b2 = nxt;
+            steps++;
+        }
+        steps++;
+    }
+    return b1;
+}
+
+function dom_dominates(idom: []const UInt32, a: UInt32, b_in: UInt32): Bool {
+    if (a == b_in) { return true; }
+    var cur = b_in;
+    var steps = 0usize;
+    const limit = len(value: idom) + 2usize;
+    for (cur != 0xffffffffu32 && steps < limit) {
+        if (cur == a) { return true; }
+        const nxt = idom[USize(value: cur)];
+        if (nxt == cur) { break; }
+        cur = nxt;
+        steps++;
+    }
+    return false;
+}
+
 function verify_ir_val(
     alloc: mem.Allocator,
     f: *const ir.IrFunc,
@@ -37,26 +92,127 @@ function verify_ir_val(
     return .Ok(true);
 }
 
+function verify_ir_use_dom(
+    alloc: mem.Allocator,
+    def_bb: []const UInt32,
+    def_pos: []const UInt32,
+    idom: []const UInt32,
+    rpo_idx: []const UInt32,
+    use_val: UInt32,
+    cur_bb: UInt32,
+    cur_pos: UInt32,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Bool, mem.AllocError> {
+    if (use_val == ir.NO_VAL || USize(value: use_val) >= len(value: def_bb)) { return .Ok(true); }
+    const dbb = def_bb[USize(value: use_val)];
+    if (dbb == 0xffffffffu32) {
+        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: use of undefined SSA value")?;
+        return .Ok(false);
+    }
+    if (rpo_idx[USize(value: dbb)] == 0xffffffffu32) {
+        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: use of value defined in unreachable block")?;
+        return .Ok(false);
+    }
+    if (dbb == cur_bb) {
+        if (def_pos[USize(value: use_val)] >= cur_pos) {
+            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: SSA use precedes definition in same block")?;
+            return .Ok(false);
+        }
+        return .Ok(true);
+    }
+    if (!dom_dominates(idom: idom, a: dbb, b_in: cur_bb)) {
+        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: SSA dominance violation (definition does not dominate use)")?;
+        return .Ok(false);
+    }
+    return .Ok(true);
+}
+
 public function verify_ir_module(
     alloc: mem.Allocator,
     ir_mod: *const ir.IrModule,
     bag: *tmz_core.diag.Bag,
 ): result.Result<Bool, mem.AllocError> {
     var ok = true;
+    const rodata_len = ir_mod.rodata.len();
+
+    // Global data / reloc consistency check
+    var gi = 0usize;
+    for (gi < ir_mod.globals.len()) {
+        const g = &ir_mod.globals.as_slice()[gi];
+        var ri = 0usize;
+        for (ri < g.relocs.len()) {
+            const rel = &g.relocs.as_slice()[ri];
+            if (rel.offset > g.size || 8u64 > g.size - rel.offset) {
+                _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: global reloc offset out of bounds")?;
+                ok = false;
+            }
+            ri++;
+        }
+        gi++;
+    }
+
     var fi = 0usize;
     for (fi < ir_mod.funcs.len()) {
         const f = &ir_mod.funcs.as_slice()[fi];
-        const bcount = UInt32.truncate(value: f.blocks.len());
+        if (f.is_extern) { fi++; continue; }
+        const nb = f.blocks.len();
+        const bcount = UInt32.truncate(value: nb);
         const scount = UInt32.truncate(value: f.slots.len());
         const acount = f.arg_pool.len();
+        const ni = f.insts.len();
+
+        if (nb == 0usize) {
+            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: non-extern function has zero blocks")?;
+            ok = false;
+            fi++;
+            continue;
+        }
+
+        // Track defining block/position & reject duplicate SSA ownership
+        var def_bb = collections.vec_empty<UInt32>();
+        defer def_bb.deinit(alloc: alloc);
+        _ = def_bb.resize(alloc: alloc, new_len: ni, fill: 0xffffffffu32)?;
+        var def_pos = collections.vec_empty<UInt32>();
+        defer def_pos.deinit(alloc: alloc);
+        _ = def_pos.resize(alloc: alloc, new_len: ni, fill: 0u32)?;
+
         var bi = 0usize;
-        for (bi < f.blocks.len()) {
+        for (bi < nb) {
             const blk = &f.blocks.as_slice()[bi];
+            const bb_u32 = UInt32.truncate(value: bi);
+            var bpi = 0usize;
+            for (bpi < blk.params.len()) {
+                const pv = blk.params.as_slice()[bpi];
+                if (USize(value: pv) >= ni) {
+                    _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: block param val id out of range")?;
+                    ok = false;
+                } else {
+                    const pinst = f.insts.as_slice()[USize(value: pv)];
+                    if (pinst.dead) {
+                        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: dead BlockParam in block.params")?;
+                        ok = false;
+                    }
+                    if (!(pinst.op is .BlockParam(_, _))) {
+                        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: entry in block.params is not BlockParam op")?;
+                        ok = false;
+                    }
+                    if (def_bb.as_slice()[USize(value: pv)] != 0xffffffffu32) {
+                        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: SSA value owned by multiple blocks/positions")?;
+                        ok = false;
+                    } else {
+                        def_bb.as_mut_slice()[USize(value: pv)] = bb_u32;
+                        def_pos.as_mut_slice()[USize(value: pv)] = 0u32;
+                    }
+                }
+                bpi++;
+            }
+
             var prev_was_call = false;
+            var prev_call_vid = ir.NO_VAL;
             var ii = 0usize;
             for (ii < blk.insts.len()) {
                 const vid = blk.insts.as_slice()[ii];
-                if (USize(value: vid) >= f.insts.len()) {
+                if (USize(value: vid) >= ni) {
                     _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: block inst id out of range")?;
                     ok = false;
                     ii++;
@@ -64,34 +220,89 @@ public function verify_ir_module(
                 }
                 const inst = f.insts.as_slice()[USize(value: vid)];
                 if (inst.dead) { ii++; continue; }
+                if (def_bb.as_slice()[USize(value: vid)] != 0xffffffffu32) {
+                    _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: SSA value defined more than once")?;
+                    ok = false;
+                } else {
+                    def_bb.as_mut_slice()[USize(value: vid)] = bb_u32;
+                    def_pos.as_mut_slice()[USize(value: vid)] = UInt32.truncate(value: ii + 1usize);
+                }
+                if (inst.op is .BlockParam(_, _)) {
+                    _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: BlockParam must live in block.params, not block.insts")?;
+                    ok = false;
+                }
+
                 var is_call = false;
                 switch (inst.op) {
                     case .StackAddr(slot: sl, offset: _): {
                         if (sl >= scount) {
                             _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: StackAddr slot out of bounds")?;
                             ok = false;
+                        } else if (f.slots.as_slice()[USize(value: sl)].is_dead) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: StackAddr references dead stack slot")?;
+                            ok = false;
+                        }
+                    }
+                    case .ConstData(rodata_idx: ridx): {
+                        if (USize(value: ridx) >= rodata_len) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: ConstData rodata_idx out of bounds")?;
+                            ok = false;
+                        }
+                    }
+                    case .FuncParam(param_idx: pidx): {
+                        if (USize(value: pidx) >= f.param_tys.len() && !f.has_sret) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: FuncParam index out of bounds")?;
+                            ok = false;
                         }
                     }
                     case .Copy(val: a), .Load(addr: a, is_volatile: _), .Neg(a: a), .BitNot(a: a), .ZExt(a: a), .SExt(a: a), .Trunc(a: a), .BitCast(a: a), .IntToFloat(a: a, signed: _), .FloatToInt(a: a, signed: _), .FloatConv(a: a), .AtomicLoad(addr: a, order: _): {
                         if (!verify_ir_val(alloc: alloc, f: f, v: a, bag: bag, ctx_msg: "IR verifier: unary operand out of range")?) { ok = false; }
                     }
-                    case .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b), .CheckedAdd(a: a, b: b, signed: _), .CheckedSub(a: a, b: b, signed: _), .CheckedMul(a: a, b: b, signed: _), .SDiv(a: a, b: b), .UDiv(a: a, b: b), .SRem(a: a, b: b), .URem(a: a, b: b), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b), .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b), .ICmp(pred: _, a: a, b: b), .FAdd(a: a, b: b), .FSub(a: a, b: b), .FMul(a: a, b: b), .FDiv(a: a, b: b), .FCmp(pred: _, a: a, b: b), .Store(addr: a, val: b, val_ty: _, is_volatile: _), .AtomicStore(addr: a, val: b, order: _), .AtomicRmw(rmw_op: _, addr: a, val: b, order: _): {
+                    case .FNeg(a: a): {
+                        if (!verify_ir_val(alloc: alloc, f: f, v: a, bag: bag, ctx_msg: "IR verifier: FNeg operand out of range")?) { ok = false; }
+                        else if (!is_float_ir_ty(ty: f.insts.as_slice()[USize(value: a)].ty)) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: FNeg operand must be float type")?;
+                            ok = false;
+                        }
+                    }
+                    case .ByVal(addr: a, size: _): {
+                        if (!verify_ir_val(alloc: alloc, f: f, v: a, bag: bag, ctx_msg: "IR verifier: ByVal addr out of range")?) { ok = false; }
+                    }
+                    case .MemCopy(dst: d, src: s, size: _): {
+                        if (!verify_ir_val(alloc: alloc, f: f, v: d, bag: bag, ctx_msg: "IR verifier: MemCopy dst out of range")?) { ok = false; }
+                        if (!verify_ir_val(alloc: alloc, f: f, v: s, bag: bag, ctx_msg: "IR verifier: MemCopy src out of range")?) { ok = false; }
+                    }
+                    case .MemSet(dst: d, fill_byte: fb, size: _): {
+                        if (!verify_ir_val(alloc: alloc, f: f, v: d, bag: bag, ctx_msg: "IR verifier: MemSet dst out of range")?) { ok = false; }
+                        if (!verify_ir_val(alloc: alloc, f: f, v: fb, bag: bag, ctx_msg: "IR verifier: MemSet fill_byte out of range")?) { ok = false; }
+                    }
+                    case .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b), .CheckedAdd(a: a, b: b, signed: _), .CheckedSub(a: a, b: b, signed: _), .CheckedMul(a: a, b: b, signed: _), .SDiv(a: a, b: b), .UDiv(a: a, b: b), .SRem(a: a, b: b), .URem(a: a, b: b), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b), .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b), .ICmp(pred: _, a: a, b: b), .Store(addr: a, val: b, val_ty: _, is_volatile: _), .AtomicStore(addr: a, val: b, order: _), .AtomicRmw(rmw_op: _, addr: a, val: b, order: _): {
                         if (!verify_ir_val(alloc: alloc, f: f, v: a, bag: bag, ctx_msg: "IR verifier: binary lhs out of range")?) { ok = false; }
                         if (!verify_ir_val(alloc: alloc, f: f, v: b, bag: bag, ctx_msg: "IR verifier: binary rhs out of range")?) { ok = false; }
+                    }
+                    case .FAdd(a: a, b: b), .FSub(a: a, b: b), .FMul(a: a, b: b), .FDiv(a: a, b: b), .FCmp(pred: _, a: a, b: b): {
+                        const aok = verify_ir_val(alloc: alloc, f: f, v: a, bag: bag, ctx_msg: "IR verifier: float binary lhs out of range")?;
+                        const bok = verify_ir_val(alloc: alloc, f: f, v: b, bag: bag, ctx_msg: "IR verifier: float binary rhs out of range")?;
+                        if (!aok || !bok) { ok = false; }
+                        else if (!is_float_ir_ty(ty: f.insts.as_slice()[USize(value: a)].ty) || !is_float_ir_ty(ty: f.insts.as_slice()[USize(value: b)].ty)) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: float op operand must be F32/F64")?;
+                            ok = false;
+                        }
                     }
                     case .Select(cond: c, tval: tv, fval: fv), .AtomicCmpXchg(addr: c, expected: tv, desired: fv, order: _): {
                         if (!verify_ir_val(alloc: alloc, f: f, v: c, bag: bag, ctx_msg: "IR verifier: ternary arg0 out of range")?) { ok = false; }
                         if (!verify_ir_val(alloc: alloc, f: f, v: tv, bag: bag, ctx_msg: "IR verifier: ternary arg1 out of range")?) { ok = false; }
                         if (!verify_ir_val(alloc: alloc, f: f, v: fv, bag: bag, ctx_msg: "IR verifier: ternary arg2 out of range")?) { ok = false; }
                     }
-                    case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
+                    case .Call(callee_sym: _, args: ar): {
                         is_call = true;
-                        const s = USize(value: ar.start);
-                        const n = USize(value: ar.count);
-                        if (n > 0usize && s + n > acount) {
+                        prev_call_vid = vid;
+                        if (!ir_range_in_bounds(start: ar.start, count: ar.count, total: acount)) {
                             _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: call arg_pool range out of bounds")?;
                             ok = false;
                         } else {
+                            const s = USize(value: ar.start);
+                            const n = USize(value: ar.count);
                             var ai = 0usize;
                             for (ai < n) {
                                 if (!verify_ir_val(alloc: alloc, f: f, v: f.arg_pool.as_slice()[s + ai], bag: bag, ctx_msg: "IR verifier: call arg out of range")?) { ok = false; }
@@ -99,15 +310,31 @@ public function verify_ir_module(
                             }
                         }
                     }
+                    case .Syscall(args: ar): {
+                        is_call = false;
+                        if (!ir_range_in_bounds(start: ar.start, count: ar.count, total: acount)) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: syscall arg_pool range out of bounds")?;
+                            ok = false;
+                        } else {
+                            const s = USize(value: ar.start);
+                            const n = USize(value: ar.count);
+                            var ai = 0usize;
+                            for (ai < n) {
+                                if (!verify_ir_val(alloc: alloc, f: f, v: f.arg_pool.as_slice()[s + ai], bag: bag, ctx_msg: "IR verifier: syscall arg out of range")?) { ok = false; }
+                                ai++;
+                            }
+                        }
+                    }
                     case .IndirectCall(callee_ptr: cp, args: ar): {
                         is_call = true;
+                        prev_call_vid = vid;
                         if (!verify_ir_val(alloc: alloc, f: f, v: cp, bag: bag, ctx_msg: "IR verifier: IndirectCall callee out of range")?) { ok = false; }
-                        const s = USize(value: ar.start);
-                        const n = USize(value: ar.count);
-                        if (n > 0usize && s + n > acount) {
+                        if (!ir_range_in_bounds(start: ar.start, count: ar.count, total: acount)) {
                             _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: IndirectCall arg_pool range out of bounds")?;
                             ok = false;
                         } else {
+                            const s = USize(value: ar.start);
+                            const n = USize(value: ar.count);
                             var ai = 0usize;
                             for (ai < n) {
                                 if (!verify_ir_val(alloc: alloc, f: f, v: f.arg_pool.as_slice()[s + ai], bag: bag, ctx_msg: "IR verifier: IndirectCall arg out of range")?) { ok = false; }
@@ -115,46 +342,327 @@ public function verify_ir_module(
                             }
                         }
                     }
-                    case .ExtractRet2: {
-                        if (!prev_was_call) {
-                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: ExtractRet2 must immediately follow a call")?;
+                    case .ExtractRet2(call_val: cv): {
+                        if (!verify_ir_val(alloc: alloc, f: f, v: cv, bag: bag, ctx_msg: "IR verifier: ExtractRet2 call_val out of range")?) { ok = false; }
+                        if (!prev_was_call || cv != prev_call_vid) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: ExtractRet2 must immediately follow its Call/IndirectCall")?;
                             ok = false;
                         }
                     }
                     default: {}
                 }
                 prev_was_call = is_call;
+                if (!is_call) { prev_call_vid = ir.NO_VAL; }
                 ii++;
             }
+
             switch (blk.term) {
                 case .Jmp(target: t, args: ar): {
                     if (t >= bcount) {
                         _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Jmp target out of range")?;
                         ok = false;
-                    } else if (USize(value: ar.count) != f.blocks.as_slice()[USize(value: t)].params.len()) {
-                        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Jmp edge arg count mismatch")?;
-                        ok = false;
+                    } else {
+                        const tgt_params = f.blocks.as_slice()[USize(value: t)].params.as_slice();
+                        if (!ir_range_in_bounds(start: ar.start, count: ar.count, total: acount)) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Jmp arg_pool range out of bounds")?;
+                            ok = false;
+                        } else if (USize(value: ar.count) != len(value: tgt_params)) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Jmp edge arg count mismatch")?;
+                            ok = false;
+                        } else {
+                            var ai = 0usize;
+                            for (ai < len(value: tgt_params)) {
+                                const av = f.arg_pool.as_slice()[USize(value: ar.start) + ai];
+                                if (!verify_ir_val(alloc: alloc, f: f, v: av, bag: bag, ctx_msg: "IR verifier: Jmp edge arg out of range")?) { ok = false; }
+                                else if (f.insts.as_slice()[USize(value: av)].ty != f.insts.as_slice()[USize(value: tgt_params[ai])].ty) {
+                                    _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Jmp edge arg type mismatch with BlockParam")?;
+                                    ok = false;
+                                }
+                                ai++;
+                            }
+                        }
                     }
                 }
                 case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
                     if (!verify_ir_val(alloc: alloc, f: f, v: c, bag: bag, ctx_msg: "IR verifier: Br cond out of range")?) { ok = false; }
+                    else if (!is_int_or_ptr_ir_ty(ty: f.insts.as_slice()[USize(value: c)].ty)) {
+                        _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br cond must be integer/pointer type")?;
+                        ok = false;
+                    }
                     if (tb >= bcount || eb >= bcount) {
                         _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br target out of range")?;
                         ok = false;
                     } else {
-                        if (USize(value: ta.count) != f.blocks.as_slice()[USize(value: tb)].params.len()) {
+                        const tparams = f.blocks.as_slice()[USize(value: tb)].params.as_slice();
+                        if (!ir_range_in_bounds(start: ta.start, count: ta.count, total: acount)) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br then arg_pool range out of bounds")?;
+                            ok = false;
+                        } else if (USize(value: ta.count) != len(value: tparams)) {
                             _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br then edge arg count mismatch")?;
                             ok = false;
+                        } else {
+                            var ai = 0usize;
+                            for (ai < len(value: tparams)) {
+                                const av = f.arg_pool.as_slice()[USize(value: ta.start) + ai];
+                                if (!verify_ir_val(alloc: alloc, f: f, v: av, bag: bag, ctx_msg: "IR verifier: Br then edge arg out of range")?) { ok = false; }
+                                else if (f.insts.as_slice()[USize(value: av)].ty != f.insts.as_slice()[USize(value: tparams[ai])].ty) {
+                                    _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br then edge arg type mismatch")?;
+                                    ok = false;
+                                }
+                                ai++;
+                            }
                         }
-                        if (USize(value: ea.count) != f.blocks.as_slice()[USize(value: eb)].params.len()) {
+                        const eparams = f.blocks.as_slice()[USize(value: eb)].params.as_slice();
+                        if (!ir_range_in_bounds(start: ea.start, count: ea.count, total: acount)) {
+                            _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br else arg_pool range out of bounds")?;
+                            ok = false;
+                        } else if (USize(value: ea.count) != len(value: eparams)) {
                             _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br else edge arg count mismatch")?;
                             ok = false;
+                        } else {
+                            var ai = 0usize;
+                            for (ai < len(value: eparams)) {
+                                const av = f.arg_pool.as_slice()[USize(value: ea.start) + ai];
+                                if (!verify_ir_val(alloc: alloc, f: f, v: av, bag: bag, ctx_msg: "IR verifier: Br else edge arg out of range")?) { ok = false; }
+                                else if (f.insts.as_slice()[USize(value: av)].ty != f.insts.as_slice()[USize(value: eparams[ai])].ty) {
+                                    _ = bag.error(alloc: alloc, code: "E0901", span: tmz_core.source.Span.empty(), message: "IR verifier: Br else edge arg type mismatch")?;
+                                    ok = false;
+                                }
+                                ai++;
+                            }
                         }
                     }
                 }
-                default: {}
+                case .Ret(val: v1, val2: v2): {
+                    if (v1 != ir.NO_VAL) {
+                        if (!verify_ir_val(alloc: alloc, f: f, v: v1, bag: bag, ctx_msg: "IR verifier: Ret val out of range")?) { ok = false; }
+                    }
+                    if (v2 != ir.NO_VAL) {
+                        if (!verify_ir_val(alloc: alloc, f: f, v: v2, bag: bag, ctx_msg: "IR verifier: Ret val2 out of range")?) { ok = false; }
+                    }
+                }
+                case .Unreachable: {}
             }
             bi++;
+        }
+
+        // Cooper-Harvey-Kennedy (2001) dominance verification for reachable blocks
+        if (ok) {
+            var preds = collections.vec_empty<collections.Vec<UInt32>>();
+            defer {
+                var pi = 0usize;
+                for (pi < preds.len()) {
+                    if let .Some(pv) = preds.get_mut_ptr(index: pi) { pv.deinit(alloc: alloc); }
+                    pi++;
+                }
+                preds.deinit(alloc: alloc);
+            }
+            var pi = 0usize;
+            for (pi < nb) {
+                _ = preds.push(alloc: alloc, value: collections.vec_empty<UInt32>())?;
+                pi++;
+            }
+            bi = 0usize;
+            for (bi < nb) {
+                const bu = UInt32.truncate(value: bi);
+                switch (f.blocks.as_slice()[bi].term) {
+                    case .Jmp(target: t, args: _): {
+                        if (USize(value: t) < nb) {
+                            if let .Some(pv) = preds.get_mut_ptr(index: USize(value: t)) {
+                                _ = pv.push(alloc: alloc, value: bu)?;
+                            }
+                        }
+                    }
+                    case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                        if (USize(value: tb) < nb) {
+                            if let .Some(pv) = preds.get_mut_ptr(index: USize(value: tb)) {
+                                _ = pv.push(alloc: alloc, value: bu)?;
+                            }
+                        }
+                        if (eb != tb && USize(value: eb) < nb) {
+                            if let .Some(pv) = preds.get_mut_ptr(index: USize(value: eb)) {
+                                _ = pv.push(alloc: alloc, value: bu)?;
+                            }
+                        }
+                    }
+                    default: {}
+                }
+                bi++;
+            }
+
+            var visited = collections.vec_empty<Bool>();
+            defer visited.deinit(alloc: alloc);
+            _ = visited.resize(alloc: alloc, new_len: nb, fill: false)?;
+            var post = collections.vec_empty<UInt32>();
+            defer post.deinit(alloc: alloc);
+            var dfs_bb = collections.vec_empty<UInt32>();
+            defer dfs_bb.deinit(alloc: alloc);
+            var dfs_state = collections.vec_empty<UInt8>();
+            defer dfs_state.deinit(alloc: alloc);
+            _ = dfs_bb.push(alloc: alloc, value: 0u32)?;
+            _ = dfs_state.push(alloc: alloc, value: 0u8)?;
+            visited.as_mut_slice()[0usize] = true;
+            for (dfs_bb.len() > 0usize) {
+                const top_i = dfs_bb.len() - 1usize;
+                const cur = dfs_bb.as_slice()[top_i];
+                const st = dfs_state.as_slice()[top_i];
+                if (st == 0u8) {
+                    dfs_state.as_mut_slice()[top_i] = 1u8;
+                    switch (f.blocks.as_slice()[USize(value: cur)].term) {
+                        case .Jmp(target: t, args: _): {
+                            if (USize(value: t) < nb && !visited.as_slice()[USize(value: t)]) {
+                                visited.as_mut_slice()[USize(value: t)] = true;
+                                _ = dfs_bb.push(alloc: alloc, value: t)?;
+                                _ = dfs_state.push(alloc: alloc, value: 0u8)?;
+                            }
+                        }
+                        case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                            if (USize(value: eb) < nb && !visited.as_slice()[USize(value: eb)]) {
+                                visited.as_mut_slice()[USize(value: eb)] = true;
+                                _ = dfs_bb.push(alloc: alloc, value: eb)?;
+                                _ = dfs_state.push(alloc: alloc, value: 0u8)?;
+                            }
+                            if (USize(value: tb) < nb && !visited.as_slice()[USize(value: tb)]) {
+                                visited.as_mut_slice()[USize(value: tb)] = true;
+                                _ = dfs_bb.push(alloc: alloc, value: tb)?;
+                                _ = dfs_state.push(alloc: alloc, value: 0u8)?;
+                            }
+                        }
+                        default: {}
+                    }
+                } else {
+                    _ = dfs_bb.pop();
+                    _ = dfs_state.pop();
+                    _ = post.push(alloc: alloc, value: cur)?;
+                }
+            }
+
+            var rpo = collections.vec_empty<UInt32>();
+            defer rpo.deinit(alloc: alloc);
+            var rpo_idx = collections.vec_empty<UInt32>();
+            defer rpo_idx.deinit(alloc: alloc);
+            _ = rpo_idx.resize(alloc: alloc, new_len: nb, fill: 0xffffffffu32)?;
+            var pk = post.len();
+            var rank = 0u32;
+            for (pk > 0usize) {
+                pk--;
+                const bb = post.as_slice()[pk];
+                _ = rpo.push(alloc: alloc, value: bb)?;
+                rpo_idx.as_mut_slice()[USize(value: bb)] = rank;
+                rank++;
+            }
+
+            var idom = collections.vec_empty<UInt32>();
+            defer idom.deinit(alloc: alloc);
+            _ = idom.resize(alloc: alloc, new_len: nb, fill: 0xffffffffu32)?;
+            idom.as_mut_slice()[0usize] = 0u32;
+            var changed = true;
+            var dom_iters = 0usize;
+            for (changed && dom_iters < nb + 16usize) {
+                changed = false;
+                dom_iters++;
+                var ri = 1usize;
+                for (ri < rpo.len()) {
+                    const b = rpo.as_slice()[ri];
+                    const ps = preds.as_slice()[USize(value: b)].as_slice();
+                    var new_idom = 0xffffffffu32;
+                    var psi = 0usize;
+                    for (psi < len(value: ps)) {
+                        const p = ps[psi];
+                        if (idom.as_slice()[USize(value: p)] != 0xffffffffu32) {
+                            if (new_idom == 0xffffffffu32) {
+                                new_idom = p;
+                            } else {
+                                new_idom = dom_intersect(idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), b1_in: p, b2_in: new_idom);
+                            }
+                        }
+                        psi++;
+                    }
+                    if (new_idom != 0xffffffffu32 && idom.as_slice()[USize(value: b)] != new_idom) {
+                        idom.as_mut_slice()[USize(value: b)] = new_idom;
+                        changed = true;
+                    }
+                    ri++;
+                }
+            }
+
+            bi = 0usize;
+            for (bi < rpo.len()) {
+                const bu = rpo.as_slice()[bi];
+                const blk = &f.blocks.as_slice()[USize(value: bu)];
+                var ii = 0usize;
+                for (ii < blk.insts.len()) {
+                    const vid = blk.insts.as_slice()[ii];
+                    const inst = f.insts.as_slice()[USize(value: vid)];
+                    if (inst.dead) { ii++; continue; }
+                    const cpos = UInt32.truncate(value: ii + 1usize);
+                    const uses = ir.op_uses(op: inst.op);
+                    var ui = 0usize;
+                    for (ui < USize(value: uses.count)) {
+                        if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: uses.vals[ui], cur_bb: bu, cur_pos: cpos, bag: bag)?) {
+                            ok = false;
+                        }
+                        ui++;
+                    }
+                    if (uses.has_arg_range) {
+                        const s = USize(value: uses.arg_range.start);
+                        const n = USize(value: uses.arg_range.count);
+                        var ai = 0usize;
+                        for (ai < n) {
+                            if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: f.arg_pool.as_slice()[s + ai], cur_bb: bu, cur_pos: cpos, bag: bag)?) {
+                                ok = false;
+                            }
+                            ai++;
+                        }
+                    }
+                    ii++;
+                }
+                const end_pos = UInt32.truncate(value: blk.insts.len() + 1usize);
+                switch (blk.term) {
+                    case .Jmp(target: _, args: ar): {
+                        var ai = 0usize;
+                        for (ai < USize(value: ar.count)) {
+                            if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: f.arg_pool.as_slice()[USize(value: ar.start) + ai], cur_bb: bu, cur_pos: end_pos, bag: bag)?) {
+                                ok = false;
+                            }
+                            ai++;
+                        }
+                    }
+                    case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+                        if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: c, cur_bb: bu, cur_pos: end_pos, bag: bag)?) {
+                            ok = false;
+                        }
+                        var ai = 0usize;
+                        for (ai < USize(value: ta.count)) {
+                            if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: f.arg_pool.as_slice()[USize(value: ta.start) + ai], cur_bb: bu, cur_pos: end_pos, bag: bag)?) {
+                                ok = false;
+                            }
+                            ai++;
+                        }
+                        ai = 0usize;
+                        for (ai < USize(value: ea.count)) {
+                            if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: f.arg_pool.as_slice()[USize(value: ea.start) + ai], cur_bb: bu, cur_pos: end_pos, bag: bag)?) {
+                                ok = false;
+                            }
+                            ai++;
+                        }
+                    }
+                    case .Ret(val: v1, val2: v2): {
+                        if (v1 != ir.NO_VAL) {
+                            if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: v1, cur_bb: bu, cur_pos: end_pos, bag: bag)?) {
+                                ok = false;
+                            }
+                        }
+                        if (v2 != ir.NO_VAL) {
+                            if (!verify_ir_use_dom(alloc: alloc, def_bb: def_bb.as_slice(), def_pos: def_pos.as_slice(), idom: idom.as_slice(), rpo_idx: rpo_idx.as_slice(), use_val: v2, cur_bb: bu, cur_pos: end_pos, bag: bag)?) {
+                                ok = false;
+                            }
+                        }
+                    }
+                    case .Unreachable: {}
+                }
+                bi++;
+            }
         }
         fi++;
     }
@@ -2863,12 +3371,24 @@ function pass_dce(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<Void, mem.
     }
 
     // Sweep dead pure instructions
+    var any_bp_dead = false;
     i = 0usize;
     for (i < n) {
         if (!live.as_slice()[i]) {
-            if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.dead = true; }
+            if let .Some(ip) = f.insts.get_mut_ptr(index: i) {
+                if (!ip.dead && (ip.op is .BlockParam(_, _))) {
+                    any_bp_dead = true;
+                }
+                ip.dead = true;
+            }
         }
         i++;
+    }
+    if (any_bp_dead) {
+        var all_reach = collections.vec_empty<Bool>();
+        defer all_reach.deinit(alloc: alloc);
+        _ = all_reach.resize(alloc: alloc, new_len: bcount, fill: true)?;
+        compact_block_params(alloc: alloc, f: f, reach: all_reach.as_slice())?;
     }
     return .Ok(());
 }
@@ -2987,7 +3507,7 @@ function pass_compact_stack_slots(alloc: mem.Allocator, f: *ir.IrFunc): result.R
     }
 
     var elim = 0usize;
-    // Kill stores to unused non-sret stack slots
+    // Kill stores to (and StackAddr defs of) unused non-sret stack slots
     i = 0usize;
     for (i < f.insts.len()) {
         const inst = f.insts.as_slice()[i];
@@ -2999,6 +3519,10 @@ function pass_compact_stack_slots(alloc: mem.Allocator, f: *ir.IrFunc): result.R
                             if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.dead = true; }
                         }
                     }
+                }
+            } else if let .StackAddr(slot: sl, offset: _) = inst.op {
+                if (USize(value: sl) < scount && !used.as_slice()[USize(value: sl)] && !f.slots.as_slice()[USize(value: sl)].is_sret) {
+                    if let .Some(ip) = f.insts.get_mut_ptr(index: i) { ip.dead = true; }
                 }
             }
         }
@@ -3121,4 +3645,68 @@ function test_ir_opt_braun_ssa_loop_and_large_cfg(tc: *testing.TestContext) {
     _ = optimize_module(alloc: alloc, ir_mod: &ir_mod, interner: &interner, mode: .ReleaseSafe).expect(message: "opt");
     const ok = verify_ir_module(alloc: alloc, ir_mod: &ir_mod, bag: &bag).expect(message: "verify");
     testing.expect_true(cond: ok && !bag.has_errors(), message: "large CFG Braun SSA verified");
+}
+
+@test
+function test_verify_ir_rejects_dom_violation_and_syscall_extract(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    // 1. Dominance violation: b1 defines v1, b2 (sibling) uses v1
+    var m1 = ir.IrModule.init();
+    defer m1.deinit(alloc: alloc);
+    var f1 = ir.IrFunc.init(alloc: alloc, link_name: "dom_bad", ret_ty: .I32).expect(message: "f1");
+    const b0 = f1.add_block(alloc: alloc).expect(message: "b0");
+    const b1 = f1.add_block(alloc: alloc).expect(message: "b1");
+    const b2 = f1.add_block(alloc: alloc).expect(message: "b2");
+    const cond = f1.emit(alloc: alloc, bb: b0, ty: .I8, op: .ConstInt(val: 1u64)).expect(message: "c");
+    const v1 = f1.emit(alloc: alloc, bb: b1, ty: .I32, op: .ConstInt(val: 42u64)).expect(message: "v1");
+    const v2 = f1.emit(alloc: alloc, bb: b2, ty: .I32, op: .Copy(val: v1)).expect(message: "v2");
+    if let .Some(p0) = f1.blocks.get_mut_ptr(index: USize(value: b0)) {
+        p0.term = .Br(
+            cond: cond, then_bb: b1, then_args: tmz_front.ast.IdxRange.empty(),
+            else_bb: b2, else_args: tmz_front.ast.IdxRange.empty(),
+        );
+    }
+    if let .Some(p1) = f1.blocks.get_mut_ptr(index: USize(value: b1)) {
+        p1.term = .Ret(val: v1, val2: ir.NO_VAL);
+    }
+    if let .Some(p2) = f1.blocks.get_mut_ptr(index: USize(value: b2)) {
+        p2.term = .Ret(val: v2, val2: ir.NO_VAL);
+    }
+    _ = m1.funcs.push(alloc: alloc, value: f1).expect(message: "pf1");
+    var bag1 = tmz_core.diag.Bag.init();
+    defer bag1.deinit(alloc: alloc);
+    testing.expect_true(cond: !verify_ir_module(alloc: alloc, ir_mod: &m1, bag: &bag1).expect(message: "vm1"), message: "dom violation must fail");
+
+    // 2. Syscall immediately followed by ExtractRet2 must fail
+    var m2 = ir.IrModule.init();
+    defer m2.deinit(alloc: alloc);
+    var f2 = ir.IrFunc.init(alloc: alloc, link_name: "sys_ext", ret_ty: .I64).expect(message: "f2");
+    const sb = f2.add_block(alloc: alloc).expect(message: "sb");
+    const sc = f2.emit(alloc: alloc, bb: sb, ty: .I64, op: .Syscall(args: tmz_front.ast.IdxRange.empty())).expect(message: "sc");
+    const ex = f2.emit(alloc: alloc, bb: sb, ty: .I64, op: .ExtractRet2(call_val: sc)).expect(message: "ex");
+    if let .Some(ps) = f2.blocks.get_mut_ptr(index: USize(value: sb)) {
+        ps.term = .Ret(val: ex, val2: ir.NO_VAL);
+    }
+    _ = m2.funcs.push(alloc: alloc, value: f2).expect(message: "pf2");
+    var bag2 = tmz_core.diag.Bag.init();
+    defer bag2.deinit(alloc: alloc);
+    testing.expect_true(cond: !verify_ir_module(alloc: alloc, ir_mod: &m2, bag: &bag2).expect(message: "vm2"), message: "ExtractRet2 after Syscall must fail");
+
+    // 3. Invalid MemCopy / FNeg / Ret operands must fail
+    var m3 = ir.IrModule.init();
+    defer m3.deinit(alloc: alloc);
+    var f3 = ir.IrFunc.init(alloc: alloc, link_name: "bad_ops", ret_ty: .I64).expect(message: "f3");
+    const mb = f3.add_block(alloc: alloc).expect(message: "mb");
+    _ = f3.emit(alloc: alloc, bb: mb, ty: .Void, op: .MemCopy(dst: 99u32, src: 100u32, size: 8u64)).expect(message: "mc");
+    const i_val = f3.emit(alloc: alloc, bb: mb, ty: .I64, op: .ConstInt(val: 1u64)).expect(message: "iv");
+    _ = f3.emit(alloc: alloc, bb: mb, ty: .I64, op: .FNeg(a: i_val)).expect(message: "fn");
+    if let .Some(pm) = f3.blocks.get_mut_ptr(index: USize(value: mb)) {
+        pm.term = .Ret(val: 777u32, val2: ir.NO_VAL);
+    }
+    _ = m3.funcs.push(alloc: alloc, value: f3).expect(message: "pf3");
+    var bag3 = tmz_core.diag.Bag.init();
+    defer bag3.deinit(alloc: alloc);
+    testing.expect_true(cond: !verify_ir_module(alloc: alloc, ir_mod: &m3, bag: &bag3).expect(message: "vm3"), message: "bad MemCopy/FNeg/Ret must fail");
+    testing.expect_true(cond: bag3.error_count >= 4usize, message: "all bad ops reported");
 }
