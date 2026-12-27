@@ -27,6 +27,7 @@ type LoopTargets struct {
 type DeferEntry struct {
     stmt_idx: UInt32
     is_err: Bool
+    scope_mark: USize
 }
 
 type ScopeUndo struct {
@@ -299,17 +300,163 @@ implement FuncBuilder {
     }
 
     function emit_defers_down_to(self: *Self, alloc: mem.Allocator, target_depth: USize, is_err_exit: Bool): result.Result<Void, mem.AllocError> {
+        const orig_depth = self.defers.len();
+        if (orig_depth <= target_depth) { return .Ok(()); }
+        // Snapshot the full range `[target_depth..orig_depth)` so callers like `if err { return } else { return }`
+        // can emit both branches against the same defer stack, while popping during execution prevents
+        // infinite recursion if a defer body itself executes `return`/`break`/`continue`.
+        var saved_defers = collections.vec_empty<DeferEntry>();
+        defer saved_defers.deinit(alloc: alloc);
+        _ = saved_defers.extend_from_slice(alloc: alloc, slice: self.defers.as_slice()[target_depth:orig_depth])?;
+
         const smark = self.scope_undo.len();
-        var i = self.defers.len();
-        for (i > target_depth) {
-            i--;
-            const ent = self.defers.as_slice()[i];
+        for (self.defers.len() > target_depth) {
+            if (self.cur_is_terminated()) { break; }
+            const ent = self.defers.pop().expect(message: "defer entry");
             if (!ent.is_err || is_err_exit) {
+                // Temporarily restore lexical bindings to the defer's registration scope
+                // so later shadowing in the same block cannot hijack names referenced by `defer`.
+                var saved_sym = collections.vec_empty<ScopeUndo>();
+                defer saved_sym.deinit(alloc: alloc);
+                if (ent.scope_mark < self.scope_undo.len()) {
+                    var ui = self.scope_undo.len();
+                    for (ui > ent.scope_mark) {
+                        ui--;
+                        const u = self.scope_undo.as_slice()[ui];
+                        const cur_val = if let .Some(cv) = self.sym_to_local.get(key: u.name) { cv } else { mir.NO_LOCAL };
+                        _ = saved_sym.push(alloc: alloc, value: ScopeUndo(name: u.name, prev_local: cur_val))?;
+                        if (u.prev_local == mir.NO_LOCAL) {
+                            _ = self.sym_to_local.remove(key: u.name);
+                        } else {
+                            _ = self.sym_to_local.insert(alloc: alloc, key: u.name, value: u.prev_local)?;
+                        }
+                    }
+                }
+                const inner_dmark = self.defers.len();
                 self.lower_stmt(alloc: alloc, stmt_idx: ent.stmt_idx)?;
+                if (!self.cur_is_terminated() && self.defers.len() > inner_dmark) {
+                    self.emit_defers_down_to(alloc: alloc, target_depth: inner_dmark, is_err_exit: false)?;
+                }
+                self.defers.truncate(new_len: inner_dmark);
+                // Restore caller's active symbol bindings in reverse order.
+                var si = saved_sym.len();
+                for (si > 0usize) {
+                    si--;
+                    const sv = saved_sym.as_slice()[si];
+                    if (sv.prev_local == mir.NO_LOCAL) {
+                        _ = self.sym_to_local.remove(key: sv.name);
+                    } else {
+                        _ = self.sym_to_local.insert(alloc: alloc, key: sv.name, value: sv.prev_local)?;
+                    }
+                }
             }
         }
+        self.defers.truncate(new_len: target_depth);
+        _ = self.defers.extend_from_slice(alloc: alloc, slice: saved_defers.as_slice())?;
         self.restore_scope(alloc: alloc, mark: smark)?;
         return .Ok(());
+    }
+
+    function find_err_variant_tag(self: *const Self, ty: UInt32): option.Option<UInt16> {
+        if let .Enum(def_id: edid, type_args: _) = self.prog.types.get(id: ty) {
+            const vars = self.prog.enums.as_slice()[USize(value: edid)].variants.as_slice();
+            var vi = 0usize;
+            for (vi < len(value: vars)) {
+                const vname = self.interner.get(id: vars[vi].name);
+                if (vname == "Err") {
+                    return .Some(vars[vi].tag);
+                }
+                vi++;
+            }
+        }
+        return .None;
+    }
+
+    function emit_signed_int_min_check(self: *Self, alloc: mem.Allocator, val_op: mir.MirOperand, ty: UInt32, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+        if (!self.mode.safety_checks() || !self.prog.types.is_signed_int(id: ty)) { return .Ok(()); }
+        var bits: UInt8 = 64u8;
+        if let .Int(bits: b, signed: _, is_ptr_sized: _) = self.prog.types.get(id: ty) {
+            bits = b;
+        }
+        const int_min: UInt64 = 1u64 << UInt64(value: bits - 1u8);
+        const vloc = self.new_temp(alloc: alloc, ty: ty, span: span)?;
+        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: vloc, ty: ty), rval: .Use(op: val_op))))?;
+        const is_min = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: is_min, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: vloc, ty: ty)), rhs: .ConstInt(val: int_min, ty: ty), checked: false),
+        )))?;
+        const ok_bb = self.fn_out.add_block(alloc: alloc)?;
+        const trap_bb = self.fn_out.add_block(alloc: alloc)?;
+        self.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: is_min, ty: tmz_sema.types.TY_BOOL)), then_bb: trap_bb, else_bb: ok_bb)));
+        self.cur_bb = trap_bb;
+        self.terminate(term: mir.MirTerm(span: span, kind: .Trap(msg_code: 4u32)));
+        self.cur_bb = ok_bb;
+        return .Ok(());
+    }
+
+    function emit_signed_div_ovf_check(self: *Self, alloc: mem.Allocator, lhs_op: mir.MirOperand, rhs_op: mir.MirOperand, ty: UInt32, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+        if (!self.mode.safety_checks() || !self.prog.types.is_signed_int(id: ty)) { return .Ok(()); }
+        var bits: UInt8 = 64u8;
+        if let .Int(bits: b, signed: _, is_ptr_sized: _) = self.prog.types.get(id: ty) {
+            bits = b;
+        }
+        const int_min: UInt64 = 1u64 << UInt64(value: bits - 1u8);
+        const neg_one: UInt64 = 0u64.wrapping_sub(other: 1u64);
+        const lloc = self.new_temp(alloc: alloc, ty: ty, span: span)?;
+        const rloc = self.new_temp(alloc: alloc, ty: ty, span: span)?;
+        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: lloc, ty: ty), rval: .Use(op: lhs_op))))?;
+        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: rloc, ty: ty), rval: .Use(op: rhs_op))))?;
+        const is_min = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: is_min, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: lloc, ty: ty)), rhs: .ConstInt(val: int_min, ty: ty), checked: false),
+        )))?;
+        const is_neg1 = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: is_neg1, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: rloc, ty: ty)), rhs: .ConstInt(val: neg_one, ty: ty), checked: false),
+        )))?;
+        const ovf = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: ovf, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(op: .BitAnd, lhs: .Copy(place: mir.MirPlace.of_local(local: is_min, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: is_neg1, ty: tmz_sema.types.TY_BOOL)), checked: false),
+        )))?;
+        const ok_bb = self.fn_out.add_block(alloc: alloc)?;
+        const trap_bb = self.fn_out.add_block(alloc: alloc)?;
+        self.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: ovf, ty: tmz_sema.types.TY_BOOL)), then_bb: trap_bb, else_bb: ok_bb)));
+        self.cur_bb = trap_bb;
+        self.terminate(term: mir.MirTerm(span: span, kind: .Trap(msg_code: 4u32)));
+        self.cur_bb = ok_bb;
+        return .Ok(());
+    }
+
+    function mark_place_addr_taken(self: *Self, pl: mir.MirPlace) {
+        if ((pl.local & 0x80000000u32) != 0u32) { return; }
+        const projs = self.fn_out.projs.as_slice();
+        var pi = 0usize;
+        for (pi < USize(value: pl.projs.count)) {
+            if (projs[USize(value: pl.projs.start) + pi] is .Deref) {
+                return;
+            }
+            pi++;
+        }
+        if let .Some(loc) = self.fn_out.locals.get_mut_ptr(index: USize(value: pl.local)) {
+            loc.is_addr_taken = true;
+        }
+    }
+
+    function find_loop_for_continue(self: *const Self, label: UInt32): option.Option<LoopTargets> {
+        var i = self.loops.len();
+        for (i > 0usize) {
+            i--;
+            const lt = self.loops.as_slice()[i];
+            if (lt.cont_bb == mir.NO_BB) { continue; }
+            if (label == tmz_core.intern.STR_EMPTY || lt.label == label) {
+                return .Some(lt);
+            }
+        }
+        return .None;
     }
 
     function find_loop(self: *const Self, label: UInt32): option.Option<LoopTargets> {
@@ -736,7 +883,7 @@ implement FuncBuilder {
                     }
                 }
                 if (!found_tag) {
-                    return .Ok(.ConstBool(val: true));
+                    return .Ok(.ConstBool(val: false));
                 }
                 const discr_loc = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_I32, span: pat.span)?;
                 self.push_stmt(alloc: alloc, st: mir.MirStmt(span: pat.span, kind: .Assign(
@@ -961,7 +1108,7 @@ implement FuncBuilder {
                 }
             }
             case .Defer(is_err: is_err, body: body): {
-                _ = self.defers.push(alloc: alloc, value: DeferEntry(stmt_idx: body, is_err: is_err))?;
+                _ = self.defers.push(alloc: alloc, value: DeferEntry(stmt_idx: body, is_err: is_err, scope_mark: self.scope_undo.len()))?;
             }
             case .Return(value: val): {
                 if (val != tmz_front.ast.NO_IDX) {
@@ -977,7 +1124,8 @@ implement FuncBuilder {
                     if (self.defers.as_slice()[di].is_err) { has_errdefer = true; break; }
                     di++;
                 }
-                if (has_errdefer && (self.prog.types.get(id: self.fn_out.ret_ty) is .Enum(_, _))) {
+                const err_tag_opt = if (has_errdefer) { self.find_err_variant_tag(ty: self.fn_out.ret_ty) } else { .None };
+                if let .Some(err_tag) = err_tag_opt {
                     const dloc = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_I32, span: st.span)?;
                     self.push_stmt(alloc: alloc, st: mir.MirStmt(span: st.span, kind: .Assign(
                         dest: mir.MirPlace.of_local(local: dloc, ty: tmz_sema.types.TY_I32),
@@ -986,7 +1134,7 @@ implement FuncBuilder {
                     const is_err_loc = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: st.span)?;
                     self.push_stmt(alloc: alloc, st: mir.MirStmt(span: st.span, kind: .Assign(
                         dest: mir.MirPlace.of_local(local: is_err_loc, ty: tmz_sema.types.TY_BOOL),
-                        rval: .Binary(op: .Ne, lhs: .Copy(place: mir.MirPlace.of_local(local: dloc, ty: tmz_sema.types.TY_I32)), rhs: .ConstInt(val: 0u64, ty: tmz_sema.types.TY_I32), checked: false),
+                        rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: dloc, ty: tmz_sema.types.TY_I32)), rhs: .ConstInt(val: UInt64(value: err_tag), ty: tmz_sema.types.TY_I32), checked: false),
                     )))?;
                     const err_bb = self.fn_out.add_block(alloc: alloc)?;
                     const ok_bb = self.fn_out.add_block(alloc: alloc)?;
@@ -1049,7 +1197,16 @@ implement FuncBuilder {
                 const cop = self.lower_pattern_match(alloc: alloc, pat_idx: pat, scrutinee: mir.MirPlace.of_local(local: scrut_loc, ty: cty), span: st.span)?;
                 self.terminate(term: mir.MirTerm(span: st.span, kind: .Branch(cond: cop, then_bb: body_bb, else_bb: exit_bb)));
 
-                _ = self.loops.push(alloc: alloc, value: LoopTargets(label: lbl, break_bb: exit_bb, cont_bb: cond_bb, defer_depth: self.defers.len(), result_local: mir.NO_LOCAL, result_ty: tmz_sema.types.TY_VOID))?;
+                var res_loc_w = mir.NO_LOCAL;
+                var res_ty_w = tmz_sema.types.TY_VOID;
+                if (self.loops.len() > 0usize) {
+                    const top_l = self.loops.as_slice()[self.loops.len() - 1usize];
+                    if (top_l.result_local != mir.NO_LOCAL && top_l.label == tmz_core.intern.STR_EMPTY && top_l.cont_bb == mir.NO_BB) {
+                        res_loc_w = top_l.result_local;
+                        res_ty_w = top_l.result_ty;
+                    }
+                }
+                _ = self.loops.push(alloc: alloc, value: LoopTargets(label: lbl, break_bb: exit_bb, cont_bb: cond_bb, defer_depth: self.defers.len(), result_local: res_loc_w, result_ty: res_ty_w))?;
                 self.cur_bb = body_bb;
                 self.lower_stmt(alloc: alloc, stmt_idx: body_s)?;
                 if (!self.cur_is_terminated()) { self.terminate(term: mir.MirTerm(span: st.span, kind: .Goto(target: cond_bb))); }
@@ -1098,6 +1255,7 @@ implement FuncBuilder {
                         self.arm_bind_mark = prev_arm_mark;
                     }
                     self.cur_bb = body_bb;
+                    const arm_defer_mark = self.defers.len();
                     var si = 0usize;
                     for (si < USize(value: sc.body_stmts.count)) {
                         if (self.cur_is_terminated()) { break; }
@@ -1106,8 +1264,12 @@ implement FuncBuilder {
                         si++;
                     }
                     if (!self.cur_is_terminated()) {
+                        if (self.defers.len() > arm_defer_mark) {
+                            self.emit_defers_down_to(alloc: alloc, target_depth: arm_defer_mark, is_err_exit: false)?;
+                        }
                         self.terminate(term: mir.MirTerm(span: sc.span, kind: .Goto(target: join_bb)));
                     }
+                    self.defers.truncate(new_len: arm_defer_mark);
                     self.restore_scope(alloc: alloc, mark: smark)?;
                     self.cur_bb = next_case_bb;
                     ci++;
@@ -1321,18 +1483,22 @@ implement FuncBuilder {
                 }
             }
             case .Continue(label: lbl): {
-                if let .Some(lt) = self.find_loop(label: lbl) {
+                if let .Some(lt) = self.find_loop_for_continue(label: lbl) {
                     self.emit_defers_down_to(alloc: alloc, target_depth: lt.defer_depth, is_err_exit: false)?;
                     self.terminate(term: mir.MirTerm(span: st.span, kind: .Goto(target: lt.cont_bb)));
                 }
             }
             case .Assign(op: op, target: tgt, value: val): {
-                const rhs = self.lower_expr(alloc: alloc, expr_idx: val)?;
                 const dst = self.lower_place(alloc: alloc, expr_idx: tgt)?;
+                const rhs = self.lower_expr(alloc: alloc, expr_idx: val)?;
                 if (op is .Assign) {
                     self.push_stmt(alloc: alloc, st: mir.MirStmt(span: st.span, kind: .Assign(dest: dst, rval: .Use(op: rhs))))?;
                 } else {
                     const bop = compound_to_binop(op: op);
+                    if (self.mode.safety_checks() && !self.prog.types.is_float(id: dst.ty) && (bop is .Div || bop is .Rem)) {
+                        self.push_stmt(alloc: alloc, st: mir.MirStmt(span: st.span, kind: .DivZeroCheck(divisor: rhs)))?;
+                        self.emit_signed_div_ovf_check(alloc: alloc, lhs_op: .Copy(place: dst), rhs_op: rhs, ty: dst.ty, span: st.span)?;
+                    }
                     const checked = self.mode.safety_checks() && (bop is .Add || bop is .Sub || bop is .Mul || bop is .Div || bop is .Rem);
                     self.push_stmt(alloc: alloc, st: mir.MirStmt(span: st.span, kind: .Assign(
                         dest: dst, rval: .Binary(op: bop, lhs: .Copy(place: dst), rhs: rhs, checked: checked),
@@ -1433,9 +1599,7 @@ implement FuncBuilder {
                 const imap_key = (UInt64(value: self.inst_id) << 32u64) | UInt64(value: expr_idx);
                 if let .Some(idx_inst) = self.unit.call_targets.get(key: imap_key) {
                     // User-defined `Index` / `IndexMut` method call: `idx_inst(&base, idx_op).*`!
-                    if let .Some(loc) = self.fn_out.locals.get_mut_ptr(index: USize(value: base.local)) {
-                        loc.is_addr_taken = true;
-                    }
+                    self.mark_place_addr_taken(pl: base);
                     const bptr_ty = self.prog.types.intern_ptr(alloc: alloc, elem: base.ty, is_const: false)?;
                     const bptr_tmp = self.new_temp(alloc: alloc, ty: bptr_ty, span: expr.span)?;
                     self.push_stmt(alloc: alloc, st: mir.MirStmt(span: expr.span, kind: .Assign(
@@ -1667,14 +1831,34 @@ implement FuncBuilder {
             case .Unary(op: op, operand: op_idx): {
                 if (op is .AddrOf) {
                     const pl = self.lower_place(alloc: alloc, expr_idx: op_idx)?;
-                    if let .Some(loc) = self.fn_out.locals.get_mut_ptr(index: USize(value: pl.local)) {
-                        loc.is_addr_taken = true;
-                    }
+                    self.mark_place_addr_taken(pl: pl);
+                    const is_mut_ref = switch (self.prog.types.get(id: ety)) {
+                        case .Pointer(elem: _, is_const: c): !c
+                        default: true
+                    };
                     const tmp = self.new_temp(alloc: alloc, ty: ety, span: expr.span)?;
-                    self.push_stmt(alloc: alloc, st: mir.MirStmt(span: expr.span, kind: .Assign(dest: mir.MirPlace.of_local(local: tmp, ty: ety), rval: .Ref(place: pl, is_mut: true))))?;
+                    self.push_stmt(alloc: alloc, st: mir.MirStmt(span: expr.span, kind: .Assign(dest: mir.MirPlace.of_local(local: tmp, ty: ety), rval: .Ref(place: pl, is_mut: is_mut_ref))))?;
                     return .Ok(.Move(place: mir.MirPlace.of_local(local: tmp, ty: ety)));
                 }
+                if (op is .Neg && self.prog.types.is_signed_int(id: ety)) {
+                    // Fold literal `-INT_MIN` (e.g. `-9223372036854775808i64`) directly to its
+                    // two's-complement bit pattern instead of emitting a trapping runtime negation.
+                    const op_expr = self.prog.modules.as_slice()[USize(value: self.mod_id)].ast.exprs.as_slice()[USize(value: op_idx)];
+                    if let .IntLit(val: lit_v, suffix: _) = op_expr.kind {
+                        var bits: UInt8 = 64u8;
+                        if let .Int(bits: b, signed: _, is_ptr_sized: _) = self.prog.types.get(id: ety) {
+                            bits = b;
+                        }
+                        const int_min: UInt64 = 1u64 << UInt64(value: bits - 1u8);
+                        if (lit_v == int_min) {
+                            return .Ok(.ConstInt(val: int_min, ty: ety));
+                        }
+                    }
+                }
                 const o = self.lower_expr(alloc: alloc, expr_idx: op_idx)?;
+                if (op is .Neg) {
+                    self.emit_signed_int_min_check(alloc: alloc, val_op: o, ty: ety, span: expr.span)?;
+                }
                 const tmp = self.new_temp(alloc: alloc, ty: ety, span: expr.span)?;
                 self.push_stmt(alloc: alloc, st: mir.MirStmt(span: expr.span, kind: .Assign(dest: mir.MirPlace.of_local(local: tmp, ty: ety), rval: .Unary(op: op, operand: o))))?;
                 return .Ok(.Move(place: mir.MirPlace.of_local(local: tmp, ty: ety)));
@@ -1739,10 +1923,23 @@ implement FuncBuilder {
                         return .Ok(.ConstInt(val: 64u64, ty: tmz_sema.types.TY_USIZE));
                     }
                     if (mstr == "arch" || mstr == "os") {
+                        var ttag: UInt16 = 0u16;
+                        if let .Enum(def_id: edid, type_args: _) = self.prog.types.get(id: ety) {
+                            const want = if (mstr == "arch") { "X86_64" } else { "Linux" };
+                            const vars = self.prog.enums.as_slice()[USize(value: edid)].variants.as_slice();
+                            var vi = 0usize;
+                            for (vi < len(value: vars)) {
+                                if (self.interner.get(id: vars[vi].name) == want) {
+                                    ttag = vars[vi].tag;
+                                    break;
+                                }
+                                vi++;
+                            }
+                        }
                         const tmp = self.new_temp(alloc: alloc, ty: ety, span: expr.span)?;
                         self.push_stmt(alloc: alloc, st: mir.MirStmt(span: expr.span, kind: .Assign(
                             dest: mir.MirPlace.of_local(local: tmp, ty: ety),
-                            rval: .Aggregate(agg_kind: 1u8, tag: 0u16, elems: tmz_front.ast.IdxRange.empty(), ty: ety),
+                            rval: .Aggregate(agg_kind: 1u8, tag: ttag, elems: tmz_front.ast.IdxRange.empty(), ty: ety),
                         )))?;
                         return .Ok(.Move(place: mir.MirPlace.of_local(local: tmp, ty: ety)));
                     }
@@ -1783,6 +1980,7 @@ implement FuncBuilder {
                     return self.lower_block_or_expr_val(alloc: alloc, stmt_idx: body_s);
                 }
                 const res_loc = self.new_temp(alloc: alloc, ty: ety, span: expr.span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: expr.span, kind: .Assign(dest: mir.MirPlace.of_local(local: res_loc, ty: ety), rval: .ZeroInit(ty: ety))))?;
                 const exit_bb = self.fn_out.add_block(alloc: alloc)?;
                 _ = self.loops.push(alloc: alloc, value: LoopTargets(
                     label: lbl, break_bb: exit_bb, cont_bb: mir.NO_BB,
@@ -1799,6 +1997,7 @@ implement FuncBuilder {
             }
             case .LoopExpr(loop_stmt: ls): {
                 const res_loc = self.new_temp(alloc: alloc, ty: ety, span: expr.span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: expr.span, kind: .Assign(dest: mir.MirPlace.of_local(local: res_loc, ty: ety), rval: .ZeroInit(ty: ety))))?;
                 const exit_bb = self.fn_out.add_block(alloc: alloc)?;
                 _ = self.loops.push(alloc: alloc, value: LoopTargets(
                     label: tmz_core.intern.STR_EMPTY, break_bb: exit_bb, cont_bb: mir.NO_BB,
@@ -1901,7 +2100,7 @@ implement FuncBuilder {
                         case .ConstInt(val: _, ty: t): t
                         case .ConstFloat(bits: _, ty: t): t
                         case .ConstBool(val: _): tmz_sema.types.TY_BOOL
-                        case .ConstBytes(sym: _, len: _): tmz_sema.types.TY_CONST_BYTES
+                        case .ConstBytes(bytes: _): tmz_sema.types.TY_CONST_BYTES
                         default: tmz_sema.types.TY_VOID
                     };
                     if (rty != tmz_sema.types.TY_VOID) {
@@ -2135,6 +2334,7 @@ implement FuncBuilder {
         }
         if (self.mode.safety_checks() && !self.prog.types.is_float(id: lty) && (op is .Div || op is .Rem)) {
             self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .DivZeroCheck(divisor: rhs)))?;
+            self.emit_signed_div_ovf_check(alloc: alloc, lhs_op: lhs, rhs_op: rhs, ty: lty, span: span)?;
         }
         if (self.mode.safety_checks() && (op is .Shl || op is .Shr)) {
             var bw: UInt64 = 64u64;
@@ -2143,8 +2343,16 @@ implement FuncBuilder {
             }
             const rloc = self.new_temp(alloc: alloc, ty: rty, span: span)?;
             self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: rloc, ty: rty), rval: .Use(op: rhs))))?;
-            const ok_sh = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
-            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_sh, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Lt, lhs: .Copy(place: mir.MirPlace.of_local(local: rloc, ty: rty)), rhs: .ConstInt(val: bw, ty: rty), checked: false))))?;
+            const lt_bw = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: lt_bw, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Lt, lhs: .Copy(place: mir.MirPlace.of_local(local: rloc, ty: rty)), rhs: .ConstInt(val: bw, ty: rty), checked: false))))?;
+            var ok_sh = lt_bw;
+            if (self.prog.types.is_signed_int(id: rty)) {
+                // Reject negative shift amounts (which satisfy signed `< bw` and would bypass bounds check).
+                const ge0 = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ge0, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Ge, lhs: .Copy(place: mir.MirPlace.of_local(local: rloc, ty: rty)), rhs: .ConstInt(val: 0u64, ty: rty), checked: false))))?;
+                ok_sh = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_sh, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .BitAnd, lhs: .Copy(place: mir.MirPlace.of_local(local: ge0, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: lt_bw, ty: tmz_sema.types.TY_BOOL)), checked: false))))?;
+            }
             const ok_bb = self.fn_out.add_block(alloc: alloc)?;
             const trap_bb = self.fn_out.add_block(alloc: alloc)?;
             self.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: ok_sh, ty: tmz_sema.types.TY_BOOL)), then_bb: ok_bb, else_bb: trap_bb)));
@@ -2202,6 +2410,8 @@ implement FuncBuilder {
             if (!self.cur_is_terminated()) {
                 self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: res_loc, ty: ety), rval: .Use(op: ev))))?;
             }
+        } else {
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: res_loc, ty: ety), rval: .ZeroInit(ty: ety))))?;
         }
         if (!self.cur_is_terminated()) { self.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: join_bb))); }
 
@@ -2256,6 +2466,7 @@ implement FuncBuilder {
                 self.arm_bind_mark = prev_arm_mark;
             }
             self.cur_bb = body_bb;
+            const arm_defer_mark = self.defers.len();
             if (sc.body_expr != tmz_front.ast.NO_IDX) {
                 const bv = self.lower_expr(alloc: alloc, expr_idx: sc.body_expr)?;
                 if (!self.cur_is_terminated()) {
@@ -2278,8 +2489,12 @@ implement FuncBuilder {
                 }
             }
             if (!self.cur_is_terminated()) {
+                if (self.defers.len() > arm_defer_mark) {
+                    self.emit_defers_down_to(alloc: alloc, target_depth: arm_defer_mark, is_err_exit: false)?;
+                }
                 self.terminate(term: mir.MirTerm(span: sc.span, kind: .Goto(target: join_bb)));
             }
+            self.defers.truncate(new_len: arm_defer_mark);
             self.restore_scope(alloc: alloc, mark: smark)?;
             self.cur_bb = next_case_bb;
             ci++;
@@ -2919,20 +3134,36 @@ implement FuncBuilder {
                     max_v = (1u64 << UInt64(value: b)) - 1u64;
                 }
             }
-            const src_signed = self.prog.types.is_signed_int(id: src_ty);
-            const cond_l = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
-            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: cond_l, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Le, lhs: .Copy(place: mir.MirPlace.of_local(local: sloc, ty: src_ty)), rhs: .ConstInt(val: max_v, ty: src_ty), checked: false))))?;
-            var ok_cond = cond_l;
-            if (src_signed && !dst_signed) {
-                const ge0 = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
-                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ge0, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Ge, lhs: .Copy(place: mir.MirPlace.of_local(local: sloc, ty: src_ty)), rhs: .ConstInt(val: 0u64, ty: src_ty), checked: false))))?;
-                ok_cond = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
-                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_cond, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .BitAnd, lhs: .Copy(place: mir.MirPlace.of_local(local: cond_l, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: ge0, ty: tmz_sema.types.TY_BOOL)), checked: false))))?;
-            } else if (src_signed && dst_signed && dst_bits < 64u8) {
-                const ge_min = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
-                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ge_min, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Ge, lhs: .Copy(place: mir.MirPlace.of_local(local: sloc, ty: src_ty)), rhs: .ConstInt(val: min_v, ty: src_ty), checked: false))))?;
-                ok_cond = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
-                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_cond, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .BitAnd, lhs: .Copy(place: mir.MirPlace.of_local(local: cond_l, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: ge_min, ty: tmz_sema.types.TY_BOOL)), checked: false))))?;
+            var src_signed = false;
+            var src_bits: UInt8 = 64u8;
+            if let .Int(bits: sb, signed: ss, is_ptr_sized: _) = self.prog.types.get(id: src_ty) {
+                src_signed = ss;
+                src_bits = sb;
+            }
+            // Width- & signedness-aware range check so e.g. `i8 -> u64` never compares `sloc <= -1`.
+            const need_lower = src_signed && ((!dst_signed) || (dst_bits < src_bits));
+            const need_upper = if (src_signed && !dst_signed) {
+                dst_bits < src_bits
+            } else if (!src_signed && dst_signed) {
+                dst_bits <= src_bits
+            } else {
+                dst_bits < src_bits
+            };
+            var ok_cond = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+            if (!need_lower && !need_upper) {
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_cond, ty: tmz_sema.types.TY_BOOL), rval: .Use(op: .ConstBool(val: true)))))?;
+            } else if (need_lower && !need_upper) {
+                const lo_bound = if (!dst_signed) { 0u64 } else { min_v };
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_cond, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Ge, lhs: .Copy(place: mir.MirPlace.of_local(local: sloc, ty: src_ty)), rhs: .ConstInt(val: lo_bound, ty: src_ty), checked: false))))?;
+            } else if (!need_lower && need_upper) {
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_cond, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Le, lhs: .Copy(place: mir.MirPlace.of_local(local: sloc, ty: src_ty)), rhs: .ConstInt(val: max_v, ty: src_ty), checked: false))))?;
+            } else {
+                const lo_bound = if (!dst_signed) { 0u64 } else { min_v };
+                const cond_hi = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: cond_hi, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Le, lhs: .Copy(place: mir.MirPlace.of_local(local: sloc, ty: src_ty)), rhs: .ConstInt(val: max_v, ty: src_ty), checked: false))))?;
+                const cond_lo = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: cond_lo, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Ge, lhs: .Copy(place: mir.MirPlace.of_local(local: sloc, ty: src_ty)), rhs: .ConstInt(val: lo_bound, ty: src_ty), checked: false))))?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: ok_cond, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .BitAnd, lhs: .Copy(place: mir.MirPlace.of_local(local: cond_hi, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: cond_lo, ty: tmz_sema.types.TY_BOOL)), checked: false))))?;
             }
             const some_bb = self.fn_out.add_block(alloc: alloc)?;
             const none_bb = self.fn_out.add_block(alloc: alloc)?;
@@ -2989,6 +3220,68 @@ implement FuncBuilder {
             const some_bb = self.fn_out.add_block(alloc: alloc)?;
             const join_bb = self.fn_out.add_block(alloc: alloc)?;
             self.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: ovf_l, ty: tmz_sema.types.TY_BOOL)), then_bb: none_bb, else_bb: some_bb)));
+            self.cur_bb = none_bb;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: tmp, ty: ety), rval: .Aggregate(agg_kind: 1u8, tag: 1u16, elems: tmz_front.ast.IdxRange.empty(), ty: ety))))?;
+            self.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: join_bb)));
+            self.cur_bb = some_bb;
+            var one_op: [1usize]mir.MirOperand = [1usize]mir.MirOperand{.Copy(place: mir.MirPlace.of_local(local: rloc, ty: target_int))};
+            const some_r = self.fn_out.push_ops(alloc: alloc, ops: one_op[0usize:1usize])?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: tmp, ty: ety), rval: .Aggregate(agg_kind: 1u8, tag: 0u16, elems: some_r, ty: ety))))?;
+            self.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: join_bb)));
+            self.cur_bb = join_bb;
+        } else if (mstr == "checked_mul" && len(value: aops) >= 2usize) {
+            const aloc = self.new_temp(alloc: alloc, ty: target_int, span: span)?;
+            const bloc = self.new_temp(alloc: alloc, ty: target_int, span: span)?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: aloc, ty: target_int), rval: .Use(op: aops[0usize]))))?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: bloc, ty: target_int), rval: .Use(op: aops[1usize]))))?;
+            const rloc = self.new_temp(alloc: alloc, ty: target_int, span: span)?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: rloc, ty: target_int), rval: .Binary(op: .Mul, lhs: .Copy(place: mir.MirPlace.of_local(local: aloc, ty: target_int)), rhs: .Copy(place: mir.MirPlace.of_local(local: bloc, ty: target_int)), checked: false))))?;
+            var is_signed = false;
+            var bits: UInt8 = 64u8;
+            if let .Int(bits: b, signed: s, is_ptr_sized: _) = self.prog.types.get(id: target_int) {
+                is_signed = s;
+                bits = b;
+            }
+            const a_nz_bb = self.fn_out.add_block(alloc: alloc)?;
+            const div_chk_bb = self.fn_out.add_block(alloc: alloc)?;
+            const none_bb = self.fn_out.add_block(alloc: alloc)?;
+            const some_bb = self.fn_out.add_block(alloc: alloc)?;
+            const join_bb = self.fn_out.add_block(alloc: alloc)?;
+            const a_nz = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: a_nz, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Ne, lhs: .Copy(place: mir.MirPlace.of_local(local: aloc, ty: target_int)), rhs: .ConstInt(val: 0u64, ty: target_int), checked: false))))?;
+            self.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: a_nz, ty: tmz_sema.types.TY_BOOL)), then_bb: a_nz_bb, else_bb: some_bb)));
+            self.cur_bb = a_nz_bb;
+            if (is_signed) {
+                const int_min: UInt64 = 1u64 << UInt64(value: bits - 1u8);
+                const neg_one: UInt64 = 0u64.wrapping_sub(other: 1u64);
+                const a_m1 = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                const b_min = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                const m1_min = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: a_m1, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: aloc, ty: target_int)), rhs: .ConstInt(val: neg_one, ty: target_int), checked: false))))?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: b_min, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: bloc, ty: target_int)), rhs: .ConstInt(val: int_min, ty: target_int), checked: false))))?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: m1_min, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .BitAnd, lhs: .Copy(place: mir.MirPlace.of_local(local: a_m1, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: b_min, ty: tmz_sema.types.TY_BOOL)), checked: false))))?;
+                // Also guard `rloc == INT_MIN && aloc == -1` before dividing `rloc / aloc`!
+                const r_min = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                const r_m1_min = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                const bad_div = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: r_min, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: rloc, ty: target_int)), rhs: .ConstInt(val: int_min, ty: target_int), checked: false))))?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: r_m1_min, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .BitAnd, lhs: .Copy(place: mir.MirPlace.of_local(local: a_m1, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: r_min, ty: tmz_sema.types.TY_BOOL)), checked: false))))?;
+                self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: bad_div, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .BitOr, lhs: .Copy(place: mir.MirPlace.of_local(local: m1_min, ty: tmz_sema.types.TY_BOOL)), rhs: .Copy(place: mir.MirPlace.of_local(local: r_m1_min, ty: tmz_sema.types.TY_BOOL)), checked: false))))?;
+                // Wait: (-1) * INT_MIN overflows, whereas (-1) * (-INT_MIN) is impossible; if r_min && a_m1, then since r = (-1)*b, b = INT_MIN anyway!
+                // Wait: if a == -1 and r == INT_MIN, b == INT_MIN -> overflow (handled by m1_min); safe to divide only when !bad_div.
+                const ok_div_bb = self.fn_out.add_block(alloc: alloc)?;
+                self.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: bad_div, ty: tmz_sema.types.TY_BOOL)), then_bb: none_bb, else_bb: ok_div_bb)));
+                self.cur_bb = ok_div_bb;
+                self.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: div_chk_bb)));
+            } else {
+                self.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: div_chk_bb)));
+            }
+            self.cur_bb = div_chk_bb;
+            const q_loc = self.new_temp(alloc: alloc, ty: target_int, span: span)?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: q_loc, ty: target_int), rval: .Binary(op: .Div, lhs: .Copy(place: mir.MirPlace.of_local(local: rloc, ty: target_int)), rhs: .Copy(place: mir.MirPlace.of_local(local: aloc, ty: target_int)), checked: false))))?;
+            const mul_ok = self.new_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+            self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: mul_ok, ty: tmz_sema.types.TY_BOOL), rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: q_loc, ty: target_int)), rhs: .Copy(place: mir.MirPlace.of_local(local: bloc, ty: target_int)), checked: false))))?;
+            self.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: mul_ok, ty: tmz_sema.types.TY_BOOL)), then_bb: some_bb, else_bb: none_bb)));
             self.cur_bb = none_bb;
             self.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: tmp, ty: ety), rval: .Aggregate(agg_kind: 1u8, tag: 1u16, elems: tmz_front.ast.IdxRange.empty(), ty: ety))))?;
             self.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: join_bb)));

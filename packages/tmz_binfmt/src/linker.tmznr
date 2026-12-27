@@ -1088,6 +1088,7 @@ public function link_inputs(
     populate_got_entries(alloc: alloc, objects: &objects, lay: &lay, globals: &globals, pie_relocs: &pie_relocs)?;
     apply_all_relocations(alloc: alloc, objects: &objects, lay: &lay, globals: &globals, pie_relocs: &pie_relocs)?;
     populate_eh_frame_hdr(alloc: alloc, lay: &lay)?;
+    finalize_sframe_after_reloc(alloc: alloc, lay: &lay)?;
 
     // 9. Patch .rela.dyn and .dynamic for Static-PIE
     if (lay.pie) {
@@ -1983,6 +1984,113 @@ function count_eh_fdes(data: []const Byte): USize {
     return count;
 }
 
+type SFrameSortRec struct {
+    fn_vaddr: Int64
+    func_size: UInt32
+    fre_off: UInt32
+}
+
+/// Re-sorts `.sframe` V3 FDE entries by their **relocated** function virtual address
+/// using signed 64-bit PC-relative math (`fn_vaddr = field_vaddr + sfdi_func_start_offset`),
+/// recomputes each entry's PC-relative offset for its final index slot, and sets
+/// `SFRAME_FLAG_FDE_SORTED`.
+function finalize_sframe_after_reloc(alloc: mem.Allocator, lay: *LinkLayout): result.Result<Void, LinkError> {
+    if (!lay.has_sframe || lay.sframe_size < UInt64(value: dwarf5.SFRAME_HEADER_SIZE)) {
+        return .Ok(());
+    }
+    const sf_start = USize(value: lay.sframe_off);
+    const sf_end = sf_start + USize(value: lay.sframe_size);
+    if (sf_end > lay.rodata.len()) { return .Ok(()); }
+    const ro = lay.rodata.as_slice()[sf_start:sf_end];
+    const parsed_opt = dwarf5.parse_sframe_v3(data: ro);
+    var parsed = dwarf5.SFrameV3Parsed(flags: 0u8, abi: 0u8, fixed_fp: 0u8, fixed_ra: 0u8, num_fdes: 0u32, num_fres: 0u32, fde_start: 0usize, fde_len: 0usize, fre_start: 0usize, fre_len: 0usize);
+    switch (parsed_opt) {
+        case .Some(value: p): { parsed = p; }
+        case .None: { return .Ok(()); }
+    }
+    const nf = USize(value: parsed.num_fdes);
+    if (nf == 0usize) { return .Ok(()); }
+    const is_pcrel = (parsed.flags & dwarf5.SFRAME_FLAG_FDE_FUNC_START_PCREL) != 0u8;
+    const sf_vaddr = lay.rodata_vaddr + lay.sframe_off;
+
+    var recs = collections.vec_empty<SFrameSortRec>();
+    defer recs.deinit(alloc: alloc);
+    var fi = 0usize;
+    for (fi < nf) {
+        const off = parsed.fde_start + fi * dwarf5.SFRAME_FDE_IDX_V3_SIZE;
+        const raw_off = Int64.bit_cast(value: encoding.read_u64_le(src: ro[off:off + 8usize]));
+        const fsz = encoding.read_u32_le(src: ro[off + 8usize:off + 12usize]);
+        const fre_off = encoding.read_u32_le(src: ro[off + 12usize:off + 16usize]);
+        const base_vaddr = if (is_pcrel) {
+            Int64.bit_cast(value: sf_vaddr + UInt64(value: off))
+        } else {
+            Int64.bit_cast(value: sf_vaddr)
+        };
+        const fn_vaddr = base_vaddr + raw_off;
+        _ = recs.push(alloc: alloc, value: SFrameSortRec(fn_vaddr: fn_vaddr, func_size: fsz, fre_off: fre_off))?;
+        fi++;
+    }
+
+    // Heapsort by ascending signed `fn_vaddr`
+    if (nf > 1usize) {
+        const rs = recs.as_mut_slice();
+        var s = nf / 2usize;
+        for (s > 0usize) {
+            s--;
+            var root = s;
+            for (true) {
+                const left = root * 2usize + 1usize;
+                if (left >= nf) { break; }
+                var largest = root;
+                if (rs[left].fn_vaddr > rs[largest].fn_vaddr) { largest = left; }
+                const right = left + 1usize;
+                if (right < nf && rs[right].fn_vaddr > rs[largest].fn_vaddr) { largest = right; }
+                if (largest == root) { break; }
+                const tmp = rs[root]; rs[root] = rs[largest]; rs[largest] = tmp;
+                root = largest;
+            }
+        }
+        var end = nf;
+        for (end > 1usize) {
+            end--;
+            const tmp = rs[0usize]; rs[0usize] = rs[end]; rs[end] = tmp;
+            var root = 0usize;
+            for (true) {
+                const left = root * 2usize + 1usize;
+                if (left >= end) { break; }
+                var largest = root;
+                if (rs[left].fn_vaddr > rs[largest].fn_vaddr) { largest = left; }
+                const right = left + 1usize;
+                if (right < end && rs[right].fn_vaddr > rs[largest].fn_vaddr) { largest = right; }
+                if (largest == root) { break; }
+                const t2 = rs[root]; rs[root] = rs[largest]; rs[largest] = t2;
+                root = largest;
+            }
+        }
+    }
+
+    // Write sorted entries back with recomputed PC-relative `int64_t` offsets.
+    const mut_ro = lay.rodata.as_mut_slice();
+    fi = 0usize;
+    for (fi < nf) {
+        const rec = recs.as_slice()[fi];
+        const rel_off = parsed.fde_start + fi * dwarf5.SFRAME_FDE_IDX_V3_SIZE;
+        const base_vaddr = if (is_pcrel) {
+            Int64.bit_cast(value: sf_vaddr + UInt64(value: rel_off))
+        } else {
+            Int64.bit_cast(value: sf_vaddr)
+        };
+        const new_off = UInt64.bit_cast(value: rec.fn_vaddr - base_vaddr);
+        const dst = sf_start + rel_off;
+        encoding.write_u64_le(dst: mut_ro[dst:dst + 8usize], value: new_off);
+        encoding.write_u32_le(dst: mut_ro[dst + 8usize:dst + 12usize], value: rec.func_size);
+        encoding.write_u32_le(dst: mut_ro[dst + 12usize:dst + 16usize], value: rec.fre_off);
+        fi++;
+    }
+    mut_ro[sf_start + 3usize] = parsed.flags | dwarf5.SFRAME_FLAG_FDE_SORTED;
+    return .Ok(());
+}
+
 function populate_eh_frame_hdr(alloc: mem.Allocator, lay: *LinkLayout): result.Result<Void, LinkError> {
     if (!lay.has_eh_frame_hdr || lay.eh_frame_size == 0u64) { return .Ok(()); }
     const eh_base = lay.rodata_vaddr + lay.eh_frame_off;
@@ -2172,8 +2280,8 @@ function merge_sframe_sections(
             for (fi_chk < total_fdes_u) {
                 const prev_off = (fi_chk - 1usize) * dwarf5.SFRAME_FDE_IDX_V3_SIZE;
                 const cur_off = fi_chk * dwarf5.SFRAME_FDE_IDX_V3_SIZE;
-                const prev_pc = encoding.read_u64_le(src: fdes.as_slice()[prev_off:prev_off + 8usize]);
-                const cur_pc = encoding.read_u64_le(src: fdes.as_slice()[cur_off:cur_off + 8usize]);
+                const prev_pc = Int64.bit_cast(value: encoding.read_u64_le(src: fdes.as_slice()[prev_off:prev_off + 8usize]));
+                const cur_pc = Int64.bit_cast(value: encoding.read_u64_le(src: fdes.as_slice()[cur_off:cur_off + 8usize]));
                 if (cur_pc < prev_pc) {
                     fde_sorted = false;
                     break;

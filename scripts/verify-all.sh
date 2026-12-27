@@ -233,6 +233,69 @@ function main(): Int32 {
           dw_r.returncode == 0 and "DW_TAG_subprogram" in dw_r.stdout.decode()
           and fr_r.returncode == 0 and "CIE" in fr_r.stdout.decode())
 
+    # Strict binary structure checks for SFrame V3 (`sframe_func_desc_attr` 5B + signed PC-rel sorted FDEs)
+    # and DWARF 5 `.debug_names` (`augmentation_string_size % 4 == 0`).
+    def find_section_bytes(elf_path, target_name):
+        import struct
+        data = open(elf_path, "rb").read()
+        e_shoff = struct.unpack_from("<Q", data, 40)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+        sh_str_off = struct.unpack_from("<Q", data, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+        for i in range(e_shnum):
+            base = e_shoff + i * e_shentsize
+            name_off = struct.unpack_from("<I", data, base)[0]
+            end = data.index(b"\0", sh_str_off + name_off)
+            nm = data[sh_str_off + name_off:end].decode("ascii", "replace")
+            if nm == target_name:
+                sh_addr = struct.unpack_from("<Q", data, base + 16)[0]
+                sh_off = struct.unpack_from("<Q", data, base + 24)[0]
+                sh_size = struct.unpack_from("<Q", data, base + 32)[0]
+                return sh_addr, data[sh_off:sh_off + sh_size]
+        return None, None
+
+    sf_addr, sf_bytes = find_section_bytes(pie_bin, ".sframe")
+    sf_ok = False
+    sf_detail = "missing .sframe"
+    if sf_bytes is not None and len(sf_bytes) >= 28:
+        import struct
+        magic, ver, flags, abi, fixed_fp, fixed_ra, aux_len = struct.unpack_from("<HBBBBBB", sf_bytes, 0)
+        num_fdes, num_fres, fre_len, fde_off, fre_off = struct.unpack_from("<IIIII", sf_bytes, 8)
+        hdr_end = 28 + aux_len
+        fde_start = hdr_end + fde_off
+        fre_start = hdr_end + fre_off
+        fde_end = fde_start + num_fdes * 16
+        fre_end = fre_start + fre_len
+        disjoint = (fde_end <= fre_start or fre_end <= fde_start)
+        pcs = []
+        attr_sum = 0
+        attrs_ok = True
+        for i in range(num_fdes):
+            fo = fde_start + i * 16
+            rel_pc, fsz, func_fre_off = struct.unpack_from("<qII", sf_bytes, fo)
+            fn_pc = (sf_addr + fo + rel_pc) if (flags & 0x04) else (sf_addr + rel_pc)
+            pcs.append(fn_pc)
+            ao = fre_start + func_fre_off
+            if ao + 5 > fre_end:
+                attrs_ok = False
+                break
+            nfre, info, info2, rep_sz = struct.unpack_from("<HBBB", sf_bytes, ao)
+            attr_sum += nfre
+        sorted_ok = all(pcs[i] <= pcs[i + 1] for i in range(len(pcs) - 1))
+        sf_ok = (magic == 0xdee2 and ver == 3 and num_fdes > 0 and disjoint and attrs_ok and attr_sum == num_fres and sorted_ok and (flags & 0x01) != 0 and (flags & 0x04) != 0)
+        sf_detail = f"magic={magic:#x} ver={ver} fdes={num_fdes} fres={num_fres} attr_sum={attr_sum} sorted={sorted_ok} disjoint={disjoint}"
+    check("SFrame V3 structural decode (attr5 + signed PC-rel sorted)", sf_ok, sf_detail)
+
+    # Check `.debug_names` augmentation_string_size alignment (offset 32 in DWARF 5 §6.1.1.4.1 header)
+    _, dn_bytes = find_section_bytes(pie_bin, ".debug_names")
+    dn_ok = False
+    dn_detail = "missing .debug_names"
+    if dn_bytes is not None and len(dn_bytes) >= 36:
+        import struct
+        aug_sz = struct.unpack_from("<I", dn_bytes, 32)[0]
+        dn_ok = (aug_sz % 4 == 0 and 36 + aug_sz <= len(dn_bytes))
+        dn_detail = f"augmentation_string_size={aug_sz}"
+    check("DWARF 5 .debug_names augmentation_string_size % 4 == 0", dn_ok, dn_detail)
+
     nopie_bin = os.path.join(TMP, "sec_nopie")
     r = run([BIN, "compile", sec_src, "-o", nopie_bin, "--mode=debug", "--no-pie"])
     check("--no-pie ET_EXEC & exit==42",
@@ -252,11 +315,15 @@ function main(): Int32 {
     check("Stack Protector Canary smash abort (rc==134)", r.returncode == 0 and run([can_bin]).returncode == 134)
 
     gc_src = os.path.join(TMP, "gc.tmznr")
-    open(gc_src, "w").write('function dead_func(): Int32 { const s = "DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999"; return Int32.truncate(value: len(value: s)); }\nfunction main(): Int32 { return 0i32; }\n')
+    open(gc_src, "w").write('function dead_func(): Int32 { const s = "DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999"; return Int32.truncate(value: len(value: s)); }\nfunction live_func(): Int32 { return 7i32; }\nfunction main(): Int32 { return live_func() - 7i32; }\n')
     gc_bin = os.path.join(TMP, "gc_bin")
     r = run([BIN, "compile", gc_src, "-o", gc_bin, "--mode=release-safe", "--gc-sections"])
-    check("--gc-sections strips dead rodata & runs",
-          r.returncode == 0 and b"DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999" not in open(gc_bin, "rb").read() and run([gc_bin]).returncode == 0)
+    gc_syms = run(["readelf", "-sW", gc_bin]).stdout.decode()
+    check("--gc-sections strips dead rodata & dead_func code",
+          r.returncode == 0
+          and b"DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999" not in open(gc_bin, "rb").read()
+          and "dead_func" not in gc_syms
+          and run([gc_bin]).returncode == 0)
 
     sd_bin = os.path.join(TMP, "sd_bin")
     sd_dbg = os.path.join(TMP, "sd_bin.debug")
