@@ -11,28 +11,31 @@
   body: (block) @function.inner) @function.outer
 
 (type_declaration
-  body: (struct_type) @class.inner) @class.outer
+  (struct_type) @class.inner) @class.outer
 
 (type_declaration
-  body: (enum_type) @class.inner) @class.outer
+  (enum_type) @class.inner) @class.outer
 
-(trait_declaration
-  body: (declaration_block) @class.inner) @class.outer
+(trait_declaration) @class.outer
 
-(implement_declaration
-  body: (declaration_block) @class.inner) @class.outer
+(implement_declaration) @class.outer
 
 (block) @block.outer
 
-(if_statement) @conditional.outer
+(if_statement
+  consequence: (block) @conditional.inner) @conditional.outer
 (switch_statement) @conditional.outer
 
-(for_statement) @loop.outer
-(for_in_statement) @loop.outer
-(while_let_statement) @loop.outer
+(for_statement
+  body: (block) @loop.inner) @loop.outer
+(for_in_statement
+  body: (block) @loop.inner) @loop.outer
+(while_let_statement
+  body: (block) @loop.inner) @loop.outer
 
 (parameter) @parameter.outer
-(call_argument) @parameter.outer
+(call_argument
+  value: (_) @parameter.inner) @parameter.outer
 
 (line_comment) @comment.outer
 (block_comment) @comment.outer
