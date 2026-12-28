@@ -156,14 +156,16 @@ implement PageAllocator {
 }
 
 // GeneralPurposeAllocator: thread-safe size-class segregated slab allocator with per-class
-// locks, O(1) bitmap double-free detection, slab ownership/class verification, empty-slab
-// OS reclamation, 32 KiB slabs for the 4096B class (87.5% efficiency), and optional
-// hardened mode (zero-on-free + glibc-style safe-linking XOR pointer mangling).
+// locks, O(1) partial/full slab lists, O(1) page-to-slab hash directory, O(1) bitmap
+// double-free detection, empty-slab OS reclamation, 32 KiB slabs for the 4096B class,
+// and optional hardened mode (zero-on-free + glibc-style safe-linking XOR pointer mangling).
 // Size classes (9 classes): 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 bytes.
 const GPA_CLASS_COUNT: USize = 9usize;
 const GPA_SLAB_SIZE: USize = 8192usize;
 const GPA_SLAB_SIZE_4K: USize = 32768usize;
 const GPA_HDR_SIZE: USize = 128usize;
+const GPA_PAGE_EMPTY: USize = 0usize;
+const GPA_PAGE_TOMB: USize = 1usize;
 
 type FreeNode struct {
     next: USize
@@ -182,12 +184,189 @@ type SlabHeader struct {
     bitmap: [8usize]UInt64
 }
 
+type GpaPageEntry struct {
+    page: USize
+    slab: USize
+}
+
+type GpaPageDir struct {
+    ptr: USize
+    cap: USize
+    len: USize
+    tombs: USize
+}
+
 public type GeneralPurposeAllocator struct {
     lock_states: [9usize]UnsafeCell<UInt32>
-    class_slabs: [9usize]USize
+    partial_slabs: [9usize]USize
+    full_slabs: [9usize]USize
+    page_dirs: [9usize]GpaPageDir
     slab_count: UnsafeCell<USize>
     hardened: Bool
     secret: USize
+}
+
+function gpa_page_hash(page: USize): USize {
+    return ((page >> 12usize).wrapping_mul(other: 0x9e3779b97f4a7c15usize)) >> 16usize;
+}
+
+function gpa_dir_insert_raw(entries: []GpaPageEntry, cap: USize, page: USize, slab: USize): Bool {
+    const mask = cap - 1usize;
+    var idx = gpa_page_hash(page: page) & mask;
+    var first_tomb = cap;
+    var probes = 0usize;
+    for (probes < cap) {
+        const p = entries[idx].page;
+        if (p == page) {
+            entries[idx].slab = slab;
+            return false;
+        }
+        if (p == GPA_PAGE_EMPTY) {
+            const dst = if (first_tomb < cap) { first_tomb } else { idx };
+            entries[dst] = GpaPageEntry(page: page, slab: slab);
+            return first_tomb == cap;
+        }
+        if (p == GPA_PAGE_TOMB && first_tomb == cap) {
+            first_tomb = idx;
+        }
+        idx = (idx + 1usize) & mask;
+        probes++;
+    }
+    if (first_tomb < cap) {
+        entries[first_tomb] = GpaPageEntry(page: page, slab: slab);
+    }
+    return false;
+}
+
+function gpa_dir_ensure(dir: *GpaPageDir, add_pages: USize): result.Result<Void, mem.AllocError> {
+    if (dir.cap > 0usize && (dir.len + dir.tombs + add_pages) * 4usize <= dir.cap * 3usize) {
+        return result.Result.Ok(value: ());
+    }
+    var new_cap = if (dir.cap == 0usize) { 256usize } else { dir.cap };
+    if (dir.cap > 0usize && (dir.len + add_pages) * 2usize > dir.cap) {
+        new_cap = dir.cap * 2usize;
+    }
+    for ((dir.len + add_pages) * 4usize > new_cap * 3usize) {
+        new_cap = new_cap * 2usize;
+    }
+    const byte_len = new_cap * builtin.size_of<GpaPageEntry>();
+    const new_ptr = mmap_anon(length: byte_len)?;
+    const new_entries = builtin.slice_from_raw<GpaPageEntry>(ptr: new_ptr, len: new_cap);
+    if (dir.cap > 0usize) {
+        const old_entries = builtin.slice_from_raw<GpaPageEntry>(ptr: dir.ptr, len: dir.cap);
+        var i = 0usize;
+        for (i < dir.cap) {
+            const p = old_entries[i].page;
+            if (p >= PAGE_SIZE) {
+                _ = gpa_dir_insert_raw(entries: new_entries, cap: new_cap, page: p, slab: old_entries[i].slab);
+            }
+            i++;
+        }
+        _ = os.munmap_raw(addr: dir.ptr, length: dir.cap * builtin.size_of<GpaPageEntry>());
+    }
+    dir.ptr = new_ptr;
+    dir.cap = new_cap;
+    dir.tombs = 0usize;
+    return result.Result.Ok(value: ());
+}
+
+function gpa_dir_register_slab(dir: *GpaPageDir, slab: USize, slab_sz: USize): result.Result<Void, mem.AllocError> {
+    const npages = slab_sz >> 12usize;
+    gpa_dir_ensure(dir: dir, add_pages: npages)?;
+    const entries = builtin.slice_from_raw<GpaPageEntry>(ptr: dir.ptr, len: dir.cap);
+    var k = 0usize;
+    for (k < npages) {
+        const used_empty = gpa_dir_insert_raw(entries: entries, cap: dir.cap, page: slab + k * PAGE_SIZE, slab: slab);
+        dir.len++;
+        if (!used_empty && dir.tombs > 0usize) {
+            dir.tombs--;
+        }
+        k++;
+    }
+    return result.Result.Ok(value: ());
+}
+
+function gpa_dir_lookup(dir: *const GpaPageDir, ptr: USize): USize {
+    if (dir.cap == 0usize || ptr < PAGE_SIZE) {
+        return 0usize;
+    }
+    const page = ptr & (0usize.wrapping_sub(other: PAGE_SIZE));
+    const entries = builtin.slice_from_raw<GpaPageEntry>(ptr: dir.ptr, len: dir.cap);
+    const mask = dir.cap - 1usize;
+    var idx = gpa_page_hash(page: page) & mask;
+    var probes = 0usize;
+    for (probes < dir.cap) {
+        const p = entries[idx].page;
+        if (p == page) {
+            return entries[idx].slab;
+        }
+        if (p == GPA_PAGE_EMPTY) {
+            return 0usize;
+        }
+        idx = (idx + 1usize) & mask;
+        probes++;
+    }
+    return 0usize;
+}
+
+function gpa_dir_unregister_slab(dir: *GpaPageDir, slab: USize, slab_sz: USize) {
+    if (dir.cap == 0usize) {
+        return;
+    }
+    const npages = slab_sz >> 12usize;
+    const entries = builtin.slice_from_raw<GpaPageEntry>(ptr: dir.ptr, len: dir.cap);
+    const mask = dir.cap - 1usize;
+    var k = 0usize;
+    for (k < npages) {
+        const page = slab + k * PAGE_SIZE;
+        var idx = gpa_page_hash(page: page) & mask;
+        var probes = 0usize;
+        for (probes < dir.cap) {
+            const p = entries[idx].page;
+            if (p == page) {
+                entries[idx] = GpaPageEntry(page: GPA_PAGE_TOMB, slab: 0usize);
+                if (dir.len > 0usize) { dir.len--; }
+                dir.tombs++;
+                break;
+            }
+            if (p == GPA_PAGE_EMPTY) {
+                break;
+            }
+            idx = (idx + 1usize) & mask;
+            probes++;
+        }
+        k++;
+    }
+}
+
+function gpa_list_push(head_ptr: *USize, slab: USize) {
+    const hdr = builtin.slice_from_raw<SlabHeader>(ptr: slab, len: 1usize);
+    const old_head = head_ptr.*;
+    hdr[0usize].prev_slab = 0usize;
+    hdr[0usize].next_slab = old_head;
+    if (old_head != 0usize) {
+        const oh = builtin.slice_from_raw<SlabHeader>(ptr: old_head, len: 1usize);
+        oh[0usize].prev_slab = slab;
+    }
+    head_ptr.* = slab;
+}
+
+function gpa_list_unlink(head_ptr: *USize, slab: USize) {
+    const hdr = builtin.slice_from_raw<SlabHeader>(ptr: slab, len: 1usize);
+    const p = hdr[0usize].prev_slab;
+    const n = hdr[0usize].next_slab;
+    if (p != 0usize) {
+        const ph = builtin.slice_from_raw<SlabHeader>(ptr: p, len: 1usize);
+        ph[0usize].next_slab = n;
+    } else {
+        head_ptr.* = n;
+    }
+    if (n != 0usize) {
+        const nh = builtin.slice_from_raw<SlabHeader>(ptr: n, len: 1usize);
+        nh[0usize].prev_slab = p;
+    }
+    hdr[0usize].prev_slab = 0usize;
+    hdr[0usize].next_slab = 0usize;
 }
 
 function gpa_encode_next(node_addr: USize, next_ptr: USize, secret: USize): USize {
@@ -321,27 +500,19 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
         gpa_lock(state_ptr: lock_ptr);
         defer gpa_unlock(state_ptr: lock_ptr);
 
-        var cur = self.class_slabs[cls];
-        var target_slab = 0usize;
-        for (cur != 0usize) {
-            const hdr = builtin.slice_from_raw<SlabHeader>(ptr: cur, len: 1usize);
-            if (hdr[0usize].free_head != 0usize) {
-                target_slab = cur;
-                break;
-            }
-            cur = hdr[0usize].next_slab;
-        }
-
+        var target_slab = self.partial_slabs[cls];
         if (target_slab == 0usize) {
+            const slab_sz = gpa_slab_size_for_class(cls: cls);
+            gpa_dir_ensure(dir: &self.page_dirs[cls], add_pages: slab_sz >> 12usize)?;
             const new_slab = gpa_alloc_slab(cls: cls, secret: self.secret)?;
-            const nh = builtin.slice_from_raw<SlabHeader>(ptr: new_slab, len: 1usize);
-            const old_head = self.class_slabs[cls];
-            nh[0usize].next_slab = old_head;
-            if (old_head != 0usize) {
-                const oh = builtin.slice_from_raw<SlabHeader>(ptr: old_head, len: 1usize);
-                oh[0usize].prev_slab = new_slab;
+            switch (gpa_dir_register_slab(dir: &self.page_dirs[cls], slab: new_slab, slab_sz: slab_sz)) {
+                case result.Result.Ok(value: _): {}
+                case result.Result.Err(error: e): {
+                    _ = os.munmap_raw(addr: new_slab, length: slab_sz);
+                    return result.Result.Err(error: e);
+                }
             }
-            self.class_slabs[cls] = new_slab;
+            gpa_list_push(head_ptr: &self.partial_slabs[cls], slab: new_slab);
             _ = builtin.atomic_rmw_add<USize>(ptr: self.slab_count.get(), value: 1usize, order: builtin.AtomicOrder.Monotonic);
             target_slab = new_slab;
         }
@@ -359,26 +530,10 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
         const bit_idx = UInt64(value: slot_idx & 63usize);
         hdr[0usize].bitmap[word_idx] = hdr[0usize].bitmap[word_idx] | (1u64 << bit_idx);
 
-        // Move non-full slabs to front for fast subsequent allocations.
-        if (target_slab != self.class_slabs[cls] && next_ptr != 0usize) {
-            const p = hdr[0usize].prev_slab;
-            const n = hdr[0usize].next_slab;
-            if (p != 0usize) {
-                const ph = builtin.slice_from_raw<SlabHeader>(ptr: p, len: 1usize);
-                ph[0usize].next_slab = n;
-            }
-            if (n != 0usize) {
-                const nh = builtin.slice_from_raw<SlabHeader>(ptr: n, len: 1usize);
-                nh[0usize].prev_slab = p;
-            }
-            const old_head = self.class_slabs[cls];
-            hdr[0usize].prev_slab = 0usize;
-            hdr[0usize].next_slab = old_head;
-            if (old_head != 0usize) {
-                const oh = builtin.slice_from_raw<SlabHeader>(ptr: old_head, len: 1usize);
-                oh[0usize].prev_slab = target_slab;
-            }
-            self.class_slabs[cls] = target_slab;
+        // When a slab becomes full, move it out of `partial_slabs` into `full_slabs` in O(1).
+        if (next_ptr == 0usize) {
+            gpa_list_unlink(head_ptr: &self.partial_slabs[cls], slab: target_slab);
+            gpa_list_push(head_ptr: &self.full_slabs[cls], slab: target_slab);
         }
         return result.Result.Ok(value: head);
     }
@@ -445,22 +600,16 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
             gpa_lock(state_ptr: lock_ptr);
             defer gpa_unlock(state_ptr: lock_ptr);
 
-            var cur = self.class_slabs[cls];
-            var found_slab = 0usize;
-            for (cur != 0usize) {
-                const hdr = builtin.slice_from_raw<SlabHeader>(ptr: cur, len: 1usize);
-                const slab_end = cur + hdr[0usize].map_size;
-                if (ptr >= cur && ptr < slab_end) {
-                    found_slab = cur;
-                    break;
-                }
-                cur = hdr[0usize].next_slab;
-            }
+            const found_slab = gpa_dir_lookup(dir: &self.page_dirs[cls], ptr: ptr);
             if (found_slab == 0usize) {
                 builtin.trap(message: "GeneralPurposeAllocator: invalid pointer or size class mismatch\n");
             }
 
             const hdr = builtin.slice_from_raw<SlabHeader>(ptr: found_slab, len: 1usize);
+            const slab_end = found_slab + hdr[0usize].map_size;
+            if (ptr < found_slab || ptr >= slab_end || hdr[0usize].cls != cls) {
+                builtin.trap(message: "GeneralPurposeAllocator: invalid pointer or size class mismatch\n");
+            }
             const stride = hdr[0usize].stride;
             const first_slot = found_slab + gpa_first_slot_off(stride: stride);
             if (ptr < first_slot || ((ptr - first_slot) % stride) != 0usize) {
@@ -483,6 +632,7 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
             }
 
             const old_head = hdr[0usize].free_head;
+            const was_full = old_head == 0usize;
             const node_slice = builtin.slice_from_raw<FreeNode>(ptr: ptr, len: 1usize);
             node_slice[0usize] = FreeNode(next: gpa_encode_next(node_addr: ptr, next_ptr: old_head, secret: self.secret));
             hdr[0usize].free_head = ptr;
@@ -490,21 +640,19 @@ implement mem.RawAllocator for GeneralPurposeAllocator {
 
             if (hdr[0usize].in_use == 0usize) {
                 // Reclaim completely empty slabs back to the OS immediately.
-                const p = hdr[0usize].prev_slab;
-                const n = hdr[0usize].next_slab;
-                if (p != 0usize) {
-                    const ph = builtin.slice_from_raw<SlabHeader>(ptr: p, len: 1usize);
-                    ph[0usize].next_slab = n;
+                if (was_full) {
+                    gpa_list_unlink(head_ptr: &self.full_slabs[cls], slab: found_slab);
                 } else {
-                    self.class_slabs[cls] = n;
-                }
-                if (n != 0usize) {
-                    const nh = builtin.slice_from_raw<SlabHeader>(ptr: n, len: 1usize);
-                    nh[0usize].prev_slab = p;
+                    gpa_list_unlink(head_ptr: &self.partial_slabs[cls], slab: found_slab);
                 }
                 unmap_addr = found_slab;
                 unmap_size = hdr[0usize].map_size;
+                gpa_dir_unregister_slab(dir: &self.page_dirs[cls], slab: found_slab, slab_sz: unmap_size);
                 _ = builtin.atomic_rmw_sub<USize>(ptr: self.slab_count.get(), value: 1usize, order: builtin.AtomicOrder.Monotonic);
+            } else if (was_full) {
+                // Transition full -> partial in O(1) so `alloc_raw` finds this slab immediately.
+                gpa_list_unlink(head_ptr: &self.full_slabs[cls], slab: found_slab);
+                gpa_list_push(head_ptr: &self.partial_slabs[cls], slab: found_slab);
             }
         }
         if (unmap_addr != 0usize) {
@@ -548,10 +696,16 @@ implement GeneralPurposeAllocator {
             UnsafeCell.new(value: 0u32),
             UnsafeCell.new(value: 0u32),
         };
-        var slabs: [9usize]USize = [9usize]USize{0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize};
+        var empty_slabs: [9usize]USize = [9usize]USize{0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize};
+        const empty_dir = GpaPageDir(ptr: 0usize, cap: 0usize, len: 0usize, tombs: 0usize);
+        var dirs: [9usize]GpaPageDir = [9usize]GpaPageDir{
+            empty_dir, empty_dir, empty_dir, empty_dir, empty_dir, empty_dir, empty_dir, empty_dir, empty_dir,
+        };
         return GeneralPurposeAllocator(
             lock_states: locks,
-            class_slabs: slabs,
+            partial_slabs: empty_slabs,
+            full_slabs: empty_slabs,
+            page_dirs: dirs,
             slab_count: UnsafeCell.new(value: 0usize),
             hardened: false,
             secret: 0usize,
@@ -574,23 +728,38 @@ implement GeneralPurposeAllocator {
         return mem.Allocator.from_raw(raw: self);
     }
 
-    // Releases all backing slab pages back to the OS via `munmap`.
+    // Releases all backing slab pages and page-directory tables back to the OS via `munmap`.
     // Call only after all allocations drawn from this GPA have been freed or abandoned.
     public function deinit(self: *Self) {
         var cls = 0usize;
         for (cls < GPA_CLASS_COUNT) {
             const lock_ptr = self.lock_states[cls].get();
             gpa_lock(state_ptr: lock_ptr);
-            var cur = self.class_slabs[cls];
-            self.class_slabs[cls] = 0usize;
+            var cur_p = self.partial_slabs[cls];
+            var cur_f = self.full_slabs[cls];
+            const dir_ptr = self.page_dirs[cls].ptr;
+            const dir_cap = self.page_dirs[cls].cap;
+            self.partial_slabs[cls] = 0usize;
+            self.full_slabs[cls] = 0usize;
+            self.page_dirs[cls] = GpaPageDir(ptr: 0usize, cap: 0usize, len: 0usize, tombs: 0usize);
             gpa_unlock(state_ptr: lock_ptr);
 
-            for (cur != 0usize) {
-                const hdr_slice = builtin.slice_from_raw<SlabHeader>(ptr: cur, len: 1usize);
+            for (cur_p != 0usize) {
+                const hdr_slice = builtin.slice_from_raw<SlabHeader>(ptr: cur_p, len: 1usize);
                 const next = hdr_slice[0usize].next_slab;
                 const sz = hdr_slice[0usize].map_size;
-                _ = os.munmap_raw(addr: cur, length: sz);
-                cur = next;
+                _ = os.munmap_raw(addr: cur_p, length: sz);
+                cur_p = next;
+            }
+            for (cur_f != 0usize) {
+                const hdr_slice = builtin.slice_from_raw<SlabHeader>(ptr: cur_f, len: 1usize);
+                const next = hdr_slice[0usize].next_slab;
+                const sz = hdr_slice[0usize].map_size;
+                _ = os.munmap_raw(addr: cur_f, length: sz);
+                cur_f = next;
+            }
+            if (dir_cap > 0usize) {
+                _ = os.munmap_raw(addr: dir_ptr, length: dir_cap * builtin.size_of<GpaPageEntry>());
             }
             cls++;
         }

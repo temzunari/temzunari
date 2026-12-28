@@ -9,6 +9,7 @@ import std.fs;
 import std.heap;
 import std.io;
 import std.mem;
+import std.option;
 import std.os;
 import std.path;
 import std.process;
@@ -44,6 +45,7 @@ public type TestOptions struct {
     public package_root_dir: collections.String
     public package_deps: collections.Vec<tmz_driver.PackageDep>
     public timeout_ms: UInt64
+    public jobs: USize
 }
 
 implement TestOptions {
@@ -60,6 +62,7 @@ implement TestOptions {
             package_root_dir: collections.String.init(),
             package_deps: collections.vec_empty<tmz_driver.PackageDep>(),
             timeout_ms: 0u64,
+            jobs: 0usize,
         );
     }
 
@@ -88,6 +91,7 @@ public type BenchOptions struct {
     public package_name: collections.String
     public package_root_dir: collections.String
     public package_deps: collections.Vec<tmz_driver.PackageDep>
+    public jobs: USize
 }
 
 implement BenchOptions {
@@ -101,6 +105,7 @@ implement BenchOptions {
             package_name: collections.String.init(),
             package_root_dir: collections.String.init(),
             package_deps: collections.vec_empty<tmz_driver.PackageDep>(),
+            jobs: 0usize,
         );
     }
 
@@ -130,6 +135,7 @@ public type FuzzOptions struct {
     public package_root_dir: collections.String
     public package_deps: collections.Vec<tmz_driver.PackageDep>
     public timeout_ms: UInt64
+    public jobs: USize
 }
 
 implement FuzzOptions {
@@ -144,6 +150,7 @@ implement FuzzOptions {
             package_root_dir: collections.String.init(),
             package_deps: collections.vec_empty<tmz_driver.PackageDep>(),
             timeout_ms: 0u64,
+            jobs: 0usize,
         );
     }
 
@@ -1661,6 +1668,329 @@ function batch_exec_worker(arg: USize) {
     }
 }
 
+type BatchPoolCtx struct {
+    slots_addr: USize
+    count: USize
+    next_idx: UInt64
+}
+
+function batch_pool_worker(arg: USize) {
+    const p_mp = builtin.ptr_from_addr<BatchPoolCtx>(addr: arg);
+    var pool: *BatchPoolCtx = &p_mp[0usize];
+    const slots_mp = builtin.ptr_from_addr<BatchExecSlot>(addr: pool.slots_addr);
+    for (true) {
+        const idx_u64 = builtin.atomic_rmw_add<UInt64>(ptr: &pool.next_idx, value: 1u64, order: builtin.AtomicOrder.AcqRel);
+        const idx = USize.truncate(value: idx_u64);
+        if (idx >= pool.count) {
+            return;
+        }
+        const slot_ptr: *BatchExecSlot = &slots_mp[idx];
+        const slot_addr = builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: slot_ptr));
+        batch_exec_worker(arg: slot_addr);
+    }
+}
+
+function execute_batch_slots_parallel(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    slots: *collections.Vec<BatchExecSlot>,
+    configured_jobs: USize,
+): result.Result<Void, tmz_driver.DriverError> {
+    const bcount = slots.len();
+    if (bcount == 0usize) {
+        return .Ok(());
+    }
+    const max_w = tmz_driver.resolve_worker_count(configured: configured_jobs);
+    if (!ctx.is_mock && bcount > 1usize && max_w > 1usize) {
+        const nw = if (bcount < max_w) { bcount } else { max_w };
+        const s0_ptr = &slots.as_mut_slice()[0usize];
+        var pool = BatchPoolCtx(
+            slots_addr: builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: s0_ptr)),
+            count: bcount,
+            next_idx: 0u64,
+        );
+        const pool_addr = builtin.ptr_to_addr<BatchPoolCtx>(ptr: builtin.multi_from_single<BatchPoolCtx>(ptr: &pool));
+        var handles = collections.vec_empty<thread.JoinHandle>();
+        defer handles.deinit(alloc: alloc);
+        var wi = 1usize;
+        for (wi < nw) {
+            switch (thread.spawn(entry: batch_pool_worker, arg: pool_addr)) {
+                case .Ok(value: h): {
+                    var hv = h;
+                    if (handles.push(alloc: alloc, value: hv).is_err()) {
+                        batch_pool_worker(arg: pool_addr);
+                        hv.join();
+                    }
+                }
+                case .Err(error: _): {}
+            }
+            wi++;
+        }
+        batch_pool_worker(arg: pool_addr);
+        var hi = 0usize;
+        for (hi < handles.len()) {
+            if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+            hi++;
+        }
+    } else {
+        var wi = 0usize;
+        for (wi < bcount) {
+            const slot_ptr = &slots.as_mut_slice()[wi];
+            const slot_addr = builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: slot_ptr));
+            batch_exec_worker(arg: slot_addr);
+            wi++;
+        }
+    }
+    return .Ok(());
+}
+
+function is_valid_mod_ident(seg: []const Byte): Bool {
+    const n = len(value: seg);
+    if (n == 0usize) { return false; }
+    const b0 = seg[0usize];
+    if (!((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_')) {
+        return false;
+    }
+    var i = 1usize;
+    for (i < n) {
+        const b = seg[i];
+        if (!((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_')) {
+            return false;
+        }
+        i++;
+    }
+    if (seg == "function" || seg == "type" || seg == "var" || seg == "const" || seg == "import"
+        || seg == "public" || seg == "package" || seg == "return" || seg == "if" || seg == "else"
+        || seg == "for" || seg == "switch" || seg == "case" || seg == "default" || seg == "defer"
+        || seg == "errdefer" || seg == "trait" || seg == "implement" || seg == "where" || seg == "as"
+        || seg == "is" || seg == "let" || seg == "static" || seg == "extern" || seg == "true" || seg == "false") {
+        return false;
+    }
+    return true;
+}
+
+function derive_package_import_path(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    pkg_name: []const Byte,
+    pkg_root: []const Byte,
+    file_path: []const Byte,
+): option.Option<collections.String> {
+    if (!is_valid_mod_ident(seg: pkg_name) || len(value: pkg_root) == 0usize || !slices.ends_with(haystack: file_path, suffix: ".tmznr")) {
+        return .None;
+    }
+    var abs_root_str = collections.String.init();
+    defer abs_root_str.deinit(alloc: alloc);
+    var abs_file_str = collections.String.init();
+    defer abs_file_str.deinit(alloc: alloc);
+    var eff_root = pkg_root;
+    var eff_file = file_path;
+    if (!ctx.is_mock) {
+        if let .Ok(ar) = tmz_project.manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: pkg_root) {
+            abs_root_str = ar;
+            eff_root = abs_root_str.as_bytes();
+        }
+        if let .Ok(af) = tmz_project.manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: file_path) {
+            abs_file_str = af;
+            eff_file = abs_file_str.as_bytes();
+        }
+    }
+    var root_trim = eff_root;
+    for (len(value: root_trim) > 1usize && root_trim[len(value: root_trim) - 1usize] == '/') {
+        root_trim = root_trim[0usize:len(value: root_trim) - 1usize];
+    }
+    if (!slices.starts_with(haystack: eff_file, prefix: root_trim)) {
+        return .None;
+    }
+    const rlen = len(value: root_trim);
+    if (len(value: eff_file) <= rlen + 7usize || eff_file[rlen] != '/') {
+        return .None;
+    }
+    var rel = eff_file[rlen + 1usize : len(value: eff_file) - 6usize];
+    if (slices.starts_with(haystack: rel, prefix: "src/")) {
+        rel = rel[4usize:len(value: rel)];
+    }
+    if (slices.ends_with(haystack: rel, suffix: "/mod")) {
+        rel = rel[0usize:len(value: rel) - 4usize];
+    } else if (slices.ends_with(haystack: rel, suffix: "/lib")) {
+        rel = rel[0usize:len(value: rel) - 4usize];
+    }
+    if (len(value: rel) == 0usize) {
+        return .None;
+    }
+    var out = collections.String.init();
+    if (out.push_str(alloc: alloc, text: pkg_name).is_err()) { out.deinit(alloc: alloc); return .None; }
+    var seg_start = 0usize;
+    var i = 0usize;
+    for (i <= len(value: rel)) {
+        if (i == len(value: rel) || rel[i] == '/') {
+            const seg = rel[seg_start:i];
+            if (!is_valid_mod_ident(seg: seg)) {
+                out.deinit(alloc: alloc);
+                return .None;
+            }
+            if (out.push_byte(alloc: alloc, b: '.').is_err() || out.push_str(alloc: alloc, text: seg).is_err()) {
+                out.deinit(alloc: alloc);
+                return .None;
+            }
+            seg_start = i + 1usize;
+        }
+        i++;
+    }
+    return .Some(out);
+}
+
+function register_self_package_root_if_manifest(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    comp: *tmz_driver.CompileOptions,
+): result.Result<Bool, mem.AllocError> {
+    if (ctx.is_mock || comp.package_name.is_empty() || comp.package_root_dir.is_empty()) {
+        return .Ok(false);
+    }
+    if let .Ok(man) = tmz_project.manifest.load_manifest(ctx: ctx, alloc: alloc, dir: comp.package_root_dir.as_bytes()) {
+        var man_mut = man;
+        defer man_mut.deinit(alloc: alloc);
+        if (!man_mut.pkg.name.is_empty() && !man_mut.pkg.entry.is_empty()) {
+            var already = false;
+            var di = 0usize;
+            for (di < comp.package_deps.len()) {
+                if (comp.package_deps.as_slice()[di].name.as_bytes() == man_mut.pkg.name.as_bytes()) {
+                    already = true;
+                    break;
+                }
+                di++;
+            }
+            if (!already) {
+                const ep = path.join(alloc: alloc, a: man_mut.root_dir.as_bytes(), b: man_mut.pkg.entry.as_bytes())?;
+                defer alloc.free<Byte>(slice: ep);
+                var dn = collections.String.from_bytes(alloc: alloc, bytes: man_mut.pkg.name.as_bytes())?;
+                errdefer dn.deinit(alloc: alloc);
+                var dsd = collections.String.from_bytes(alloc: alloc, bytes: man_mut.root_dir.as_bytes())?;
+                errdefer dsd.deinit(alloc: alloc);
+                var def = collections.String.from_bytes(alloc: alloc, bytes: ep)?;
+                errdefer def.deinit(alloc: alloc);
+                _ = comp.package_deps.push(alloc: alloc, value: tmz_driver.PackageDep(name: dn, src_dir: dsd, entry_file: def))?;
+            }
+            return .Ok(true);
+        }
+    }
+    return .Ok(false);
+}
+
+type PackageTestGroup struct {
+    pkg_name: collections.String
+    pkg_root: collections.String
+    batch_indices: collections.Vec<USize>
+    mod_imports: collections.Vec<collections.String>
+}
+
+implement PackageTestGroup {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.pkg_name.deinit(alloc: alloc);
+        self.pkg_root.deinit(alloc: alloc);
+        self.batch_indices.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.mod_imports.len()) {
+            if let .Some(s) = self.mod_imports.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        self.mod_imports.deinit(alloc: alloc);
+    }
+}
+
+function synthesize_package_test_source(
+    alloc: mem.Allocator,
+    grp: *const PackageTestGroup,
+    batches: []const FileBatch,
+    all_items: []const discover.DiscoveredItem,
+    preps: []const PreparedTest,
+    flat_preps: *collections.Vec<USize>,
+    allow_legacy: Bool,
+): result.Result<collections.String, mem.AllocError> {
+    var need_ctx = false;
+    var need_builtin = false;
+    var gi = 0usize;
+    for (gi < grp.batch_indices.len()) {
+        const bt = &batches[grp.batch_indices.as_slice()[gi]];
+        var pi = 0usize;
+        for (pi < bt.prep_indices.len()) {
+            const pidx = bt.prep_indices.as_slice()[pi];
+            const it = &all_items[preps[pidx].item_idx];
+            if (it.takes_context) { need_ctx = true; }
+            else if (!allow_legacy) { need_builtin = true; }
+            _ = flat_preps.push(alloc: alloc, value: pidx)?;
+            pi++;
+        }
+        gi++;
+    }
+
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: "import std.start as __tmznr_test_start;\n")?;
+    if (need_ctx) {
+        _ = out.push_str(alloc: alloc, text: "import std.heap as __tmznr_test_heap;\n")?;
+        _ = out.push_str(alloc: alloc, text: "import std.testing as __tmznr_test_testing;\n")?;
+    }
+    if (need_builtin) {
+        _ = out.push_str(alloc: alloc, text: "import builtin as __tmznr_test_builtin;\n")?;
+    }
+    gi = 0usize;
+    for (gi < grp.mod_imports.len()) {
+        _ = out.push_str(alloc: alloc, text: "import ")?;
+        _ = out.push_str(alloc: alloc, text: grp.mod_imports.as_slice()[gi].as_bytes())?;
+        _ = out.push_str(alloc: alloc, text: " as __tmznr_m")?;
+        append_u64(out: &out, alloc: alloc, val: UInt64(value: gi))?;
+        _ = out.push_str(alloc: alloc, text: ";\n")?;
+        gi++;
+    }
+    _ = out.push_str(alloc: alloc, text: "\nfunction main() {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const __init = __tmznr_test_start.get_init();\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if let .Some(__idx) = __init.arg(index: 1usize) {\n")?;
+    var disp_idx = 0usize;
+    gi = 0usize;
+    for (gi < grp.batch_indices.len()) {
+        var alias_pref = collections.String.init();
+        defer alias_pref.deinit(alloc: alloc);
+        _ = alias_pref.push_str(alloc: alloc, text: "__tmznr_m")?;
+        append_u64(out: &alias_pref, alloc: alloc, val: UInt64(value: gi))?;
+        _ = alias_pref.push_byte(alloc: alloc, b: '.')?;
+
+        const bt = &batches[grp.batch_indices.as_slice()[gi]];
+        var pi = 0usize;
+        for (pi < bt.prep_indices.len()) {
+            const pidx = bt.prep_indices.as_slice()[pi];
+            const pr = &preps[pidx];
+            const it = &all_items[pr.item_idx];
+            if (disp_idx == 0usize) {
+                _ = out.push_str(alloc: alloc, text: "        if (__idx == \"")?;
+            } else {
+                _ = out.push_str(alloc: alloc, text: "        } else if (__idx == \"")?;
+            }
+            append_u64(out: &out, alloc: alloc, val: UInt64(value: disp_idx))?;
+            _ = out.push_str(alloc: alloc, text: "\") {\n")?;
+            append_test_call_block(
+                out: &out,
+                alloc: alloc,
+                indent: "            ",
+                callee_prefix: alias_pref.as_bytes(),
+                func_name: it.name.as_bytes(),
+                param_name: pr.param_name.as_bytes(),
+                takes_context: it.takes_context,
+                allow_legacy: allow_legacy,
+            )?;
+            disp_idx++;
+            pi++;
+        }
+        gi++;
+    }
+    if (disp_idx > 0usize) {
+        _ = out.push_str(alloc: alloc, text: "        }\n")?;
+    }
+    _ = out.push_str(alloc: alloc, text: "    }\n}\n")?;
+    return .Ok(out);
+}
+
 function run_single_test_fallback(
     ctx: io.Io,
     alloc: mem.Allocator,
@@ -1689,6 +2019,7 @@ function run_single_test_fallback(
     comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
     comp_opts.mode = opts.mode;
     comp_opts.test_mode = true;
+    comp_opts.jobs = opts.jobs;
     populate_compile_package_opts(
         ctx: ctx,
         alloc: alloc,
@@ -1754,8 +2085,8 @@ function run_single_test_fallback(
 }
 
 /// Discovers and executes `@test` and `@expect_trap` functions using Process-Per-Test
-/// isolation via batched per-file harnesses (compiling each file once with fallback to
-/// per-test compilation on error) and parallel child execution, enforcing ADR-11
+/// isolation via unified package-wide harnesses (with automatic fallback to per-file and
+/// per-test compilation on error) and bounded parallel child execution, enforcing ADR-11
 /// `TestContext` leak detection and rendering `human`, `json`, or `junit` reports.
 public function run_tests(
     ctx: io.Io,
@@ -1913,6 +2244,204 @@ public function run_tests(
         }
 
         var next_bin_idx = 0usize;
+
+        // Tier 1: Package-wide unified batch compilation (1 compile per package instead of N per-file compiles).
+        if (!ctx.is_mock && batches.len() >= 2usize) {
+            var pkg_groups = collections.vec_empty<PackageTestGroup>();
+            defer {
+                var gi = 0usize;
+                for (gi < pkg_groups.len()) {
+                    if let .Some(gp) = pkg_groups.get_mut_ptr(index: gi) { gp.deinit(alloc: alloc); }
+                    gi++;
+                }
+                pkg_groups.deinit(alloc: alloc);
+            }
+
+            var fbi = 0usize;
+            for (fbi < batches.len()) {
+                const bt = &batches.as_slice()[fbi];
+                if (bt.prep_indices.len() > 0usize) {
+                    var probe_opts = tmz_driver.CompileOptions.init();
+                    defer probe_opts.deinit(alloc: alloc);
+                    populate_compile_package_opts(
+                        ctx: ctx,
+                        alloc: alloc,
+                        comp: &probe_opts,
+                        target_path: target_path,
+                        file_path: bt.file_path.as_bytes(),
+                        package_name: opts.package_name.as_bytes(),
+                        package_root_dir: opts.package_root_dir.as_bytes(),
+                        package_deps: opts.package_deps.as_slice(),
+                    )?;
+                    const has_manifest = register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: &probe_opts)?;
+                    if (has_manifest) {
+                        if let .Some(mod_imp) = derive_package_import_path(
+                            ctx: ctx,
+                            alloc: alloc,
+                            pkg_name: probe_opts.package_name.as_bytes(),
+                            pkg_root: probe_opts.package_root_dir.as_bytes(),
+                            file_path: bt.file_path.as_bytes(),
+                        ) {
+                            var mimp = mod_imp;
+                            var g_idx = pkg_groups.len();
+                            var gs = 0usize;
+                            for (gs < pkg_groups.len()) {
+                                if (pkg_groups.as_slice()[gs].pkg_root.as_bytes() == probe_opts.package_root_dir.as_bytes()
+                                    && pkg_groups.as_slice()[gs].pkg_name.as_bytes() == probe_opts.package_name.as_bytes()) {
+                                    g_idx = gs;
+                                    break;
+                                }
+                                gs++;
+                            }
+                            if (g_idx == pkg_groups.len()) {
+                                var pn = collections.String.from_bytes(alloc: alloc, bytes: probe_opts.package_name.as_bytes())?;
+                                errdefer pn.deinit(alloc: alloc);
+                                var prd = collections.String.from_bytes(alloc: alloc, bytes: probe_opts.package_root_dir.as_bytes())?;
+                                errdefer prd.deinit(alloc: alloc);
+                                _ = pkg_groups.push(alloc: alloc, value: PackageTestGroup(
+                                    pkg_name: pn,
+                                    pkg_root: prd,
+                                    batch_indices: collections.vec_empty<USize>(),
+                                    mod_imports: collections.vec_empty<collections.String>(),
+                                ))?;
+                            }
+                            // Only include if mod_import does not collide with another file in the group.
+                            var dup_mod = false;
+                            var mi = 0usize;
+                            for (mi < pkg_groups.as_slice()[g_idx].mod_imports.len()) {
+                                if (pkg_groups.as_slice()[g_idx].mod_imports.as_slice()[mi].as_bytes() == mimp.as_bytes()) {
+                                    dup_mod = true;
+                                    break;
+                                }
+                                mi++;
+                            }
+                            if (!dup_mod) {
+                                if let .Some(gp) = pkg_groups.get_mut_ptr(index: g_idx) {
+                                    _ = gp.batch_indices.push(alloc: alloc, value: fbi)?;
+                                    _ = gp.mod_imports.push(alloc: alloc, value: mimp)?;
+                                } else {
+                                    mimp.deinit(alloc: alloc);
+                                }
+                            } else {
+                                mimp.deinit(alloc: alloc);
+                            }
+                        }
+                    }
+                }
+                fbi++;
+            }
+
+            var gi = 0usize;
+            for (gi < pkg_groups.len()) {
+                const grp = &pkg_groups.as_slice()[gi];
+                if (grp.batch_indices.len() >= 2usize) {
+                    var flat_preps = collections.vec_empty<USize>();
+                    defer flat_preps.deinit(alloc: alloc);
+                    var pkg_src = synthesize_package_test_source(
+                        alloc: alloc,
+                        grp: grp,
+                        batches: batches.as_slice(),
+                        all_items: all_items.as_slice(),
+                        preps: preps.as_slice(),
+                        flat_preps: &flat_preps,
+                        allow_legacy: opts.allow_legacy_tests,
+                    )?;
+                    defer pkg_src.deinit(alloc: alloc);
+
+                    var bin_path = build_bin_path(alloc: alloc, work_dir: work_dir.as_bytes(), prefix: "pkg_batch_", idx: next_bin_idx)?;
+                    defer bin_path.deinit(alloc: alloc);
+                    next_bin_idx++;
+
+                    const first_bt = &batches.as_slice()[grp.batch_indices.as_slice()[0usize]];
+                    var comp_opts = tmz_driver.CompileOptions.init();
+                    defer comp_opts.deinit(alloc: alloc);
+                    comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
+                    comp_opts.mode = opts.mode;
+                    comp_opts.test_mode = true;
+                    comp_opts.jobs = opts.jobs;
+                    populate_compile_package_opts(
+                        ctx: ctx,
+                        alloc: alloc,
+                        comp: &comp_opts,
+                        target_path: target_path,
+                        file_path: first_bt.file_path.as_bytes(),
+                        package_name: opts.package_name.as_bytes(),
+                        package_root_dir: opts.package_root_dir.as_bytes(),
+                        package_deps: opts.package_deps.as_slice(),
+                    )?;
+                    _ = register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: &comp_opts)?;
+
+                    const harness_vpath = path.join(alloc: alloc, a: grp.pkg_root.as_bytes(), b: "__tmznr_pkg_harness.tmznr")?;
+                    defer alloc.free<Byte>(slice: harness_vpath);
+
+                    const t_comp = time.Instant.now();
+                    var comp_res = tmz_driver.compile_source(
+                        ctx: ctx,
+                        alloc: alloc,
+                        file_path: harness_vpath,
+                        source_bytes: pkg_src.as_bytes(),
+                        opts: &comp_opts,
+                    )?;
+                    defer comp_res.deinit(alloc: alloc);
+                    const comp_ms = t_comp.elapsed().as_millis();
+
+                    if (comp_res.ok) {
+                        var slots = collections.vec_empty<BatchExecSlot>();
+                        defer slots.deinit(alloc: alloc);
+                        const total_t = flat_preps.len();
+                        var ei = 0usize;
+                        for (ei < total_t) {
+                            const pidx = flat_preps.as_slice()[ei];
+                            const it = &all_items.as_slice()[preps.as_slice()[pidx].item_idx];
+                            var abuf: [24usize]Byte;
+                            const alen = format_usize_buf(val: ei, buf: abuf[0usize:24usize]);
+                            var mbuf: [2048usize]Byte;
+                            _ = slots.push(alloc: alloc, value: BatchExecSlot(
+                                bin_path: bin_path.as_bytes(),
+                                arg_str: abuf,
+                                arg_len: alen,
+                                use_arg: true,
+                                is_trap: it.kind is .ExpectTrap,
+                                expected_trap_msg: it.expected_trap_msg.as_bytes(),
+                                timeout_ms: opts.timeout_ms,
+                                status: .Passed,
+                                duration_ms: 0u64,
+                                msg_buf: mbuf,
+                                msg_len: 0usize,
+                            ))?;
+                            ei++;
+                        }
+                        execute_batch_slots_parallel(ctx: ctx, alloc: alloc, slots: &slots, configured_jobs: opts.jobs)?;
+                        _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes());
+
+                        ei = 0usize;
+                        for (ei < total_t) {
+                            const pidx = flat_preps.as_slice()[ei];
+                            const sl = &slots.as_slice()[ei];
+                            if let .Some(pr) = preps.get_mut_ptr(index: pidx) {
+                                pr.status = sl.status;
+                                pr.duration_ms = if (ei == 0usize) { comp_ms + sl.duration_ms } else { sl.duration_ms };
+                                pr.result_msg.deinit(alloc: alloc);
+                                pr.result_msg = collections.String.from_bytes(alloc: alloc, bytes: sl.msg_buf[0usize:sl.msg_len])?;
+                                pr.done = true;
+                            }
+                            ei++;
+                        }
+                        var cbi = 0usize;
+                        for (cbi < grp.batch_indices.len()) {
+                            const b_idx = grp.batch_indices.as_slice()[cbi];
+                            if let .Some(bt_done) = batches.get_mut_ptr(index: b_idx) {
+                                bt_done.prep_indices.clear();
+                            }
+                            cbi++;
+                        }
+                    }
+                }
+                gi++;
+            }
+        }
+
+        // Tier 2: Per-file batch compilation (with Tier 3 per-test fallback on compile error).
         var bi = 0usize;
         for (bi < batches.len()) {
             const bt = &batches.as_slice()[bi];
@@ -1961,6 +2490,7 @@ public function run_tests(
             comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
             comp_opts.mode = opts.mode;
             comp_opts.test_mode = true;
+            comp_opts.jobs = opts.jobs;
             populate_compile_package_opts(
                 ctx: ctx,
                 alloc: alloc,
@@ -2010,7 +2540,7 @@ public function run_tests(
 
             defer { _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes()); }
 
-            // Execute each test in its own isolated child process, in parallel when not mock I/O.
+            // Execute each test in its own isolated child process via bounded worker pool.
             var slots = collections.vec_empty<BatchExecSlot>();
             defer slots.deinit(alloc: alloc);
             var ei = 0usize;
@@ -2036,55 +2566,7 @@ public function run_tests(
                 ei++;
             }
 
-            if (!ctx.is_mock && bcount > 1usize) {
-                var handles = collections.vec_empty<thread.JoinHandle>();
-                defer handles.deinit(alloc: alloc);
-                var wi = 0usize;
-                for (wi < bcount) {
-                    const slot_ptr = &slots.as_mut_slice()[wi];
-                    const slot_addr = builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: slot_ptr));
-                    switch (thread.spawn(entry: batch_exec_worker, arg: slot_addr)) {
-                        case .Ok(value: h): {
-                            var hv = h;
-                            if (handles.push(alloc: alloc, value: hv).is_err()) {
-                                hv.join();
-                                var hj = 0usize;
-                                for (hj < handles.len()) {
-                                    if let .Some(hp) = handles.get_mut_ptr(index: hj) { hp.join(); }
-                                    hj++;
-                                }
-                                return .Err(.OutOfMemory);
-                            }
-                        }
-                        case .Err(error: _): {
-                            batch_exec_worker(arg: slot_addr);
-                        }
-                    }
-                    // Cap concurrency at 8 threads per file batch.
-                    if (handles.len() >= 8usize) {
-                        var hi = 0usize;
-                        for (hi < handles.len()) {
-                            if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
-                            hi++;
-                        }
-                        handles.clear();
-                    }
-                    wi++;
-                }
-                var hi = 0usize;
-                for (hi < handles.len()) {
-                    if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
-                    hi++;
-                }
-            } else {
-                var wi = 0usize;
-                for (wi < bcount) {
-                    const slot_ptr = &slots.as_mut_slice()[wi];
-                    const slot_addr = builtin.ptr_to_addr<BatchExecSlot>(ptr: builtin.multi_from_single<BatchExecSlot>(ptr: slot_ptr));
-                    batch_exec_worker(arg: slot_addr);
-                    wi++;
-                }
-            }
+            execute_batch_slots_parallel(ctx: ctx, alloc: alloc, slots: &slots, configured_jobs: opts.jobs)?;
 
             ei = 0usize;
             for (ei < bcount) {
@@ -2257,6 +2739,7 @@ public function run_benchmarks(
             comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
             comp_opts.mode = .ReleaseFast;
             comp_opts.test_mode = true;
+            comp_opts.jobs = opts.jobs;
             populate_compile_package_opts(
                 ctx: ctx,
                 alloc: alloc,
@@ -2387,8 +2870,223 @@ public function run_benchmarks(
     ));
 }
 
+type PreparedFuzz struct {
+    disp_name: collections.String
+    item_idx: USize
+    param_name: collections.String
+    pkg_name: collections.String
+    pkg_root: collections.String
+    mod_import: collections.String
+    can_pkg_batch: Bool
+    done: Bool
+    outcome: UInt8 // 0=ok, 1=crash, 2=timeout, 3=spawn_err, 4=compile_err
+    detail: collections.String
+}
+
+implement PreparedFuzz {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.disp_name.deinit(alloc: alloc);
+        self.param_name.deinit(alloc: alloc);
+        self.pkg_name.deinit(alloc: alloc);
+        self.pkg_root.deinit(alloc: alloc);
+        self.mod_import.deinit(alloc: alloc);
+        self.detail.deinit(alloc: alloc);
+    }
+}
+
+type FuzzExecSlot struct {
+    bin_path: []const Byte
+    arg_str: [24usize]Byte
+    arg_len: USize
+    timeout_ms: UInt64
+    outcome: UInt8
+    detail_buf: [2048usize]Byte
+    detail_len: USize
+}
+
+type FuzzPoolCtx struct {
+    slots_addr: USize
+    count: USize
+    next_idx: UInt64
+}
+
+function fuzz_exec_one(slot: *FuzzExecSlot) {
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+    var pa = heap.PageAllocator.init();
+    const w_alloc = pa.allocator();
+    switch (run_bin_with_timeout(
+        ctx: real_io,
+        alloc: w_alloc,
+        bin_path: slot.bin_path,
+        arg: slot.arg_str[0usize:slot.arg_len],
+        use_arg: true,
+        timeout_ms: slot.timeout_ms,
+    )) {
+        case .Ok(value: o): {
+            var ov = o;
+            defer ov.stdout.deinit(alloc: w_alloc);
+            defer ov.stderr.deinit(alloc: w_alloc);
+            if (ov.timed_out) {
+                slot.outcome = 2u8;
+            } else if (ov.status.success()) {
+                slot.outcome = 0u8;
+            } else {
+                slot.outcome = 1u8;
+                const err_trim = slices.trim(s: ov.stderr.as_slice());
+                const n = if (len(value: err_trim) < 2048usize) { len(value: err_trim) } else { 2048usize };
+                var ci = 0usize;
+                for (ci < n) {
+                    slot.detail_buf[ci] = err_trim[ci];
+                    ci++;
+                }
+                slot.detail_len = n;
+            }
+        }
+        case .Err(error: _): {
+            slot.outcome = 3u8;
+        }
+    }
+}
+
+function fuzz_pool_worker(arg: USize) {
+    const p_mp = builtin.ptr_from_addr<FuzzPoolCtx>(addr: arg);
+    var pool: *FuzzPoolCtx = &p_mp[0usize];
+    const slots_mp = builtin.ptr_from_addr<FuzzExecSlot>(addr: pool.slots_addr);
+    for (true) {
+        const idx_u64 = builtin.atomic_rmw_add<UInt64>(ptr: &pool.next_idx, value: 1u64, order: builtin.AtomicOrder.AcqRel);
+        const idx = USize.truncate(value: idx_u64);
+        if (idx >= pool.count) {
+            return;
+        }
+        var slot: *FuzzExecSlot = &slots_mp[idx];
+        fuzz_exec_one(slot: slot);
+    }
+}
+
+function synthesize_package_fuzz_source(
+    alloc: mem.Allocator,
+    all_items: []const discover.DiscoveredItem,
+    fpreps: []const PreparedFuzz,
+    group_indices: []const USize,
+    seed: UInt64,
+    iters: UInt64,
+): result.Result<collections.String, mem.AllocError> {
+    const eff_seed = if (seed == 0u64) { DEFAULT_FUZZ_SEED } else { seed };
+    const eff_iters = if (iters == 0u64) { DEFAULT_FUZZ_ITERS } else { iters };
+
+    var unique_mods = collections.vec_empty<[]const Byte>();
+    defer unique_mods.deinit(alloc: alloc);
+    var item_mod_alias = collections.vec_empty<USize>();
+    defer item_mod_alias.deinit(alloc: alloc);
+
+    var gi = 0usize;
+    for (gi < len(value: group_indices)) {
+        const fp = &fpreps[group_indices[gi]];
+        const mbytes = fp.mod_import.as_bytes();
+        var midx = unique_mods.len();
+        var ui = 0usize;
+        for (ui < unique_mods.len()) {
+            if (unique_mods.as_slice()[ui] == mbytes) {
+                midx = ui;
+                break;
+            }
+            ui++;
+        }
+        if (midx == unique_mods.len()) {
+            _ = unique_mods.push(alloc: alloc, value: mbytes)?;
+        }
+        _ = item_mod_alias.push(alloc: alloc, value: midx)?;
+        gi++;
+    }
+
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: "import builtin as __tmznr_fuzz_builtin;\n")?;
+    _ = out.push_str(alloc: alloc, text: "import std.start as __tmznr_fuzz_start;\n")?;
+    var ui = 0usize;
+    for (ui < unique_mods.len()) {
+        _ = out.push_str(alloc: alloc, text: "import ")?;
+        _ = out.push_str(alloc: alloc, text: unique_mods.as_slice()[ui])?;
+        _ = out.push_str(alloc: alloc, text: " as __tmznr_m")?;
+        append_u64(out: &out, alloc: alloc, val: UInt64(value: ui))?;
+        _ = out.push_str(alloc: alloc, text: ";\n")?;
+        ui++;
+    }
+
+    _ = out.push_str(alloc: alloc, text: "\nfunction __tmznr_fuzz_step(state: UInt64): UInt64 {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    var x = state;\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if (x == 0u64) { x = 0x544d5a4e9e3779b9u64; }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    x = x ^ (x >> 12u64);\n    x = x ^ (x << 25u64);\n    x = x ^ (x >> 27u64);\n    return x;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_mix(state: UInt64): UInt64 { return state.wrapping_mul(other: 0x2545f4914f6cdd1du64); }\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_interesting(idx: USize): Byte {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const m = idx % 8usize;\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if (m == 0usize) { return 0u8; }\n    if (m == 1usize) { return 1u8; }\n    if (m == 2usize) { return 32u8; }\n    if (m == 3usize) { return 65u8; }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if (m == 4usize) { return 84u8; }\n    if (m == 5usize) { return 127u8; }\n    if (m == 6usize) { return 128u8; }\n    return 255u8;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_mutate(seed_in: UInt64, buf: []Byte, cur_len: USize): USize {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const max_len = len(value: buf);\n    var s = __tmznr_fuzz_step(state: seed_in);\n    const op = __tmznr_fuzz_mix(state: s) % 6u64;\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if (cur_len == 0usize || op == 5u64) {\n        s = __tmznr_fuzz_step(state: s);\n        const new_len = USize.truncate(value: (__tmznr_fuzz_mix(state: s) % 16u64) + 1u64);\n")?;
+    _ = out.push_str(alloc: alloc, text: "        var k = 0usize;\n        for (k < new_len && k < max_len) { s = __tmznr_fuzz_step(state: s); buf[k] = Byte.truncate(value: __tmznr_fuzz_mix(state: s) & 0xffu64); k++; }\n        return k;\n    }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    s = __tmznr_fuzz_step(state: s);\n    const pos = USize.truncate(value: __tmznr_fuzz_mix(state: s)) % cur_len;\n    s = __tmznr_fuzz_step(state: s);\n    const v = __tmznr_fuzz_mix(state: s);\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if (op == 0u64) { const bit = Byte.truncate(value: v & 7u64); buf[pos] = buf[pos] ^ (1u8 << bit); }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    else if (op == 1u64) { buf[pos] = Byte.truncate(value: v & 0xffu64); }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    else if (op == 2u64) { buf[pos] = __tmznr_fuzz_interesting(idx: USize.truncate(value: v)); }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    else if (op == 3u64 && cur_len < max_len) { buf[cur_len] = Byte.truncate(value: v & 0xffu64); return cur_len + 1usize; }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    else if (op == 4u64 && cur_len > 1usize) { return cur_len - 1usize; }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    else { const delta = Byte.truncate(value: v & 15u64); buf[pos] = buf[pos].wrapping_add(other: delta); }\n    return cur_len;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_write(fd: USize, data: []const Byte) {\n    const p = __tmznr_fuzz_builtin.slice_ptr<Byte>(slice: data);\n    _ = __tmznr_fuzz_builtin.syscall3(num: 1usize, a1: fd, a2: p, a3: len(value: data));\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_write_hex(fd: USize, data: []const Byte) {\n    const hex = \"0123456789abcdef\";\n    var pair: [2usize]Byte;\n    var i = 0usize;\n    for (i < len(value: data)) { const b = data[i]; pair[0usize] = hex[USize(value: (b >> 4u8) & 0xfu8)]; pair[1usize] = hex[USize(value: b & 0xfu8)]; __tmznr_fuzz_write(fd: fd, data: pair[0usize:2usize]); i++; }\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_dispatch(idx: []const Byte, data: []const Byte) {\n")?;
+    gi = 0usize;
+    for (gi < len(value: group_indices)) {
+        const fp = &fpreps[group_indices[gi]];
+        const it = &all_items[fp.item_idx];
+        const pname = if (fp.param_name.is_empty()) { "data" } else { fp.param_name.as_bytes() };
+        if (gi == 0usize) {
+            _ = out.push_str(alloc: alloc, text: "    if (idx == \"0\") {\n")?;
+        } else {
+            _ = out.push_str(alloc: alloc, text: "    } else if (idx == \"")?;
+            append_u64(out: &out, alloc: alloc, val: UInt64(value: gi))?;
+            _ = out.push_str(alloc: alloc, text: "\") {\n")?;
+        }
+        _ = out.push_str(alloc: alloc, text: "        __tmznr_m")?;
+        append_u64(out: &out, alloc: alloc, val: UInt64(value: item_mod_alias.as_slice()[gi]))?;
+        _ = out.push_byte(alloc: alloc, b: '.')?;
+        _ = out.push_str(alloc: alloc, text: it.name.as_bytes())?;
+        _ = out.push_byte(alloc: alloc, b: '(')?;
+        _ = out.push_str(alloc: alloc, text: pname)?;
+        _ = out.push_str(alloc: alloc, text: ": data);\n")?;
+        gi++;
+    }
+    if (len(value: group_indices) > 0usize) {
+        _ = out.push_str(alloc: alloc, text: "    }\n")?;
+    }
+    _ = out.push_str(alloc: alloc, text: "}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_child_loop(shm_addr: USize, idx: []const Byte) {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const shm = __tmznr_fuzz_builtin.slice_from_raw<Byte>(ptr: shm_addr, len: 4096usize);\n    var state = ")?;
+    append_u64(out: &out, alloc: alloc, val: eff_seed)?;
+    _ = out.push_str(alloc: alloc, text: "u64 ^ 0x9e3779b97f4a7c15u64;\n    var buf: [256usize]Byte;\n    var cur_len = 0usize;\n    var iter = 0u64;\n    for (iter < ")?;
+    append_u64(out: &out, alloc: alloc, val: eff_iters)?;
+    _ = out.push_str(alloc: alloc, text: "u64) {\n        state = __tmznr_fuzz_step(state: state);\n        if (iter == 0u64) { cur_len = 0usize; }\n        else if (iter == 1u64) { buf[0usize] = 65u8; cur_len = 1usize; }\n        else { cur_len = __tmznr_fuzz_mutate(seed_in: state, buf: buf[0usize:256usize], cur_len: cur_len); }\n")?;
+    _ = out.push_str(alloc: alloc, text: "        shm[0usize] = Byte.truncate(value: cur_len & 0xffusize);\n        shm[1usize] = Byte.truncate(value: (cur_len >> 8usize) & 0xffusize);\n        var ci = 0usize;\n        for (ci < cur_len) { shm[8usize + ci] = buf[ci]; ci++; }\n")?;
+    _ = out.push_str(alloc: alloc, text: "        __tmznr_fuzz_dispatch(idx: idx, data: buf[0usize:cur_len]);\n        iter++;\n    }\n    _ = __tmznr_fuzz_builtin.syscall1(num: 231usize, a1: 0usize);\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_parent_wait(child_pid: USize, shm_addr: USize) {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    var status = 0i32;\n    const st_ptr = __tmznr_fuzz_builtin.ptr_to_addr<Int32>(ptr: __tmznr_fuzz_builtin.multi_from_single<Int32>(ptr: &status));\n    _ = __tmznr_fuzz_builtin.syscall4(num: 61usize, a1: child_pid, a2: st_ptr, a3: 0usize, a4: 0usize);\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const exited_ok = (status & 0x7fi32) == 0i32 && ((status >> 8i32) & 0xffi32) == 0i32;\n    if (!exited_ok) {\n        const shm = __tmznr_fuzz_builtin.slice_from_raw<Byte>(ptr: shm_addr, len: 4096usize);\n        var clen = USize(value: shm[0usize]) | (USize(value: shm[1usize]) << 8usize);\n        if (clen > 256usize) { clen = 256usize; }\n")?;
+    _ = out.push_str(alloc: alloc, text: "        __tmznr_fuzz_write(fd: 2usize, data: \"CRASH input_hex=\");\n        __tmznr_fuzz_write_hex(fd: 2usize, data: shm[8usize:8usize + clen]);\n        __tmznr_fuzz_write(fd: 2usize, data: \"\\n\");\n        _ = __tmznr_fuzz_builtin.syscall2(num: 11usize, a1: shm_addr, a2: 4096usize);\n        _ = __tmznr_fuzz_builtin.syscall1(num: 231usize, a1: 1usize);\n    }\n    _ = __tmznr_fuzz_builtin.syscall2(num: 11usize, a1: shm_addr, a2: 4096usize);\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function main() {\n    const __init = __tmznr_fuzz_start.get_init();\n    if let .Some(__idx) = __init.arg(index: 1usize) {\n")?;
+    _ = out.push_str(alloc: alloc, text: "        const shm_raw = __tmznr_fuzz_builtin.syscall6(num: 9usize, a1: 0usize, a2: 4096usize, a3: 3usize, a4: 0x21usize, a5: 0xffffffffffffffffusize, a6: 0usize);\n        if (shm_raw < 0isize && shm_raw >= -4095isize) { _ = __tmznr_fuzz_builtin.syscall1(num: 231usize, a1: 2usize); }\n        const shm_addr = USize.bit_cast(value: shm_raw);\n")?;
+    _ = out.push_str(alloc: alloc, text: "        const fork_raw = __tmznr_fuzz_builtin.syscall0(num: 57usize);\n        if (fork_raw < 0isize) { _ = __tmznr_fuzz_builtin.syscall1(num: 231usize, a1: 2usize); }\n        if (fork_raw == 0isize) { __tmznr_fuzz_child_loop(shm_addr: shm_addr, idx: __idx); }\n        else { __tmznr_fuzz_parent_wait(child_pid: USize.bit_cast(value: fork_raw), shm_addr: shm_addr); }\n    }\n}\n")?;
+    return .Ok(out);
+}
+
 /// Discovers, compiles (`release-safe`), and executes `@fuzz` functions with a
-/// deterministic PRNG mutation loop, capturing crash inputs in hex on failure.
+/// deterministic PRNG mutation loop (batched per package and executed in parallel),
+/// capturing crash inputs in hex on failure.
 public function run_fuzz(
     ctx: io.Io,
     alloc: mem.Allocator,
@@ -2434,121 +3132,363 @@ public function run_fuzz(
             work_dir.deinit(alloc: alloc);
         }
 
+        var fpreps = collections.vec_empty<PreparedFuzz>();
+        defer {
+            var pi = 0usize;
+            for (pi < fpreps.len()) {
+                if let .Some(fp) = fpreps.get_mut_ptr(index: pi) { fp.deinit(alloc: alloc); }
+                pi++;
+            }
+            fpreps.deinit(alloc: alloc);
+        }
+
         var si = 0usize;
         for (si < selected.len()) {
-            const it = &all_items.as_slice()[selected.as_slice()[si]];
+            const item_idx = selected.as_slice()[si];
+            const it = &all_items.as_slice()[item_idx];
             var disp = it.display_name(alloc: alloc)?;
-            defer disp.deinit(alloc: alloc);
+            errdefer disp.deinit(alloc: alloc);
 
             var raw_bytes = collections.vec_empty<Byte>();
             switch (fs.read_file(ctx: ctx, alloc: alloc, path: it.file_path.as_bytes())) {
                 case .Ok(value: b): { raw_bytes = b; }
-                case .Err(error: _): { return .Err(.IoError); }
+                case .Err(error: _): { disp.deinit(alloc: alloc); return .Err(.IoError); }
             }
             defer raw_bytes.deinit(alloc: alloc);
 
             var sig = discover.inspect_func_sig(alloc: alloc, src: raw_bytes.as_slice(), func_name: it.name.as_bytes())?;
             defer sig.deinit(alloc: alloc);
+            var pname = collections.String.from_bytes(alloc: alloc, bytes: sig.param_name.as_bytes())?;
+            errdefer pname.deinit(alloc: alloc);
 
-            var harness_src = synthesize_inline_fuzz_source(
-                alloc: alloc,
-                raw_src: raw_bytes.as_slice(),
-                item: it,
-                param_name: sig.param_name.as_bytes(),
-                seed: eff_seed,
-                iters: eff_iters,
-            )?;
-            defer harness_src.deinit(alloc: alloc);
-
-            var bin_path = build_bin_path(alloc: alloc, work_dir: work_dir.as_bytes(), prefix: "fuzz_", idx: si)?;
-            defer bin_path.deinit(alloc: alloc);
-
-            var comp_opts = tmz_driver.CompileOptions.init();
-            defer comp_opts.deinit(alloc: alloc);
-            comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
-            comp_opts.mode = .ReleaseSafe;
-            comp_opts.test_mode = true;
+            var probe_opts = tmz_driver.CompileOptions.init();
+            defer probe_opts.deinit(alloc: alloc);
             populate_compile_package_opts(
                 ctx: ctx,
                 alloc: alloc,
-                comp: &comp_opts,
+                comp: &probe_opts,
                 target_path: target_path,
                 file_path: it.file_path.as_bytes(),
                 package_name: opts.package_name.as_bytes(),
                 package_root_dir: opts.package_root_dir.as_bytes(),
                 package_deps: opts.package_deps.as_slice(),
             )?;
-
-            var comp_res = tmz_driver.compile_source(
-                ctx: ctx,
-                alloc: alloc,
-                file_path: it.file_path.as_bytes(),
-                source_bytes: harness_src.as_bytes(),
-                opts: &comp_opts,
-            )?;
-            defer comp_res.deinit(alloc: alloc);
-
-            if (!comp_res.ok) {
-                failed++;
-                _ = report.push_str(alloc: alloc, text: "fuzz ")?;
-                _ = report.push_str(alloc: alloc, text: disp.as_bytes())?;
-                _ = report.push_str(alloc: alloc, text: ": COMPILE ERROR")?;
-                const diag_trim = slices.trim(s: comp_res.diagnostics.as_bytes());
-                if (len(value: diag_trim) > 0usize) {
-                    _ = report.push_str(alloc: alloc, text: ": ")?;
-                    _ = report.push_str(alloc: alloc, text: diag_trim)?;
+            const has_man = register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: &probe_opts)?;
+            var pkg_n = collections.String.init();
+            var pkg_r = collections.String.init();
+            var mod_imp = collections.String.init();
+            var can_batch = false;
+            if (has_man) {
+                if let .Some(mi) = derive_package_import_path(
+                    ctx: ctx,
+                    alloc: alloc,
+                    pkg_name: probe_opts.package_name.as_bytes(),
+                    pkg_root: probe_opts.package_root_dir.as_bytes(),
+                    file_path: it.file_path.as_bytes(),
+                ) {
+                    mod_imp = mi;
+                    pkg_n = collections.String.from_bytes(alloc: alloc, bytes: probe_opts.package_name.as_bytes())?;
+                    pkg_r = collections.String.from_bytes(alloc: alloc, bytes: probe_opts.package_root_dir.as_bytes())?;
+                    can_batch = true;
                 }
-                _ = report.push_byte(alloc: alloc, b: '\n')?;
-                si++;
-                continue;
             }
-            defer { _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes()); }
+            _ = fpreps.push(alloc: alloc, value: PreparedFuzz(
+                disp_name: disp,
+                item_idx: item_idx,
+                param_name: pname,
+                pkg_name: pkg_n,
+                pkg_root: pkg_r,
+                mod_import: mod_imp,
+                can_pkg_batch: can_batch,
+                done: false,
+                outcome: 0u8,
+                detail: collections.String.init(),
+            ))?;
+            si++;
+        }
 
-            var timed_out = false;
-            var status = process.ExitStatus(raw: 0i32);
-            var err_bytes = collections.vec_empty<Byte>();
-            defer err_bytes.deinit(alloc: alloc);
-            switch (run_bin_with_timeout(ctx: ctx, alloc: alloc, bin_path: bin_path.as_bytes(), arg: "", use_arg: false, timeout_ms: opts.timeout_ms)) {
-                case .Ok(value: o): {
-                    var ov = o;
-                    ov.stdout.deinit(alloc: alloc);
-                    status = ov.status;
-                    timed_out = ov.timed_out;
-                    err_bytes = ov.stderr;
+        // Tier 1: Package-wide unified fuzz binary compilation + parallel child execution
+        var next_fbin = 0usize;
+        if (!ctx.is_mock && fpreps.len() >= 2usize) {
+            var pi = 0usize;
+            for (pi < fpreps.len()) {
+                if (!fpreps.as_slice()[pi].done && fpreps.as_slice()[pi].can_pkg_batch) {
+                    var grp_idxs = collections.vec_empty<USize>();
+                    defer grp_idxs.deinit(alloc: alloc);
+                    _ = grp_idxs.push(alloc: alloc, value: pi)?;
+                    var pj = pi + 1usize;
+                    for (pj < fpreps.len()) {
+                        if (!fpreps.as_slice()[pj].done && fpreps.as_slice()[pj].can_pkg_batch
+                            && fpreps.as_slice()[pj].pkg_root.as_bytes() == fpreps.as_slice()[pi].pkg_root.as_bytes()
+                            && fpreps.as_slice()[pj].pkg_name.as_bytes() == fpreps.as_slice()[pi].pkg_name.as_bytes()) {
+                            _ = grp_idxs.push(alloc: alloc, value: pj)?;
+                        }
+                        pj++;
+                    }
+                    if (grp_idxs.len() >= 2usize) {
+                        var pkg_fsrc = synthesize_package_fuzz_source(
+                            alloc: alloc,
+                            all_items: all_items.as_slice(),
+                            fpreps: fpreps.as_slice(),
+                            group_indices: grp_idxs.as_slice(),
+                            seed: eff_seed,
+                            iters: eff_iters,
+                        )?;
+                        defer pkg_fsrc.deinit(alloc: alloc);
+
+                        var bin_path = build_bin_path(alloc: alloc, work_dir: work_dir.as_bytes(), prefix: "pkg_fuzz_", idx: next_fbin)?;
+                        defer bin_path.deinit(alloc: alloc);
+                        next_fbin++;
+
+                        const first_it = &all_items.as_slice()[fpreps.as_slice()[pi].item_idx];
+                        var comp_opts = tmz_driver.CompileOptions.init();
+                        defer comp_opts.deinit(alloc: alloc);
+                        comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
+                        comp_opts.mode = .ReleaseSafe;
+                        comp_opts.test_mode = true;
+                        comp_opts.jobs = opts.jobs;
+                        populate_compile_package_opts(
+                            ctx: ctx,
+                            alloc: alloc,
+                            comp: &comp_opts,
+                            target_path: target_path,
+                            file_path: first_it.file_path.as_bytes(),
+                            package_name: opts.package_name.as_bytes(),
+                            package_root_dir: opts.package_root_dir.as_bytes(),
+                            package_deps: opts.package_deps.as_slice(),
+                        )?;
+                        _ = register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: &comp_opts)?;
+
+                        const harness_vpath = path.join(alloc: alloc, a: fpreps.as_slice()[pi].pkg_root.as_bytes(), b: "__tmznr_pkg_harness.tmznr")?;
+                        defer alloc.free<Byte>(slice: harness_vpath);
+
+                        var comp_res = tmz_driver.compile_source(
+                            ctx: ctx,
+                            alloc: alloc,
+                            file_path: harness_vpath,
+                            source_bytes: pkg_fsrc.as_bytes(),
+                            opts: &comp_opts,
+                        )?;
+                        defer comp_res.deinit(alloc: alloc);
+
+                        if (comp_res.ok) {
+                            var fslots = collections.vec_empty<FuzzExecSlot>();
+                            defer fslots.deinit(alloc: alloc);
+                            var gk = 0usize;
+                            for (gk < grp_idxs.len()) {
+                                var abuf: [24usize]Byte;
+                                const alen = format_usize_buf(val: gk, buf: abuf[0usize:24usize]);
+                                var dbuf: [2048usize]Byte;
+                                _ = fslots.push(alloc: alloc, value: FuzzExecSlot(
+                                    bin_path: bin_path.as_bytes(),
+                                    arg_str: abuf,
+                                    arg_len: alen,
+                                    timeout_ms: opts.timeout_ms,
+                                    outcome: 0u8,
+                                    detail_buf: dbuf,
+                                    detail_len: 0usize,
+                                ))?;
+                                gk++;
+                            }
+                            const max_w = tmz_driver.resolve_worker_count(configured: opts.jobs);
+                            if (max_w > 1usize && fslots.len() > 1usize) {
+                                const nw = if (fslots.len() < max_w) { fslots.len() } else { max_w };
+                                const s0_ptr = &fslots.as_mut_slice()[0usize];
+                                var fpool = FuzzPoolCtx(
+                                    slots_addr: builtin.ptr_to_addr<FuzzExecSlot>(ptr: builtin.multi_from_single<FuzzExecSlot>(ptr: s0_ptr)),
+                                    count: fslots.len(),
+                                    next_idx: 0u64,
+                                );
+                                const fpool_addr = builtin.ptr_to_addr<FuzzPoolCtx>(ptr: builtin.multi_from_single<FuzzPoolCtx>(ptr: &fpool));
+                                var handles = collections.vec_empty<thread.JoinHandle>();
+                                defer handles.deinit(alloc: alloc);
+                                var wi = 1usize;
+                                for (wi < nw) {
+                                    switch (thread.spawn(entry: fuzz_pool_worker, arg: fpool_addr)) {
+                                        case .Ok(value: h): {
+                                            var hv = h;
+                                            if (handles.push(alloc: alloc, value: hv).is_err()) {
+                                                fuzz_pool_worker(arg: fpool_addr);
+                                                hv.join();
+                                            }
+                                        }
+                                        case .Err(error: _): {}
+                                    }
+                                    wi++;
+                                }
+                                fuzz_pool_worker(arg: fpool_addr);
+                                var hi = 0usize;
+                                for (hi < handles.len()) {
+                                    if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+                                    hi++;
+                                }
+                            } else {
+                                gk = 0usize;
+                                for (gk < fslots.len()) {
+                                    fuzz_exec_one(slot: &fslots.as_mut_slice()[gk]);
+                                    gk++;
+                                }
+                            }
+                            _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes());
+
+                            gk = 0usize;
+                            for (gk < grp_idxs.len()) {
+                                const fidx = grp_idxs.as_slice()[gk];
+                                const sl = &fslots.as_slice()[gk];
+                                if let .Some(fp) = fpreps.get_mut_ptr(index: fidx) {
+                                    fp.outcome = sl.outcome;
+                                    if (sl.detail_len > 0usize) {
+                                        fp.detail = collections.String.from_bytes(alloc: alloc, bytes: sl.detail_buf[0usize:sl.detail_len])?;
+                                    }
+                                    fp.done = true;
+                                }
+                                gk++;
+                            }
+                        }
+                    }
                 }
-                case .Err(error: _): {
-                    failed++;
-                    _ = report.push_str(alloc: alloc, text: "fuzz ")?;
-                    _ = report.push_str(alloc: alloc, text: disp.as_bytes())?;
-                    _ = report.push_str(alloc: alloc, text: ": SPAWN ERROR\n")?;
+                pi++;
+            }
+        }
+
+        // Tier 2: Per-item inline fallback for single-target packages or compile-error isolation
+        si = 0usize;
+        for (si < fpreps.len()) {
+            if (!fpreps.as_slice()[si].done) {
+                const it = &all_items.as_slice()[fpreps.as_slice()[si].item_idx];
+                var raw_bytes = collections.vec_empty<Byte>();
+                switch (fs.read_file(ctx: ctx, alloc: alloc, path: it.file_path.as_bytes())) {
+                    case .Ok(value: b): { raw_bytes = b; }
+                    case .Err(error: _): { return .Err(.IoError); }
+                }
+                defer raw_bytes.deinit(alloc: alloc);
+
+                var harness_src = synthesize_inline_fuzz_source(
+                    alloc: alloc,
+                    raw_src: raw_bytes.as_slice(),
+                    item: it,
+                    param_name: fpreps.as_slice()[si].param_name.as_bytes(),
+                    seed: eff_seed,
+                    iters: eff_iters,
+                )?;
+                defer harness_src.deinit(alloc: alloc);
+
+                var bin_path = build_bin_path(alloc: alloc, work_dir: work_dir.as_bytes(), prefix: "fuzz_", idx: next_fbin)?;
+                defer bin_path.deinit(alloc: alloc);
+                next_fbin++;
+
+                var comp_opts = tmz_driver.CompileOptions.init();
+                defer comp_opts.deinit(alloc: alloc);
+                comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
+                comp_opts.mode = .ReleaseSafe;
+                comp_opts.test_mode = true;
+                comp_opts.jobs = opts.jobs;
+                populate_compile_package_opts(
+                    ctx: ctx,
+                    alloc: alloc,
+                    comp: &comp_opts,
+                    target_path: target_path,
+                    file_path: it.file_path.as_bytes(),
+                    package_name: opts.package_name.as_bytes(),
+                    package_root_dir: opts.package_root_dir.as_bytes(),
+                    package_deps: opts.package_deps.as_slice(),
+                )?;
+
+                var comp_res = tmz_driver.compile_source(
+                    ctx: ctx,
+                    alloc: alloc,
+                    file_path: it.file_path.as_bytes(),
+                    source_bytes: harness_src.as_bytes(),
+                    opts: &comp_opts,
+                )?;
+                defer comp_res.deinit(alloc: alloc);
+
+                if (!comp_res.ok) {
+                    if let .Some(fp) = fpreps.get_mut_ptr(index: si) {
+                        fp.outcome = 4u8;
+                        const diag_trim = slices.trim(s: comp_res.diagnostics.as_bytes());
+                        if (len(value: diag_trim) > 0usize) {
+                            fp.detail = collections.String.from_bytes(alloc: alloc, bytes: diag_trim)?;
+                        }
+                        fp.done = true;
+                    }
                     si++;
                     continue;
                 }
-            }
 
-            if (timed_out) {
-                failed++;
-                _ = report.push_str(alloc: alloc, text: "fuzz ")?;
-                _ = report.push_str(alloc: alloc, text: disp.as_bytes())?;
-                _ = report.push_str(alloc: alloc, text: ": TIMEOUT\n")?;
-            } else if (status.success()) {
+                switch (run_bin_with_timeout(ctx: ctx, alloc: alloc, bin_path: bin_path.as_bytes(), arg: "", use_arg: false, timeout_ms: opts.timeout_ms)) {
+                    case .Ok(value: o): {
+                        var ov = o;
+                        defer ov.stdout.deinit(alloc: alloc);
+                        defer ov.stderr.deinit(alloc: alloc);
+                        if let .Some(fp) = fpreps.get_mut_ptr(index: si) {
+                            if (ov.timed_out) {
+                                fp.outcome = 2u8;
+                            } else if (ov.status.success()) {
+                                fp.outcome = 0u8;
+                            } else {
+                                fp.outcome = 1u8;
+                                const err_trim = slices.trim(s: ov.stderr.as_slice());
+                                if (len(value: err_trim) > 0usize) {
+                                    fp.detail = collections.String.from_bytes(alloc: alloc, bytes: err_trim)?;
+                                }
+                            }
+                            fp.done = true;
+                        }
+                    }
+                    case .Err(error: _): {
+                        if let .Some(fp) = fpreps.get_mut_ptr(index: si) {
+                            fp.outcome = 3u8;
+                            fp.done = true;
+                        }
+                    }
+                }
+                _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes());
+            }
+            si++;
+        }
+
+        // Render deterministic fuzz report in selected order
+        si = 0usize;
+        for (si < fpreps.len()) {
+            const fp = &fpreps.as_slice()[si];
+            if (fp.outcome == 0u8) {
                 passed++;
                 if (!opts.quiet) {
                     _ = report.push_str(alloc: alloc, text: "fuzz ")?;
-                    _ = report.push_str(alloc: alloc, text: disp.as_bytes())?;
+                    _ = report.push_str(alloc: alloc, text: fp.disp_name.as_bytes())?;
                     _ = report.push_str(alloc: alloc, text: ": ")?;
                     append_u64(out: &report, alloc: alloc, val: eff_iters)?;
                     _ = report.push_str(alloc: alloc, text: " execs, OK\n")?;
                 }
+            } else if (fp.outcome == 2u8) {
+                failed++;
+                _ = report.push_str(alloc: alloc, text: "fuzz ")?;
+                _ = report.push_str(alloc: alloc, text: fp.disp_name.as_bytes())?;
+                _ = report.push_str(alloc: alloc, text: ": TIMEOUT\n")?;
+            } else if (fp.outcome == 3u8) {
+                failed++;
+                _ = report.push_str(alloc: alloc, text: "fuzz ")?;
+                _ = report.push_str(alloc: alloc, text: fp.disp_name.as_bytes())?;
+                _ = report.push_str(alloc: alloc, text: ": SPAWN ERROR\n")?;
+            } else if (fp.outcome == 4u8) {
+                failed++;
+                _ = report.push_str(alloc: alloc, text: "fuzz ")?;
+                _ = report.push_str(alloc: alloc, text: fp.disp_name.as_bytes())?;
+                _ = report.push_str(alloc: alloc, text: ": COMPILE ERROR")?;
+                if (!fp.detail.is_empty()) {
+                    _ = report.push_str(alloc: alloc, text: ": ")?;
+                    _ = report.push_str(alloc: alloc, text: fp.detail.as_bytes())?;
+                }
+                _ = report.push_byte(alloc: alloc, b: '\n')?;
             } else {
                 failed++;
                 _ = report.push_str(alloc: alloc, text: "fuzz ")?;
-                _ = report.push_str(alloc: alloc, text: disp.as_bytes())?;
+                _ = report.push_str(alloc: alloc, text: fp.disp_name.as_bytes())?;
                 _ = report.push_str(alloc: alloc, text: ": CRASH")?;
-                const err_trim = slices.trim(s: err_bytes.as_slice());
-                if (len(value: err_trim) > 0usize) {
+                if (!fp.detail.is_empty()) {
                     _ = report.push_str(alloc: alloc, text: " -> ")?;
-                    _ = report.push_str(alloc: alloc, text: err_trim)?;
+                    _ = report.push_str(alloc: alloc, text: fp.detail.as_bytes())?;
                 }
                 _ = report.push_byte(alloc: alloc, b: '\n')?;
             }

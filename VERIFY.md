@@ -30,17 +30,25 @@ minisign -Vm SHA256SUMS -H -P RWRG4d3HQFpiMWKrM1AFhZ114xdGVKMG8GFCyXb44dge+kwHEA
 sha256sum -c SHA256SUMS
 ```
 
-## 4. Verify Stage0 Bootstrap & Bit-for-Bit Reproducibility
+## 4. Independent Clean-Room Rebuild (No Git Checkout Required)
 
-From a clean checkout of a release tag:
+Any external Linux x86-64 host or container can verify Minisign + SLSA provenance, unpack only the published `temzunari-<version>-src.tar.zst` archive into a clean room, run a perturbed 3-stage fixed-point rebuild, confirm bit-for-bit equality of `SHA256SUMS` and extracted binaries, and emit an optional third-party signed rebuild attestation:
 
 ```bash
-# Fetch and verify the pinned N-1 stage0 seed from bootstrap.lock (SHA-256 + Minisign)
-# and run a 3-stage fixed-point bootstrap (sha256(stage2) == sha256(stage3))
+./scripts/verify-release-rebuild.sh \
+  --version <version> \
+  --verify-slsa \
+  --attestation-out rebuild-attestation.json
+```
+
+To verify locally from a git tag checkout across two distinct directory depths on the same host:
+
+```bash
+# 3-stage fixed-point bootstrap from pinned N-1 seed in bootstrap.lock
 ./scripts/bootstrap.sh --from-lock
 
-# Run two isolated release builds in distinct directory depths and compare SHA256SUMS
+# Two isolated release builds in distinct directory depths and noisy environments
 ./scripts/verify-repro.sh --version <version>
 ```
 
-Compare the resulting `SHA256SUMS` against the official release `SHA256SUMS`.
+> **Note on Reproducibility vs. DDC**: Matching `SHA256SUMS` across independent runner VMs and external hosts via the pinned `N-1` seed proves deterministic, environment-independent builds within the self-hosted lineage; full Diverse Double-Compiling (DDC) additionally requires re-bootstrapping from an independently implemented seed lineage.

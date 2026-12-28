@@ -77,24 +77,44 @@ trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 
 mkdir -p "${WORK_DIR}/stage1" "${WORK_DIR}/stage2" "${WORK_DIR}/stage3" "${OUT_DIR}"
 
-printf '==> [Stage 1] Building temzunari with seed (%s)\n' "${SEED}"
-"${SEED}" build packages/tmz_cli -o "${WORK_DIR}/stage1/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+# Always disable artifact caching during 3-stage fixed-point verification so every stage
+# genuinely recompiles from source, and partition worker threads so (processes * jobs) <= nproc.
+export TEMZUNARI_NO_CACHE=1
+HOST_NPROC="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+BUDGET_JOBS="${TEMZUNARI_JOBS:-${HOST_NPROC}}"
+case "${BUDGET_JOBS}" in
+	''|*[!0-9]*|0) BUDGET_JOBS=4 ;;
+esac
 
-printf '==> [Stage 2] Building temzunari & temzunari-lsp with Stage 1 (parallel)\n'
-"${WORK_DIR}/stage1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage2/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
-P2_CLI=$!
-"${WORK_DIR}/stage1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage2/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
-P2_LSP=$!
-wait "${P2_CLI}"
-wait "${P2_LSP}"
+printf '==> [Stage 1] Building temzunari with seed (%s, jobs=%s)\n' "${SEED}" "${BUDGET_JOBS}"
+TEMZUNARI_JOBS="${BUDGET_JOBS}" "${SEED}" build packages/tmz_cli -o "${WORK_DIR}/stage1/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
 
-printf '==> [Stage 3] Building temzunari & temzunari-lsp with Stage 2 (parallel)\n'
-"${WORK_DIR}/stage2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage3/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
-P3_CLI=$!
-"${WORK_DIR}/stage2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage3/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
-P3_LSP=$!
-wait "${P3_CLI}"
-wait "${P3_LSP}"
+if [ "${BUDGET_JOBS}" -ge 2 ]; then
+	PAR_JOBS=$((BUDGET_JOBS / 2))
+	printf '==> [Stage 2] Building temzunari & temzunari-lsp with Stage 1 (parallel, 2x%s jobs)\n' "${PAR_JOBS}"
+	TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/stage1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage2/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+	P2_CLI=$!
+	TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/stage1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage2/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+	P2_LSP=$!
+	wait "${P2_CLI}"
+	wait "${P2_LSP}"
+
+	printf '==> [Stage 3] Building temzunari & temzunari-lsp with Stage 2 (parallel, 2x%s jobs)\n' "${PAR_JOBS}"
+	TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/stage2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage3/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+	P3_CLI=$!
+	TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/stage2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage3/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+	P3_LSP=$!
+	wait "${P3_CLI}"
+	wait "${P3_LSP}"
+else
+	printf '==> [Stage 2] Building temzunari & temzunari-lsp with Stage 1 (sequential, jobs=1)\n'
+	TEMZUNARI_JOBS=1 "${WORK_DIR}/stage1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage2/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+	TEMZUNARI_JOBS=1 "${WORK_DIR}/stage1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage2/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+
+	printf '==> [Stage 3] Building temzunari & temzunari-lsp with Stage 2 (sequential, jobs=1)\n'
+	TEMZUNARI_JOBS=1 "${WORK_DIR}/stage2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/stage3/temzunari" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+	TEMZUNARI_JOBS=1 "${WORK_DIR}/stage2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/stage3/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${REPO_ROOT}=/temzunari"
+fi
 
 H2_CLI="$(sha256sum "${WORK_DIR}/stage2/temzunari" | awk '{print $1}')"
 H3_CLI="$(sha256sum "${WORK_DIR}/stage3/temzunari" | awk '{print $1}')"

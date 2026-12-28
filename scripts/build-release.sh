@@ -13,6 +13,7 @@ BOOTSTRAP_BIN="${TEMZUNARI_BOOTSTRAP:-}"
 BOOTSTRAP_ORIGIN=""
 COMMIT=""
 SOURCE_DATE_EPOCH_ARG=""
+SRC_DIR=""
 
 usage() {
 	cat <<'EOF'
@@ -26,6 +27,7 @@ Options:
   --stage <stage>              Build stage metadata (default: stage3-fixedpoint)
   --commit <sha>               Git commit SHA (default: git rev-parse HEAD)
   --source-date-epoch <epoch>  Unix timestamp for deterministic metadata (default: git commit time)
+  --src-dir <dir>              Clean extracted source tree (replaces `git archive`; requires --commit and --source-date-epoch)
   -h, --help                   Show this help
 EOF
 }
@@ -58,6 +60,10 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--source-date-epoch)
 			SOURCE_DATE_EPOCH_ARG="${2:-}"
+			shift 2
+			;;
+		--src-dir)
+			SRC_DIR="${2:-}"
 			shift 2
 			;;
 		-h|--help)
@@ -115,6 +121,17 @@ if [ -n "${SOURCE_DATE_EPOCH_ARG}" ]; then
 	esac
 fi
 
+if [ -n "${SRC_DIR}" ]; then
+	if [ ! -d "${SRC_DIR}" ]; then
+		printf 'error: --src-dir does not exist: %s\n' "${SRC_DIR}" >&2
+		exit 1
+	fi
+	if [ -z "${COMMIT}" ] || [ -z "${SOURCE_DATE_EPOCH_ARG}" ]; then
+		printf 'error: --src-dir requires explicit --commit and --source-date-epoch\n' >&2
+		exit 2
+	fi
+fi
+
 require_cmd() {
 	if ! command -v "$1" >/dev/null 2>&1; then
 		printf 'error: required command %s not found on PATH (%s)\n' "$1" "$2" >&2
@@ -125,12 +142,21 @@ require_cmd() {
 require_cmd tar "GNU tar with --sort/--mtime/--owner/--group support is required"
 require_cmd zstd "install zstd (e.g. 'sudo apt-get install -y zstd')"
 require_cmd sha256sum "coreutils sha256sum is required"
-require_cmd git "git is required"
+if [ -z "${SRC_DIR}" ]; then
+	require_cmd git "git is required unless --src-dir is provided"
+fi
 
 REPO_ROOT="$(pwd)"
+if [ -n "${SRC_DIR}" ]; then
+	SRC_DIR="$(CDPATH='' cd -- "${SRC_DIR}" && pwd)"
+fi
 
-if [ -z "${BOOTSTRAP_ORIGIN}" ] && [ -f "${REPO_ROOT}/bootstrap.lock" ]; then
-	BOOTSTRAP_ORIGIN="$(awk -F= '/^BOOTSTRAP_ORIGIN=/{gsub(/^"|"$/, "", $2); print $2; exit}' "${REPO_ROOT}/bootstrap.lock")"
+if [ -z "${BOOTSTRAP_ORIGIN}" ]; then
+	if [ -n "${SRC_DIR}" ] && [ -f "${SRC_DIR}/bootstrap.lock" ]; then
+		BOOTSTRAP_ORIGIN="$(awk -F= '/^BOOTSTRAP_ORIGIN=/{gsub(/^"|"$/, "", $2); print $2; exit}' "${SRC_DIR}/bootstrap.lock")"
+	elif [ -f "${REPO_ROOT}/bootstrap.lock" ]; then
+		BOOTSTRAP_ORIGIN="$(awk -F= '/^BOOTSTRAP_ORIGIN=/{gsub(/^"|"$/, "", $2); print $2; exit}' "${REPO_ROOT}/bootstrap.lock")"
+	fi
 fi
 BOOTSTRAP_ORIGIN="${BOOTSTRAP_ORIGIN:-selfhost}"
 
@@ -146,6 +172,8 @@ if [ -z "${BOOTSTRAP_BIN}" ]; then
 		BOOTSTRAP_BIN="${REPO_ROOT}/target/temzunari"
 	elif command -v temzunari >/dev/null 2>&1; then
 		BOOTSTRAP_BIN="$(command -v temzunari)"
+	elif [ -n "${SRC_DIR}" ] && [ -x "${SRC_DIR}/scripts/fetch-bootstrap.sh" ]; then
+		BOOTSTRAP_BIN="$("${SRC_DIR}/scripts/fetch-bootstrap.sh")"
 	else
 		BOOTSTRAP_BIN="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
 	fi
@@ -184,9 +212,18 @@ mkdir -p "${STAGE_DIR}/bin" "${WORK_DIR}/s1" "${WORK_DIR}/s2" "${WORK_DIR}/s3" "
 printf '==> Building self-hosted temzunari %s (commit=%s, epoch=%s, stage=%s, origin=%s)\n' \
 	"${VERSION}" "${COMMIT}" "${SOURCE_DATE_EPOCH}" "${BUILD_STAGE}" "${BOOTSTRAP_ORIGIN}"
 
-# Build strictly from a clean git archive of COMMIT so untracked files never leak and
-# the binary archive matches temzunari-<ver>-src.tar.zst 1:1.
-git archive --format=tar "${COMMIT}" | tar -xf - -C "${BUILD_SRC}"
+# Build strictly from a clean git archive of COMMIT (or verified extracted --src-dir) so
+# untracked files never leak and the binary archive matches temzunari-<ver>-src.tar.zst 1:1.
+SRC_STAGE="${WORK_DIR}/src-stage"
+SRC_ROOT="${SRC_STAGE}/temzunari-${VERSION}-src"
+mkdir -p "${SRC_ROOT}"
+chmod 0755 "${SRC_ROOT}"
+if [ -n "${SRC_DIR}" ]; then
+	cp -a "${SRC_DIR}/." "${SRC_ROOT}/"
+else
+	git archive --format=tar "${COMMIT}" | tar -xf - -C "${SRC_ROOT}"
+fi
+cp -a "${SRC_ROOT}/." "${BUILD_SRC}/"
 
 # Deterministically inject release build provenance inside the isolated build tree.
 cat > "${BUILD_SRC}/packages/tmz_core/src/buildinfo_meta.tmznr" <<EOF
@@ -199,24 +236,40 @@ public const BUILD_STAGE: []const Byte = "${BUILD_STAGE}";
 public const BOOTSTRAP_ORIGIN: []const Byte = "${BOOTSTRAP_ORIGIN}";
 EOF
 
-# Stage 1 -> Stage 2 -> Stage 3 self-hosted fixed-point build with remapped paths.
+HOST_NPROC="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+BUDGET_JOBS="${TEMZUNARI_JOBS:-${HOST_NPROC}}"
+case "${BUDGET_JOBS}" in
+	''|*[!0-9]*|0) BUDGET_JOBS=4 ;;
+esac
+
+# Stage 1 -> Stage 2 -> Stage 3 self-hosted fixed-point build with remapped paths (cache disabled).
 (
 	cd "${BUILD_SRC}"
-	"${BOOTSTRAP_BIN}" build packages/tmz_cli -o "${WORK_DIR}/s1/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+	export TEMZUNARI_NO_CACHE=1
+	TEMZUNARI_JOBS="${BUDGET_JOBS}" "${BOOTSTRAP_BIN}" build packages/tmz_cli -o "${WORK_DIR}/s1/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
 
-	"${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-	P2_CLI=$!
-	"${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-	P2_LSP=$!
-	wait "${P2_CLI}"
-	wait "${P2_LSP}"
+	if [ "${BUDGET_JOBS}" -ge 2 ]; then
+		PAR_JOBS=$((BUDGET_JOBS / 2))
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		P2_CLI=$!
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		P2_LSP=$!
+		wait "${P2_CLI}"
+		wait "${P2_LSP}"
 
-	"${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-	P3_CLI=$!
-	"${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-	P3_LSP=$!
-	wait "${P3_CLI}"
-	wait "${P3_LSP}"
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		P3_CLI=$!
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		P3_LSP=$!
+		wait "${P3_CLI}"
+		wait "${P3_LSP}"
+	else
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+	fi
 )
 
 H2_CLI="$(sha256sum "${WORK_DIR}/s2/temzunari" | awk '{print $1}')"
@@ -257,23 +310,28 @@ done
 BIN_ARCHIVE="${OUT_DIR}/${PKG_NAME}.tar.zst"
 SRC_ARCHIVE="${OUT_DIR}/temzunari-${VERSION}-src.tar.zst"
 SBOM_FILE="${OUT_DIR}/temzunari-${VERSION}-sbom.spdx.json"
+ZSTD_LEVEL="${TEMZUNARI_ZSTD_LEVEL:-19}"
+case "${ZSTD_LEVEL}" in
+	''|*[!0-9]*) ZSTD_LEVEL=19 ;;
+esac
 
+# Compress binary and source archives concurrently using deterministic single-thread zstd framing (-T1).
 tar --sort=name \
 	--mtime="@${SOURCE_DATE_EPOCH}" \
 	--owner=0 --group=0 --numeric-owner \
 	-cf - -C "${WORK_DIR}" "${PKG_NAME}" \
-	| zstd -19 --no-check -T1 -q -f -o "${BIN_ARCHIVE}"
+	| zstd -"${ZSTD_LEVEL}" --no-check -T1 -q -f -o "${BIN_ARCHIVE}" &
+PID_ZBIN=$!
 
-SRC_STAGE="${WORK_DIR}/src-stage"
-SRC_ROOT="${SRC_STAGE}/temzunari-${VERSION}-src"
-mkdir -p "${SRC_ROOT}"
-chmod 0755 "${SRC_ROOT}"
-git archive --format=tar "${COMMIT}" | tar -xf - -C "${SRC_ROOT}"
 tar --sort=name \
 	--mtime="@${SOURCE_DATE_EPOCH}" \
 	--owner=0 --group=0 --numeric-owner \
 	-cf - -C "${SRC_STAGE}" "temzunari-${VERSION}-src" \
-	| zstd -19 --no-check -T1 -q -f -o "${SRC_ARCHIVE}"
+	| zstd -"${ZSTD_LEVEL}" --no-check -T1 -q -f -o "${SRC_ARCHIVE}" &
+PID_ZSRC=$!
+
+wait "${PID_ZBIN}"
+wait "${PID_ZSRC}"
 
 BIN_SHA="$(sha256sum "${BIN_ARCHIVE}" | awk '{print $1}')"
 SRC_SHA="$(sha256sum "${SRC_ARCHIVE}" | awk '{print $1}')"

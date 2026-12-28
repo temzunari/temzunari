@@ -2,6 +2,7 @@
 //! MIR, Capless escape analysis, Braun SSA IR, optimization, x86-64 codegen,
 //! pure-Temzunari ELF64/archive/DWARF5/SFrame emission, and Static-PIE linking.
 
+import builtin;
 import std.collections;
 import std.fs;
 import std.io;
@@ -92,6 +93,7 @@ public type CompileOptions struct {
     public package_name: collections.String
     public package_root_dir: collections.String
     public package_deps: collections.Vec<PackageDep>
+    public jobs: USize // 0 = auto (TEMZUNARI_JOBS or sched_getaffinity)
 }
 
 implement CompileOptions {
@@ -124,6 +126,7 @@ implement CompileOptions {
             package_name: collections.String.init(),
             package_root_dir: collections.String.init(),
             package_deps: collections.vec_empty<PackageDep>(),
+            jobs: 0usize,
         );
     }
 
@@ -338,6 +341,7 @@ public function compile_in_memory(
     mem_opts.show_timings = opts.show_timings;
     mem_opts.show_stats = opts.show_stats;
     mem_opts.show_size_report = opts.show_size_report;
+    mem_opts.jobs = opts.jobs;
     mem_opts.package_name = collections.String.from_bytes(alloc: alloc, bytes: opts.package_name.as_bytes())?;
     var empty_out: [1usize]Byte = [1usize]Byte{0u8};
     var empty_err: [1usize]Byte = [1usize]Byte{0u8};
@@ -358,6 +362,66 @@ public function compile_file_to_disk(
     opts: *const CompileOptions,
 ): result.Result<CompileResult, DriverError> {
     return compile_file(ctx: ctx, alloc: alloc, file_path: file_path, opts: opts);
+}
+
+function parse_positive_jobs(raw: []const Byte): USize {
+    if (len(value: raw) == 0usize) { return 0usize; }
+    var acc = 0usize;
+    var i = 0usize;
+    for (i < len(value: raw)) {
+        const b = raw[i];
+        if (b < '0' || b > '9') { return 0usize; }
+        acc = acc * 10usize + USize(value: b - '0');
+        if (acc > 1024usize) { acc = 1024usize; }
+        i++;
+    }
+    return acc;
+}
+
+/// Resolves effective worker thread count (`1..32`):
+/// 1. Explicit `configured` (`--jobs` / `-j`) if `> 0`
+/// 2. `TEMZUNARI_JOBS` environment variable if set to a positive integer
+/// 3. Linux `SYS_sched_getaffinity` (204) active CPU affinity bitcount
+/// 4. Fallback `4`
+public function resolve_worker_count(configured: USize): USize {
+    if (configured > 0usize) {
+        return if (configured > 32usize) { 32usize } else { configured };
+    }
+    if let .Some(env_j) = start.get_init().getenv(name: "TEMZUNARI_JOBS") {
+        const parsed = parse_positive_jobs(raw: env_j);
+        if (parsed > 0usize) {
+            return if (parsed > 32usize) { 32usize } else { parsed };
+        }
+    }
+    var mask: [128usize]Byte;
+    var mi = 0usize;
+    for (mi < 128usize) {
+        mask[mi] = 0u8;
+        mi++;
+    }
+    const rc = builtin.syscall3(
+        num: 204usize,
+        a1: 0usize,
+        a2: 128usize,
+        a3: builtin.slice_ptr<Byte>(slice: mask[0usize:128usize]),
+    );
+    if (rc > 0isize && rc <= 128isize) {
+        const nbytes = USize.bit_cast(value: rc);
+        var bits = 0usize;
+        var bi = 0usize;
+        for (bi < nbytes) {
+            var v = mask[bi];
+            for (v != 0u8) {
+                v = v & (v - 1u8);
+                bits++;
+            }
+            bi++;
+        }
+        if (bits > 0usize) {
+            return if (bits > 32usize) { 32usize } else { bits };
+        }
+    }
+    return 4usize;
 }
 
 public function compile_source(
@@ -389,10 +453,16 @@ public function compile_source(
 
     var chk = tmz_sema.checker.Checker.init(alloc: alloc)?;
     defer chk.deinit(alloc: alloc);
+    chk.test_mode = opts.test_mode;
+    const entry_mname = if (opts.test_mode && slices.ends_with(haystack: file_path, suffix: "__tmznr_pkg_harness.tmznr")) {
+        "__tmznr_pkg_harness"
+    } else {
+        cname
+    };
     _ = chk.check_source(
         alloc: alloc,
         mod_loader: &loader,
-        entry_mod_name: cname,
+        entry_mod_name: entry_mname,
         entry_path: file_path,
         entry_src: source_bytes,
         entry_package_dir: package_dir,
@@ -483,6 +553,8 @@ public function compile_source(
         return .Ok(res);
     }
 
+    const workers = resolve_worker_count(configured: opts.jobs);
+
     // Lower to Braun SSA IR + Verify + Optimize + Verify
     var ir_mod = tmz_middle.ir_lower.lower_mir_to_ir(
         alloc: alloc, prog: &chk.prog, lay: &chk.lay, unit: &unit, mir_prog: &mir_prog, interner: &chk.interner,
@@ -498,7 +570,7 @@ public function compile_source(
         res.ok = false;
         return .Ok(res);
     }
-    _ = tmz_middle.ir_opt.optimize_module(alloc: alloc, ir_mod: &ir_mod, interner: &chk.interner, mode: opts.mode)?;
+    _ = tmz_middle.ir_opt.optimize_module_parallel(alloc: alloc, ir_mod: &ir_mod, interner: &chk.interner, mode: opts.mode, workers: workers)?;
     const ir_ok_post = tmz_middle.ir_opt.verify_ir_module(alloc: alloc, ir_mod: &ir_mod, bag: &chk.bag)?;
     if (!ir_ok_post || chk.bag.has_errors()) {
         if (opts.diag_json) {
@@ -529,8 +601,8 @@ public function compile_source(
         emit_cet: emit_cet, emit_stack_clash: emit_stack_clash, emit_canary: emit_canary,
     )?;
     defer mmod.deinit(alloc: alloc);
-    tmz_x86_64.regalloc.allocate_module_parallel(alloc: alloc, mmod: &mmod, workers: 4usize)?;
-    _ = tmz_x86_64.peephole.run_peephole_parallel(alloc: alloc, mmod: &mmod, workers: 4usize)?;
+    tmz_x86_64.regalloc.allocate_module_parallel(alloc: alloc, mmod: &mmod, workers: workers)?;
+    _ = tmz_x86_64.peephole.run_peephole_parallel(alloc: alloc, mmod: &mmod, workers: workers)?;
     const t3 = time.Instant.now();
     res.timings.codegen_ns = t3.duration_since(earlier: t2).as_nanos();
 

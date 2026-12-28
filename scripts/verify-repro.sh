@@ -100,13 +100,25 @@ if [ -n "${BOOTSTRAP_ORIGIN}" ]; then
 	ORIGIN_FLAG="${BOOTSTRAP_ORIGIN}"
 fi
 
-printf '==> Repro Build A & B (parallel, distinct dir depths and noisy envs)\n'
+HOST_NPROC="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+TOTAL_BUDGET="${TEMZUNARI_JOBS:-${HOST_NPROC}}"
+case "${TOTAL_BUDGET}" in
+	''|*[!0-9]*|0) TOTAL_BUDGET=4 ;;
+esac
+HALF_JOBS=$((TOTAL_BUDGET / 2))
+if [ "${HALF_JOBS}" -lt 1 ]; then
+	HALF_JOBS=1
+fi
+
+printf '==> Repro Build A & B (parallel, 2x%s jobs, distinct dir depths and noisy envs)\n' "${HALF_JOBS}"
 (
 	cd "${SRC_A}"
 	TZ="Asia/Tokyo" \
 	LANG="C" \
 	USER="repro-alpha" \
 	TMPDIR="${BASE_TMP}/tmp-a" \
+	TEMZUNARI_JOBS="${HALF_JOBS}" \
+	TEMZUNARI_NO_CACHE="1" \
 	BUILD_NOISE="build-alpha-1" \
 		sh -c 'umask 0022 && mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
 			--version "${VERSION}" \
@@ -124,6 +136,8 @@ PID_A=$!
 	LANG="C.UTF-8" \
 	USER="repro-beta" \
 	TMPDIR="${BASE_TMP}/tmp-b" \
+	TEMZUNARI_JOBS="${HALF_JOBS}" \
+	TEMZUNARI_NO_CACHE="1" \
 	BUILD_NOISE="build-beta-2" \
 		sh -c 'umask 0002 && mkdir -p "$TMPDIR" && exec ./scripts/build-release.sh "$@"' _ \
 			--version "${VERSION}" \

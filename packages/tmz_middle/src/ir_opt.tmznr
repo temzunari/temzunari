@@ -3,11 +3,13 @@
 //! Local Store-to-Load Forwarding, MemCopy Forwarding, Dead StackSlot Compaction,
 //! Local GVN/CSE, and Dead Code Elimination (DCE) to match or exceed Go backend code quality.
 
+import builtin;
 import std.collections;
 import std.mem;
 import std.option;
 import std.result;
 import std.testing;
+import std.thread;
 import tmz_core;
 import tmz_front;
 import tmz_middle.ir;
@@ -669,11 +671,248 @@ public function verify_ir_module(
     return .Ok(ok);
 }
 
+function has_live_non_sret_slots(f: *const ir.IrFunc): Bool {
+    const sls = f.slots.as_slice();
+    var i = 0usize;
+    for (i < len(value: sls)) {
+        if (!sls[i].is_dead && !sls[i].is_sret) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+function optimize_func_phase1(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    safety_checks: Bool,
+    folds_out: *USize,
+    slots_out: *USize,
+): result.Result<Void, mem.AllocError> {
+    if (!f.is_extern && f.blocks.len() > 0usize) {
+        if (!safety_checks) { strip_checked_ops(f: f); }
+        folds_out.* += pass_const_fold_and_algebraic(f: f);
+        if (has_live_non_sret_slots(f: f)) {
+            folds_out.* += pass_single_def_mem2reg(alloc: alloc, f: f)?;
+            folds_out.* += pass_store_to_load_forward(alloc: alloc, f: f)?;
+            folds_out.* += pass_const_fold_and_algebraic(f: f);
+        }
+        pass_dce(alloc: alloc, f: f)?;
+        if (has_live_non_sret_slots(f: f)) {
+            slots_out.* += pass_compact_stack_slots(alloc: alloc, f: f)?;
+        }
+    }
+    return .Ok(());
+}
+
+function optimize_func_phase3(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    safety_checks: Bool,
+    folds_out: *USize,
+    slots_out: *USize,
+): result.Result<Void, mem.AllocError> {
+    if (!f.is_extern && f.blocks.len() > 0usize) {
+        if (!safety_checks) { strip_checked_ops(f: f); }
+        pass_rpo_order(alloc: alloc, f: f)?;
+        folds_out.* += pass_const_fold_and_algebraic(f: f);
+        if (has_live_non_sret_slots(f: f)) {
+            folds_out.* += pass_single_def_mem2reg(alloc: alloc, f: f)?;
+            folds_out.* += pass_store_to_load_forward(alloc: alloc, f: f)?;
+            folds_out.* += pass_const_fold_and_algebraic(f: f);
+        }
+        pass_dce(alloc: alloc, f: f)?;
+        if (has_live_non_sret_slots(f: f)) {
+            slots_out.* += pass_compact_stack_slots(alloc: alloc, f: f)?;
+        }
+
+        // Promote remaining mutable loop scalars (`var i`, `var c`, `var pos`) to SSA BlockParams!
+        if (has_live_non_sret_slots(f: f)) {
+            folds_out.* += pass_full_mem2reg(alloc: alloc, f: f)?;
+        }
+        const sccp_folds = pass_sccp(alloc: alloc, f: f)?;
+        folds_out.* += sccp_folds;
+        if (sccp_folds > 0usize) {
+            pass_rpo_order(alloc: alloc, f: f)?;
+        }
+
+        var round = 0usize;
+        for (round < 2usize) {
+            var round_changes = 0usize;
+            if (has_live_non_sret_slots(f: f)) {
+                round_changes += pass_single_def_mem2reg(alloc: alloc, f: f)?;
+                round_changes += pass_store_to_load_forward(alloc: alloc, f: f)?;
+            }
+            round_changes += pass_const_fold_and_algebraic(f: f);
+            const cse_n = pass_local_cse(alloc: alloc, f: f)?;
+            round_changes += cse_n;
+            if (cse_n > 0usize) {
+                round_changes += pass_const_fold_and_algebraic(f: f);
+            }
+            pass_dce(alloc: alloc, f: f)?;
+            if (has_live_non_sret_slots(f: f)) {
+                const elim_n = pass_compact_stack_slots(alloc: alloc, f: f)?;
+                slots_out.* += elim_n;
+                round_changes += elim_n;
+            }
+            folds_out.* += round_changes;
+            if (round_changes == 0usize) { break; }
+            round++;
+        }
+        pass_rpo_order(alloc: alloc, f: f)?;
+        if (f.blocks.len() >= 2usize) {
+            const hoisted = pass_licm(alloc: alloc, f: f)?;
+            folds_out.* += hoisted;
+            if (hoisted > 0usize) {
+                pass_dce(alloc: alloc, f: f)?;
+            }
+        }
+    }
+    return .Ok(());
+}
+
+type IrOptWork struct {
+    alloc: mem.Allocator
+    ir_mod: *ir.IrModule
+    start: USize
+    stride: USize
+    safety_checks: Bool
+    folds: USize
+    slots_eliminated: USize
+    failed: Bool
+}
+
+function ir_opt_phase1_worker(arg: USize) {
+    const w_mp = builtin.ptr_from_addr<IrOptWork>(addr: arg);
+    var w: *IrOptWork = &w_mp[0usize];
+    const fcount = w.ir_mod.funcs.len();
+    var fi = w.start;
+    for (fi < fcount) {
+        if let .Some(f) = w.ir_mod.funcs.get_mut_ptr(index: fi) {
+            if (optimize_func_phase1(alloc: w.alloc, f: f, safety_checks: w.safety_checks, folds_out: &w.folds, slots_out: &w.slots_eliminated).is_err()) {
+                w.failed = true;
+                return;
+            }
+        }
+        fi += w.stride;
+    }
+}
+
+function ir_opt_phase3_worker(arg: USize) {
+    const w_mp = builtin.ptr_from_addr<IrOptWork>(addr: arg);
+    var w: *IrOptWork = &w_mp[0usize];
+    const fcount = w.ir_mod.funcs.len();
+    var fi = w.start;
+    for (fi < fcount) {
+        if let .Some(f) = w.ir_mod.funcs.get_mut_ptr(index: fi) {
+            if (optimize_func_phase3(alloc: w.alloc, f: f, safety_checks: w.safety_checks, folds_out: &w.folds, slots_out: &w.slots_eliminated).is_err()) {
+                w.failed = true;
+                return;
+            }
+        }
+        fi += w.stride;
+    }
+}
+
+function run_ir_opt_phase_parallel(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    workers: USize,
+    safety_checks: Bool,
+    is_phase3: Bool,
+    stats: *OptStats,
+): result.Result<Void, mem.AllocError> {
+    const fcount = ir_mod.funcs.len();
+    if (workers <= 1usize || fcount < 16usize) {
+        var fi = 0usize;
+        for (fi < fcount) {
+            if let .Some(f) = ir_mod.funcs.get_mut_ptr(index: fi) {
+                if (is_phase3) {
+                    optimize_func_phase3(alloc: alloc, f: f, safety_checks: safety_checks, folds_out: &stats.folds, slots_out: &stats.slots_eliminated)?;
+                } else {
+                    optimize_func_phase1(alloc: alloc, f: f, safety_checks: safety_checks, folds_out: &stats.folds, slots_out: &stats.slots_eliminated)?;
+                }
+            }
+            fi++;
+        }
+        return .Ok(());
+    }
+    const nw = if (workers > 32usize) { 32usize } else { workers };
+    var slots = collections.vec_empty<IrOptWork>();
+    defer slots.deinit(alloc: alloc);
+    var handles = collections.vec_empty<thread.JoinHandle>();
+    defer handles.deinit(alloc: alloc);
+
+    var wi = 0usize;
+    for (wi < nw) {
+        _ = slots.push(alloc: alloc, value: IrOptWork(
+            alloc: alloc,
+            ir_mod: ir_mod,
+            start: wi,
+            stride: nw,
+            safety_checks: safety_checks,
+            folds: 0usize,
+            slots_eliminated: 0usize,
+            failed: false,
+        ))?;
+        wi++;
+    }
+    wi = 1usize;
+    for (wi < nw) {
+        const sptr = &slots.as_mut_slice()[wi];
+        const saddr = builtin.ptr_to_addr<IrOptWork>(ptr: builtin.multi_from_single<IrOptWork>(ptr: sptr));
+        if (is_phase3) {
+            switch (thread.spawn(entry: ir_opt_phase3_worker, arg: saddr)) {
+                case .Ok(value: h): { _ = handles.push(alloc: alloc, value: h)?; }
+                case .Err(error: _): { ir_opt_phase3_worker(arg: saddr); }
+            }
+        } else {
+            switch (thread.spawn(entry: ir_opt_phase1_worker, arg: saddr)) {
+                case .Ok(value: h): { _ = handles.push(alloc: alloc, value: h)?; }
+                case .Err(error: _): { ir_opt_phase1_worker(arg: saddr); }
+            }
+        }
+        wi++;
+    }
+    const s0ptr = &slots.as_mut_slice()[0usize];
+    const s0addr = builtin.ptr_to_addr<IrOptWork>(ptr: builtin.multi_from_single<IrOptWork>(ptr: s0ptr));
+    if (is_phase3) {
+        ir_opt_phase3_worker(arg: s0addr);
+    } else {
+        ir_opt_phase1_worker(arg: s0addr);
+    }
+
+    var hi = 0usize;
+    for (hi < handles.len()) {
+        if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+        hi++;
+    }
+    wi = 0usize;
+    for (wi < nw) {
+        if (slots.as_slice()[wi].failed) { return .Err(.OutOfMemory); }
+        stats.folds += slots.as_slice()[wi].folds;
+        stats.slots_eliminated += slots.as_slice()[wi].slots_eliminated;
+        wi++;
+    }
+    return .Ok(());
+}
+
 public function optimize_module(
     alloc: mem.Allocator,
     ir_mod: *ir.IrModule,
     interner: *const tmz_core.intern.Interner,
     mode: tmz_core.target.BuildMode,
+): result.Result<OptStats, mem.AllocError> {
+    return optimize_module_parallel(alloc: alloc, ir_mod: ir_mod, interner: interner, mode: mode, workers: 1usize);
+}
+
+public function optimize_module_parallel(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    mode: tmz_core.target.BuildMode,
+    workers: USize,
 ): result.Result<OptStats, mem.AllocError> {
     var stats = OptStats(before_insts: 0usize, after_insts: 0usize, slots_eliminated: 0usize, folds: 0usize);
     var fi = 0usize;
@@ -687,20 +926,10 @@ public function optimize_module(
         return .Ok(stats);
     }
 
-    // Phase 1: Pre-inline cleanup so small helpers shrink to their true size before inlining
-    fi = 0usize;
-    for (fi < ir_mod.funcs.len()) {
-        if let .Some(f) = ir_mod.funcs.get_mut_ptr(index: fi) {
-            if (!mode.safety_checks()) { strip_checked_ops(f: f); }
-            stats.folds += pass_const_fold_and_algebraic(f: f);
-            stats.folds += pass_single_def_mem2reg(alloc: alloc, f: f)?;
-            stats.folds += pass_store_to_load_forward(alloc: alloc, f: f)?;
-            stats.folds += pass_const_fold_and_algebraic(f: f);
-            pass_dce(alloc: alloc, f: f)?;
-            stats.slots_eliminated += pass_compact_stack_slots(alloc: alloc, f: f)?;
-        }
-        fi++;
-    }
+    const safety = mode.safety_checks();
+
+    // Phase 1: Pre-inline cleanup across independent functions in parallel
+    run_ir_opt_phase_parallel(alloc: alloc, ir_mod: ir_mod, workers: workers, safety_checks: safety, is_phase3: false, stats: &stats)?;
 
     // Phase 2: Small-function inlining (2 rounds, loop-aware so crc32->crc32_update inlines without blowing up decode_frame_at!)
     var inl_round = 0usize;
@@ -711,41 +940,8 @@ public function optimize_module(
         inl_round++;
     }
 
-    // Phase 3: RPO block ordering + Full-CFG Braun SSA Mem2Reg + folding + DCE + slot compaction
-    fi = 0usize;
-    for (fi < ir_mod.funcs.len()) {
-        if let .Some(f) = ir_mod.funcs.get_mut_ptr(index: fi) {
-            if (!mode.safety_checks()) { strip_checked_ops(f: f); }
-            pass_rpo_order(alloc: alloc, f: f)?;
-            stats.folds += pass_const_fold_and_algebraic(f: f);
-            stats.folds += pass_single_def_mem2reg(alloc: alloc, f: f)?;
-            stats.folds += pass_store_to_load_forward(alloc: alloc, f: f)?;
-            stats.folds += pass_const_fold_and_algebraic(f: f);
-            pass_dce(alloc: alloc, f: f)?;
-            stats.slots_eliminated += pass_compact_stack_slots(alloc: alloc, f: f)?;
-
-            // Promote remaining mutable loop scalars (`var i`, `var c`, `var pos`) to SSA BlockParams!
-            stats.folds += pass_full_mem2reg(alloc: alloc, f: f)?;
-            stats.folds += pass_sccp(alloc: alloc, f: f)?;
-
-            var round = 0usize;
-            for (round < 2usize) {
-                stats.folds += pass_single_def_mem2reg(alloc: alloc, f: f)?;
-                stats.folds += pass_store_to_load_forward(alloc: alloc, f: f)?;
-                stats.folds += pass_const_fold_and_algebraic(f: f);
-                stats.folds += pass_local_cse(alloc: alloc, f: f)?;
-                stats.folds += pass_const_fold_and_algebraic(f: f);
-                pass_dce(alloc: alloc, f: f)?;
-                stats.slots_eliminated += pass_compact_stack_slots(alloc: alloc, f: f)?;
-                round++;
-            }
-            pass_rpo_order(alloc: alloc, f: f)?;
-            stats.folds += pass_licm(alloc: alloc, f: f)?;
-            pass_dce(alloc: alloc, f: f)?;
-            pass_rpo_order(alloc: alloc, f: f)?;
-        }
-        fi++;
-    }
+    // Phase 3: RPO block ordering + Full-CFG Braun SSA Mem2Reg + SCCP + CSE + DCE + LICM in parallel
+    run_ir_opt_phase_parallel(alloc: alloc, ir_mod: ir_mod, workers: workers, safety_checks: safety, is_phase3: true, stats: &stats)?;
 
     fi = 0usize;
     for (fi < ir_mod.funcs.len()) {
@@ -1152,24 +1348,21 @@ function pass_inline_small_funcs(
     defer callee_has_loop.deinit(alloc: alloc);
     _ = callee_has_loop.resize(alloc: alloc, new_len: fcount, fill: false)?;
 
-    var name_to_fi = collections.hashmap_with_seed<collections.String, USize>(seed: 0x494e4c3031u64);
-    defer {
-        // keys are owned copies inside name_to_fi; track separately to free cleanly
-        name_to_fi.deinit(alloc: alloc);
-    }
-    var owned_keys = collections.vec_empty<collections.String>();
-    defer {
-        var ki = 0usize;
-        for (ki < owned_keys.len()) {
-            if let .Some(kp) = owned_keys.get_mut_ptr(index: ki) { kp.deinit(alloc: alloc); }
-            ki++;
-        }
-        owned_keys.deinit(alloc: alloc);
-    }
+    var func_sym = collections.vec_empty<UInt32>();
+    defer func_sym.deinit(alloc: alloc);
+    _ = func_sym.resize(alloc: alloc, new_len: fcount, fill: 0xffffffffu32)?;
+
+    var sym_to_fi = collections.hashmap_with_seed<UInt32, USize>(seed: 0x494e4c3031u64);
+    defer sym_to_fi.deinit(alloc: alloc);
 
     var fi = 0usize;
     for (fi < fcount) {
         const f = &ir_mod.funcs.as_slice()[fi];
+        var f_sym = 0xffffffffu32;
+        if let .Some(sid) = interner.lookup(s: f.link_name.as_bytes()) {
+            f_sym = sid;
+            _ = func_sym.set(index: fi, value: sid);
+        }
         if (!f.is_extern && !f.has_sret && (f.ret_ty2 is .Void) && !(f.ret_ty is .V128) && f.blocks.len() >= 1usize && f.blocks.len() <= 12usize) {
             const lc = f.live_inst_count();
             const limit = if (f.is_inline) { 80usize } else { 55usize };
@@ -1192,7 +1385,7 @@ function pass_inline_small_funcs(
                         const inst = f.insts.as_slice()[USize(value: vid)];
                         if (!inst.dead) {
                             if let .Call(callee_sym: cs, args: _) = inst.op {
-                                if (interner.get(id: cs) == f.link_name.as_bytes()) { ok = false; break; }
+                                if (f_sym != 0xffffffffu32 && cs == f_sym) { ok = false; break; }
                             }
                         }
                         ii++;
@@ -1200,13 +1393,10 @@ function pass_inline_small_funcs(
                     if (!ok) { break; }
                     bi++;
                 }
-                if (ok) {
+                if (ok && f_sym != 0xffffffffu32) {
                     _ = can_inline.set(index: fi, value: true);
                     _ = callee_has_loop.set(index: fi, value: has_lp);
-                    const kstr = collections.String.from_bytes(alloc: alloc, bytes: f.link_name.as_bytes())?;
-                    _ = owned_keys.push(alloc: alloc, value: kstr)?;
-                    const key_ref = owned_keys.as_slice()[owned_keys.len() - 1usize];
-                    _ = name_to_fi.insert(alloc: alloc, key: key_ref, value: fi)?;
+                    _ = sym_to_fi.insert(alloc: alloc, key: f_sym, value: fi)?;
                 }
             }
         }
@@ -1217,6 +1407,7 @@ function pass_inline_small_funcs(
     fi = 0usize;
     for (fi < fcount) {
         var func_inlines = 0usize;
+        const caller_sym = func_sym.as_slice()[fi];
         const caller_is_tiny = ir_mod.funcs.as_slice()[fi].blocks.len() <= 2usize && ir_mod.funcs.as_slice()[fi].live_inst_count() <= 20usize;
         var bi = 0usize;
         for (bi < ir_mod.funcs.as_slice()[fi].blocks.len() && func_inlines < 24usize && ir_mod.funcs.as_slice()[fi].insts.len() < 2000usize) {
@@ -1228,11 +1419,9 @@ function pass_inline_small_funcs(
                 var callee_fi = fcount;
                 var call_ar = tmz_front.ast.IdxRange.empty();
                 if let .Call(callee_sym: cs, args: ar) = cinst.op {
-                    var probe = collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: cs))?;
-                    defer probe.deinit(alloc: alloc);
-                    if let .Some(cfi) = name_to_fi.get(key: probe) {
+                    if let .Some(cfi) = sym_to_fi.get(key: cs) {
                         var mutual_rec = false;
-                        if (cfi != fi) {
+                        if (cfi != fi && caller_sym != 0xffffffffu32) {
                             const callee_ref = &ir_mod.funcs.as_slice()[cfi];
                             var cbi_m = 0usize;
                             for (cbi_m < callee_ref.blocks.len() && !mutual_rec) {
@@ -1242,7 +1431,7 @@ function pass_inline_small_funcs(
                                     const ci_m = callee_ref.insts.as_slice()[USize(value: c_insts[cii_m])];
                                     if (!ci_m.dead) {
                                         if let .Call(callee_sym: ccs, args: _) = ci_m.op {
-                                            if (interner.get(id: ccs) == ir_mod.funcs.as_slice()[fi].link_name.as_bytes()) {
+                                            if (ccs == caller_sym) {
                                                 mutual_rec = true;
                                                 break;
                                             }
@@ -3600,8 +3789,9 @@ function pass_sccp(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, me
 
 function is_licm_pure_op(op: ir.IrOp): Bool {
     switch (op) {
-        case .ConstInt(_), .ConstFloat(_), .ConstSym(_),
-             .Add(_, _), .Sub(_, _), .Mul(_, _),
+        // Never hoist rematerializable constants (ConstInt/ConstFloat/ConstSym): hoisting them
+        // stretches live ranges across entire loops and calls, spilling real loop induction vars.
+        case .Add(_, _), .Sub(_, _), .Mul(_, _),
              .And(_, _), .Or(_, _), .Xor(_, _),
              .Shl(_, _), .LShr(_, _), .AShr(_, _),
              .Neg(_), .BitNot(_), .ICmp(_, _, _),
@@ -3612,7 +3802,6 @@ function is_licm_pure_op(op: ir.IrOp): Bool {
 
 function all_operands_outside_loop(op: ir.IrOp, def_bb: []const UInt32, in_loop: []const Bool): Bool {
     switch (op) {
-        case .ConstInt(_), .ConstFloat(_), .ConstSym(_): { return true; }
         case .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b),
              .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b),
              .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b),
@@ -3641,6 +3830,21 @@ function pass_licm(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, me
     const nb = f.blocks.len();
     const ni = f.insts.len();
     if (nb < 2usize || ni == 0usize || nb > 128usize || ni > 2048usize) { return .Ok(0usize); }
+
+    // Fast check: only run dominator/loop construction if at least one backedge `tgt <= bi` exists in RPO!
+    var has_backedge = false;
+    var chk_bi = 0usize;
+    for (chk_bi < nb) {
+        switch (f.blocks.as_slice()[chk_bi].term) {
+            case .Jmp(target: t, args: _): { if (USize(value: t) <= chk_bi) { has_backedge = true; break; } }
+            case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                if (USize(value: tb) <= chk_bi || USize(value: eb) <= chk_bi) { has_backedge = true; break; }
+            }
+            default: {}
+        }
+        chk_bi++;
+    }
+    if (!has_backedge) { return .Ok(0usize); }
 
     // Map each value to its defining block id.
     var def_bb = collections.vec_empty<UInt32>();
@@ -3771,10 +3975,27 @@ function pass_licm(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, me
             }
         }
 
+        // Bound register pressure: x86-64 only has 5 callee-saved GPRs (rbx, r12..r15), so
+        // cap hoisting across call-containing loops to avoid spilling hot induction variables.
+        var loop_has_call = false;
+        for (var cbi = 0usize; cbi < nb && !loop_has_call; cbi++) {
+            if (!in_loop.as_slice()[cbi]) { continue; }
+            const cinsts = f.blocks.as_slice()[cbi].insts.as_slice();
+            for (var cii = 0usize; cii < len(value: cinsts); cii++) {
+                const ci = f.insts.as_slice()[USize(value: cinsts[cii])];
+                if (!ci.dead && ((ci.op is .Call(_, _)) || (ci.op is .IndirectCall(_, _)) || (ci.op is .Syscall(_)))) {
+                    loop_has_call = true;
+                    break;
+                }
+            }
+        }
+        const loop_budget: USize = if (loop_has_call) { 3usize } else { 16usize };
+        var loop_hoisted = 0usize;
+
         // Fixed-point hoist pure loop-invariant ops into `preheader`.
         var lchg = true;
         var lround = 0usize;
-        for (lchg && lround < 8usize) {
+        for (lchg && lround < 8usize && loop_hoisted < loop_budget) {
             lchg = false;
             lround++;
             for (var lbi = 0usize; lbi < nb; lbi++) {
@@ -3785,12 +4006,13 @@ function pass_licm(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, me
                 for (var ii = 0usize; ii < orig_len; ii++) {
                     const vid = f.blocks.as_slice()[lbi].insts.as_slice()[ii];
                     const inst = f.insts.as_slice()[USize(value: vid)];
-                    if (!inst.dead && is_licm_pure_op(op: inst.op) && all_operands_outside_loop(op: inst.op, def_bb: def_bb.as_slice(), in_loop: in_loop.as_slice())) {
+                    if (loop_hoisted < loop_budget && !inst.dead && is_licm_pure_op(op: inst.op) && all_operands_outside_loop(op: inst.op, def_bb: def_bb.as_slice(), in_loop: in_loop.as_slice())) {
                         if let .Some(ph_mut) = f.blocks.get_mut_ptr(index: USize(value: preheader)) {
                             _ = ph_mut.insts.push(alloc: alloc, value: vid)?;
                         }
                         _ = def_bb.set(index: USize(value: vid), value: preheader);
                         hoisted++;
+                        loop_hoisted++;
                         lchg = true;
                     } else {
                         _ = keep.push(alloc: alloc, value: vid)?;
@@ -3808,7 +4030,9 @@ function pass_licm(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, me
     return .Ok(hoisted);
 }
 
-/// Per-block Common Subexpression Elimination (CSE) for pure scalar & StackAddr ops.
+/// Per-block Common Subexpression Elimination (CSE) for pure arithmetic/bitwise scalar ops.
+/// Rematerializable values (`ConstInt`, `StackAddr`) are intentionally NOT CSE'd so ISel can
+/// fold immediates and `[rbp + disp]` stack operands locally without extending live ranges across calls.
 function pass_local_cse(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
     var replaced = 0usize;
     var table = collections.vec_empty<CseEntry>();
@@ -3829,7 +4053,6 @@ function pass_local_cse(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USiz
             var a = 0u64;
             var b = 0u64;
             switch (inst.op) {
-                case .ConstInt(val: v): { tag = 1u8; a = v; }
                 case .Add(a: x, b: y): { tag = 2u8; a = UInt64(value: x); b = UInt64(value: y); }
                 case .Sub(a: x, b: y): { tag = 3u8; a = UInt64(value: x); b = UInt64(value: y); }
                 case .Mul(a: x, b: y): { tag = 4u8; a = UInt64(value: x); b = UInt64(value: y); }
@@ -3839,7 +4062,6 @@ function pass_local_cse(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USiz
                 case .Shl(a: x, b: y): { tag = 8u8; a = UInt64(value: x); b = UInt64(value: y); }
                 case .LShr(a: x, b: y): { tag = 9u8; a = UInt64(value: x); b = UInt64(value: y); }
                 case .AShr(a: x, b: y): { tag = 10u8; a = UInt64(value: x); b = UInt64(value: y); }
-                case .StackAddr(slot: s, offset: o): { tag = 11u8; a = UInt64(value: s); b = UInt64(value: UInt32.bit_cast(value: o)); }
                 default: { ii++; continue; }
             }
             var found = ir.NO_VAL;
@@ -4337,3 +4559,883 @@ function test_verify_ir_rejects_dom_violation_and_syscall_extract(tc: *testing.T
     testing.expect_true(cond: !verify_ir_module(alloc: alloc, ir_mod: &m3, bag: &bag3).expect(message: "vm3"), message: "bad MemCopy/FNeg/Ret must fail");
     testing.expect_true(cond: bag3.error_count >= 4usize, message: "all bad ops reported");
 }
+
+// =============================================================================
+// SSA IR Interpreter & Translation Validation (`@test` + `@fuzz`)
+// =============================================================================
+
+type IrEvalOutcome enum {
+    Value(v0: UInt64, v1: UInt64),
+    Trap,
+    StepLimit,
+    Unsupported,
+}
+
+function ir_outcome_eq(a: IrEvalOutcome, b: IrEvalOutcome): Bool {
+    switch (a) {
+        case .Value(v0: a0, v1: a1): {
+            if let .Value(v0: b0, v1: b1) = b {
+                return a0 == b0 && a1 == b1;
+            }
+            return false;
+        }
+        case .Trap: { return b is .Trap; }
+        case .StepLimit: { return b is .StepLimit; }
+        case .Unsupported: { return b is .Unsupported; }
+    }
+}
+
+function tv_sext_to_i64(val: UInt64, ty: ir.IrTy): Int64 {
+    const bw = ty.size_bytes() * 8u64;
+    const masked = val & ir_ty_bit_mask(ty: ty);
+    if (bw >= 64u64 || bw == 0u64) {
+        return Int64.bit_cast(value: masked);
+    }
+    const sh = 64u64 - bw;
+    return Int64.bit_cast(value: masked << sh) >> sh;
+}
+
+function tv_mem_read_le(mem_buf: []const Byte, addr: UInt64, sz: UInt64): option.Option<UInt64> {
+    if (sz != 1u64 && sz != 2u64 && sz != 4u64 && sz != 8u64) { return .None; }
+    const total = UInt64(value: len(value: mem_buf));
+    if (addr > total || sz > total - addr) { return .None; }
+    const base = USize.truncate(value: addr);
+    var acc = 0u64;
+    var k = 0usize;
+    const n = USize.truncate(value: sz);
+    for (k < n) {
+        acc = acc | (UInt64(value: mem_buf[base + k]) << UInt64(value: k * 8usize));
+        k++;
+    }
+    return .Some(acc);
+}
+
+function tv_mem_write_le(mem_buf: []Byte, addr: UInt64, sz: UInt64, val: UInt64): Bool {
+    if (sz != 1u64 && sz != 2u64 && sz != 4u64 && sz != 8u64) { return false; }
+    const total = UInt64(value: len(value: mem_buf));
+    if (addr > total || sz > total - addr) { return false; }
+    const base = USize.truncate(value: addr);
+    var k = 0usize;
+    const n = USize.truncate(value: sz);
+    for (k < n) {
+        mem_buf[base + k] = Byte.truncate(value: (val >> UInt64(value: k * 8usize)) & 0xffu64);
+        k++;
+    }
+    return true;
+}
+
+function eval_ir_func(
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    func_idx: USize,
+    args: []const UInt64,
+    mem_buf: *collections.Vec<Byte>,
+    steps_left: *USize,
+    depth: USize,
+): result.Result<IrEvalOutcome, mem.AllocError> {
+    if (depth > 16usize || func_idx >= ir_mod.funcs.len()) {
+        return .Ok(.StepLimit);
+    }
+    const f = &ir_mod.funcs.as_slice()[func_idx];
+    if (f.is_extern || f.blocks.len() == 0usize) {
+        return .Ok(.Unsupported);
+    }
+
+    const frame_mark = mem_buf.len();
+    defer { _ = mem_buf.resize(alloc: alloc, new_len: frame_mark, fill: 0u8); }
+
+    // Allocate zero-initialized stack slots in shared `mem_buf` so escaping StackAddrs work across calls!
+    var slot_bases = collections.vec_empty<UInt64>();
+    defer slot_bases.deinit(alloc: alloc);
+    _ = slot_bases.resize(alloc: alloc, new_len: f.slots.len(), fill: 0xffffffffffffffffu64)?;
+    var si = 0usize;
+    for (si < f.slots.len()) {
+        const sl = f.slots.as_slice()[si];
+        if (!sl.is_dead && sl.size > 0u64) {
+            if (sl.size > 65536u64) { return .Ok(.Unsupported); }
+            var cur_off = mem_buf.len();
+            const rem = cur_off & 15usize;
+            if (rem != 0usize) { cur_off += (16usize - rem); }
+            _ = slot_bases.set(index: si, value: UInt64(value: cur_off));
+            _ = mem_buf.resize(alloc: alloc, new_len: cur_off + USize.truncate(value: sl.size), fill: 0u8)?;
+        } else {
+            _ = slot_bases.set(index: si, value: UInt64(value: mem_buf.len()));
+        }
+        si++;
+    }
+
+    var vals = collections.vec_empty<UInt64>();
+    defer vals.deinit(alloc: alloc);
+    _ = vals.resize(alloc: alloc, new_len: f.insts.len(), fill: 0u64)?;
+
+    var edge_tmp = collections.vec_empty<UInt64>();
+    defer edge_tmp.deinit(alloc: alloc);
+
+    var cur_bb = 0usize;
+    var last_call_ret2 = 0u64;
+
+    for (true) {
+        if (steps_left.* == 0usize) { return .Ok(.StepLimit); }
+        steps_left.* = steps_left.* - 1usize;
+        if (cur_bb >= f.blocks.len()) { return .Ok(.Trap); }
+
+        const blk = &f.blocks.as_slice()[cur_bb];
+        var ii = 0usize;
+        for (ii < blk.insts.len()) {
+            const vid = blk.insts.as_slice()[ii];
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (inst.dead) { ii++; continue; }
+
+            switch (inst.op) {
+                case .ConstInt(val: c): {
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: c, ty: inst.ty));
+                }
+                case .FuncParam(param_idx: pidx): {
+                    const pu = USize(value: pidx);
+                    if (pu >= len(value: args)) { return .Ok(.Trap); }
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: args[pu], ty: inst.ty));
+                }
+                case .BlockParam(_, _), .Nop: {}
+                case .Copy(val: inner): {
+                    const r = resolve_copy(f: f, v: inner);
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: vals.as_slice()[USize(value: r)], ty: inst.ty));
+                }
+                case .StackAddr(slot: sl, offset: off): {
+                    const su = USize(value: sl);
+                    if (su >= slot_bases.len()) { return .Ok(.Trap); }
+                    const base = Int64.bit_cast(value: slot_bases.as_slice()[su]);
+                    const addr_i = base + Int64(value: off);
+                    if (addr_i < 0i64) { return .Ok(.Trap); }
+                    _ = vals.set(index: USize(value: vid), value: UInt64.bit_cast(value: addr_i));
+                }
+                case .Load(addr: a0, is_volatile: _): {
+                    const a = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const sz = inst.ty.size_bytes();
+                    if let .Some(rv) = tv_mem_read_le(mem_buf: mem_buf.as_slice(), addr: a, sz: sz) {
+                        _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: rv, ty: inst.ty));
+                    } else {
+                        return .Ok(.Trap);
+                    }
+                }
+                case .Store(addr: a0, val: v0, val_ty: vt, is_volatile: _): {
+                    const a = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const v = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: v0))], ty: vt);
+                    if (!tv_mem_write_le(mem_buf: mem_buf.as_mut_slice(), addr: a, sz: vt.size_bytes(), val: v)) {
+                        return .Ok(.Trap);
+                    }
+                }
+                case .MemCopy(dst: d0, src: s0, size: sz): {
+                    if (sz > 0u64) {
+                        const d = vals.as_slice()[USize(value: resolve_copy(f: f, v: d0))];
+                        const s = vals.as_slice()[USize(value: resolve_copy(f: f, v: s0))];
+                        const total = UInt64(value: mem_buf.len());
+                        if (d > total || sz > total - d || s > total || sz > total - s) {
+                            return .Ok(.Trap);
+                        }
+                        const n = USize.truncate(value: sz);
+                        var tmp = collections.vec_empty<Byte>();
+                        defer tmp.deinit(alloc: alloc);
+                        _ = tmp.extend_from_slice(alloc: alloc, slice: mem_buf.as_slice()[USize.truncate(value: s) : USize.truncate(value: s) + n])?;
+                        var k = 0usize;
+                        const db = USize.truncate(value: d);
+                        for (k < n) {
+                            mem_buf.as_mut_slice()[db + k] = tmp.as_slice()[k];
+                            k++;
+                        }
+                    }
+                }
+                case .MemSet(dst: d0, fill_byte: fb0, size: sz): {
+                    if (sz > 0u64) {
+                        const d = vals.as_slice()[USize(value: resolve_copy(f: f, v: d0))];
+                        const fb = Byte.truncate(value: vals.as_slice()[USize(value: resolve_copy(f: f, v: fb0))] & 0xffu64);
+                        const total = UInt64(value: mem_buf.len());
+                        if (d > total || sz > total - d) { return .Ok(.Trap); }
+                        const db = USize.truncate(value: d);
+                        const n = USize.truncate(value: sz);
+                        var k = 0usize;
+                        for (k < n) {
+                            mem_buf.as_mut_slice()[db + k] = fb;
+                            k++;
+                        }
+                    }
+                }
+                case .Add(a: a0, b: b0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua.wrapping_add(other: ub), ty: inst.ty));
+                }
+                case .Sub(a: a0, b: b0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua.wrapping_sub(other: ub), ty: inst.ty));
+                }
+                case .Mul(a: a0, b: b0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua.wrapping_mul(other: ub), ty: inst.ty));
+                }
+                case .UDiv(a: a0, b: b0): {
+                    const ua = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const ub = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))], ty: inst.ty);
+                    if (ub == 0u64) { return .Ok(.Trap); }
+                    _ = vals.set(index: USize(value: vid), value: ua / ub);
+                }
+                case .URem(a: a0, b: b0): {
+                    const ua = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const ub = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))], ty: inst.ty);
+                    if (ub == 0u64) { return .Ok(.Trap); }
+                    _ = vals.set(index: USize(value: vid), value: ua % ub);
+                }
+                case .SDiv(a: a0, b: b0): {
+                    const sa = tv_sext_to_i64(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const sb = tv_sext_to_i64(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))], ty: inst.ty);
+                    if (sb == 0i64) { return .Ok(.Trap); }
+                    const bw = inst.ty.size_bytes() * 8u64;
+                    const smin: Int64 = if (bw >= 64u64) { -9223372036854775807i64 - 1i64 } else { 0i64 - (1i64 << (bw - 1u64)) };
+                    if (sa == smin && sb == -1i64) { return .Ok(.Trap); }
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: UInt64.bit_cast(value: sa / sb), ty: inst.ty));
+                }
+                case .SRem(a: a0, b: b0): {
+                    const sa = tv_sext_to_i64(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const sb = tv_sext_to_i64(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))], ty: inst.ty);
+                    if (sb == 0i64) { return .Ok(.Trap); }
+                    const bw = inst.ty.size_bytes() * 8u64;
+                    const smin: Int64 = if (bw >= 64u64) { -9223372036854775807i64 - 1i64 } else { 0i64 - (1i64 << (bw - 1u64)) };
+                    if (sa == smin && sb == -1i64) { return .Ok(.Trap); }
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: UInt64.bit_cast(value: sa % sb), ty: inst.ty));
+                }
+                case .CheckedAdd(a: a0, b: b0, signed: sgn): {
+                    const ua = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const ub = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))], ty: inst.ty);
+                    const bw = inst.ty.size_bytes() * 8u64;
+                    if (!sgn) {
+                        const ur = mask_ir_int(val: ua.wrapping_add(other: ub), ty: inst.ty);
+                        if (ur < ua) { return .Ok(.Trap); }
+                        _ = vals.set(index: USize(value: vid), value: ur);
+                    } else if (bw < 64u64) {
+                        const sa = tv_sext_to_i64(val: ua, ty: inst.ty);
+                        const sb = tv_sext_to_i64(val: ub, ty: inst.ty);
+                        const sr = sa + sb;
+                        const smax = (1i64 << (bw - 1u64)) - 1i64;
+                        const smin = 0i64 - (1i64 << (bw - 1u64));
+                        if (sr < smin || sr > smax) { return .Ok(.Trap); }
+                        _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: UInt64.bit_cast(value: sr), ty: inst.ty));
+                    } else {
+                        const ur = ua.wrapping_add(other: ub);
+                        if (((ua ^ ur) & (ub ^ ur) & 0x8000000000000000u64) != 0u64) { return .Ok(.Trap); }
+                        _ = vals.set(index: USize(value: vid), value: ur);
+                    }
+                }
+                case .CheckedSub(a: a0, b: b0, signed: sgn): {
+                    const ua = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const ub = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))], ty: inst.ty);
+                    const bw = inst.ty.size_bytes() * 8u64;
+                    if (!sgn) {
+                        if (ua < ub) { return .Ok(.Trap); }
+                        _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua.wrapping_sub(other: ub), ty: inst.ty));
+                    } else if (bw < 64u64) {
+                        const sa = tv_sext_to_i64(val: ua, ty: inst.ty);
+                        const sb = tv_sext_to_i64(val: ub, ty: inst.ty);
+                        const sr = sa - sb;
+                        const smax = (1i64 << (bw - 1u64)) - 1i64;
+                        const smin = 0i64 - (1i64 << (bw - 1u64));
+                        if (sr < smin || sr > smax) { return .Ok(.Trap); }
+                        _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: UInt64.bit_cast(value: sr), ty: inst.ty));
+                    } else {
+                        const ur = ua.wrapping_sub(other: ub);
+                        if (((ua ^ ub) & (ua ^ ur) & 0x8000000000000000u64) != 0u64) { return .Ok(.Trap); }
+                        _ = vals.set(index: USize(value: vid), value: ur);
+                    }
+                }
+                case .CheckedMul(a: a0, b: b0, signed: sgn): {
+                    const ua = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const ub = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))], ty: inst.ty);
+                    const bw = inst.ty.size_bytes() * 8u64;
+                    if (!sgn) {
+                        if (bw < 64u64) {
+                            const prod = ua * ub;
+                            if (prod > ir_ty_bit_mask(ty: inst.ty)) { return .Ok(.Trap); }
+                            _ = vals.set(index: USize(value: vid), value: prod);
+                        } else {
+                            const prod = ua.wrapping_mul(other: ub);
+                            if (ua != 0u64 && (prod / ua) != ub) { return .Ok(.Trap); }
+                            _ = vals.set(index: USize(value: vid), value: prod);
+                        }
+                    } else if (bw < 64u64) {
+                        const sa = tv_sext_to_i64(val: ua, ty: inst.ty);
+                        const sb = tv_sext_to_i64(val: ub, ty: inst.ty);
+                        const sr = sa * sb;
+                        const smax = (1i64 << (bw - 1u64)) - 1i64;
+                        const smin = 0i64 - (1i64 << (bw - 1u64));
+                        if (sr < smin || sr > smax) { return .Ok(.Trap); }
+                        _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: UInt64.bit_cast(value: sr), ty: inst.ty));
+                    } else {
+                        const sa = Int64.bit_cast(value: ua);
+                        const sb = Int64.bit_cast(value: ub);
+                        if (sa == 0i64 || sb == 0i64) {
+                            _ = vals.set(index: USize(value: vid), value: 0u64);
+                        } else {
+                            const smin = -9223372036854775807i64 - 1i64;
+                            if ((sa == smin && sb == -1i64) || (sb == smin && sa == -1i64)) { return .Ok(.Trap); }
+                            const ur = ua.wrapping_mul(other: ub);
+                            const sr = Int64.bit_cast(value: ur);
+                            if ((sr / sa) != sb) { return .Ok(.Trap); }
+                            _ = vals.set(index: USize(value: vid), value: ur);
+                        }
+                    }
+                }
+                case .And(a: a0, b: b0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua & ub, ty: inst.ty));
+                }
+                case .Or(a: a0, b: b0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua | ub, ty: inst.ty));
+                }
+                case .Xor(a: a0, b: b0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua ^ ub, ty: inst.ty));
+                }
+                case .Shl(a: a0, b: b0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    const sh_mask: UInt64 = if (inst.ty.size_bytes() <= 4u64) { 31u64 } else { 63u64 };
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua << (ub & sh_mask), ty: inst.ty));
+                }
+                case .LShr(a: a0, b: b0): {
+                    const ua = mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    const sh_mask: UInt64 = if (inst.ty.size_bytes() <= 4u64) { 31u64 } else { 63u64 };
+                    _ = vals.set(index: USize(value: vid), value: ua >> (ub & sh_mask));
+                }
+                case .AShr(a: a0, b: b0): {
+                    const sa = tv_sext_to_i64(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))], ty: inst.ty);
+                    const ub = vals.as_slice()[USize(value: resolve_copy(f: f, v: b0))];
+                    const sh_mask: UInt64 = if (inst.ty.size_bytes() <= 4u64) { 31u64 } else { 63u64 };
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: UInt64.bit_cast(value: sa >> (ub & sh_mask)), ty: inst.ty));
+                }
+                case .Neg(a: a0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: (0u64).wrapping_sub(other: ua), ty: inst.ty));
+                }
+                case .BitNot(a: a0): {
+                    const ua = vals.as_slice()[USize(value: resolve_copy(f: f, v: a0))];
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: ua ^ 0xffffffffffffffffu64, ty: inst.ty));
+                }
+                case .ICmp(pred: p, a: a0, b: b0): {
+                    const ar = resolve_copy(f: f, v: a0);
+                    const br = resolve_copy(f: f, v: b0);
+                    const aty = f.insts.as_slice()[USize(value: ar)].ty;
+                    const ua = mask_ir_int(val: vals.as_slice()[USize(value: ar)], ty: aty);
+                    const ub = mask_ir_int(val: vals.as_slice()[USize(value: br)], ty: aty);
+                    const sa = tv_sext_to_i64(val: ua, ty: aty);
+                    const sb = tv_sext_to_i64(val: ub, ty: aty);
+                    const ok: Bool = switch (p) {
+                        case .Eq: ua == ub
+                        case .Ne: ua != ub
+                        case .ULt: ua < ub
+                        case .ULe: ua <= ub
+                        case .UGt: ua > ub
+                        case .UGe: ua >= ub
+                        case .SLt: sa < sb
+                        case .SLe: sa <= sb
+                        case .SGt: sa > sb
+                        case .SGe: sa >= sb
+                    };
+                    _ = vals.set(index: USize(value: vid), value: if (ok) { 1u64 } else { 0u64 });
+                }
+                case .ZExt(a: a0): {
+                    const ar = resolve_copy(f: f, v: a0);
+                    const aty = f.insts.as_slice()[USize(value: ar)].ty;
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: vals.as_slice()[USize(value: ar)] & ir_ty_bit_mask(ty: aty), ty: inst.ty));
+                }
+                case .SExt(a: a0): {
+                    const ar = resolve_copy(f: f, v: a0);
+                    const aty = f.insts.as_slice()[USize(value: ar)].ty;
+                    const sx = UInt64.bit_cast(value: tv_sext_to_i64(val: vals.as_slice()[USize(value: ar)], ty: aty));
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: sx, ty: inst.ty));
+                }
+                case .Trunc(a: a0): {
+                    const ar = resolve_copy(f: f, v: a0);
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: vals.as_slice()[USize(value: ar)], ty: inst.ty));
+                }
+                case .Select(cond: c0, tval: tv0, fval: fv0): {
+                    const cr = resolve_copy(f: f, v: c0);
+                    const cty = f.insts.as_slice()[USize(value: cr)].ty;
+                    const cv = mask_ir_int(val: vals.as_slice()[USize(value: cr)], ty: cty);
+                    const chosen = if (cv != 0u64) {
+                        vals.as_slice()[USize(value: resolve_copy(f: f, v: tv0))]
+                    } else {
+                        vals.as_slice()[USize(value: resolve_copy(f: f, v: fv0))]
+                    };
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: chosen, ty: inst.ty));
+                }
+                case .Call(callee_sym: csym, args: ar): {
+                    const cname = interner.get(id: csym);
+                    var callee_idx = ir_mod.funcs.len();
+                    var fi = 0usize;
+                    for (fi < ir_mod.funcs.len()) {
+                        if (ir_mod.funcs.as_slice()[fi].link_name.as_bytes() == cname) {
+                            callee_idx = fi;
+                            break;
+                        }
+                        fi++;
+                    }
+                    if (callee_idx >= ir_mod.funcs.len()) { return .Ok(.Unsupported); }
+                    var cargs = collections.vec_empty<UInt64>();
+                    defer cargs.deinit(alloc: alloc);
+                    var k = 0usize;
+                    for (k < USize(value: ar.count)) {
+                        const av = resolve_copy(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k]);
+                        _ = cargs.push(alloc: alloc, value: vals.as_slice()[USize(value: av)])?;
+                        k++;
+                    }
+                    const cres = eval_ir_func(
+                        alloc: alloc,
+                        ir_mod: ir_mod,
+                        interner: interner,
+                        func_idx: callee_idx,
+                        args: cargs.as_slice(),
+                        mem_buf: mem_buf,
+                        steps_left: steps_left,
+                        depth: depth + 1usize,
+                    )?;
+                    switch (cres) {
+                        case .Value(v0: r0, v1: r1): {
+                            _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: r0, ty: inst.ty));
+                            last_call_ret2 = r1;
+                        }
+                        default: { return .Ok(cres); }
+                    }
+                }
+                case .ExtractRet2(_): {
+                    _ = vals.set(index: USize(value: vid), value: mask_ir_int(val: last_call_ret2, ty: inst.ty));
+                }
+                case .Trap(_): { return .Ok(.Trap); }
+                default: { return .Ok(.Unsupported); }
+            }
+            ii++;
+        }
+
+        // Execute block terminator (with parallel SSA edge argument assignment!)
+        switch (blk.term) {
+            case .Ret(val: v1, val2: v2): {
+                const r0 = if (v1 != ir.NO_VAL) {
+                    mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: v1))], ty: f.ret_ty)
+                } else {
+                    0u64
+                };
+                const r1 = if (v2 != ir.NO_VAL) {
+                    mask_ir_int(val: vals.as_slice()[USize(value: resolve_copy(f: f, v: v2))], ty: f.ret_ty2)
+                } else {
+                    0u64
+                };
+                return .Ok(.Value(v0: r0, v1: r1));
+            }
+            case .Jmp(target: tgt, args: ar): {
+                const tu = USize(value: tgt);
+                if (tu >= f.blocks.len()) { return .Ok(.Trap); }
+                edge_tmp.clear();
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    const av = resolve_copy(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k]);
+                    _ = edge_tmp.push(alloc: alloc, value: vals.as_slice()[USize(value: av)])?;
+                    k++;
+                }
+                const tblk = &f.blocks.as_slice()[tu];
+                k = 0usize;
+                for (k < tblk.params.len() && k < edge_tmp.len()) {
+                    const pvid = tblk.params.as_slice()[k];
+                    const pty = f.insts.as_slice()[USize(value: pvid)].ty;
+                    _ = vals.set(index: USize(value: pvid), value: mask_ir_int(val: edge_tmp.as_slice()[k], ty: pty));
+                    k++;
+                }
+                cur_bb = tu;
+            }
+            case .Br(cond: c0, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+                const cr = resolve_copy(f: f, v: c0);
+                const cty = f.insts.as_slice()[USize(value: cr)].ty;
+                const cv = mask_ir_int(val: vals.as_slice()[USize(value: cr)], ty: cty);
+                const take_then = cv != 0u64;
+                const tu = USize(value: if (take_then) { tb } else { eb });
+                const ar = if (take_then) { ta } else { ea };
+                if (tu >= f.blocks.len()) { return .Ok(.Trap); }
+                edge_tmp.clear();
+                var k = 0usize;
+                for (k < USize(value: ar.count)) {
+                    const av = resolve_copy(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k]);
+                    _ = edge_tmp.push(alloc: alloc, value: vals.as_slice()[USize(value: av)])?;
+                    k++;
+                }
+                const tblk = &f.blocks.as_slice()[tu];
+                k = 0usize;
+                for (k < tblk.params.len() && k < edge_tmp.len()) {
+                    const pvid = tblk.params.as_slice()[k];
+                    const pty = f.insts.as_slice()[USize(value: pvid)].ty;
+                    _ = vals.set(index: USize(value: pvid), value: mask_ir_int(val: edge_tmp.as_slice()[k], ty: pty));
+                    k++;
+                }
+                cur_bb = tu;
+            }
+            case .Unreachable: { return .Ok(.Trap); }
+        }
+    }
+    return .Ok(.Trap);
+}
+
+function eval_ir_module_entry(
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    func_name: []const Byte,
+    args: []const UInt64,
+): result.Result<IrEvalOutcome, mem.AllocError> {
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        if (ir_mod.funcs.as_slice()[fi].link_name.as_bytes() == func_name) {
+            var mem_buf = collections.vec_empty<Byte>();
+            defer mem_buf.deinit(alloc: alloc);
+            var steps = 4096usize;
+            return eval_ir_func(
+                alloc: alloc,
+                ir_mod: ir_mod,
+                interner: interner,
+                func_idx: fi,
+                args: args,
+                mem_buf: &mem_buf,
+                steps_left: &steps,
+                depth: 0usize,
+            );
+        }
+        fi++;
+    }
+    return .Ok(.Unsupported);
+}
+
+function tv_byte_at(data: []const Byte, idx: USize, fallback: Byte): Byte {
+    if (len(value: data) == 0usize) { return fallback; }
+    return data[idx % len(value: data)] ^ Byte.truncate(value: (idx * 37usize) & 0xffusize);
+}
+
+function tv_emit_varied_binop(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    bb: UInt32,
+    selector: Byte,
+    lhs: UInt32,
+    rhs: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const kind = selector % 13u8;
+    if (kind == 0u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Add(a: lhs, b: rhs)); }
+    if (kind == 1u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Sub(a: lhs, b: rhs)); }
+    if (kind == 2u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Mul(a: lhs, b: rhs)); }
+    if (kind == 3u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Xor(a: lhs, b: rhs)); }
+    if (kind == 4u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .And(a: lhs, b: rhs)); }
+    if (kind == 5u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Or(a: lhs, b: rhs)); }
+    if (kind == 6u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .CheckedAdd(a: lhs, b: rhs, signed: true)); }
+    if (kind == 7u8) { return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .CheckedSub(a: lhs, b: rhs, signed: true)); }
+    if (kind == 8u8) {
+        const sh = f.emit(alloc: alloc, bb: bb, ty: .I64, op: .ConstInt(val: UInt64(value: (selector >> 3u8) & 7u8)))?;
+        return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Shl(a: lhs, b: sh));
+    }
+    if (kind == 9u8) {
+        const sh = f.emit(alloc: alloc, bb: bb, ty: .I64, op: .ConstInt(val: UInt64(value: (selector >> 3u8) & 7u8)))?;
+        return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .LShr(a: lhs, b: sh));
+    }
+    if (kind == 10u8) {
+        const sh = f.emit(alloc: alloc, bb: bb, ty: .I64, op: .ConstInt(val: UInt64(value: (selector >> 3u8) & 7u8)))?;
+        return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .AShr(a: lhs, b: sh));
+    }
+    if (kind == 11u8) {
+        const c = f.emit(alloc: alloc, bb: bb, ty: .I8, op: .ICmp(pred: .SLt, a: lhs, b: rhs))?;
+        return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Select(cond: c, tval: lhs, fval: rhs));
+    }
+    const tr = f.emit(alloc: alloc, bb: bb, ty: .I32, op: .Trunc(a: lhs))?;
+    const sx = f.emit(alloc: alloc, bb: bb, ty: .I64, op: .SExt(a: tr))?;
+    return f.emit(alloc: alloc, bb: bb, ty: .I64, op: .Add(a: sx, b: rhs));
+}
+
+/// Deterministically synthesizes a valid multi-function, multi-block loop+diamond SSA IR module
+/// from arbitrary seed/fuzz `data`, exercising:
+/// - `pass_inline_small_funcs` + escaping vs non-escaping stack slot alias analysis
+/// - `pass_single_def_mem2reg` (single-def entry-block slot promotion)
+/// - `pass_braun_mem2reg` (loop header/diamond phi insertion & trivial phi SCC removal)
+/// - `pass_store_to_load_forward` & dead-store elimination
+/// - `pass_sccp`, `pass_const_fold_and_algebraic`, `pass_local_cse`, `pass_licm`, `pass_dce`, `pass_compact_stack_slots`
+function build_tv_ir_module_from_bytes(
+    alloc: mem.Allocator,
+    data: []const Byte,
+    interner: *tmz_core.intern.Interner,
+): result.Result<ir.IrModule, mem.AllocError> {
+    var ir_mod = ir.IrModule.init();
+    errdefer ir_mod.deinit(alloc: alloc);
+
+    const b0_sel = tv_byte_at(data: data, idx: 0usize, fallback: 0x5au8);
+    const b1_sel = tv_byte_at(data: data, idx: 1usize, fallback: 0xa3u8);
+    const b2_sel = tv_byte_at(data: data, idx: 2usize, fallback: 0x3cu8);
+    const b3_sel = tv_byte_at(data: data, idx: 3usize, fallback: 0x71u8);
+    const b4_sel = tv_byte_at(data: data, idx: 4usize, fallback: 0x19u8);
+    const b5_sel = tv_byte_at(data: data, idx: 5usize, fallback: 0xe2u8);
+
+    const helper_mutates_ptr = (b0_sel & 1u8) != 0u8;
+    const helper_sym = interner.intern(alloc: alloc, s: "tv_helper")?;
+
+    // Function 0: `tv_helper(v: I64, p: Ptr) -> I64` (inlineable small helper)
+    var fh = ir.IrFunc.init(alloc: alloc, link_name: "tv_helper", ret_ty: .I64)?;
+    errdefer fh.deinit(alloc: alloc);
+    fh.is_inline = (b0_sel & 2u8) != 0u8;
+    _ = fh.param_tys.push(alloc: alloc, value: .I64)?;
+    _ = fh.param_tys.push(alloc: alloc, value: .Ptr)?;
+    const hb0 = fh.add_block(alloc: alloc)?;
+    const hp0 = fh.emit(alloc: alloc, bb: hb0, ty: .I64, op: .FuncParam(param_idx: 0u32))?;
+    const hp1 = fh.emit(alloc: alloc, bb: hb0, ty: .Ptr, op: .FuncParam(param_idx: 1u32))?;
+    const hc = fh.emit(alloc: alloc, bb: hb0, ty: .I64, op: .ConstInt(val: UInt64(value: (b1_sel & 15u8) + 1u8)))?;
+    const hcur = fh.emit(alloc: alloc, bb: hb0, ty: .I64, op: .Load(addr: hp1, is_volatile: false))?;
+    const hres = tv_emit_varied_binop(alloc: alloc, f: &fh, bb: hb0, selector: b1_sel, lhs: hp0, rhs: hc)?;
+    if (helper_mutates_ptr) {
+        const hnew = fh.emit(alloc: alloc, bb: hb0, ty: .I64, op: .Add(a: hcur, b: hc))?;
+        _ = fh.emit(alloc: alloc, bb: hb0, ty: .Void, op: .Store(addr: hp1, val: hnew, val_ty: .I64, is_volatile: false))?;
+    }
+    const hout = fh.emit(alloc: alloc, bb: hb0, ty: .I64, op: .Add(a: hres, b: hcur))?;
+    if let .Some(hbp) = fh.blocks.get_mut_ptr(index: USize(value: hb0)) {
+        hbp.term = .Ret(val: hout, val2: ir.NO_VAL);
+    }
+    _ = ir_mod.funcs.push(alloc: alloc, value: fh)?;
+
+    // Function 1: `tv_entry(x: I64, y: I64) -> I64`
+    var fe = ir.IrFunc.init(alloc: alloc, link_name: "tv_entry", ret_ty: .I64)?;
+    errdefer fe.deinit(alloc: alloc);
+    _ = fe.param_tys.push(alloc: alloc, value: .I64)?;
+    _ = fe.param_tys.push(alloc: alloc, value: .I64)?;
+
+    const s_acc = fe.add_slot(alloc: alloc, size: 8u64, align: 8u64, is_sret: false)?;
+    const s_idx = fe.add_slot(alloc: alloc, size: 8u64, align: 8u64, is_sret: false)?;
+    const s_single = fe.add_slot(alloc: alloc, size: 8u64, align: 8u64, is_sret: false)?;
+    const s_esc = fe.add_slot(alloc: alloc, size: 8u64, align: 8u64, is_sret: false)?;
+
+    const eb0 = fe.add_block(alloc: alloc)?; // entry
+    const eb1 = fe.add_block(alloc: alloc)?; // loop header
+    const eb2 = fe.add_block(alloc: alloc)?; // diamond branch
+    const eb3 = fe.add_block(alloc: alloc)?; // then arm
+    const eb4 = fe.add_block(alloc: alloc)?; // else arm
+    const eb5 = fe.add_block(alloc: alloc)?; // loop latch
+    const eb6 = fe.add_block(alloc: alloc)?; // exit
+
+    const px = fe.emit(alloc: alloc, bb: eb0, ty: .I64, op: .FuncParam(param_idx: 0u32))?;
+    const py = fe.emit(alloc: alloc, bb: eb0, ty: .I64, op: .FuncParam(param_idx: 1u32))?;
+    const c_zero = fe.emit(alloc: alloc, bb: eb0, ty: .I64, op: .ConstInt(val: 0u64))?;
+    const c_one = fe.emit(alloc: alloc, bb: eb0, ty: .I64, op: .ConstInt(val: 1u64))?;
+    const c_bound = fe.emit(alloc: alloc, bb: eb0, ty: .I64, op: .ConstInt(val: UInt64(value: (b2_sel % 6u8) + 1u8)))?;
+    const c_k = fe.emit(alloc: alloc, bb: eb0, ty: .I64, op: .ConstInt(val: UInt64(value: b3_sel) + 3u64))?;
+
+    const a_acc0 = fe.emit(alloc: alloc, bb: eb0, ty: .Ptr, op: .StackAddr(slot: s_acc, offset: 0i32))?;
+    const a_idx0 = fe.emit(alloc: alloc, bb: eb0, ty: .Ptr, op: .StackAddr(slot: s_idx, offset: 0i32))?;
+    const a_sng0 = fe.emit(alloc: alloc, bb: eb0, ty: .Ptr, op: .StackAddr(slot: s_single, offset: 0i32))?;
+    const a_esc0 = fe.emit(alloc: alloc, bb: eb0, ty: .Ptr, op: .StackAddr(slot: s_esc, offset: 0i32))?;
+
+    // Dead overwritten store on `s_acc` to test dead-store elimination in `pass_store_to_load_forward`!
+    _ = fe.emit(alloc: alloc, bb: eb0, ty: .Void, op: .Store(addr: a_acc0, val: c_k, val_ty: .I64, is_volatile: false))?;
+    _ = fe.emit(alloc: alloc, bb: eb0, ty: .Void, op: .Store(addr: a_acc0, val: px, val_ty: .I64, is_volatile: false))?;
+    _ = fe.emit(alloc: alloc, bb: eb0, ty: .Void, op: .Store(addr: a_idx0, val: c_zero, val_ty: .I64, is_volatile: false))?;
+    const sng_init = fe.emit(alloc: alloc, bb: eb0, ty: .I64, op: .Xor(a: py, b: c_k))?;
+    _ = fe.emit(alloc: alloc, bb: eb0, ty: .Void, op: .Store(addr: a_sng0, val: sng_init, val_ty: .I64, is_volatile: false))?;
+    _ = fe.emit(alloc: alloc, bb: eb0, ty: .Void, op: .Store(addr: a_esc0, val: py, val_ty: .I64, is_volatile: false))?;
+    if let .Some(bp0) = fe.blocks.get_mut_ptr(index: USize(value: eb0)) {
+        bp0.term = .Jmp(target: eb1, args: tmz_front.ast.IdxRange.empty());
+    }
+
+    // eb1: loop header `i < c_bound`
+    const a_idx1 = fe.emit(alloc: alloc, bb: eb1, ty: .Ptr, op: .StackAddr(slot: s_idx, offset: 0i32))?;
+    const cur_i = fe.emit(alloc: alloc, bb: eb1, ty: .I64, op: .Load(addr: a_idx1, is_volatile: false))?;
+    const lcond = fe.emit(alloc: alloc, bb: eb1, ty: .I8, op: .ICmp(pred: .ULt, a: cur_i, b: c_bound))?;
+    if let .Some(bp1) = fe.blocks.get_mut_ptr(index: USize(value: eb1)) {
+        bp1.term = .Br(
+            cond: lcond,
+            then_bb: eb2,
+            then_args: tmz_front.ast.IdxRange.empty(),
+            else_bb: eb6,
+            else_args: tmz_front.ast.IdxRange.empty(),
+        );
+    }
+
+    // eb2: diamond branch + loop-invariant expression (candidate for LICM!) + CSE duplicate
+    const inv1 = fe.emit(alloc: alloc, bb: eb2, ty: .I64, op: .Add(a: py, b: c_k))?;
+    const inv2 = fe.emit(alloc: alloc, bb: eb2, ty: .I64, op: .Add(a: py, b: c_k))?; // CSE duplicate!
+    const inv_mix = fe.emit(alloc: alloc, bb: eb2, ty: .I64, op: .Xor(a: inv1, b: inv2))?; // folds to 0!
+    const a_acc2 = fe.emit(alloc: alloc, bb: eb2, ty: .Ptr, op: .StackAddr(slot: s_acc, offset: 0i32))?;
+    const cur_acc = fe.emit(alloc: alloc, bb: eb2, ty: .I64, op: .Load(addr: a_acc2, is_volatile: false))?;
+    const bit_chk = fe.emit(alloc: alloc, bb: eb2, ty: .I64, op: .And(a: cur_i, b: c_one))?;
+    const dcond = fe.emit(alloc: alloc, bb: eb2, ty: .I8, op: .ICmp(pred: if ((b4_sel & 1u8) != 0u8) { .Eq } else { .Ne }, a: bit_chk, b: inv_mix))?;
+    if let .Some(bp2) = fe.blocks.get_mut_ptr(index: USize(value: eb2)) {
+        bp2.term = .Br(
+            cond: dcond,
+            then_bb: eb3,
+            then_args: tmz_front.ast.IdxRange.empty(),
+            else_bb: eb4,
+            else_args: tmz_front.ast.IdxRange.empty(),
+        );
+    }
+
+    // eb3: then arm (uses single-def slot + varied binop)
+    const a_sng3 = fe.emit(alloc: alloc, bb: eb3, ty: .Ptr, op: .StackAddr(slot: s_single, offset: 0i32))?;
+    const sng_v = fe.emit(alloc: alloc, bb: eb3, ty: .I64, op: .Load(addr: a_sng3, is_volatile: false))?;
+    const t_val = tv_emit_varied_binop(alloc: alloc, f: &fe, bb: eb3, selector: b4_sel, lhs: cur_acc, rhs: sng_v)?;
+    const a_acc3 = fe.emit(alloc: alloc, bb: eb3, ty: .Ptr, op: .StackAddr(slot: s_acc, offset: 0i32))?;
+    _ = fe.emit(alloc: alloc, bb: eb3, ty: .Void, op: .Store(addr: a_acc3, val: t_val, val_ty: .I64, is_volatile: false))?;
+    if let .Some(bp3) = fe.blocks.get_mut_ptr(index: USize(value: eb3)) {
+        bp3.term = .Jmp(target: eb5, args: tmz_front.ast.IdxRange.empty());
+    }
+
+    // eb4: else arm (calls `tv_helper(cur_acc, &s_esc)` so `s_esc` escapes while `s_acc` does not!)
+    const a_esc4 = fe.emit(alloc: alloc, bb: eb4, ty: .Ptr, op: .StackAddr(slot: s_esc, offset: 0i32))?;
+    var call_args: [2usize]UInt32 = [2usize]UInt32{ cur_acc, a_esc4 };
+    const crange = fe.push_args(alloc: alloc, vals: call_args[0usize:2usize])?;
+    const c_ret = fe.emit(alloc: alloc, bb: eb4, ty: .I64, op: .Call(callee_sym: helper_sym, args: crange))?;
+    const e_val = tv_emit_varied_binop(alloc: alloc, f: &fe, bb: eb4, selector: b5_sel, lhs: c_ret, rhs: inv1)?;
+    const a_acc4 = fe.emit(alloc: alloc, bb: eb4, ty: .Ptr, op: .StackAddr(slot: s_acc, offset: 0i32))?;
+    _ = fe.emit(alloc: alloc, bb: eb4, ty: .Void, op: .Store(addr: a_acc4, val: e_val, val_ty: .I64, is_volatile: false))?;
+    if let .Some(bp4) = fe.blocks.get_mut_ptr(index: USize(value: eb4)) {
+        bp4.term = .Jmp(target: eb5, args: tmz_front.ast.IdxRange.empty());
+    }
+
+    // eb5: latch `i = i + 1`, jump back to eb1
+    const next_i = fe.emit(alloc: alloc, bb: eb5, ty: .I64, op: .Add(a: cur_i, b: c_one))?;
+    const a_idx5 = fe.emit(alloc: alloc, bb: eb5, ty: .Ptr, op: .StackAddr(slot: s_idx, offset: 0i32))?;
+    _ = fe.emit(alloc: alloc, bb: eb5, ty: .Void, op: .Store(addr: a_idx5, val: next_i, val_ty: .I64, is_volatile: false))?;
+    if let .Some(bp5) = fe.blocks.get_mut_ptr(index: USize(value: eb5)) {
+        bp5.term = .Jmp(target: eb1, args: tmz_front.ast.IdxRange.empty());
+    }
+
+    // eb6: exit `return s_acc + s_esc`
+    const a_acc6 = fe.emit(alloc: alloc, bb: eb6, ty: .Ptr, op: .StackAddr(slot: s_acc, offset: 0i32))?;
+    const fin_acc = fe.emit(alloc: alloc, bb: eb6, ty: .I64, op: .Load(addr: a_acc6, is_volatile: false))?;
+    const a_esc6 = fe.emit(alloc: alloc, bb: eb6, ty: .Ptr, op: .StackAddr(slot: s_esc, offset: 0i32))?;
+    const fin_esc = fe.emit(alloc: alloc, bb: eb6, ty: .I64, op: .Load(addr: a_esc6, is_volatile: false))?;
+    const fin_sum = fe.emit(alloc: alloc, bb: eb6, ty: .I64, op: .Add(a: fin_acc, b: fin_esc))?;
+    if let .Some(bp6) = fe.blocks.get_mut_ptr(index: USize(value: eb6)) {
+        bp6.term = .Ret(val: fin_sum, val2: ir.NO_VAL);
+    }
+
+    _ = ir_mod.funcs.push(alloc: alloc, value: fe)?;
+    return .Ok(ir_mod);
+}
+
+function run_tv_single_mode(
+    data: []const Byte,
+    run_opt: Bool,
+    mode: tmz_core.target.BuildMode,
+    in_x: UInt64,
+    in_y: UInt64,
+    verified_ok: *Bool,
+): result.Result<IrEvalOutcome, mem.AllocError> {
+    var fbuf: [196608usize]Byte;
+    var fba = mem.FixedBufferAllocator.init(buffer: fbuf[0usize:196608usize]);
+    const alloc = fba.allocator();
+
+    var interner = tmz_core.intern.Interner.init(alloc: alloc)?;
+    defer interner.deinit(alloc: alloc);
+    var ir_mod = build_tv_ir_module_from_bytes(alloc: alloc, data: data, interner: &interner)?;
+    defer ir_mod.deinit(alloc: alloc);
+
+    if (run_opt) {
+        _ = optimize_module(alloc: alloc, ir_mod: &ir_mod, interner: &interner, mode: mode)?;
+    }
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    const vok = verify_ir_module(alloc: alloc, ir_mod: &ir_mod, bag: &bag)?;
+    verified_ok.* = vok && !bag.has_errors();
+    if (!verified_ok.*) {
+        return .Ok(.Unsupported);
+    }
+
+    var args: [2usize]UInt64 = [2usize]UInt64{ in_x, in_y };
+    return eval_ir_module_entry(
+        alloc: alloc,
+        ir_mod: &ir_mod,
+        interner: &interner,
+        func_name: "tv_entry",
+        args: args[0usize:2usize],
+    );
+}
+
+function validate_ir_opt_equivalence_for_bytes(data: []const Byte): Bool {
+    const x0 = UInt64(value: tv_byte_at(data: data, idx: 6usize, fallback: 7u8)).wrapping_sub(other: 64u64);
+    const y0 = UInt64(value: tv_byte_at(data: data, idx: 7usize, fallback: 19u8)) + 3u64;
+    var inputs: [6usize]UInt64 = [6usize]UInt64{
+        x0, y0,
+        0u64, 1u64,
+        0x7ffffffffffffff0u64, 31u64,
+    };
+
+    var p = 0usize;
+    for (p < 3usize) {
+        const ix = inputs[p * 2usize];
+        const iy = inputs[p * 2usize + 1usize];
+        var v_orig = false;
+        var v_safe = false;
+        var v_fast = false;
+        const r_orig = switch (run_tv_single_mode(data: data, run_opt: false, mode: .Debug, in_x: ix, in_y: iy, verified_ok: &v_orig)) {
+            case .Ok(v): v
+            case .Err(_): { return true; }
+        };
+        const r_safe = switch (run_tv_single_mode(data: data, run_opt: true, mode: .ReleaseSafe, in_x: ix, in_y: iy, verified_ok: &v_safe)) {
+            case .Ok(v): v
+            case .Err(_): { return true; }
+        };
+        const r_fast = switch (run_tv_single_mode(data: data, run_opt: true, mode: .ReleaseFast, in_x: ix, in_y: iy, verified_ok: &v_fast)) {
+            case .Ok(v): v
+            case .Err(_): { return true; }
+        };
+        if (!v_orig || !v_safe || !v_fast) {
+            return false;
+        }
+        // ReleaseSafe MUST preserve both exact values AND trap-on-overflow semantics!
+        if (!ir_outcome_eq(a: r_orig, b: r_safe)) {
+            return false;
+        }
+        // ReleaseFast lowers CheckedAdd/Sub/Mul to wrapping arithmetic, so whenever
+        // unoptimized execution produced a defined `.Value`, ReleaseFast MUST match bit-for-bit!
+        if (r_orig is .Value(_, _)) {
+            if (!ir_outcome_eq(a: r_orig, b: r_fast)) {
+                return false;
+            }
+        }
+        p++;
+    }
+    return true;
+}
+
+@test
+function test_ir_opt_translation_validation_suite(tc: *testing.TestContext) {
+    _ = tc;
+    var seed_buf: [8usize]Byte;
+    var s = 0usize;
+    for (s < 48usize) {
+        var x = UInt64(value: s + 1usize).wrapping_mul(other: 0x9e3779b97f4a7c15u64);
+        var k = 0usize;
+        for (k < 8usize) {
+            x = x ^ (x >> 12u64);
+            x = x ^ (x << 25u64);
+            x = x ^ (x >> 27u64);
+            seed_buf[k] = Byte.truncate(value: x.wrapping_mul(other: 0x2545f4914f6cdd1du64) & 0xffu64);
+            k++;
+        }
+        testing.expect_true(
+            cond: validate_ir_opt_equivalence_for_bytes(data: seed_buf[0usize:8usize]),
+            message: "SSA IR translation validation: unoptimized == ReleaseSafe == ReleaseFast",
+        );
+        s++;
+    }
+}
+
+@fuzz
+function fuzz_ir_opt_translation_validation(data: []const Byte) {
+    if (!validate_ir_opt_equivalence_for_bytes(data: data)) {
+        builtin.trap(message: "ir_opt translation validation mismatch detected");
+    }
+}
+

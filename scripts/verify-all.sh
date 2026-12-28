@@ -3,26 +3,254 @@
 # Verifies:
 #   1. Zero Go files in worktree
 #   2. 3-stage bit-for-bit fixed point for both `temzunari` and `temzunari-lsp`
-#   3. All 14 workspace package unit tests
-#   4. All 116 E2E tests across debug, release-safe, and release-fast
+#      (or exact SHA-256-locked `--prebuilt-bin` / `--prebuilt-lsp`, or `--stage1-only`)
+#   3. All 14 workspace package unit tests (LPT-scheduled, zero thread oversubscription,
+#      including SSA IR translation validation in `tmz_middle`)
+#   4. All E2E tests across debug, release-safe, and release-fast + cross-mode differential checks
 #   5. Security, DWARF 5, .eh_frame, .sframe V3, --gc-sections, --split-debug,
 #      --remap-path-prefix, deterministic .a archive, E0325 escape check,
-#      50k LOC compile speed (<= 60s), std 3-layer boundary, and LSP JSON-RPC smoke
-#   6. examples/tmz-kvs 14/14 tests (all 3 modes), benchmarks, and live TCP/HTTP/RESP smoke
+#      cross-mode optimizer differential stress gate, 50k LOC compile speed (<= 60s),
+#      std 3-layer boundary, and LSP JSON-RPC smoke
+#   6. examples/tmz-kvs tests (all 3 modes), benchmarks, parallel compiler/middle/kvs fuzz smoke,
+#      editor grammar hygiene, and live TCP/HTTP/RESP smoke
 set -eu
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PREBUILT_BIN="${TEMZUNARI_PREBUILT_BIN:-}"
+PREBUILT_LSP="${TEMZUNARI_PREBUILT_LSP:-}"
+STAGE1_ONLY="${VERIFY_STAGE1_ONLY:-0}"
+E2E_MODES="${VERIFY_E2E_MODES:-debug,release-safe,release-fast}"
+SKIP_FUZZ="${SKIP_FUZZ:-0}"
+ONLY_FUZZ="${ONLY_FUZZ:-0}"
+FUZZ_ITERS="${VERIFY_FUZZ_ITERS:-200}"
+SKIP_PACKAGE_TESTS="${SKIP_PACKAGE_TESTS:-${SKIP_CRATE_TESTS:-0}}"
+
+usage() {
+	cat <<'EOF'
+Usage: scripts/verify-all.sh [options]
+
+Options:
+  --prebuilt-bin <path>   Verify an existing `temzunari` binary directly (skips bootstrap)
+  --prebuilt-lsp <path>   Verify an existing `temzunari-lsp` binary directly
+  --stage1-only           Build Stage 1 toolchain from seed instead of 3-stage fixed point
+  --e2e-modes <csv>       Comma-separated E2E modes (default: debug,release-safe,release-fast)
+  --skip-fuzz             Skip fuzz smoke (used when CI runs fuzz in a parallel job)
+  --only-fuzz             Run only the parallel compiler + tmz-kvs fuzz smoke suite
+  --fuzz-iters <n>        Fuzz iterations per target (default: 200)
+  -h, --help              Show this help text
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--prebuilt-bin)
+			PREBUILT_BIN="${2:-}"
+			shift 2
+			;;
+		--prebuilt-bin=*)
+			PREBUILT_BIN="${1#*=}"
+			shift
+			;;
+		--prebuilt-lsp)
+			PREBUILT_LSP="${2:-}"
+			shift 2
+			;;
+		--prebuilt-lsp=*)
+			PREBUILT_LSP="${1#*=}"
+			shift
+			;;
+		--stage1-only)
+			STAGE1_ONLY="1"
+			shift
+			;;
+		--e2e-modes)
+			E2E_MODES="${2:-}"
+			shift 2
+			;;
+		--e2e-modes=*)
+			E2E_MODES="${1#*=}"
+			shift
+			;;
+		--skip-fuzz)
+			SKIP_FUZZ="1"
+			shift
+			;;
+		--only-fuzz)
+			ONLY_FUZZ="1"
+			shift
+			;;
+		--fuzz-iters)
+			FUZZ_ITERS="${2:-}"
+			shift 2
+			;;
+		--fuzz-iters=*)
+			FUZZ_ITERS="${1#*=}"
+			shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			printf 'error: unknown argument for verify-all.sh: %s\n' "$1" >&2
+			usage >&2
+			exit 2
+			;;
+	esac
+done
+
+REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-SEED="${TEMZUNARI_BOOTSTRAP:-}"
-if [ -z "${SEED}" ]; then
-	if [ -x "${REPO_ROOT}/target/temzunari" ]; then
-		SEED="${REPO_ROOT}/target/temzunari"
-	else
-		SEED="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
+HOST_NPROC="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+BUDGET_JOBS="${TEMZUNARI_JOBS:-${HOST_NPROC}}"
+case "${BUDGET_JOBS}" in
+	''|*[!0-9]*|0) BUDGET_JOBS=4 ;;
+esac
+
+run_parallel_fuzz_suite() {
+	_fuzz_bin="$1"
+	_fuzz_budget="$2"
+	_fuzz_iters="$3"
+	printf '  -> parallel fuzz smoke (iters=%s, cpu_budget=%s)\n' "${_fuzz_iters}" "${_fuzz_budget}"
+	python3 - "${_fuzz_bin}" "${_fuzz_budget}" "${_fuzz_iters}" <<'PYEOF'
+import concurrent.futures, subprocess, sys, time
+
+BIN = sys.argv[1]
+budget = max(1, int(sys.argv[2]))
+iters = sys.argv[3]
+
+# LPT order (heaviest compile targets first) to minimize critical-path tail latency.
+targets = [
+    "packages/tmz_middle",
+    "packages/tmz_binfmt",
+    "packages/tmz_tools",
+    "packages/tmz_front",
+    "packages/tmz_core",
+    "examples/tmz-kvs",
+    "packages/tmz_lsp",
+]
+
+outer = min(len(targets), max(1, budget // 2)) if budget >= 2 else 1
+inner = max(1, budget // outer)
+
+def run_fuzz_target(t):
+    t0 = time.monotonic()
+    r = subprocess.run(
+        [BIN, "fuzz", t, f"--iters={iters}", f"--jobs={inner}"],
+        capture_output=True,
+        text=True,
+    )
+    dt = time.monotonic() - t0
+    return (t, r.returncode, dt, (r.stdout + r.stderr).strip())
+
+failed = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=outer) as ex:
+    futs = [ex.submit(run_fuzz_target, t) for t in targets]
+    for fut in futs:
+        t, rc, dt, out = fut.result()
+        if rc == 0:
+            summary = "; ".join(line.strip() for line in out.splitlines() if line.strip())
+            print(f"    [PASS] fuzz {t} ({dt:.2f}s): {summary}")
+        else:
+            print(f"    [FAIL] fuzz {t} (rc={rc}, {dt:.2f}s)\n{out}")
+            failed.append(t)
+
+if failed:
+    sys.exit(1)
+PYEOF
+}
+
+PRE_BIN_SHA=""
+PRE_LSP_SHA=""
+
+resolve_or_build_toolchain() {
+	if [ -n "${PREBUILT_BIN}" ]; then
+		if [ ! -x "${PREBUILT_BIN}" ]; then
+			printf 'error: --prebuilt-bin is not executable: %s\n' "${PREBUILT_BIN}" >&2
+			exit 1
+		fi
+		BIN="${PREBUILT_BIN}"
+		PRE_BIN_SHA="$(sha256sum "${BIN}" | awk '{print $1}')"
+		if [ -n "${PREBUILT_LSP}" ]; then
+			if [ ! -x "${PREBUILT_LSP}" ]; then
+				printf 'error: --prebuilt-lsp is not executable: %s\n' "${PREBUILT_LSP}" >&2
+				exit 1
+			fi
+			LSP="${PREBUILT_LSP}"
+			PRE_LSP_SHA="$(sha256sum "${LSP}" | awk '{print $1}')"
+		elif [ "${ONLY_FUZZ}" = "1" ]; then
+			LSP=""
+		else
+			printf 'error: --prebuilt-lsp is required when --prebuilt-bin is used outside --only-fuzz\n' >&2
+			exit 1
+		fi
+		printf '==> [2/6] Using prebuilt toolchain (skipping bootstrap rebuild)\n'
+		printf '  temzunari:     %s (sha256=%s)\n' "${BIN}" "${PRE_BIN_SHA}"
+		if [ -n "${LSP}" ]; then
+			printf '  temzunari-lsp: %s (sha256=%s)\n' "${LSP}" "${PRE_LSP_SHA}"
+		fi
+		return 0
 	fi
+
+	SEED="${TEMZUNARI_BOOTSTRAP:-}"
+	if [ -z "${SEED}" ]; then
+		if [ -x "${REPO_ROOT}/target/temzunari" ]; then
+			SEED="${REPO_ROOT}/target/temzunari"
+		else
+			SEED="$("${REPO_ROOT}/scripts/fetch-bootstrap.sh")"
+		fi
+	fi
+
+	if [ "${STAGE1_ONLY}" = "1" ]; then
+		printf '==> [2/6] Building Stage 1 toolchain from seed (%s, cpu_budget=%s)\n' "${SEED}" "${BUDGET_JOBS}"
+		mkdir -p "${REPO_ROOT}/target"
+		if [ "${ONLY_FUZZ}" = "1" ]; then
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS="${BUDGET_JOBS}" "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
+		elif [ "${BUDGET_JOBS}" -ge 2 ]; then
+			_s1_par=$((BUDGET_JOBS / 2))
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS="${_s1_par}" "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+			_p_cli=$!
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS="${_s1_par}" "${SEED}" build packages/tmz_lsp_bin -o "${REPO_ROOT}/target/temzunari-lsp" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+			_p_lsp=$!
+			wait "${_p_cli}"
+			wait "${_p_lsp}"
+		else
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS=1 "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS=1 "${SEED}" build packages/tmz_lsp_bin -o "${REPO_ROOT}/target/temzunari-lsp" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
+		fi
+	else
+		printf '==> [2/6] Running 3-stage self-hosting fixed-point bootstrap\n'
+		./scripts/bootstrap.sh --seed "${SEED}" --out-dir "${REPO_ROOT}/target"
+	fi
+	BIN="${REPO_ROOT}/target/temzunari"
+	LSP="${REPO_ROOT}/target/temzunari-lsp"
+}
+
+verify_prebuilt_unchanged() {
+	if [ -n "${PRE_BIN_SHA}" ]; then
+		_post_bin_sha="$(sha256sum "${BIN}" | awk '{print $1}')"
+		if [ "${_post_bin_sha}" != "${PRE_BIN_SHA}" ]; then
+			printf 'ERROR: prebuilt temzunari binary mutated during verification (%s != %s)\n' "${_post_bin_sha}" "${PRE_BIN_SHA}" >&2
+			exit 1
+		fi
+	fi
+	if [ -n "${PRE_LSP_SHA}" ] && [ -n "${LSP}" ]; then
+		_post_lsp_sha="$(sha256sum "${LSP}" | awk '{print $1}')"
+		if [ "${_post_lsp_sha}" != "${PRE_LSP_SHA}" ]; then
+			printf 'ERROR: prebuilt temzunari-lsp binary mutated during verification (%s != %s)\n' "${_post_lsp_sha}" "${PRE_LSP_SHA}" >&2
+			exit 1
+		fi
+	fi
+}
+
+if [ "${ONLY_FUZZ}" = "1" ]; then
+	resolve_or_build_toolchain
+	printf '==> [Fuzz] Running dedicated parallel fuzz smoke suite\n'
+	run_parallel_fuzz_suite "${BIN}" "${BUDGET_JOBS}" "${FUZZ_ITERS}"
+	verify_prebuilt_unchanged
+	printf '==> DEDICATED FUZZ SMOKE GATES PASSED!\n'
+	exit 0
 fi
-SKIP_PACKAGE_TESTS="${SKIP_PACKAGE_TESTS:-${SKIP_CRATE_TESTS:-0}}"
 
 printf '==> [1/6] Checking zero-Go worktree hygiene\n'
 GO_FOUND="$(find . -maxdepth 4 \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name '.golangci.yml' \) | sort)"
@@ -32,29 +260,65 @@ if [ -n "${GO_FOUND}" ]; then
 fi
 printf '  [OK] Zero Go files in worktree\n'
 
-printf '==> [2/6] Running 3-stage self-hosting fixed-point bootstrap\n'
-./scripts/bootstrap.sh --seed "${SEED}" --out-dir "${REPO_ROOT}/target"
-BIN="${REPO_ROOT}/target/temzunari"
-LSP="${REPO_ROOT}/target/temzunari-lsp"
+resolve_or_build_toolchain
 
 if [ "${SKIP_PACKAGE_TESTS}" != "1" ]; then
-	printf '==> [3/6] Running all 14 workspace package unit test suites (parallel)\n'
-	python3 - "${BIN}" <<'PYEOF'
-import concurrent.futures, glob, os, subprocess, sys
+	printf '==> [3/6] Running all 14 workspace package unit test suites (LPT parallel, cpu_budget=%s)\n' "${BUDGET_JOBS}"
+	python3 - "${BIN}" "${BUDGET_JOBS}" <<'PYEOF'
+import concurrent.futures, glob, os, subprocess, sys, time
+
 BIN = sys.argv[1]
-pkgs = sorted(p for p in glob.glob("packages/*") if os.path.isdir(p))
-workers = max(1, min(os.cpu_count() or 4, len(pkgs)))
+budget = max(1, int(sys.argv[2]))
+
+# Schedule heaviest packages first (LPT) so large codegen/CLI packages never straggle at the tail.
+priority = {
+    "packages/tmz_testrunner": 0,
+    "packages/tmz_driver": 1,
+    "packages/tmz_x86_64": 2,
+    "packages/tmz_lsp": 3,
+    "packages/tmz_middle": 4,
+    "packages/tmz_sema": 5,
+    "packages/tmz_binfmt": 6,
+    "packages/tmz_tools": 7,
+    "packages/tmz_front": 8,
+    "packages/tmz_project": 9,
+    "packages/tmz_cli": 10,
+    "packages/tmz_core": 11,
+    "packages/tmz_std_embed": 12,
+    "packages/tmz_lsp_bin": 13,
+}
+all_pkgs = [p for p in glob.glob("packages/*") if os.path.isdir(p)]
+pkgs = sorted(all_pkgs, key=lambda p: (priority.get(p, 50), p))
+
+outer = min(len(pkgs), max(1, min(4, budget // 2))) if budget >= 2 else 1
+inner = max(1, budget // outer)
+
 def run_pkg(p):
-    r = subprocess.run([BIN, "test", p, "--mode=release-safe"], capture_output=True, text=True)
-    return (p, r.returncode, r.stdout + r.stderr)
+    t0 = time.monotonic()
+    r = subprocess.run(
+        [BIN, "test", p, "--mode=release-safe", f"--jobs={inner}"],
+        capture_output=True,
+        text=True,
+    )
+    dt = time.monotonic() - t0
+    return (p, r.returncode, dt, r.stdout + r.stderr)
+
+results = {}
 failed = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-    for p, rc, out in ex.map(run_pkg, pkgs):
-        if rc == 0:
-            print(f"  [PASS] {p}")
-        else:
-            print(f"  [FAIL] {p} (rc={rc})\n{out}")
-            failed.append(p)
+with concurrent.futures.ThreadPoolExecutor(max_workers=outer) as ex:
+    futs = [ex.submit(run_pkg, p) for p in pkgs]
+    for fut in concurrent.futures.as_completed(futs):
+        p, rc, dt, out = fut.result()
+        results[p] = (rc, dt, out)
+
+for p in sorted(all_pkgs):
+    rc, dt, out = results[p]
+    if rc == 0:
+        print(f"  [PASS] {p} ({dt:.2f}s)")
+    else:
+        print(f"  [FAIL] {p} (rc={rc}, {dt:.2f}s)\n{out}")
+        failed.append(p)
+
 if failed:
     sys.exit(1)
 PYEOF
@@ -62,11 +326,17 @@ else
 	printf '==> [3/6] Skipping package unit tests (SKIP_PACKAGE_TESTS=1)\n'
 fi
 
-printf '==> [4/6] Running all E2E tests across debug, release-safe, release-fast\n'
-python3 - "${BIN}" <<'PYEOF'
+printf '==> [4/6] Running E2E tests (%s) + cross-mode differential equivalence\n' "${E2E_MODES}"
+python3 - "${BIN}" "${BUDGET_JOBS}" "${E2E_MODES}" <<'PYEOF'
 import concurrent.futures, glob, os, re, subprocess, sys, tempfile
 
 BIN = sys.argv[1]
+budget = max(1, int(sys.argv[2]))
+modes = [m.strip() for m in sys.argv[3].split(",") if m.strip()]
+if not modes:
+    print("error: empty --e2e-modes", file=sys.stderr)
+    sys.exit(2)
+
 files = sorted(glob.glob("e2e/**/*.tmznr", recursive=True))
 
 def parse_expect(path):
@@ -117,64 +387,87 @@ def run_one(args):
     path, mode = args
     kind, exp, trap_exp, has_trap = parse_expect(path)
     if kind is None:
-        return ("skip_nodir", path, mode, "")
+        return ("skip_nodir", path, mode, "", None)
     if has_trap and mode == "release-fast":
-        return ("skip", path, mode, "")
+        return ("skip", path, mode, "", None)
     with tempfile.NamedTemporaryFile(prefix="e2e_", delete=False) as tf:
         outp = tf.name
     try:
-        r = subprocess.run([BIN, "compile", path, "-o", outp, f"--mode={mode}"],
-                           capture_output=True, text=True, timeout=30)
+        # Bound each single-file E2E compile to --jobs=1 so `budget` parallel E2E workers never oversubscribe.
+        r = subprocess.run(
+            [BIN, "compile", path, "-o", outp, f"--mode={mode}", "--jobs=1"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         if kind == "CompileError":
             if r.returncode == 0:
-                return ("fail", path, mode, f"expected compile error {exp}, got success")
+                return ("fail", path, mode, f"expected compile error {exp}, got success", None)
             combined = r.stdout + r.stderr
             for want in exp:
                 if want not in combined:
-                    return ("fail", path, mode, f"missing {want!r} in {combined!r}")
-            return ("pass", path, mode, "")
+                    return ("fail", path, mode, f"missing {want!r} in {combined!r}", None)
+            return ("pass", path, mode, "", None)
         if r.returncode != 0:
-            return ("fail", path, mode, f"compile failed rc={r.returncode}: {(r.stdout+r.stderr)[:200]}")
+            return ("fail", path, mode, f"compile failed rc={r.returncode}: {(r.stdout+r.stderr)[:200]}", None)
         rr = subprocess.run([outp], capture_output=True, text=True, timeout=20)
         if has_trap:
             if rr.returncode not in (-4, -8):
-                return ("fail", path, mode, f"expected trap signal (SIGILL=-4 or SIGFPE=-8), got rc={rr.returncode}")
+                return ("fail", path, mode, f"expected trap signal (SIGILL=-4 or SIGFPE=-8), got rc={rr.returncode}", None)
             if exp:
                 want = "\n".join(exp) + "\n"
                 if rr.stdout != want:
-                    return ("fail", path, mode, f"trap stdout got={rr.stdout!r} want={want!r}")
-            return ("pass", path, mode, "")
+                    return ("fail", path, mode, f"trap stdout got={rr.stdout!r} want={want!r}", None)
+            return ("pass", path, mode, "", None)
         want = "\n".join(exp) + ("\n" if exp else "")
         if rr.returncode != 0 or rr.stdout != want:
-            return ("fail", path, mode, f"rc={rr.returncode} got={rr.stdout!r} want={want!r}")
-        return ("pass", path, mode, "")
+            return ("fail", path, mode, f"rc={rr.returncode} got={rr.stdout!r} want={want!r}", None)
+        return ("pass", path, mode, "", (rr.returncode, rr.stdout))
     finally:
         if os.path.exists(outp):
             os.unlink(outp)
 
-modes = ["debug", "release-safe", "release-fast"]
 jobs = [(f, m) for m in modes for f in files]
-workers = max(1, os.cpu_count() or 4)
-with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+with concurrent.futures.ThreadPoolExecutor(max_workers=budget) as ex:
     res = list(ex.map(run_one, jobs))
+
 for mode in modes:
     mres = [r for r in res if r[2] == mode]
     passed = sum(1 for s, *_ in mres if s == "pass")
-    failed = [(p, msg) for s, p, _, msg in mres if s == "fail"]
-    nodir = [p for s, p, _, _ in mres if s == "skip_nodir"]
+    failed = [(p, msg) for s, p, _, msg, _ in mres if s == "fail"]
+    nodir = [p for s, p, _, _, _ in mres if s == "skip_nodir"]
     note = f" ({len(nodir)} helper/no-directive files)" if nodir else ""
     print(f"  [{mode}] {passed}/{passed+len(failed)} PASS, {len(failed)} FAIL{note}")
     if failed:
         for p, msg in failed:
             print(f"    FAIL {p}: {msg}")
         sys.exit(1)
+
+if len(modes) >= 2:
+    by_path = {}
+    for status, path, mode, _, obs in res:
+        if status == "pass" and obs is not None:
+            by_path.setdefault(path, {})[mode] = obs
+    diff_checked = 0
+    diff_mismatches = []
+    for path, mode_map in sorted(by_path.items()):
+        if len(mode_map) >= 2:
+            vals = list(mode_map.values())
+            diff_checked += 1
+            if any(v != vals[0] for v in vals[1:]):
+                diff_mismatches.append((path, mode_map))
+    if diff_mismatches:
+        for path, mm in diff_mismatches:
+            print(f"    DIFF MISMATCH {path}: {mm}")
+        sys.exit(1)
+    print(f"  [DIFF] {diff_checked}/{diff_checked} runnable E2E programs matched identically across {','.join(modes)}")
 PYEOF
 
-printf '==> [5/6] Running security, DWARF 5, .eh_frame, .sframe V3, GC, 50k LOC, and LSP gates\n'
-python3 - "${BIN}" "${LSP}" <<'PYEOF'
+printf '==> [5/6] Running security, DWARF 5, .eh_frame, .sframe V3, GC, diff-stress, 50k LOC, and LSP gates\n'
+python3 - "${BIN}" "${LSP}" "${BUDGET_JOBS}" <<'PYEOF'
 import json, os, re, shutil, subprocess, sys, tempfile, time
 
-BIN, LSP = sys.argv[1], sys.argv[2]
+BIN, LSP, BUDGET = sys.argv[1], sys.argv[2], str(max(1, int(sys.argv[3])))
 TMP = tempfile.mkdtemp(prefix="tmz_verify_gates_")
 fails = []
 
@@ -212,7 +505,7 @@ function main(): Int32 {
 }
 """)
     pie_bin = os.path.join(TMP, "sec_pie")
-    r = run([BIN, "compile", sec_src, "-o", pie_bin, "--mode=release-safe", "-g", "--sframe"])
+    r = run([BIN, "compile", sec_src, "-o", pie_bin, "--mode=release-safe", "-g", "--sframe", f"--jobs={BUDGET}"])
     check("Static-PIE + DWARF5 + SFrame compile", r.returncode == 0)
     check("Static-PIE exit==42", run([pie_bin]).returncode == 42)
     hdr_r = run(["readelf", "-hW", pie_bin])
@@ -297,27 +590,27 @@ function main(): Int32 {
     check("DWARF 5 .debug_names augmentation_string_size % 4 == 0", dn_ok, dn_detail)
 
     nopie_bin = os.path.join(TMP, "sec_nopie")
-    r = run([BIN, "compile", sec_src, "-o", nopie_bin, "--mode=debug", "--no-pie"])
+    r = run([BIN, "compile", sec_src, "-o", nopie_bin, "--mode=debug", "--no-pie", f"--jobs={BUDGET}"])
     check("--no-pie ET_EXEC & exit==42",
           r.returncode == 0 and "EXEC" in run(["readelf", "-hW", nopie_bin]).stdout.decode() and run([nopie_bin]).returncode == 42)
 
     sc_src = os.path.join(TMP, "sc.tmznr")
     open(sc_src, "w").write("function big_frame(x: Int64): Int64 { var buf: [2048usize]Int64; buf[0usize] = x; buf[2047usize] = x + 1i64; return buf[0usize] + buf[2047usize]; }\nfunction main(): Int32 { return Int32.truncate(value: big_frame(x: 20i64)); }\n")
     sc_bin = os.path.join(TMP, "sc_bin")
-    r = run([BIN, "compile", sc_src, "-o", sc_bin, "--mode=release-safe"])
+    r = run([BIN, "compile", sc_src, "-o", sc_bin, "--mode=release-safe", f"--jobs={BUDGET}"])
     check("Stack Clash 4 KiB probe + exit==41",
           r.returncode == 0 and re.search(r"\bsub\s+\$0x1000,%rsp\b", run(["objdump", "-d", sc_bin]).stdout.decode()) is not None and run([sc_bin]).returncode == 41)
 
     can_src = os.path.join(TMP, "canary.tmznr")
     open(can_src, "w").write("import builtin;\nfunction smash_canary(): Int32 { var buf: [8usize]UInt64; buf[0usize] = 1u64; const mp = builtin.ptr_from_addr<UInt64>(addr: builtin.slice_ptr<UInt64>(slice: buf[0usize:8usize])); var i = 0usize; for (i < 16usize) { mp[i] = 0xdeadbeefcafebabeu64; i++; } return 0i32; }\nfunction main(): Int32 { return smash_canary(); }\n")
     can_bin = os.path.join(TMP, "can_bin")
-    r = run([BIN, "compile", can_src, "-o", can_bin, "--mode=release-safe", "--stack-protector"])
+    r = run([BIN, "compile", can_src, "-o", can_bin, "--mode=release-safe", "--stack-protector", f"--jobs={BUDGET}"])
     check("Stack Protector Canary smash abort (rc==134)", r.returncode == 0 and run([can_bin]).returncode == 134)
 
     gc_src = os.path.join(TMP, "gc.tmznr")
     open(gc_src, "w").write('function dead_func(): Int32 { const s = "DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999"; return Int32.truncate(value: len(value: s)); }\nfunction live_func(): Int32 { return 7i32; }\nfunction main(): Int32 { return live_func() - 7i32; }\n')
     gc_bin = os.path.join(TMP, "gc_bin")
-    r = run([BIN, "compile", gc_src, "-o", gc_bin, "--mode=release-safe", "--gc-sections"])
+    r = run([BIN, "compile", gc_src, "-o", gc_bin, "--mode=release-safe", "--gc-sections", f"--jobs={BUDGET}"])
     gc_syms = run(["readelf", "-sW", gc_bin]).stdout.decode()
     check("--gc-sections strips dead rodata & dead_func code",
           r.returncode == 0
@@ -327,7 +620,7 @@ function main(): Int32 {
 
     sd_bin = os.path.join(TMP, "sd_bin")
     sd_dbg = os.path.join(TMP, "sd_bin.debug")
-    r = run([BIN, "compile", sec_src, "-o", sd_bin, "--mode=release-safe", "-g", f"--split-debug={sd_dbg}", f"--remap-path-prefix={TMP}=/remapped"])
+    r = run([BIN, "compile", sec_src, "-o", sd_bin, "--mode=release-safe", "-g", f"--split-debug={sd_dbg}", f"--remap-path-prefix={TMP}=/remapped", f"--jobs={BUDGET}"])
     check("--split-debug + .gnu_debuglink + --remap-path-prefix",
           r.returncode == 0
           and ".gnu_debuglink" in run(["readelf", "-SW", sd_bin]).stdout.decode()
@@ -337,14 +630,81 @@ function main(): Int32 {
           and b"/remapped" in open(sd_dbg, "rb").read())
 
     ar1, ar2 = os.path.join(TMP, "a1.a"), os.path.join(TMP, "a2.a")
-    r1 = run([BIN, "compile", sec_src, "-o", ar1, "--emit=archive", "--mode=release-safe"])
-    r2 = run([BIN, "compile", sec_src, "-o", ar2, "--emit=archive", "--mode=release-safe"])
-    check("Deterministic .a archive", r1.returncode == 0 and r2.returncode == 0 and open(ar1, "rb").read() == open(ar2, "rb").read())
+    r1 = run([BIN, "compile", sec_src, "-o", ar1, "--emit=archive", "--mode=release-safe", f"--jobs={BUDGET}"])
+    r2 = run([BIN, "compile", sec_src, "-o", ar2, "--emit=archive", "--mode=release-safe", "--jobs=1"])
+    check("Deterministic .a archive (--jobs=N == --jobs=1)", r1.returncode == 0 and r2.returncode == 0 and open(ar1, "rb").read() == open(ar2, "rb").read())
 
     esc_src = os.path.join(TMP, "esc.tmznr")
     open(esc_src, "w").write("public function bad_escape(): *const Int32 { var x: Int32 = 42i32; return &x; }\n")
     r = run([BIN, "check", esc_src])
     check("Library check E0325 escape analysis", r.returncode != 0 and "E0325" in (r.stdout + r.stderr).decode())
+
+    # Cross-mode optimizer & codegen differential stress gate (debug vs release-safe vs release-fast)
+    diff_src = os.path.join(TMP, "diff_stress.tmznr")
+    open(diff_src, "w").write("""type Pair struct {
+    a: UInt64
+    b: Int64
+}
+@inline
+function mix_step(p: *Pair, k: UInt64, flag: Bool): UInt64 {
+    const inv = (k ^ 0x9e3779b97f4a7c15u64).wrapping_add(other: 0x1020304050607080u64);
+    if (flag) {
+        p.a = (p.a ^ inv).wrapping_mul(other: 0x2545f4914f6cdd1du64);
+        p.b = p.b + Int64.truncate(value: k & 15u64) - 7i64;
+    } else {
+        p.a = (p.a.wrapping_add(other: inv >> 3u64)) ^ (p.a << 7u64);
+        p.b = (p.b * 3i64) - Int64.truncate(value: (k >> 1u64) & 7u64);
+    }
+    if (p.b > 100000i64 || p.b < -100000i64) {
+        p.b = p.b / 7i64;
+    }
+    return p.a ^ UInt64.bit_cast(value: p.b);
+}
+@noinline
+function outer_kernel(seed: UInt64): UInt64 {
+    var ring: [16usize]UInt64;
+    var i = 0usize;
+    for (i < 16usize) {
+        ring[i] = seed.wrapping_add(other: UInt64(value: i) * 131u64);
+        i++;
+    }
+    var st = Pair(a: seed ^ 0xfeedfacecafebeefu64, b: 17i64);
+    var round = 0usize;
+    var acc = 0u64;
+    for (round < 24usize) {
+        var j = 0usize;
+        for (j < 16usize) {
+            const v = mix_step(p: &st, k: ring[j] ^ UInt64(value: round), flag: ((round + j) & 1usize) == 0usize);
+            ring[j] = v ^ (ring[(j + 5usize) & 15usize] >> 5u64);
+            acc = acc.wrapping_add(other: ring[j]);
+            j++;
+        }
+        round++;
+    }
+    return acc ^ st.a ^ UInt64.bit_cast(value: st.b);
+}
+function main(): Int32 {
+    const h1 = outer_kernel(seed: 1u64);
+    const h2 = outer_kernel(seed: 0x123456789abcdef0u64);
+    const combined = h1 ^ h2.wrapping_mul(other: 31u64);
+    return Int32.truncate(value: combined & 0x3fu64);
+}
+""")
+    diff_rcs = {}
+    diff_err = ""
+    diff_ok = True
+    for dm in ["debug", "release-safe", "release-fast"]:
+        dbin = os.path.join(TMP, f"diff_{dm}")
+        rc_c = run([BIN, "compile", diff_src, "-o", dbin, f"--mode={dm}", f"--jobs={BUDGET}"])
+        if rc_c.returncode != 0:
+            diff_ok = False
+            diff_err = (rc_c.stdout + rc_c.stderr).decode("utf-8", "replace")[:240]
+            break
+        rr_d = run([dbin])
+        diff_rcs[dm] = (rr_d.returncode, rr_d.stdout)
+    vals_d = list(diff_rcs.values())
+    diff_ok = diff_ok and len(vals_d) == 3 and vals_d[0] == vals_d[1] == vals_d[2] and 0 <= vals_d[0][0] < 64
+    check("Cross-mode optimizer differential stress gate (debug == release-safe == release-fast)", diff_ok, diff_err or str({k: v[0] for k, v in diff_rcs.items()}))
 
     loc_src = os.path.join(TMP, "big50k.tmznr")
     with open(loc_src, "w") as f:
@@ -359,7 +719,7 @@ function main(): Int32 {
         f.write("    return if (acc >= 0i64) { 0i32 } else { 1i32 };\n}\n")
     big_bin = os.path.join(TMP, "big50k_bin")
     t0 = time.monotonic()
-    r = run([BIN, "compile", loc_src, "-o", big_bin, "--mode=release-safe"])
+    r = run([BIN, "compile", loc_src, "-o", big_bin, "--mode=release-safe", f"--jobs={BUDGET}"])
     dt = time.monotonic() - t0
     check("50k LOC compile <= 60s + exit==0", r.returncode == 0 and dt <= 60.0 and run([big_bin]).returncode == 0, f"{dt:.2f}s")
 
@@ -419,14 +779,20 @@ finally:
 PYEOF
 
 printf '==> [6/6] Verifying examples/tmz-kvs (tests across 3 modes in parallel, benchmarks, live server smoke)\n'
-python3 - "${BIN}" <<'PYEOF'
+python3 - "${BIN}" "${BUDGET_JOBS}" <<'PYEOF'
 import concurrent.futures, subprocess, sys
+
 BIN = sys.argv[1]
+budget = max(1, int(sys.argv[2]))
 modes = ["debug", "release-safe", "release-fast"]
+outer = min(3, budget)
+inner = max(1, budget // outer)
+
 def run_mode(m):
-    r = subprocess.run([BIN, "test", "examples/tmz-kvs", f"--mode={m}"], capture_output=True, text=True)
+    r = subprocess.run([BIN, "test", "examples/tmz-kvs", f"--mode={m}", f"--jobs={inner}"], capture_output=True, text=True)
     return (m, r.returncode, r.stdout + r.stderr)
-with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=outer) as ex:
     for m, rc, out in ex.map(run_mode, modes):
         if rc == 0:
             print(f"  [PASS] tmz-kvs tests ({m})")
@@ -436,17 +802,13 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
 PYEOF
 
 printf '  -> tmz-kvs benchmarks\n'
-"${BIN}" bench examples/tmz-kvs
+"${BIN}" bench examples/tmz-kvs --jobs="${BUDGET_JOBS}"
 
-printf '  -> tmz-kvs fuzz smoke\n'
-"${BIN}" fuzz examples/tmz-kvs --iters=200
-
-printf '  -> compiler std/parser/tools/binfmt/lsp fuzz smoke\n'
-"${BIN}" fuzz packages/tmz_core --iters=200
-"${BIN}" fuzz packages/tmz_front --iters=200
-"${BIN}" fuzz packages/tmz_tools --iters=200
-"${BIN}" fuzz packages/tmz_binfmt --iters=200
-"${BIN}" fuzz packages/tmz_lsp --iters=200
+if [ "${SKIP_FUZZ}" != "1" ]; then
+	run_parallel_fuzz_suite "${BIN}" "${BUDGET_JOBS}" "${FUZZ_ITERS}"
+else
+	printf '  -> skipping fuzz smoke (--skip-fuzz / SKIP_FUZZ=1)\n'
+fi
 
 printf '  -> editors JSON & Tree-sitter query hygiene\n'
 python3 - <<'PYEOF'
@@ -494,7 +856,7 @@ PYEOF
 
 KVS_TMP="$(mktemp -d "${TMPDIR:-/tmp}/tmz-kvs-smoke-XXXXXX")"
 trap 'rm -rf "${KVS_TMP}"' EXIT INT TERM
-"${BIN}" build examples/tmz-kvs/packages/server -o "${KVS_TMP}/tmz-kvs-server" --mode=release-fast
+"${BIN}" build examples/tmz-kvs/packages/server -o "${KVS_TMP}/tmz-kvs-server" --mode=release-fast --jobs="${BUDGET_JOBS}"
 python3 - "${KVS_TMP}/tmz-kvs-server" "${KVS_TMP}/test.wal" <<'PYEOF'
 import os, socket, subprocess, sys, time
 srv, wal = sys.argv[1], sys.argv[2]
@@ -542,4 +904,5 @@ finally:
     except subprocess.TimeoutExpired: proc.kill()
 PYEOF
 
+verify_prebuilt_unchanged
 printf '==> ALL SELF-HOSTED VERIFICATION GATES PASSED!\n'
