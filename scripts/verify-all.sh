@@ -723,7 +723,7 @@ function main(): Int32 {
     dt = time.monotonic() - t0
     check("50k LOC compile <= 60s + exit==0", r.returncode == 0 and dt <= 60.0 and run([big_bin]).returncode == 0, f"{dt:.2f}s")
 
-    core_mods = ["std/option.tmznr", "std/result.tmznr", "std/slices.tmznr", "std/hash.tmznr", "std/encoding.tmznr", "std/parse.tmznr"]
+    core_mods = ["std/core.tmznr", "std/option.tmznr", "std/result.tmznr", "std/slices.tmznr", "std/hash.tmznr", "std/encoding.tmznr", "std/parse.tmznr"]
     bad = [
         (cm, fb)
         for cm in core_mods if os.path.exists(cm)
