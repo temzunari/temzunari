@@ -273,6 +273,9 @@ rm -rf "${STAGE_DEST}" "${DEST_DIR}"
 mkdir -p "${STAGE_DEST}/bin"
 cp "${EXTRACTED_BIN}" "${STAGE_DEST}/bin/temzunari"
 chmod 0755 "${STAGE_DEST}/bin/temzunari"
+if [ -d "${WORK_DIR}/${PKG_DIR}/lib" ]; then
+	cp -a "${WORK_DIR}/${PKG_DIR}/lib" "${STAGE_DEST}/lib"
+fi
 mv "${STAGE_DEST}" "${DEST_DIR}"
 
 printf '%s\n' "${DEST_BIN}"

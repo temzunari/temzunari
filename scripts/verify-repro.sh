@@ -184,6 +184,12 @@ for bin in temzunari temzunari-lsp; do
 	printf '  [OK] %s bit-for-bit identical: %s\n' "${bin}" "${HASH_A}"
 done
 
+if [ ! -f "${EXT_A}/${PKG_NAME}/lib/std/core.tmznr" ] || [ ! -f "${EXT_A}/${PKG_NAME}/lib/std/syscall_x86_64.s" ]; then
+	printf 'ERROR: release archive missing bundled lib/std sysroot files!\n' >&2
+	exit 1
+fi
+printf '  [OK] lib/std sysroot bundled identically in release archives\n'
+
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 	VER_A="$("${EXT_A}/${PKG_NAME}/bin/temzunari" version --json)"
 	VER_B="$("${EXT_B}/${PKG_NAME}/bin/temzunari" version --json)"
@@ -192,6 +198,21 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 		exit 1
 	fi
 	printf '  [OK] version --json identical: %s\n' "${VER_A}"
+
+	STANDALONE_DIR="${BASE_TMP}/standalone-sysroot-check"
+	mkdir -p "${STANDALONE_DIR}"
+	printf 'import std.io;\nfunction main(): Int32 { _ = io.write_all_checked(to: io.stdout(), data: "sysroot-ok\\n"); return 0i32; }\n' > "${STANDALONE_DIR}/app.tmznr"
+	STANDALONE_OUT="$(
+		cd "${STANDALONE_DIR}"
+		unset TEMZUNARI_STD_DIR || true
+		"${EXT_A}/${PKG_NAME}/bin/temzunari" compile "${STANDALONE_DIR}/app.tmznr" -o "${STANDALONE_DIR}/app" --mode=release-safe --jobs=1
+		"${STANDALONE_DIR}/app"
+	)"
+	if [ "${STANDALONE_OUT}" != "sysroot-ok" ]; then
+		printf 'ERROR: standalone sysroot compile/run failed: got %s\n' "${STANDALONE_OUT}" >&2
+		exit 1
+	fi
+	printf '  [OK] standalone tarball ../lib/std sysroot compile & run verified\n'
 fi
 
 if [ -n "${OUT_DIR}" ]; then

@@ -4,7 +4,7 @@
 #   1. Zero Go files in worktree
 #   2. 3-stage bit-for-bit fixed point for both `temzunari` and `temzunari-lsp`
 #      (or exact SHA-256-locked `--prebuilt-bin` / `--prebuilt-lsp`, or `--stage1-only`)
-#   3. All 14 workspace package unit tests (LPT-scheduled, zero thread oversubscription,
+#   3. All 13 workspace package unit tests (LPT-scheduled, zero thread oversubscription,
 #      including SSA IR translation validation in `tmz_middle`)
 #   4. All E2E tests across debug, release-safe, and release-fast + cross-mode differential checks
 #   5. Security, DWARF 5, .eh_frame, .sframe V3, --gc-sections, --split-debug,
@@ -203,20 +203,22 @@ resolve_or_build_toolchain() {
 
 	if [ "${STAGE1_ONLY}" = "1" ]; then
 		printf '==> [2/6] Building Stage 1 toolchain from seed (%s, cpu_budget=%s)\n' "${SEED}" "${BUDGET_JOBS}"
-		mkdir -p "${REPO_ROOT}/target"
+		mkdir -p "${REPO_ROOT}/target/lib"
+		rm -rf "${REPO_ROOT}/target/lib/std"
+		cp -a "${REPO_ROOT}/std" "${REPO_ROOT}/target/lib/std"
 		if [ "${ONLY_FUZZ}" = "1" ]; then
-			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS="${BUDGET_JOBS}" "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_STD_DIR="${REPO_ROOT}/std" TEMZUNARI_JOBS="${BUDGET_JOBS}" "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
 		elif [ "${BUDGET_JOBS}" -ge 2 ]; then
 			_s1_par=$((BUDGET_JOBS / 2))
-			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS="${_s1_par}" "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_STD_DIR="${REPO_ROOT}/std" TEMZUNARI_JOBS="${_s1_par}" "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari" &
 			_p_cli=$!
-			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS="${_s1_par}" "${SEED}" build packages/tmz_lsp_bin -o "${REPO_ROOT}/target/temzunari-lsp" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari" &
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_STD_DIR="${REPO_ROOT}/std" TEMZUNARI_JOBS="${_s1_par}" "${SEED}" build packages/tmz_lsp_bin -o "${REPO_ROOT}/target/temzunari-lsp" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari" &
 			_p_lsp=$!
 			wait "${_p_cli}"
 			wait "${_p_lsp}"
 		else
-			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS=1 "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
-			TEMZUNARI_NO_CACHE=1 TEMZUNARI_JOBS=1 "${SEED}" build packages/tmz_lsp_bin -o "${REPO_ROOT}/target/temzunari-lsp" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_STD_DIR="${REPO_ROOT}/std" TEMZUNARI_JOBS=1 "${SEED}" build packages/tmz_cli -o "${REPO_ROOT}/target/temzunari" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
+			TEMZUNARI_NO_CACHE=1 TEMZUNARI_STD_DIR="${REPO_ROOT}/std" TEMZUNARI_JOBS=1 "${SEED}" build packages/tmz_lsp_bin -o "${REPO_ROOT}/target/temzunari-lsp" --mode=release-safe --remap-path-prefix="${REPO_ROOT}=/temzunari"
 		fi
 	else
 		printf '==> [2/6] Running 3-stage self-hosting fixed-point bootstrap\n'
@@ -263,7 +265,7 @@ printf '  [OK] Zero Go files in worktree\n'
 resolve_or_build_toolchain
 
 if [ "${SKIP_PACKAGE_TESTS}" != "1" ]; then
-	printf '==> [3/6] Running all 14 workspace package unit test suites (LPT parallel, cpu_budget=%s)\n' "${BUDGET_JOBS}"
+	printf '==> [3/6] Running all 13 workspace package unit test suites (LPT parallel, cpu_budget=%s)\n' "${BUDGET_JOBS}"
 	python3 - "${BIN}" "${BUDGET_JOBS}" <<'PYEOF'
 import concurrent.futures, glob, os, subprocess, sys, time
 
@@ -284,8 +286,7 @@ priority = {
     "packages/tmz_project": 9,
     "packages/tmz_cli": 10,
     "packages/tmz_core": 11,
-    "packages/tmz_std_embed": 12,
-    "packages/tmz_lsp_bin": 13,
+    "packages/tmz_lsp_bin": 12,
 }
 all_pkgs = [p for p in glob.glob("packages/*") if os.path.isdir(p)]
 pkgs = sorted(all_pkgs, key=lambda p: (priority.get(p, 50), p))

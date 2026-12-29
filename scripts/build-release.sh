@@ -207,7 +207,7 @@ trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 PKG_NAME="temzunari-${VERSION}-linux-x86_64"
 STAGE_DIR="${WORK_DIR}/${PKG_NAME}"
 BUILD_SRC="${WORK_DIR}/build-src"
-mkdir -p "${STAGE_DIR}/bin" "${WORK_DIR}/s1" "${WORK_DIR}/s2" "${WORK_DIR}/s3" "${BUILD_SRC}" "${OUT_DIR}"
+mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib/std" "${WORK_DIR}/s1" "${WORK_DIR}/s2" "${WORK_DIR}/s3" "${BUILD_SRC}" "${OUT_DIR}"
 
 printf '==> Building self-hosted temzunari %s (commit=%s, epoch=%s, stage=%s, origin=%s)\n' \
 	"${VERSION}" "${COMMIT}" "${SOURCE_DATE_EPOCH}" "${BUILD_STAGE}" "${BOOTSTRAP_ORIGIN}"
@@ -246,29 +246,30 @@ esac
 (
 	cd "${BUILD_SRC}"
 	export TEMZUNARI_NO_CACHE=1
+	export TEMZUNARI_STD_DIR="${BUILD_SRC}/std"
 	TEMZUNARI_JOBS="${BUDGET_JOBS}" "${BOOTSTRAP_BIN}" build packages/tmz_cli -o "${WORK_DIR}/s1/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
 
 	if [ "${BUDGET_JOBS}" -ge 2 ]; then
 		PAR_JOBS=$((BUDGET_JOBS / 2))
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
 		P2_CLI=$!
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
 		P2_LSP=$!
 		wait "${P2_CLI}"
 		wait "${P2_LSP}"
 
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
 		P3_CLI=$!
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari" &
+		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
 		P3_LSP=$!
 		wait "${P3_CLI}"
 		wait "${P3_LSP}"
 	else
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
 
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
+		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
 	fi
 )
 
@@ -289,7 +290,10 @@ printf '  [OK] 3-stage fixed point verified (temzunari=%s, temzunari-lsp=%s)\n' 
 
 cp "${WORK_DIR}/s3/temzunari" "${STAGE_DIR}/bin/temzunari"
 cp "${WORK_DIR}/s3/temzunari-lsp" "${STAGE_DIR}/bin/temzunari-lsp"
-chmod 0755 "${STAGE_DIR}" "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/temzunari" "${STAGE_DIR}/bin/temzunari-lsp"
+cp -a "${BUILD_SRC}/std/." "${STAGE_DIR}/lib/std/"
+chmod 0755 "${STAGE_DIR}" "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/temzunari" "${STAGE_DIR}/bin/temzunari-lsp" "${STAGE_DIR}/lib" "${STAGE_DIR}/lib/std"
+find "${STAGE_DIR}/lib/std" -type d -exec chmod 0755 {} +
+find "${STAGE_DIR}/lib/std" -type f -exec chmod 0644 {} +
 
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 	GOT_VER="$("${STAGE_DIR}/bin/temzunari" version)"
@@ -298,6 +302,16 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 		printf 'error: smoke check failed: got %s, want %s\n' "${GOT_VER}" "${WANT_VER}" >&2
 		exit 1
 	fi
+	# Verify standalone ../lib/std resolution outside the source tree.
+	SMOKE_TMP="${WORK_DIR}/sysroot-smoke"
+	mkdir -p "${SMOKE_TMP}"
+	printf 'import std.io;\nfunction main(): Int32 { _ = io.stdout(); return 0i32; }\n' > "${SMOKE_TMP}/smoke.tmznr"
+	(
+		cd "${SMOKE_TMP}"
+		unset TEMZUNARI_STD_DIR || true
+		"${STAGE_DIR}/bin/temzunari" compile "${SMOKE_TMP}/smoke.tmznr" -o "${SMOKE_TMP}/smoke_bin" --mode=release-safe --jobs=1
+		"${SMOKE_TMP}/smoke_bin"
+	)
 fi
 
 for doc in LICENSE README.md SECURITY.md VERIFY.md; do

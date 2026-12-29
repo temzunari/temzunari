@@ -20,7 +20,7 @@ A personal hobby programming language and **100% self-hosted**, zero-dependency 
 ./target/temzunari compile e2e/hello/hello.tmznr --emit=ir
 ./target/temzunari compile e2e/hello/hello.tmznr --emit=asm
 
-# Run the full self-hosted verification suite (3-stage fixed point, 14 packages, E2E, security/debug gates, examples/tmz-kvs)
+# Run the full self-hosted verification suite (3-stage fixed point, 13 packages, E2E, security/debug gates, examples/tmz-kvs)
 ./scripts/verify-all.sh
 
 # Run examples/tmz-kvs tests & benchmarks
