@@ -142,6 +142,7 @@ public type LinkOptions struct {
     public relro: Bool
     public cet: Bool
     public gc_sections: Bool
+    public icf: Bool
     public emit_sframe: Bool
     public strip: StripMode
     public split_debug_path: collections.String
@@ -156,6 +157,7 @@ implement LinkOptions {
             relro: true,
             cet: true,
             gc_sections: false,
+            icf: false,
             emit_sframe: true,
             strip: .None,
             split_debug_path: collections.String.init(),
@@ -243,11 +245,63 @@ implement LinkOutput {
 // Internal Linker State Structures
 // ============================================================================
 
+type MergePieceMap struct {
+    in_offs: collections.Vec<UInt64>
+    end_offs: collections.Vec<UInt64>
+    out_offs: collections.Vec<UInt64>
+}
+
+implement MergePieceMap {
+    function init(): MergePieceMap {
+        return MergePieceMap(
+            in_offs: collections.vec_empty<UInt64>(),
+            end_offs: collections.vec_empty<UInt64>(),
+            out_offs: collections.vec_empty<UInt64>(),
+        );
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.in_offs.deinit(alloc: alloc);
+        self.end_offs.deinit(alloc: alloc);
+        self.out_offs.deinit(alloc: alloc);
+    }
+
+    function lookup_out_off(self: *const Self, query: UInt64): UInt64 {
+        const n = self.in_offs.len();
+        if (n == 0usize) { return query; }
+        const ins = self.in_offs.as_slice();
+        const ends = self.end_offs.as_slice();
+        const outs = self.out_offs.as_slice();
+        var lo = 0usize;
+        var hi = n;
+        for (lo < hi) {
+            const mid = lo + (hi - lo) / 2usize;
+            if (query < ins[mid]) {
+                hi = mid;
+            } else if (query >= ends[mid]) {
+                lo = mid + 1usize;
+            } else {
+                return outs[mid] + (query - ins[mid]);
+            }
+        }
+        if (lo > 0usize) {
+            const last = lo - 1usize;
+            return outs[last] + (query - ins[last]);
+        }
+        return outs[0usize];
+    }
+}
+
 type LinkSecState struct {
     class: link_util.SecClass
     out_off: UInt64
     vaddr: UInt64
     merged_size: UInt64
+    icf_folded: Bool
+    icf_leader_obj: USize
+    icf_leader_sec: USize
+    is_merged: Bool
+    pieces: MergePieceMap
 }
 
 type LinkObject struct {
@@ -265,7 +319,14 @@ implement LinkObject {
 
     function from_parsed(alloc: mem.Allocator, parsed: elf64.ParsedObject): result.Result<LinkObject, mem.AllocError> {
         var states = collections.vec_with_capacity<LinkSecState>(alloc: alloc, capacity: parsed.sections.len())?;
-        errdefer states.deinit(alloc: alloc);
+        errdefer {
+            var k = 0usize;
+            for (k < states.len()) {
+                if let .Some(sp) = states.get_mut_ptr(index: k) { sp.pieces.deinit(alloc: alloc); }
+                k++;
+            }
+            states.deinit(alloc: alloc);
+        }
         const secs = parsed.sections.as_slice();
         var i = 0usize;
         for (i < len(value: secs)) {
@@ -275,6 +336,11 @@ implement LinkObject {
                 out_off: 0u64,
                 vaddr: 0u64,
                 merged_size: secs[i].size,
+                icf_folded: false,
+                icf_leader_obj: 0usize,
+                icf_leader_sec: 0usize,
+                is_merged: false,
+                pieces: MergePieceMap.init(),
             ))?;
             i++;
         }
@@ -283,6 +349,13 @@ implement LinkObject {
 
     function deinit(self: *Self, alloc: mem.Allocator) {
         self.parsed.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.sec_states.len()) {
+            if let .Some(sp) = self.sec_states.get_mut_ptr(index: i) {
+                sp.pieces.deinit(alloc: alloc);
+            }
+            i++;
+        }
         self.sec_states.deinit(alloc: alloc);
     }
 }
@@ -1004,6 +1077,11 @@ public function link_inputs(
         gc_unreachable_sections(alloc: alloc, objects: &objects, entry_sym: entry_sym)?;
     }
 
+    // 4b. Safe ICF (Tallam et al. 2010 Pointer-Safe & Unwinding-Aware Identical Code Folding)
+    if (opts.icf) {
+        icf_fold_identical_code(alloc: alloc, objects: &objects, entry_sym: entry_sym)?;
+    }
+
     // 5. Build pre-layout global symbol summary (exact ABS/undef-weak tracking for .rela.dyn & PIE-only RELRO)
     var pre_syms = SymMap.init();
     defer pre_syms.deinit(alloc: alloc);
@@ -1048,7 +1126,7 @@ public function link_inputs(
     defer pie_relocs.deinit(alloc: alloc);
 
     populate_got_entries(alloc: alloc, objects: &objects, lay: &lay, globals: &globals, pie_relocs: &pie_relocs)?;
-    apply_all_relocations(alloc: alloc, objects: &objects, lay: &lay, globals: &globals, pie_relocs: &pie_relocs)?;
+    apply_all_relocations(alloc: alloc, objects: &objects, lay: &lay, globals: &globals, pre_syms: &pre_syms, pie_relocs: &pie_relocs)?;
     populate_eh_frame_hdr(alloc: alloc, lay: &lay)?;
     finalize_sframe_after_reloc(alloc: alloc, lay: &lay)?;
 
@@ -1058,8 +1136,8 @@ public function link_inputs(
         write_dynamic_table(lay: &lay, relacount: UInt64(value: pie_relocs.len()));
     }
 
-    // 10. Compute deterministic SHA-256 Build ID and finalize ELF + optional split debug
-    return finalize_executable(alloc: alloc, lay: &lay, entry_vaddr: entry_vaddr, objects: &objects, opts: opts);
+    // 10. Compute deterministic SHA-256 Build ID and finalize ELF + optional split debug + merged external .debug_*
+    return finalize_executable(alloc: alloc, lay: &lay, entry_vaddr: entry_vaddr, objects: &objects, globals: &globals, opts: opts);
 }
 
 // ============================================================================
@@ -1376,7 +1454,8 @@ function gc_unreachable_sections(
         oi++;
     }
 
-    // Add implicit roots (.init_array, .fini_array, monolithic .eh_frame/.sframe)
+    // Add implicit roots (.init_array, .fini_array, notes, and monolithic .sframe;
+    // `.eh_frame` never acts as a forward GC root because `merge_eh_frame_sections` prunes dead FDEs individually!)
     oi = 0usize;
     for (oi < objects.len()) {
         const obj = &objects.as_slice()[oi];
@@ -1386,7 +1465,7 @@ function gc_unreachable_sections(
         for (si < len(value: states)) {
             const cls = states[si].class;
             var is_root = sec_class_eq(a: cls, b: .InitArray) || sec_class_eq(a: cls, b: .FiniArray) || sec_class_eq(a: cls, b: .Note);
-            if (!is_root && (sec_class_eq(a: cls, b: .EhFrame) || sec_class_eq(a: cls, b: .SFrame))) {
+            if (!is_root && sec_class_eq(a: cls, b: .SFrame)) {
                 if (sec_rel_counts.as_slice()[sbase + si] != 1usize) {
                     is_root = true;
                 }
@@ -1426,7 +1505,8 @@ function gc_unreachable_sections(
         }
     }
 
-    // Keep per-function .eh_frame / .sframe sections (1 reloc) whose target is live
+    // Keep `.eh_frame` sections (per-function OR monolithic) that have 0 relocs or at least 1 live FDE target,
+    // and keep per-function `.sframe` sections (1 reloc) whose target is live.
     oi = 0usize;
     for (oi < objects.len()) {
         const obj = &objects.as_slice()[oi];
@@ -1436,9 +1516,24 @@ function gc_unreachable_sections(
         var si = 0usize;
         for (si < len(value: states)) {
             const cls = states[si].class;
-            if ((sec_class_eq(a: cls, b: .EhFrame) || sec_class_eq(a: cls, b: .SFrame))
-                && sec_rel_counts.as_slice()[sbase + si] == 1usize) {
-                const roff = sec_rel_offsets.as_slice()[sbase + si];
+            const rcnt = sec_rel_counts.as_slice()[sbase + si];
+            const roff = sec_rel_offsets.as_slice()[sbase + si];
+            if (sec_class_eq(a: cls, b: .EhFrame)) {
+                var keep_eh = rcnt == 0usize;
+                var rk = 0usize;
+                for (!keep_eh && rk < rcnt) {
+                    const rel = rels[csr_rel_idx.as_slice()[roff + rk]];
+                    if let .Some(target) = resolve_gc_reloc(alloc: alloc, obj_idx: oi, obj: obj, defs: &defs, rel: rel)? {
+                        if (live.contains(key: pack_sec_node(obj_idx: target.obj_idx, sec_idx: target.sec_idx))) {
+                            keep_eh = true;
+                        }
+                    }
+                    rk++;
+                }
+                if (keep_eh) {
+                    _ = live.insert(alloc: alloc, key: pack_sec_node(obj_idx: oi, sec_idx: si), value: true)?;
+                }
+            } else if (sec_class_eq(a: cls, b: .SFrame) && rcnt == 1usize) {
                 const rel = rels[csr_rel_idx.as_slice()[roff]];
                 if let .Some(target) = resolve_gc_reloc(alloc: alloc, obj_idx: oi, obj: obj, defs: &defs, rel: rel)? {
                     if (live.contains(key: pack_sec_node(obj_idx: target.obj_idx, sec_idx: target.sec_idx))) {
@@ -1512,6 +1607,612 @@ function resolve_gc_reloc(
         }
     }
     return .Ok(.None);
+}
+
+// ============================================================================
+// Safe ICF (Tallam et al. 2010 Pointer-Safe & Unwinding-Aware Identical Code Folding)
+// ============================================================================
+
+type IcfSymTarget struct {
+    has_sec: Bool
+    obj_idx: USize
+    sec_idx: USize
+    sym_off: UInt64
+    weak: Bool
+}
+
+type IcfRelocNorm struct {
+    offset: UInt64
+    rel_type: UInt32
+    addend: Int64
+    has_sec: Bool
+    target_gid: UInt32
+    target_sub_off: UInt64
+    sym_name_hash: UInt64
+    orig_obj_idx: USize
+    orig_sym_idx: UInt32
+}
+
+type IcfCand struct {
+    obj_idx: USize
+    sec_idx: USize
+    sec_gid: UInt32
+    rel_start: USize
+    rel_count: USize
+}
+
+type IcfSortKey struct {
+    cand_idx: UInt32
+    old_class: UInt32
+    sig_hash: UInt64
+}
+
+function is_direct_branch_reloc_in_text(sec_data: []const Byte, rel: elf64.ParsedReloc): Bool {
+    if (rel.addend != -4i64) {
+        return false;
+    }
+    if (rel.rel_type == elf64.R_X86_64_PLT32) {
+        return true;
+    }
+    const off = USize(value: rel.offset);
+    if (off + 4usize > len(value: sec_data)) {
+        return false;
+    }
+    if (rel.rel_type == elf64.R_X86_64_PC32) {
+        if (off >= 1usize && (sec_data[off - 1usize] == 0xe8u8 || sec_data[off - 1usize] == 0xe9u8)) {
+            return true;
+        }
+        if (off >= 2usize && sec_data[off - 2usize] == 0x0fu8 && (sec_data[off - 1usize] & 0xf0u8) == 0x80u8) {
+            return true;
+        }
+        return false;
+    }
+    if (is_got_reloc(rel_type: rel.rel_type)) {
+        if (off >= 2usize && sec_data[off - 2usize] == 0xffu8 && (sec_data[off - 1usize] == 0x15u8 || sec_data[off - 1usize] == 0x25u8)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function resolve_icf_sym(
+    alloc: mem.Allocator,
+    obj_idx: USize,
+    obj: *const LinkObject,
+    defs: *const collections.HashMap<collections.String, IcfSymTarget>,
+    sym: *const elf64.ParsedSymbol,
+): result.Result<IcfSymTarget, mem.AllocError> {
+    if (sym.bind == elf64.STB_LOCAL) {
+        if (sym.is_undef() || sym.is_abs || sym.is_common) {
+            return .Ok(IcfSymTarget(has_sec: false, obj_idx: 0usize, sec_idx: 0usize, sym_off: sym.value, weak: false));
+        }
+        const sidx = USize(value: sym.shndx);
+        if (sidx >= obj.sec_states.len() || sec_class_eq(a: obj.sec_states.as_slice()[sidx].class, b: .Ignore)) {
+            return .Ok(IcfSymTarget(has_sec: false, obj_idx: 0usize, sec_idx: 0usize, sym_off: 0u64, weak: false));
+        }
+        const off = if (sym.sym_type == elf64.STT_SECTION) { 0u64 } else { sym.value };
+        return .Ok(IcfSymTarget(has_sec: true, obj_idx: obj_idx, sec_idx: sidx, sym_off: off, weak: false));
+    }
+    var probe = collections.String.from_bytes(alloc: alloc, bytes: sym.name.as_bytes())?;
+    defer probe.deinit(alloc: alloc);
+    if let .Some(t) = defs.get(key: probe) {
+        return .Ok(t);
+    }
+    return .Ok(IcfSymTarget(has_sec: false, obj_idx: 0usize, sec_idx: 0usize, sym_off: 0u64, weak: sym.bind == elf64.STB_WEAK));
+}
+
+function icf_key_less(a: IcfSortKey, b: IcfSortKey): Bool {
+    if (a.old_class != b.old_class) { return a.old_class < b.old_class; }
+    if (a.sig_hash != b.sig_hash) { return a.sig_hash < b.sig_hash; }
+    return a.cand_idx < b.cand_idx;
+}
+
+function sort_icf_keys_heapsort(ks: []IcfSortKey) {
+    const n = len(value: ks);
+    if (n <= 1usize) { return; }
+    var s = n / 2usize;
+    for (s > 0usize) {
+        s--;
+        var root = s;
+        for (true) {
+            const l = root * 2usize + 1usize;
+            if (l >= n) { break; }
+            var largest = l;
+            const r = l + 1usize;
+            if (r < n && icf_key_less(a: ks[l], b: ks[r])) { largest = r; }
+            if (!icf_key_less(a: ks[root], b: ks[largest])) { break; }
+            const tmp = ks[root]; ks[root] = ks[largest]; ks[largest] = tmp;
+            root = largest;
+        }
+    }
+    var end = n;
+    for (end > 1usize) {
+        end--;
+        const tmp0 = ks[0usize]; ks[0usize] = ks[end]; ks[end] = tmp0;
+        var root = 0usize;
+        for (true) {
+            const l = root * 2usize + 1usize;
+            if (l >= end) { break; }
+            var largest = l;
+            const r = l + 1usize;
+            if (r < end && icf_key_less(a: ks[l], b: ks[r])) { largest = r; }
+            if (!icf_key_less(a: ks[root], b: ks[largest])) { break; }
+            const tmp = ks[root]; ks[root] = ks[largest]; ks[largest] = tmp;
+            root = largest;
+        }
+    }
+}
+
+function icf_cands_equal(
+    objects: *const collections.Vec<LinkObject>,
+    cands: []const IcfCand,
+    rel_pool: []const IcfRelocNorm,
+    class_by_gid: []const UInt32,
+    ca_idx: USize,
+    cb_idx: USize,
+): Bool {
+    const ca = cands[ca_idx];
+    const cb = cands[cb_idx];
+    if (ca.rel_count != cb.rel_count) { return false; }
+    const sec_a = &objects.as_slice()[ca.obj_idx].parsed.sections.as_slice()[ca.sec_idx];
+    const sec_b = &objects.as_slice()[cb.obj_idx].parsed.sections.as_slice()[cb.sec_idx];
+    if (sec_a.align != sec_b.align || sec_a.data.as_slice() != sec_b.data.as_slice()) {
+        return false;
+    }
+    var k = 0usize;
+    for (k < ca.rel_count) {
+        const ra = rel_pool[ca.rel_start + k];
+        const rb = rel_pool[cb.rel_start + k];
+        if (ra.offset != rb.offset || ra.rel_type != rb.rel_type || ra.addend != rb.addend || ra.has_sec != rb.has_sec) {
+            return false;
+        }
+        if (ra.has_sec) {
+            if (ra.target_sub_off != rb.target_sub_off) { return false; }
+            if (class_by_gid[USize(value: ra.target_gid)] != class_by_gid[USize(value: rb.target_gid)]) {
+                return false;
+            }
+        } else {
+            if (ra.sym_name_hash != rb.sym_name_hash || ra.target_sub_off != rb.target_sub_off) {
+                return false;
+            }
+            const sa = &objects.as_slice()[ra.orig_obj_idx].parsed.symbols.as_slice()[USize(value: ra.orig_sym_idx)];
+            const sb = &objects.as_slice()[rb.orig_obj_idx].parsed.symbols.as_slice()[USize(value: rb.orig_sym_idx)];
+            if (sa.name.as_bytes() != sb.name.as_bytes()) {
+                return false;
+            }
+        }
+        k++;
+    }
+    return true;
+}
+
+function icf_fold_identical_code(
+    alloc: mem.Allocator,
+    objects: *collections.Vec<LinkObject>,
+    entry_sym: []const Byte,
+): result.Result<Void, LinkError> {
+    // 1. Assign global section IDs `0..total_secs` and build global symbol -> section map
+    var obj_gid_base = collections.vec_empty<UInt32>();
+    defer obj_gid_base.deinit(alloc: alloc);
+    var total_secs = 0u32;
+    var oi = 0usize;
+    for (oi < objects.len()) {
+        _ = obj_gid_base.push(alloc: alloc, value: total_secs)?;
+        total_secs += UInt32.truncate(value: objects.as_slice()[oi].sec_states.len());
+        oi++;
+    }
+    if (total_secs < 2u32) { return .Ok(()); }
+
+    var defs = collections.hashmap_with_seed<collections.String, IcfSymTarget>(seed: 0x494346444546u64);
+    defer defs.deinit(alloc: alloc);
+    var def_keys = collections.vec_empty<collections.String>();
+    defer {
+        var ki = 0usize;
+        for (ki < def_keys.len()) {
+            if let .Some(k) = def_keys.get_mut_ptr(index: ki) { k.deinit(alloc: alloc); }
+            ki++;
+        }
+        def_keys.deinit(alloc: alloc);
+    }
+
+    var non_zero_sym_sec = collections.vec_empty<Bool>();
+    defer non_zero_sym_sec.deinit(alloc: alloc);
+    _ = non_zero_sym_sec.resize(alloc: alloc, new_len: USize(value: total_secs), fill: false)?;
+    var addr_taken = collections.vec_empty<Bool>();
+    defer addr_taken.deinit(alloc: alloc);
+    _ = addr_taken.resize(alloc: alloc, new_len: USize(value: total_secs), fill: false)?;
+
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const syms = obj.parsed.symbols.as_slice();
+        const states = obj.sec_states.as_slice();
+        const gbase = obj_gid_base.as_slice()[oi];
+        var si = 0usize;
+        for (si < len(value: syms)) {
+            const sym = &syms[si];
+            if (!sym.is_undef() && !sym.is_abs && !sym.is_common && sym.sym_type != elf64.STT_SECTION) {
+                const sidx = USize(value: sym.shndx);
+                if (sidx < len(value: states) && !sec_class_eq(a: states[sidx].class, b: .Ignore)) {
+                    const gid = USize(value: gbase) + sidx;
+                    if (sym.value != 0u64) {
+                        _ = non_zero_sym_sec.set(index: gid, value: true);
+                    }
+                    if (sym.name.eq_bytes(other: entry_sym)) {
+                        _ = addr_taken.set(index: gid, value: true);
+                    }
+                }
+            }
+            if ((sym.bind == elf64.STB_GLOBAL || sym.bind == elf64.STB_WEAK) && !sym.is_undef() && !sym.is_common && !sym.name.is_empty()) {
+                const is_weak = sym.bind == elf64.STB_WEAK;
+                var probe = collections.String.from_bytes(alloc: alloc, bytes: sym.name.as_bytes())?;
+                var skip = false;
+                if let .Some(prev) = defs.get(key: probe) {
+                    if (!prev.weak || is_weak) { skip = true; }
+                }
+                if (skip) {
+                    probe.deinit(alloc: alloc);
+                } else if (sym.is_abs) {
+                    const it = IcfSymTarget(has_sec: false, obj_idx: oi, sec_idx: 0usize, sym_off: sym.value, weak: is_weak);
+                    if let .Some(ptr) = defs.get_mut_ptr(key: probe) {
+                        probe.deinit(alloc: alloc);
+                        ptr.* = it;
+                    } else {
+                        if (defs.insert(alloc: alloc, key: probe, value: it).is_err()) { probe.deinit(alloc: alloc); return .Err(.OutOfMemory); }
+                        _ = def_keys.push(alloc: alloc, value: probe)?;
+                    }
+                } else {
+                    const sidx = USize(value: sym.shndx);
+                    if (sidx < len(value: states) && !sec_class_eq(a: states[sidx].class, b: .Ignore)) {
+                        const it = IcfSymTarget(has_sec: true, obj_idx: oi, sec_idx: sidx, sym_off: sym.value, weak: is_weak);
+                        if let .Some(ptr) = defs.get_mut_ptr(key: probe) {
+                            probe.deinit(alloc: alloc);
+                            ptr.* = it;
+                        } else {
+                            if (defs.insert(alloc: alloc, key: probe, value: it).is_err()) { probe.deinit(alloc: alloc); return .Err(.OutOfMemory); }
+                            _ = def_keys.push(alloc: alloc, value: probe)?;
+                        }
+                    } else {
+                        probe.deinit(alloc: alloc);
+                    }
+                }
+            }
+            si++;
+        }
+        oi++;
+    }
+
+    // 2. Scan all live non-unwind/non-debug relocations to mark Address-Taken `.Text` sections
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const rels = obj.parsed.relocs.as_slice();
+        const syms = obj.parsed.symbols.as_slice();
+        const secs = obj.parsed.sections.as_slice();
+        const states = obj.sec_states.as_slice();
+        var ri = 0usize;
+        for (ri < len(value: rels)) {
+            const rel = rels[ri];
+            if (rel.rel_type != elf64.R_X86_64_NONE && rel.target_sec < len(value: states) && USize(value: rel.sym_idx) < len(value: syms)) {
+                const src_cls = states[rel.target_sec].class;
+                const is_unwind = sec_class_eq(a: src_cls, b: .EhFrame) || sec_class_eq(a: src_cls, b: .SFrame);
+                if (!sec_class_eq(a: src_cls, b: .Ignore) && !is_unwind) {
+                    const sym = &syms[USize(value: rel.sym_idx)];
+                    const rt = resolve_icf_sym(alloc: alloc, obj_idx: oi, obj: obj, defs: &defs, sym: sym)?;
+                    if (rt.has_sec) {
+                        const tgt_cls = objects.as_slice()[rt.obj_idx].sec_states.as_slice()[rt.sec_idx].class;
+                        if (sec_class_eq(a: tgt_cls, b: .Text)) {
+                            const tgt_gid = USize(value: obj_gid_base.as_slice()[rt.obj_idx]) + rt.sec_idx;
+                            var pure_call = false;
+                            if (rt.sym_off == 0u64 && sec_class_eq(a: src_cls, b: .Text)) {
+                                pure_call = is_direct_branch_reloc_in_text(sec_data: secs[rel.target_sec].data.as_slice(), rel: rel);
+                            }
+                            if (!pure_call) {
+                                _ = addr_taken.set(index: tgt_gid, value: true);
+                            }
+                        }
+                    }
+                }
+            }
+            ri++;
+        }
+        oi++;
+    }
+
+    // 3. Build CSR relocation lists per section and collect eligible non-address-taken `.Text` candidates
+    var sec_rel_off = collections.vec_empty<USize>();
+    defer sec_rel_off.deinit(alloc: alloc);
+    var sec_rel_cnt = collections.vec_empty<USize>();
+    defer sec_rel_cnt.deinit(alloc: alloc);
+    _ = sec_rel_off.resize(alloc: alloc, new_len: USize(value: total_secs), fill: 0usize)?;
+    _ = sec_rel_cnt.resize(alloc: alloc, new_len: USize(value: total_secs), fill: 0usize)?;
+    var csr_rels = collections.vec_empty<USize>();
+    defer csr_rels.deinit(alloc: alloc);
+
+    var total_rels = 0usize;
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const rels = obj.parsed.relocs.as_slice();
+        const nsec = obj.sec_states.len();
+        const gbase = USize(value: obj_gid_base.as_slice()[oi]);
+        var ri = 0usize;
+        for (ri < len(value: rels)) {
+            const ts = rels[ri].target_sec;
+            if (ts < nsec && rels[ri].rel_type != elf64.R_X86_64_NONE) {
+                const c = sec_rel_cnt.as_slice()[gbase + ts];
+                _ = sec_rel_cnt.set(index: gbase + ts, value: c + 1usize);
+                total_rels++;
+            }
+            ri++;
+        }
+        oi++;
+    }
+    var run_off = 0usize;
+    var gi0 = 0usize;
+    for (gi0 < USize(value: total_secs)) {
+        _ = sec_rel_off.set(index: gi0, value: run_off);
+        run_off += sec_rel_cnt.as_slice()[gi0];
+        gi0++;
+    }
+    _ = csr_rels.resize(alloc: alloc, new_len: total_rels, fill: 0usize)?;
+    var cur_pos = collections.vec_empty<USize>();
+    defer cur_pos.deinit(alloc: alloc);
+    _ = cur_pos.extend_from_slice(alloc: alloc, slice: sec_rel_off.as_slice())?;
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const rels = obj.parsed.relocs.as_slice();
+        const nsec = obj.sec_states.len();
+        const gbase = USize(value: obj_gid_base.as_slice()[oi]);
+        var ri = 0usize;
+        for (ri < len(value: rels)) {
+            const ts = rels[ri].target_sec;
+            if (ts < nsec && rels[ri].rel_type != elf64.R_X86_64_NONE) {
+                const dst = cur_pos.as_slice()[gbase + ts];
+                _ = csr_rels.set(index: dst, value: ri);
+                _ = cur_pos.set(index: gbase + ts, value: dst + 1usize);
+            }
+            ri++;
+        }
+        oi++;
+    }
+
+    const fixed_base: UInt32 = 0x80000000u32;
+    var class_by_gid = collections.vec_empty<UInt32>();
+    defer class_by_gid.deinit(alloc: alloc);
+    _ = class_by_gid.resize(alloc: alloc, new_len: USize(value: total_secs), fill: 0u32)?;
+    gi0 = 0usize;
+    for (gi0 < USize(value: total_secs)) {
+        _ = class_by_gid.set(index: gi0, value: fixed_base + UInt32.truncate(value: gi0));
+        gi0++;
+    }
+
+    var cands = collections.vec_empty<IcfCand>();
+    defer cands.deinit(alloc: alloc);
+    var rel_pool = collections.vec_empty<IcfRelocNorm>();
+    defer rel_pool.deinit(alloc: alloc);
+    var code_hashes = collections.vec_empty<UInt64>();
+    defer code_hashes.deinit(alloc: alloc);
+
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const secs = obj.parsed.sections.as_slice();
+        const states = obj.sec_states.as_slice();
+        const rels = obj.parsed.relocs.as_slice();
+        const syms = obj.parsed.symbols.as_slice();
+        const gbase = obj_gid_base.as_slice()[oi];
+        var si = 0usize;
+        for (si < len(value: states)) {
+            const gid = USize(value: gbase) + si;
+            if (sec_class_eq(a: states[si].class, b: .Text)
+                && !secs[si].data.is_empty()
+                && !addr_taken.as_slice()[gid]
+                && !non_zero_sym_sec.as_slice()[gid]) {
+                const rstart = rel_pool.len();
+                const roff = sec_rel_off.as_slice()[gid];
+                const rcnt = sec_rel_cnt.as_slice()[gid];
+                var valid_cand = true;
+                var k = 0usize;
+                for (k < rcnt) {
+                    const rel = rels[csr_rels.as_slice()[roff + k]];
+                    if (USize(value: rel.sym_idx) >= len(value: syms)) {
+                        valid_cand = false;
+                        break;
+                    }
+                    const sym = &syms[USize(value: rel.sym_idx)];
+                    const rt = resolve_icf_sym(alloc: alloc, obj_idx: oi, obj: obj, defs: &defs, sym: sym)?;
+                    _ = rel_pool.push(alloc: alloc, value: IcfRelocNorm(
+                        offset: rel.offset,
+                        rel_type: rel.rel_type,
+                        addend: rel.addend,
+                        has_sec: rt.has_sec,
+                        target_gid: if (rt.has_sec) { obj_gid_base.as_slice()[rt.obj_idx] + UInt32.truncate(value: rt.sec_idx) } else { 0u32 },
+                        target_sub_off: rt.sym_off,
+                        sym_name_hash: if (rt.has_sec) { 0u64 } else { hash.wyhash(seed: 0x49434653u64, data: sym.name.as_bytes()) },
+                        orig_obj_idx: oi,
+                        orig_sym_idx: rel.sym_idx,
+                    ))?;
+                    k++;
+                }
+                if (valid_cand) {
+                    _ = class_by_gid.set(index: gid, value: 0u32);
+                    const ch = hash.wyhash(seed: secs[si].align ^ 0x49434643u64, data: secs[si].data.as_slice());
+                    _ = code_hashes.push(alloc: alloc, value: ch)?;
+                    _ = cands.push(alloc: alloc, value: IcfCand(
+                        obj_idx: oi,
+                        sec_idx: si,
+                        sec_gid: UInt32.truncate(value: gid),
+                        rel_start: rstart,
+                        rel_count: rcnt,
+                    ))?;
+                } else {
+                    rel_pool.truncate(new_len: rstart);
+                }
+            }
+            si++;
+        }
+        oi++;
+    }
+
+    const nc = cands.len();
+    if (nc < 2usize) {
+        return .Ok(());
+    }
+
+    // 4. Iterative congruence-closure partition refinement (Tallam et al. 2010)
+    var keys = collections.vec_empty<IcfSortKey>();
+    defer keys.deinit(alloc: alloc);
+    _ = keys.resize(alloc: alloc, new_len: nc, fill: IcfSortKey(cand_idx: 0u32, old_class: 0u32, sig_hash: 0u64))?;
+    var new_class_for_cand = collections.vec_empty<UInt32>();
+    defer new_class_for_cand.deinit(alloc: alloc);
+    _ = new_class_for_cand.resize(alloc: alloc, new_len: nc, fill: 0u32)?;
+
+    var prev_num_classes = 0u32;
+    var round = 0usize;
+    for (round < 20usize) {
+        const cslice = cands.as_slice();
+        const rps = rel_pool.as_slice();
+        const cbg = class_by_gid.as_slice();
+        const chs = code_hashes.as_slice();
+        const ks = keys.as_mut_slice();
+        var ci = 0usize;
+        for (ci < nc) {
+            const c = cslice[ci];
+            var h = chs[ci] ^ (UInt64(value: c.rel_count).wrapping_mul(other: 0x9e3779b97f4a7c15u64));
+            var k = 0usize;
+            for (k < c.rel_count) {
+                const rn = rps[c.rel_start + k];
+                const tcls = if (rn.has_sec) { UInt64(value: cbg[USize(value: rn.target_gid)]) } else { rn.sym_name_hash };
+                const mix = rn.offset
+                    ^ (UInt64(value: rn.rel_type) << 32u64)
+                    ^ UInt64.bit_cast(value: rn.addend)
+                    ^ rn.target_sub_off.wrapping_mul(other: 0x517cc1b727220a95u64)
+                    ^ tcls.wrapping_mul(other: 0x94d049bb133111ebu64);
+                h = (h ^ mix).wrapping_mul(other: 0x2545f4914f6cdd1du64);
+                k++;
+            }
+            ks[ci] = IcfSortKey(
+                cand_idx: UInt32.truncate(value: ci),
+                old_class: cbg[USize(value: c.sec_gid)],
+                sig_hash: h,
+            );
+            ci++;
+        }
+
+        sort_icf_keys_heapsort(ks: ks);
+
+        var next_cls = 1u32;
+        var grp_rep_cand = USize(value: ks[0usize].cand_idx);
+        var grp_old = ks[0usize].old_class;
+        var grp_hash = ks[0usize].sig_hash;
+        _ = new_class_for_cand.set(index: grp_rep_cand, value: next_cls);
+
+        var ki = 1usize;
+        for (ki < nc) {
+            const cur_k = ks[ki];
+            const cur_ci = USize(value: cur_k.cand_idx);
+            var same = cur_k.old_class == grp_old && cur_k.sig_hash == grp_hash;
+            if (same) {
+                same = icf_cands_equal(
+                    objects: objects, cands: cslice, rel_pool: rps,
+                    class_by_gid: cbg, ca_idx: grp_rep_cand, cb_idx: cur_ci,
+                );
+            }
+            if (!same) {
+                next_cls++;
+                grp_rep_cand = cur_ci;
+                grp_old = cur_k.old_class;
+                grp_hash = cur_k.sig_hash;
+            }
+            _ = new_class_for_cand.set(index: cur_ci, value: next_cls);
+            ki++;
+        }
+
+        ci = 0usize;
+        for (ci < nc) {
+            _ = class_by_gid.set(index: USize(value: cslice[ci].sec_gid), value: new_class_for_cand.as_slice()[ci]);
+            ci++;
+        }
+
+        if ((round > 0usize && next_cls == prev_num_classes) || next_cls == UInt32.truncate(value: nc)) {
+            prev_num_classes = next_cls;
+            break;
+        }
+        prev_num_classes = next_cls;
+        round++;
+    }
+
+    // 5. Fold non-leader members of every multi-member congruence class onto the earliest input leader
+    var leader_for_cls = collections.vec_empty<Int32>();
+    defer leader_for_cls.deinit(alloc: alloc);
+    _ = leader_for_cls.resize(alloc: alloc, new_len: USize(value: prev_num_classes) + 2usize, fill: -1i32)?;
+    var any_folded = false;
+
+    var ci = 0usize;
+    for (ci < nc) {
+        const c = cands.as_slice()[ci];
+        const cls_id = USize(value: class_by_gid.as_slice()[USize(value: c.sec_gid)]);
+        const prev_l = leader_for_cls.as_slice()[cls_id];
+        if (prev_l < 0i32) {
+            _ = leader_for_cls.set(index: cls_id, value: Int32.truncate(value: ci));
+        } else {
+            const leader = cands.as_slice()[USize.truncate(value: prev_l)];
+            const obj_mut = objects.get_mut_ptr(index: c.obj_idx).expect(message: "obj_mut");
+            const st_mut = &obj_mut.sec_states.as_mut_slice()[c.sec_idx];
+            st_mut.icf_folded = true;
+            st_mut.icf_leader_obj = leader.obj_idx;
+            st_mut.icf_leader_sec = leader.sec_idx;
+            any_folded = true;
+        }
+        ci++;
+    }
+
+    if (!any_folded) {
+        return .Ok(());
+    }
+
+    // 6. Drop per-function `.eh_frame.<dup>` / `.sframe.<dup>` (1-reloc unwind sections) targeting folded sections
+    oi = 0usize;
+    for (oi < objects.len()) {
+        var drop_secs = collections.vec_empty<USize>();
+        defer drop_secs.deinit(alloc: alloc);
+        {
+            const obj = &objects.as_slice()[oi];
+            const states = obj.sec_states.as_slice();
+            const rels = obj.parsed.relocs.as_slice();
+            const syms = obj.parsed.symbols.as_slice();
+            const gbase = USize(value: obj_gid_base.as_slice()[oi]);
+            var si = 0usize;
+            for (si < len(value: states)) {
+                const cls = states[si].class;
+                if ((sec_class_eq(a: cls, b: .EhFrame) || sec_class_eq(a: cls, b: .SFrame))
+                    && sec_rel_cnt.as_slice()[gbase + si] == 1usize) {
+                    const rel = rels[csr_rels.as_slice()[sec_rel_off.as_slice()[gbase + si]]];
+                    if (USize(value: rel.sym_idx) < len(value: syms)) {
+                        const rt = resolve_icf_sym(alloc: alloc, obj_idx: oi, obj: obj, defs: &defs, sym: &syms[USize(value: rel.sym_idx)])?;
+                        if (rt.has_sec && objects.as_slice()[rt.obj_idx].sec_states.as_slice()[rt.sec_idx].icf_folded) {
+                            _ = drop_secs.push(alloc: alloc, value: si)?;
+                        }
+                    }
+                }
+                si++;
+            }
+        }
+        if (!drop_secs.is_empty()) {
+            const obj_mut = objects.get_mut_ptr(index: oi).expect(message: "obj_mut");
+            const st_mut = obj_mut.sec_states.as_mut_slice();
+            var di = 0usize;
+            for (di < drop_secs.len()) {
+                st_mut[drop_secs.as_slice()[di]].class = .Ignore;
+                di++;
+            }
+        }
+        oi++;
+    }
+
+    return .Ok(());
 }
 
 // ============================================================================
@@ -1700,7 +2401,121 @@ function find_got_slot(lay: *const LinkLayout, is_local: Bool, obj_idx: USize, s
     }
 }
 
-function build_got_layout(alloc: mem.Allocator, objects: *const collections.Vec<LinkObject>, lay: *LinkLayout): result.Result<Void, LinkError> {
+function is_paired_tlsgd_ld_call(obj: *const LinkObject, rel_idx: USize): Bool {
+    const rels = obj.parsed.relocs.as_slice();
+    const cur = rels[rel_idx];
+    if (rel_idx > 0usize) {
+        const prev = rels[rel_idx - 1usize];
+        if (prev.target_sec == cur.target_sec
+            && (prev.rel_type == elf64.R_X86_64_TLSGD || prev.rel_type == elf64.R_X86_64_TLSLD)
+            && cur.offset >= prev.offset + 5u64 && cur.offset <= prev.offset + 9u64) {
+            return true;
+        }
+    }
+    const syms = obj.parsed.symbols.as_slice();
+    if (USize(value: cur.sym_idx) < len(value: syms) && syms[USize(value: cur.sym_idx)].name.eq_bytes(other: "__tls_get_addr")) {
+        var i = 0usize;
+        for (i < len(value: rels)) {
+            const r = rels[i];
+            if (r.target_sec == cur.target_sec
+                && (r.rel_type == elf64.R_X86_64_TLSGD || r.rel_type == elf64.R_X86_64_TLSLD)
+                && cur.offset >= r.offset + 5u64 && cur.offset <= r.offset + 9u64) {
+                return true;
+            }
+            i++;
+        }
+    }
+    return false;
+}
+
+function classify_obj_gotpcrelx_relax(
+    obj: *const LinkObject,
+    rel: elf64.ParsedReloc,
+    pie: Bool,
+    pre_syms: *const SymMap,
+    image_small: Bool,
+): UInt8 {
+    if (!image_small) {
+        return link_reloc.GOTPCRELX_NONE;
+    }
+    if (rel.rel_type != elf64.R_X86_64_GOTPCRELX && rel.rel_type != elf64.R_X86_64_REX_GOTPCRELX) {
+        return link_reloc.GOTPCRELX_NONE;
+    }
+    const states = obj.sec_states.as_slice();
+    const syms = obj.parsed.symbols.as_slice();
+    if (rel.target_sec >= len(value: states) || USize(value: rel.sym_idx) >= len(value: syms)) {
+        return link_reloc.GOTPCRELX_NONE;
+    }
+    if (!sec_class_eq(a: states[rel.target_sec].class, b: .Text) || states[rel.target_sec].icf_folded) {
+        return link_reloc.GOTPCRELX_NONE;
+    }
+    const sym = &syms[USize(value: rel.sym_idx)];
+    var sym_fits_s32 = true;
+    if (sym.bind == elf64.STB_LOCAL) {
+        if (sym.is_undef() || sym.is_common) { return link_reloc.GOTPCRELX_NONE; }
+        if (sym.is_abs) {
+            if (pie) { return link_reloc.GOTPCRELX_NONE; }
+            sym_fits_s32 = sym.value <= MAX_I32_U64 || sym.value >= MIN_S32_U64;
+        } else {
+            const sidx = USize(value: sym.shndx);
+            if (sidx >= len(value: states) || sec_class_eq(a: states[sidx].class, b: .Ignore)) {
+                return link_reloc.GOTPCRELX_NONE;
+            }
+        }
+    } else {
+        const pidx = pre_syms.find_idx(name: sym.name.as_bytes(), h: fnv1a_bytes(s: sym.name.as_bytes()));
+        if (pidx < 0i32) {
+            // Undefined (including undefined weak!) must stay in GOT so it loads NULL (0).
+            return link_reloc.GOTPCRELX_NONE;
+        }
+        const ps = pre_syms.vals.as_slice()[USize.truncate(value: pidx)];
+        if (ps.is_abs) {
+            if (pie) { return link_reloc.GOTPCRELX_NONE; }
+            // Conservative: do not assume unknown pre-layout ABS value fits signed 32-bit immediate;
+            // allow MOV -> LEA only if value fits, or check actual symbol table if needed.
+            sym_fits_s32 = false;
+        }
+    }
+    const sec_data = obj.parsed.sections.as_slice()[rel.target_sec].data.as_slice();
+    return link_reloc.classify_gotpcrelx_opcode(
+        sec_data: sec_data,
+        rel_offset: rel.offset,
+        rel_type: rel.rel_type,
+        rel_addend: rel.addend,
+        pie: pie,
+        sym_fits_s32: sym_fits_s32,
+    );
+}
+
+function estimate_loadable_size_small(objects: *const collections.Vec<LinkObject>): Bool {
+    var total = BASE_VADDR_NON_PIE;
+    var oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const secs = obj.parsed.sections.as_slice();
+        const states = obj.sec_states.as_slice();
+        var si = 0usize;
+        for (si < len(value: secs)) {
+            if (!sec_class_eq(a: states[si].class, b: .Ignore) && !states[si].icf_folded) {
+                if (secs[si].size > 0x70000000u64 || total > 0x70000000u64 - secs[si].size) {
+                    return false;
+                }
+                total += secs[si].size + PAGE_SIZE;
+            }
+            si++;
+        }
+        oi++;
+    }
+    return total < 0x70000000u64;
+}
+
+function build_got_layout(
+    alloc: mem.Allocator,
+    objects: *const collections.Vec<LinkObject>,
+    lay: *LinkLayout,
+    pre_syms: *const SymMap,
+): result.Result<Void, LinkError> {
+    const img_small = estimate_loadable_size_small(objects: objects);
     var oi = 0usize;
     for (oi < objects.len()) {
         const obj = &objects.as_slice()[oi];
@@ -1714,7 +2529,16 @@ function build_got_layout(alloc: mem.Allocator, objects: *const collections.Vec<
                 ri++;
                 continue;
             }
-            if (rel.target_sec < len(value: states) && sec_class_eq(a: states[rel.target_sec].class, b: .Ignore)) {
+            if (rel.target_sec < len(value: states)
+                && (sec_class_eq(a: states[rel.target_sec].class, b: .Ignore) || states[rel.target_sec].icf_folded)) {
+                ri++;
+                continue;
+            }
+            if (is_paired_tlsgd_ld_call(obj: obj, rel_idx: ri)) {
+                ri++;
+                continue;
+            }
+            if (classify_obj_gotpcrelx_relax(obj: obj, rel: rel, pie: lay.pie, pre_syms: pre_syms, image_small: img_small) != link_reloc.GOTPCRELX_NONE) {
                 ri++;
                 continue;
             }
@@ -1887,6 +2711,369 @@ function merge_tdata_into_buf(
     return .Ok(());
 }
 
+// ============================================================================
+// `SHF_MERGE` / `SHF_STRINGS` Deduplication & O(U log U) Tail-Merging
+// ============================================================================
+
+type ShfStrPieceRef struct {
+    obj_idx: USize
+    sec_idx: USize
+    in_off: UInt64
+    end_off: UInt64
+    uid: UInt32
+}
+
+type ShfUniqueStrPool struct {
+    bytes: collections.Vec<Byte>
+    starts: collections.Vec<USize>
+    lens: collections.Vec<USize>
+    hashes: collections.Vec<UInt64>
+    buckets: collections.Vec<Int32>
+}
+
+implement ShfUniqueStrPool {
+    function init(): ShfUniqueStrPool {
+        return ShfUniqueStrPool(
+            bytes: collections.vec_empty<Byte>(),
+            starts: collections.vec_empty<USize>(),
+            lens: collections.vec_empty<USize>(),
+            hashes: collections.vec_empty<UInt64>(),
+            buckets: collections.vec_empty<Int32>(),
+        );
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.bytes.deinit(alloc: alloc);
+        self.starts.deinit(alloc: alloc);
+        self.lens.deinit(alloc: alloc);
+        self.hashes.deinit(alloc: alloc);
+        self.buckets.deinit(alloc: alloc);
+    }
+
+    function count(self: *const Self): USize {
+        return self.starts.len();
+    }
+
+    function get_bytes(self: *const Self, uid: USize): []const Byte {
+        const st = self.starts.as_slice()[uid];
+        const ln = self.lens.as_slice()[uid];
+        return self.bytes.as_slice()[st:st + ln];
+    }
+
+    function grow(self: *Self, alloc: mem.Allocator, min_cap: USize): result.Result<Void, mem.AllocError> {
+        var cap = self.buckets.len() * 2usize;
+        if (cap < 64usize) { cap = 64usize; }
+        for (cap < min_cap) { cap = cap * 2usize; }
+        self.buckets.clear();
+        _ = self.buckets.resize(alloc: alloc, new_len: cap, fill: -1i32)?;
+        const mask = cap - 1usize;
+        var i = 0usize;
+        for (i < self.starts.len()) {
+            var slot = USize.truncate(value: self.hashes.as_slice()[i]) & mask;
+            for (self.buckets.as_slice()[slot] >= 0i32) {
+                slot = (slot + 1usize) & mask;
+            }
+            _ = self.buckets.set(index: slot, value: Int32.truncate(value: i));
+            i++;
+        }
+        return .Ok(());
+    }
+
+    function intern(self: *Self, alloc: mem.Allocator, s: []const Byte): result.Result<UInt32, mem.AllocError> {
+        const h = hash.wyhash(seed: 0x5348464d535452u64, data: s);
+        if (self.buckets.len() > 0usize) {
+            const mask = self.buckets.len() - 1usize;
+            var slot = USize.truncate(value: h) & mask;
+            for (true) {
+                const idx = self.buckets.as_slice()[slot];
+                if (idx < 0i32) { break; }
+                const iu = USize.truncate(value: idx);
+                if (self.hashes.as_slice()[iu] == h && self.get_bytes(uid: iu) == s) {
+                    return .Ok(UInt32.truncate(value: iu));
+                }
+                slot = (slot + 1usize) & mask;
+            }
+        }
+        if (self.buckets.len() == 0usize || (self.starts.len() + 1usize) * 10usize >= self.buckets.len() * 7usize) {
+            self.grow(alloc: alloc, min_cap: (self.starts.len() + 1usize) * 2usize)?;
+        }
+        const uid = self.starts.len();
+        const st = self.bytes.len();
+        _ = self.bytes.extend_from_slice(alloc: alloc, slice: s)?;
+        _ = self.starts.push(alloc: alloc, value: st)?;
+        _ = self.lens.push(alloc: alloc, value: len(value: s))?;
+        _ = self.hashes.push(alloc: alloc, value: h)?;
+        const mask = self.buckets.len() - 1usize;
+        var slot = USize.truncate(value: h) & mask;
+        for (self.buckets.as_slice()[slot] >= 0i32) {
+            slot = (slot + 1usize) & mask;
+        }
+        _ = self.buckets.set(index: slot, value: Int32.truncate(value: uid));
+        return .Ok(UInt32.truncate(value: uid));
+    }
+}
+
+function sort_uid_rev_lex_heapsort(order: []UInt32, pool: *const ShfUniqueStrPool) {
+    const n = len(value: order);
+    if (n <= 1usize) { return; }
+    var s = n / 2usize;
+    for (s > 0usize) {
+        s--;
+        var root = s;
+        for (true) {
+            const l = root * 2usize + 1usize;
+            if (l >= n) { break; }
+            var largest = l;
+            const r = l + 1usize;
+            if (r < n && link_reloc.rev_lex_str_less(
+                a: pool.get_bytes(uid: USize(value: order[l])),
+                b: pool.get_bytes(uid: USize(value: order[r])),
+            )) {
+                largest = r;
+            }
+            if (!link_reloc.rev_lex_str_less(
+                a: pool.get_bytes(uid: USize(value: order[root])),
+                b: pool.get_bytes(uid: USize(value: order[largest])),
+            )) {
+                break;
+            }
+            const tmp = order[root]; order[root] = order[largest]; order[largest] = tmp;
+            root = largest;
+        }
+    }
+    var end = n;
+    for (end > 1usize) {
+        end--;
+        const tmp0 = order[0usize]; order[0usize] = order[end]; order[end] = tmp0;
+        var root = 0usize;
+        for (true) {
+            const l = root * 2usize + 1usize;
+            if (l >= end) { break; }
+            var largest = l;
+            const r = l + 1usize;
+            if (r < end && link_reloc.rev_lex_str_less(
+                a: pool.get_bytes(uid: USize(value: order[l])),
+                b: pool.get_bytes(uid: USize(value: order[r])),
+            )) {
+                largest = r;
+            }
+            if (!link_reloc.rev_lex_str_less(
+                a: pool.get_bytes(uid: USize(value: order[root])),
+                b: pool.get_bytes(uid: USize(value: order[largest])),
+            )) {
+                break;
+            }
+            const tmp = order[root]; order[root] = order[largest]; order[largest] = tmp;
+            root = largest;
+        }
+    }
+}
+
+function merge_shf_merge_rodata(
+    alloc: mem.Allocator,
+    objects: *collections.Vec<LinkObject>,
+    lay: *LinkLayout,
+): result.Result<Void, LinkError> {
+    // Track which sections contain outgoing relocations (never SHF_MERGE-split a section containing relocs)
+    var pool = ShfUniqueStrPool.init();
+    defer pool.deinit(alloc: alloc);
+    var refs = collections.vec_empty<ShfStrPieceRef>();
+    defer refs.deinit(alloc: alloc);
+
+    var oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const secs = obj.parsed.sections.as_slice();
+        const states = obj.sec_states.as_slice();
+        const rels = obj.parsed.relocs.as_slice();
+        var sec_has_rel = collections.vec_empty<Bool>();
+        defer sec_has_rel.deinit(alloc: alloc);
+        _ = sec_has_rel.resize(alloc: alloc, new_len: len(value: secs), fill: false)?;
+        var ri = 0usize;
+        for (ri < len(value: rels)) {
+            if (rels[ri].rel_type != elf64.R_X86_64_NONE && rels[ri].target_sec < len(value: secs)) {
+                _ = sec_has_rel.set(index: rels[ri].target_sec, value: true);
+            }
+            ri++;
+        }
+
+        var si = 0usize;
+        for (si < len(value: secs)) {
+            if (sec_class_eq(a: states[si].class, b: .Rodata) && !sec_has_rel.as_slice()[si]) {
+                const sec = &secs[si];
+                const raw = sec.data.as_slice();
+                if ((sec.flags & (elf64.SHF_MERGE | elf64.SHF_STRINGS)) == (elf64.SHF_MERGE | elf64.SHF_STRINGS)
+                    && sec.entsize == 1u64
+                    && sec.align <= 1u64
+                    && len(value: raw) > 0usize
+                    && raw[len(value: raw) - 1usize] == 0u8) {
+                    var pos = 0usize;
+                    for (pos < len(value: raw)) {
+                        var nul = pos;
+                        for (nul < len(value: raw) && raw[nul] != 0u8) {
+                            nul++;
+                        }
+                        const uid = pool.intern(alloc: alloc, s: raw[pos:nul])?;
+                        _ = refs.push(alloc: alloc, value: ShfStrPieceRef(
+                            obj_idx: oi,
+                            sec_idx: si,
+                            in_off: UInt64(value: pos),
+                            end_off: UInt64(value: nul + 1usize),
+                            uid: uid,
+                        ))?;
+                        pos = nul + 1usize;
+                    }
+                }
+            }
+            si++;
+        }
+        oi++;
+    }
+
+    if (pool.count() > 0usize) {
+        const ucnt = pool.count();
+        var order = collections.vec_empty<UInt32>();
+        defer order.deinit(alloc: alloc);
+        var ui = 0usize;
+        for (ui < ucnt) {
+            _ = order.push(alloc: alloc, value: UInt32.truncate(value: ui))?;
+            ui++;
+        }
+        sort_uid_rev_lex_heapsort(order: order.as_mut_slice(), pool: &pool);
+
+        var uniq_out_off = collections.vec_empty<UInt64>();
+        defer uniq_out_off.deinit(alloc: alloc);
+        _ = uniq_out_off.resize(alloc: alloc, new_len: ucnt, fill: 0u64)?;
+
+        var has_last = false;
+        var last_uid = 0usize;
+        var last_out_off = 0u64;
+        var last_len = 0usize;
+
+        ui = 0usize;
+        for (ui < ucnt) {
+            const uid = USize(value: order.as_slice()[ui]);
+            const sb = pool.get_bytes(uid: uid);
+            const slen = len(value: sb);
+            var tail_merged = false;
+            if (has_last && slen <= last_len) {
+                const lb = pool.get_bytes(uid: last_uid);
+                if (lb[last_len - slen:last_len] == sb) {
+                    _ = uniq_out_off.set(index: uid, value: last_out_off + UInt64(value: last_len - slen));
+                    tail_merged = true;
+                }
+            }
+            if (!tail_merged) {
+                const out_off = UInt64(value: lay.rodata.len());
+                _ = lay.rodata.extend_from_slice(alloc: alloc, slice: sb)?;
+                _ = lay.rodata.push(alloc: alloc, value: 0u8)?;
+                _ = uniq_out_off.set(index: uid, value: out_off);
+                has_last = true;
+                last_uid = uid;
+                last_out_off = out_off;
+                last_len = slen;
+            }
+            ui++;
+        }
+
+        const rslice = refs.as_slice();
+        const uoffs = uniq_out_off.as_slice();
+        var pri = 0usize;
+        for (pri < len(value: rslice)) {
+            const pr = rslice[pri];
+            const obj_mut = objects.get_mut_ptr(index: pr.obj_idx).expect(message: "obj_mut");
+            const st_mut = &obj_mut.sec_states.as_mut_slice()[pr.sec_idx];
+            st_mut.is_merged = true;
+            st_mut.out_off = 0u64;
+            _ = st_mut.pieces.in_offs.push(alloc: alloc, value: pr.in_off)?;
+            _ = st_mut.pieces.end_offs.push(alloc: alloc, value: pr.end_off)?;
+            _ = st_mut.pieces.out_offs.push(alloc: alloc, value: uoffs[USize(value: pr.uid)])?;
+            pri++;
+        }
+    }
+
+    // Fixed-size constant deduplication (`SHF_MERGE` without `SHF_STRINGS`, `entsize` in {2, 4, 8, 16})
+    var cst_pool = ShfUniqueStrPool.init();
+    defer cst_pool.deinit(alloc: alloc);
+    var cst_out_offs = collections.vec_empty<UInt64>();
+    defer cst_out_offs.deinit(alloc: alloc);
+
+    oi = 0usize;
+    for (oi < objects.len()) {
+        var sec_has_rel = collections.vec_empty<Bool>();
+        defer sec_has_rel.deinit(alloc: alloc);
+        {
+            const obj_ro = &objects.as_slice()[oi];
+            const nsec = obj_ro.parsed.sections.len();
+            const rels = obj_ro.parsed.relocs.as_slice();
+            _ = sec_has_rel.resize(alloc: alloc, new_len: nsec, fill: false)?;
+            var ri = 0usize;
+            for (ri < len(value: rels)) {
+                if (rels[ri].rel_type != elf64.R_X86_64_NONE && rels[ri].target_sec < nsec) {
+                    _ = sec_has_rel.set(index: rels[ri].target_sec, value: true);
+                }
+                ri++;
+            }
+        }
+        const obj_mut = objects.get_mut_ptr(index: oi).expect(message: "obj_mut");
+        const secs = obj_mut.parsed.sections.as_slice();
+        const states = obj_mut.sec_states.as_mut_slice();
+        var si = 0usize;
+        for (si < len(value: secs)) {
+            if (sec_class_eq(a: states[si].class, b: .Rodata) && !states[si].is_merged && !sec_has_rel.as_slice()[si]) {
+                const sec = &secs[si];
+                const esz = sec.entsize;
+                const raw = sec.data.as_slice();
+                if ((sec.flags & elf64.SHF_MERGE) != 0u64
+                    && (sec.flags & elf64.SHF_STRINGS) == 0u64
+                    && (esz == 2u64 || esz == 4u64 || esz == 8u64 || esz == 16u64)
+                    && len(value: raw) > 0usize
+                    && (UInt64(value: len(value: raw)) % esz) == 0u64) {
+                    const elem_align = max_u64(a: sec.align, b: esz);
+                    lay.rodata_align = max_u64(a: lay.rodata_align, b: elem_align);
+                    states[si].is_merged = true;
+                    states[si].out_off = 0u64;
+                    const step = USize(value: esz);
+                    var pos = 0usize;
+                    var tagged_buf: [20usize]Byte = [20usize]Byte{
+                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                    };
+                    for (pos < len(value: raw)) {
+                        // Tag key by (elem_align, esz) so an 8B-aligned chunk is never aliased to a 4B-aligned offset
+                        tagged_buf[0usize] = Byte.truncate(value: esz);
+                        tagged_buf[1usize] = Byte.truncate(value: elem_align);
+                        var bi = 0usize;
+                        for (bi < step) {
+                            tagged_buf[2usize + bi] = raw[pos + bi];
+                            bi++;
+                        }
+                        const prev_cnt = cst_pool.count();
+                        const uid = cst_pool.intern(alloc: alloc, s: tagged_buf[0usize:2usize + step])?;
+                        var out_off = 0u64;
+                        if (USize(value: uid) == prev_cnt) {
+                            elf64.pad_vec_to(out: &lay.rodata, alloc: alloc, align: elem_align)?;
+                            out_off = UInt64(value: lay.rodata.len());
+                            _ = lay.rodata.extend_from_slice(alloc: alloc, slice: raw[pos:pos + step])?;
+                            _ = cst_out_offs.push(alloc: alloc, value: out_off)?;
+                        } else {
+                            out_off = cst_out_offs.as_slice()[USize(value: uid)];
+                        }
+                        _ = states[si].pieces.in_offs.push(alloc: alloc, value: UInt64(value: pos))?;
+                        _ = states[si].pieces.end_offs.push(alloc: alloc, value: UInt64(value: pos + step))?;
+                        _ = states[si].pieces.out_offs.push(alloc: alloc, value: out_off)?;
+                        pos += step;
+                    }
+                }
+            }
+            si++;
+        }
+        oi++;
+    }
+
+    return .Ok(());
+}
+
 function merge_all_sections(
     alloc: mem.Allocator,
     objects: *collections.Vec<LinkObject>,
@@ -1914,7 +3101,7 @@ function merge_all_sections(
         lay.has_dynamic = true;
     }
 
-    build_got_layout(alloc: alloc, objects: objects, lay: lay)?;
+    build_got_layout(alloc: alloc, objects: objects, lay: lay, pre_syms: pre_syms)?;
 
     if (lay.pie && tdata_has_64bit_reloc(objects: objects, pre_syms: pre_syms)) {
         lay.tls_in_relro = true;
@@ -1927,6 +3114,9 @@ function merge_all_sections(
         lay.relro_size = UInt64(value: lay.data.len());
     }
 
+    // Deduplicate & tail-merge `SHF_MERGE | SHF_STRINGS` and fixed-size `SHF_MERGE` `.rodata` sections first!
+    merge_shf_merge_rodata(alloc: alloc, objects: objects, lay: lay)?;
+
     // Standard sections (.rodata, .text, .data, .bss) + preserved custom SHF_ALLOC SHT_NOTE sections
     var oi = 0usize;
     for (oi < objects.len()) {
@@ -1937,10 +3127,12 @@ function merge_all_sections(
         for (si < len(value: secs)) {
             switch (states[si].class) {
                 case .Rodata: {
-                    lay.rodata_align = max_u64(a: lay.rodata_align, b: secs[si].align);
-                    elf64.pad_vec_to(out: &lay.rodata, alloc: alloc, align: secs[si].align)?;
-                    states[si].out_off = UInt64(value: lay.rodata.len());
-                    _ = lay.rodata.extend_from_slice(alloc: alloc, slice: secs[si].data.as_slice())?;
+                    if (!states[si].is_merged) {
+                        lay.rodata_align = max_u64(a: lay.rodata_align, b: secs[si].align);
+                        elf64.pad_vec_to(out: &lay.rodata, alloc: alloc, align: secs[si].align)?;
+                        states[si].out_off = UInt64(value: lay.rodata.len());
+                        _ = lay.rodata.extend_from_slice(alloc: alloc, slice: secs[si].data.as_slice())?;
+                    }
                 }
                 case .Note: {
                     const na = max_u64(a: secs[si].align, b: 4u64);
@@ -1960,10 +3152,12 @@ function merge_all_sections(
                     }
                 }
                 case .Text: {
-                    lay.text_align = max_u64(a: lay.text_align, b: secs[si].align);
-                    elf64.pad_vec_to(out: &lay.text, alloc: alloc, align: secs[si].align)?;
-                    states[si].out_off = UInt64(value: lay.text.len());
-                    _ = lay.text.extend_from_slice(alloc: alloc, slice: secs[si].data.as_slice())?;
+                    if (!states[si].icf_folded) {
+                        lay.text_align = max_u64(a: lay.text_align, b: secs[si].align);
+                        elf64.pad_vec_to(out: &lay.text, alloc: alloc, align: secs[si].align)?;
+                        states[si].out_off = UInt64(value: lay.text.len());
+                        _ = lay.text.extend_from_slice(alloc: alloc, slice: secs[si].data.as_slice())?;
+                    }
                 }
                 case .Data: {
                     lay.data_align = max_u64(a: lay.data_align, b: secs[si].align);
@@ -2075,12 +3269,59 @@ function strip_trailing_zero_words(data: []const Byte): USize {
     return end;
 }
 
+type CanonicalCieSpan struct {
+    rodata_off: UInt64
+    len: USize
+    hash: UInt64
+}
+
+type EhCieMapEntry struct {
+    in_pos: USize
+    out_rodata_off: UInt64
+}
+
+function is_eh_fde_target_dead_or_folded(
+    alloc: mem.Allocator,
+    objects: *const collections.Vec<LinkObject>,
+    obj_idx: USize,
+    defs: *const collections.HashMap<collections.String, IcfSymTarget>,
+    rel: elf64.ParsedReloc,
+): result.Result<Bool, mem.AllocError> {
+    const obj = &objects.as_slice()[obj_idx];
+    const syms = obj.parsed.symbols.as_slice();
+    if (USize(value: rel.sym_idx) >= len(value: syms)) {
+        return .Ok(true);
+    }
+    const sym = &syms[USize(value: rel.sym_idx)];
+    if (sym.bind == elf64.STB_LOCAL) {
+        if (sym.is_undef() || sym.is_common) { return .Ok(true); }
+        if (sym.is_abs) { return .Ok(false); }
+        const sidx = USize(value: sym.shndx);
+        if (sidx >= obj.sec_states.len()) { return .Ok(true); }
+        const st = &obj.sec_states.as_slice()[sidx];
+        return .Ok(sec_class_eq(a: st.class, b: .Ignore) || st.icf_folded);
+    }
+    var probe = collections.String.from_bytes(alloc: alloc, bytes: sym.name.as_bytes())?;
+    defer probe.deinit(alloc: alloc);
+    if let .Some(t) = defs.get(key: probe) {
+        if (!t.has_sec) { return .Ok(false); }
+        const tst = &objects.as_slice()[t.obj_idx].sec_states.as_slice()[t.sec_idx];
+        return .Ok(sec_class_eq(a: tst.class, b: .Ignore) || tst.icf_folded);
+    }
+    // Undefined weak target -> dead FDE
+    if (sym.bind == elf64.STB_WEAK) {
+        return .Ok(true);
+    }
+    return .Ok(false);
+}
+
 function merge_eh_frame_sections(
     alloc: mem.Allocator,
     objects: *collections.Vec<LinkObject>,
     lay: *LinkLayout,
 ): result.Result<Void, LinkError> {
     var max_a = 8u64;
+    var has_any_eh = false;
     var oi = 0usize;
     for (oi < objects.len()) {
         const obj = &objects.as_slice()[oi];
@@ -2089,6 +3330,7 @@ function merge_eh_frame_sections(
         var si = 0usize;
         for (si < len(value: secs)) {
             if (sec_class_eq(a: states[si].class, b: .EhFrame)) {
+                has_any_eh = true;
                 max_a = max_u64(a: max_a, b: secs[si].align);
             }
             si++;
@@ -2098,22 +3340,254 @@ function merge_eh_frame_sections(
     lay.eh_frame_align = max_a;
     elf64.pad_vec_to(out: &lay.rodata, alloc: alloc, align: max_a)?;
     lay.eh_frame_off = UInt64(value: lay.rodata.len());
+    if (!has_any_eh) {
+        return .Ok(());
+    }
+
+    // Build global symbol map for per-FDE liveness & ICF-folded checking
+    var defs = collections.hashmap_with_seed<collections.String, IcfSymTarget>(seed: 0x4548464445u64);
+    defer defs.deinit(alloc: alloc);
+    var def_keys = collections.vec_empty<collections.String>();
+    defer {
+        var ki = 0usize;
+        for (ki < def_keys.len()) {
+            if let .Some(k) = def_keys.get_mut_ptr(index: ki) { k.deinit(alloc: alloc); }
+            ki++;
+        }
+        def_keys.deinit(alloc: alloc);
+    }
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const syms = obj.parsed.symbols.as_slice();
+        const states = obj.sec_states.as_slice();
+        var syi = 0usize;
+        for (syi < len(value: syms)) {
+            const sym = &syms[syi];
+            if ((sym.bind == elf64.STB_GLOBAL || sym.bind == elf64.STB_WEAK) && !sym.is_undef() && !sym.is_common && !sym.name.is_empty()) {
+                const is_weak = sym.bind == elf64.STB_WEAK;
+                var probe = collections.String.from_bytes(alloc: alloc, bytes: sym.name.as_bytes())?;
+                var skip = false;
+                if let .Some(prev) = defs.get(key: probe) {
+                    if (!prev.weak || is_weak) { skip = true; }
+                }
+                if (skip) {
+                    probe.deinit(alloc: alloc);
+                } else if (sym.is_abs) {
+                    const it = IcfSymTarget(has_sec: false, obj_idx: oi, sec_idx: 0usize, sym_off: sym.value, weak: is_weak);
+                    if let .Some(ptr) = defs.get_mut_ptr(key: probe) {
+                        probe.deinit(alloc: alloc); ptr.* = it;
+                    } else {
+                        if (defs.insert(alloc: alloc, key: probe, value: it).is_err()) { probe.deinit(alloc: alloc); return .Err(.OutOfMemory); }
+                        _ = def_keys.push(alloc: alloc, value: probe)?;
+                    }
+                } else {
+                    const sidx = USize(value: sym.shndx);
+                    if (sidx < len(value: states) && !sec_class_eq(a: states[sidx].class, b: .Ignore)) {
+                        const it = IcfSymTarget(has_sec: true, obj_idx: oi, sec_idx: sidx, sym_off: sym.value, weak: is_weak);
+                        if let .Some(ptr) = defs.get_mut_ptr(key: probe) {
+                            probe.deinit(alloc: alloc); ptr.* = it;
+                        } else {
+                            if (defs.insert(alloc: alloc, key: probe, value: it).is_err()) { probe.deinit(alloc: alloc); return .Err(.OutOfMemory); }
+                            _ = def_keys.push(alloc: alloc, value: probe)?;
+                        }
+                    } else {
+                        probe.deinit(alloc: alloc);
+                    }
+                }
+            }
+            syi++;
+        }
+        oi++;
+    }
+
+    var canon_cies = collections.vec_empty<CanonicalCieSpan>();
+    defer canon_cies.deinit(alloc: alloc);
+    var remapped_eh_secs = collections.vec_empty<SecNode>();
+    defer remapped_eh_secs.deinit(alloc: alloc);
 
     oi = 0usize;
     for (oi < objects.len()) {
-        const obj = objects.get_mut_ptr(index: oi).expect(message: "obj");
-        const secs = obj.parsed.sections.as_slice();
-        const states = obj.sec_states.as_mut_slice();
+        const nsec = objects.as_slice()[oi].parsed.sections.len();
         var si = 0usize;
-        for (si < len(value: secs)) {
-            if (sec_class_eq(a: states[si].class, b: .EhFrame)) {
-                const raw = secs[si].data.as_slice();
-                const keep_len = strip_eh_terminator(data: raw);
-                states[si].out_off = UInt64(value: lay.rodata.len());
+        for (si < nsec) {
+            const is_eh = sec_class_eq(a: objects.as_slice()[oi].sec_states.as_slice()[si].class, b: .EhFrame);
+            if (!is_eh) {
+                si++;
+                continue;
+            }
+            var raw_copy = collections.vec_empty<Byte>();
+            defer raw_copy.deinit(alloc: alloc);
+            _ = raw_copy.extend_from_slice(alloc: alloc, slice: objects.as_slice()[oi].parsed.sections.as_slice()[si].data.as_slice())?;
+            const raw = raw_copy.as_slice();
+            const keep_len = strip_eh_terminator(data: raw);
+
+            // Validate structured CIE/FDE framing up to `keep_len`
+            var vpos = 0usize;
+            var structured_ok = true;
+            for (vpos < keep_len) {
+                switch (parse_eh_record_header(data: raw[0usize:keep_len], pos: vpos)) {
+                    case .Some(value: vr): {
+                        if (vr.is_terminator || vr.body_len < 4usize) { structured_ok = false; break; }
+                        vpos = vr.next_pos;
+                    }
+                    case .None: { structured_ok = false; break; }
+                }
+            }
+            if (!structured_ok || vpos != keep_len) {
+                const obj_mut = objects.get_mut_ptr(index: oi).expect(message: "obj_mut");
+                obj_mut.sec_states.as_mut_slice()[si].out_off = UInt64(value: lay.rodata.len());
                 if (keep_len > 0usize) {
                     _ = lay.rodata.extend_from_slice(alloc: alloc, slice: raw[0usize:keep_len])?;
                 }
+                si++;
+                continue;
             }
+
+            // Collect relocation indices targeting `(oi, si)`
+            var sec_rel_idxs = collections.vec_empty<USize>();
+            defer sec_rel_idxs.deinit(alloc: alloc);
+            {
+                const rels_ro = objects.as_slice()[oi].parsed.relocs.as_slice();
+                var ri = 0usize;
+                for (ri < len(value: rels_ro)) {
+                    if (rels_ro[ri].target_sec == si && rels_ro[ri].rel_type != elf64.R_X86_64_NONE) {
+                        _ = sec_rel_idxs.push(alloc: alloc, value: ri)?;
+                    }
+                    ri++;
+                }
+            }
+
+            var cie_map = collections.vec_empty<EhCieMapEntry>();
+            defer cie_map.deinit(alloc: alloc);
+
+            var pos = 0usize;
+            for (pos < keep_len) {
+                const rec = parse_eh_record_header(data: raw[0usize:keep_len], pos: pos).expect(message: "eh_rec");
+                const cie_field_pos = pos + rec.hdr_size;
+                const cie_id = encoding.read_u32_le(src: raw[cie_field_pos:cie_field_pos + 4usize]);
+                const rec_slice = raw[pos:rec.next_pos];
+
+                if (cie_id == 0u32) {
+                    // CIE record: deduplicate across all `.eh_frame` inputs if relocation-free!
+                    var cie_has_rel = false;
+                    {
+                        const rels_ro = objects.as_slice()[oi].parsed.relocs.as_slice();
+                        var k = 0usize;
+                        for (k < sec_rel_idxs.len()) {
+                            const roff = rels_ro[sec_rel_idxs.as_slice()[k]].offset;
+                            if (roff >= UInt64(value: pos) && roff < UInt64(value: rec.next_pos)) {
+                                cie_has_rel = true;
+                                break;
+                            }
+                            k++;
+                        }
+                    }
+                    var cie_out_off = 0u64;
+                    var found_canon = false;
+                    const ch = hash.wyhash(seed: 0x4548434945u64, data: rec_slice);
+                    if (!cie_has_rel) {
+                        var ci = 0usize;
+                        for (ci < canon_cies.len()) {
+                            const cc = canon_cies.as_slice()[ci];
+                            if (cc.hash == ch && cc.len == len(value: rec_slice)) {
+                                const cstart = USize(value: cc.rodata_off);
+                                if (lay.rodata.as_slice()[cstart:cstart + cc.len] == rec_slice) {
+                                    cie_out_off = cc.rodata_off;
+                                    found_canon = true;
+                                    break;
+                                }
+                            }
+                            ci++;
+                        }
+                    }
+                    if (!found_canon) {
+                        cie_out_off = UInt64(value: lay.rodata.len());
+                        _ = lay.rodata.extend_from_slice(alloc: alloc, slice: rec_slice)?;
+                        if (!cie_has_rel) {
+                            _ = canon_cies.push(alloc: alloc, value: CanonicalCieSpan(
+                                rodata_off: cie_out_off, len: len(value: rec_slice), hash: ch,
+                            ))?;
+                        } else {
+                            const obj_mut = objects.get_mut_ptr(index: oi).expect(message: "obj_mut");
+                            const rels_mut = obj_mut.parsed.relocs.as_mut_slice();
+                            var k = 0usize;
+                            for (k < sec_rel_idxs.len()) {
+                                const ridx = sec_rel_idxs.as_slice()[k];
+                                const roff = rels_mut[ridx].offset;
+                                if (roff >= UInt64(value: pos) && roff < UInt64(value: rec.next_pos)) {
+                                    rels_mut[ridx].offset = (cie_out_off - lay.eh_frame_off) + (roff - UInt64(value: pos));
+                                }
+                                k++;
+                            }
+                        }
+                    }
+                    _ = cie_map.push(alloc: alloc, value: EhCieMapEntry(in_pos: pos, out_rodata_off: cie_out_off))?;
+                } else {
+                    // FDE record: check if its `initial_location` relocation targets a dead or ICF-folded section!
+                    const loc_in_off = UInt64(value: cie_field_pos + 4usize);
+                    var drop_fde = false;
+                    var k = 0usize;
+                    for (k < sec_rel_idxs.len()) {
+                        const ridx = sec_rel_idxs.as_slice()[k];
+                        const rel_ro = objects.as_slice()[oi].parsed.relocs.as_slice()[ridx];
+                        if (rel_ro.offset == loc_in_off) {
+                            if (is_eh_fde_target_dead_or_folded(alloc: alloc, objects: objects, obj_idx: oi, defs: &defs, rel: rel_ro)?) {
+                                drop_fde = true;
+                            }
+                            break;
+                        }
+                        k++;
+                    }
+
+                    if (drop_fde) {
+                        const obj_mut = objects.get_mut_ptr(index: oi).expect(message: "obj_mut");
+                        const rels_mut = obj_mut.parsed.relocs.as_mut_slice();
+                        k = 0usize;
+                        for (k < sec_rel_idxs.len()) {
+                            const ridx = sec_rel_idxs.as_slice()[k];
+                            const roff = rels_mut[ridx].offset;
+                            if (roff >= UInt64(value: pos) && roff < UInt64(value: rec.next_pos)) {
+                                rels_mut[ridx].rel_type = elf64.R_X86_64_NONE;
+                            }
+                            k++;
+                        }
+                    } else {
+                        const fde_out_off = UInt64(value: lay.rodata.len());
+                        _ = lay.rodata.extend_from_slice(alloc: alloc, slice: rec_slice)?;
+                        // Rewrite FDE `CIE_pointer` (`fde_cie_field_out - target_cie_out_off`)
+                        if (USize(value: cie_id) <= cie_field_pos) {
+                            const orig_cie_in_pos = cie_field_pos - USize(value: cie_id);
+                            var cmi = 0usize;
+                            for (cmi < cie_map.len()) {
+                                const cm = cie_map.as_slice()[cmi];
+                                if (cm.in_pos == orig_cie_in_pos) {
+                                    const fde_cie_out = fde_out_off + UInt64(value: rec.hdr_size);
+                                    const new_cie_ptr = UInt32.truncate(value: fde_cie_out - cm.out_rodata_off);
+                                    const dst_off = USize(value: fde_cie_out);
+                                    encoding.write_u32_le(dst: lay.rodata.as_mut_slice()[dst_off:dst_off + 4usize], value: new_cie_ptr);
+                                    break;
+                                }
+                                cmi++;
+                            }
+                        }
+                        // Remap FDE relocations relative to `lay.eh_frame_off`
+                        const obj_mut = objects.get_mut_ptr(index: oi).expect(message: "obj_mut");
+                        const rels_mut = obj_mut.parsed.relocs.as_mut_slice();
+                        k = 0usize;
+                        for (k < sec_rel_idxs.len()) {
+                            const ridx = sec_rel_idxs.as_slice()[k];
+                            const roff = rels_mut[ridx].offset;
+                            if (roff >= UInt64(value: pos) && roff < UInt64(value: rec.next_pos)) {
+                                rels_mut[ridx].offset = (fde_out_off - lay.eh_frame_off) + (roff - UInt64(value: pos));
+                            }
+                            k++;
+                        }
+                    }
+                }
+                pos = rec.next_pos;
+            }
+            _ = remapped_eh_secs.push(alloc: alloc, value: SecNode(obj_idx: oi, sec_idx: si))?;
             si++;
         }
         oi++;
@@ -2123,7 +3597,16 @@ function merge_eh_frame_sections(
     if (lay.eh_frame_size > 0u64) {
         elf64.append_u32_le(out: &lay.rodata, alloc: alloc, v: 0u32)?;
         lay.eh_frame_size += 4u64;
-        // Count FDEs and reserve `.eh_frame_hdr` (LSB AMD64 §10.6: 12B header + 8B per FDE entry).
+        var rsi = 0usize;
+        for (rsi < remapped_eh_secs.len()) {
+            const sn = remapped_eh_secs.as_slice()[rsi];
+            const obj_mut = objects.get_mut_ptr(index: sn.obj_idx).expect(message: "obj_mut");
+            const st_mut = &obj_mut.sec_states.as_mut_slice()[sn.sec_idx];
+            st_mut.out_off = lay.eh_frame_off;
+            st_mut.merged_size = lay.eh_frame_size;
+            rsi++;
+        }
+        // Count surviving FDEs and reserve `.eh_frame_hdr` (LSB AMD64 §10.6: 12B header + 8B per FDE entry).
         const eh_start = USize(value: lay.eh_frame_off);
         const eh_end = eh_start + USize(value: lay.eh_frame_size);
         const fde_count = count_eh_fdes(data: lay.rodata.as_slice()[eh_start:eh_end]);
@@ -2636,7 +4119,7 @@ function count_pie64_relocs(
             const rel = rels[ri];
             if (rel.rel_type == elf64.R_X86_64_64 && USize(value: rel.sym_idx) < len(value: syms)) {
                 const t = rel.target_sec;
-                if (t < len(value: states) && !sec_class_eq(a: states[t].class, b: .Ignore)) {
+                if (t < len(value: states) && !sec_class_eq(a: states[t].class, b: .Ignore) && !states[t].icf_folded) {
                     if (pre_sym_needs_pie_relative(obj: obj, sym: &syms[USize(value: rel.sym_idx)], pre_syms: pre_syms)) {
                         count++;
                     }
@@ -2837,20 +4320,42 @@ function assign_section_vaddrs(objects: *collections.Vec<LinkObject>, lay: *cons
         const states = obj.sec_states.as_mut_slice();
         var si = 0usize;
         for (si < len(value: states)) {
-            switch (states[si].class) {
-                case .Rodata: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
-                case .Note: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
-                case .EhFrame: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
-                case .SFrame: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
-                case .Text: { states[si].vaddr = lay.text_vaddr + states[si].out_off; }
-                case .Relro: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
-                case .Data: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
-                case .InitArray: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
-                case .FiniArray: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
-                case .Bss: { states[si].vaddr = lay.data_vaddr + lay.bss_start_off + states[si].out_off; }
-                case .Tdata: { states[si].vaddr = states[si].out_off; }
-                case .Tbss: { states[si].vaddr = states[si].out_off; }
-                case .Ignore: {}
+            if (!states[si].icf_folded) {
+                switch (states[si].class) {
+                    case .Rodata: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
+                    case .Note: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
+                    case .EhFrame: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
+                    case .SFrame: { states[si].vaddr = lay.rodata_vaddr + states[si].out_off; }
+                    case .Text: { states[si].vaddr = lay.text_vaddr + states[si].out_off; }
+                    case .Relro: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
+                    case .Data: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
+                    case .InitArray: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
+                    case .FiniArray: { states[si].vaddr = lay.data_vaddr + states[si].out_off; }
+                    case .Bss: { states[si].vaddr = lay.data_vaddr + lay.bss_start_off + states[si].out_off; }
+                    case .Tdata: { states[si].vaddr = states[si].out_off; }
+                    case .Tbss: { states[si].vaddr = states[si].out_off; }
+                    case .Ignore: {}
+                }
+            }
+            si++;
+        }
+        oi++;
+    }
+    // Second pass: propagate canonical leader's `out_off` and `vaddr` to ICF-folded `.Text` sections
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const nsec = objects.as_slice()[oi].sec_states.len();
+        var si = 0usize;
+        for (si < nsec) {
+            const is_f = objects.as_slice()[oi].sec_states.as_slice()[si].icf_folded;
+            if (is_f) {
+                const lo = objects.as_slice()[oi].sec_states.as_slice()[si].icf_leader_obj;
+                const ls = objects.as_slice()[oi].sec_states.as_slice()[si].icf_leader_sec;
+                const leader_off = objects.as_slice()[lo].sec_states.as_slice()[ls].out_off;
+                const leader_va = objects.as_slice()[lo].sec_states.as_slice()[ls].vaddr;
+                const obj_mut = objects.get_mut_ptr(index: oi).expect(message: "obj_mut");
+                obj_mut.sec_states.as_mut_slice()[si].out_off = leader_off;
+                obj_mut.sec_states.as_mut_slice()[si].vaddr = leader_va;
             }
             si++;
         }
@@ -2878,12 +4383,15 @@ function symbol_vaddr(obj: *const LinkObject, sym: *const elf64.ParsedSymbol): r
     if (sidx >= obj.sec_states.len()) {
         return .Err(.InvalidObject);
     }
-    const st = obj.sec_states.as_slice()[sidx];
+    const st = &obj.sec_states.as_slice()[sidx];
     if (sec_class_eq(a: st.class, b: .Ignore)) {
         return .Ok(SymAddrResult(found: false, vaddr: 0u64));
     }
     if (sym.sym_type == elf64.STT_SECTION) {
         return .Ok(SymAddrResult(found: true, vaddr: st.vaddr));
+    }
+    if (st.is_merged) {
+        return .Ok(SymAddrResult(found: true, vaddr: st.vaddr + st.pieces.lookup_out_off(query: sym.value)));
     }
     return .Ok(SymAddrResult(found: true, vaddr: st.vaddr + sym.value));
 }
@@ -3124,12 +4632,26 @@ function target_buf_slice(lay: *LinkLayout, cls: link_util.SecClass): []Byte {
     }
 }
 
+function compute_variant2_tpoff(lay: *const LinkLayout, tls_sym_addr: UInt64): result.Result<UInt64, LinkError> {
+    const aligned_tls = align_up_u64(val: lay.tls_mem_sz, align: max_u64(a: lay.tls_align, b: 1u64))?;
+    if (tls_sym_addr > aligned_tls) {
+        return .Err(.RelocationOverflow);
+    }
+    const delta = aligned_tls - tls_sym_addr;
+    if (delta > MAX_I32_U64) {
+        return .Err(.RelocationOverflow);
+    }
+    return .Ok(0u64.wrapping_sub(other: delta));
+}
+
 function apply_object_relocations(
     alloc: mem.Allocator,
     obj: *const LinkObject,
     oi: USize,
     lay: *LinkLayout,
     globals: *const SymMap,
+    pre_syms: *const SymMap,
+    img_small: Bool,
     pie_relocs: *collections.Vec<RelativeReloc>,
 ): result.Result<Void, LinkError> {
     const rels = obj.parsed.relocs.as_slice();
@@ -3145,8 +4667,12 @@ function apply_object_relocations(
         if (USize(value: rel.sym_idx) >= len(value: syms) || rel.target_sec >= len(value: states)) {
             return .Err(.InvalidObject);
         }
-        const tstate = states[rel.target_sec];
-        if (sec_class_eq(a: tstate.class, b: .Ignore)) {
+        const tstate = &states[rel.target_sec];
+        if (sec_class_eq(a: tstate.class, b: .Ignore) || tstate.icf_folded) {
+            ri++;
+            continue;
+        }
+        if (is_paired_tlsgd_ld_call(obj: obj, rel_idx: ri)) {
             ri++;
             continue;
         }
@@ -3167,9 +4693,28 @@ function apply_object_relocations(
         const patch_off = USize(value: base_off + rel.offset);
         const place_vaddr = base_vaddr + rel.offset;
         const buf = target_buf_slice(lay: lay, cls: tstate.class);
+        const sym = &syms[USize(value: rel.sym_idx)];
 
         if (is_got_reloc(rel_type: rel.rel_type)) {
-            const sym = &syms[USize(value: rel.sym_idx)];
+            const relax_kind = classify_obj_gotpcrelx_relax(
+                obj: obj, rel: rel, pie: lay.pie, pre_syms: pre_syms, image_small: img_small,
+            );
+            if (relax_kind != link_reloc.GOTPCRELX_NONE) {
+                const relax_res = resolve_reloc_target(alloc: alloc, obj: obj, globals: globals, sym: sym)?;
+                switch (link_reloc.apply_gotpcrelx_rewrite(
+                    buf: buf,
+                    patch_off: patch_off,
+                    place_vaddr: place_vaddr,
+                    target_addr: relax_res.addr,
+                    rel_type: rel.rel_type,
+                    relax_kind: relax_kind,
+                )) {
+                    case .Ok(_): {}
+                    case .Err(e): { return .Err(map_reloc_err(e: e)); }
+                }
+                ri++;
+                continue;
+            }
             const is_loc = sym.bind == elf64.STB_LOCAL;
             const gidx = find_got_slot(
                 lay: lay, is_local: is_loc, obj_idx: oi, sym_idx: rel.sym_idx, name: sym.name.as_bytes(),
@@ -3186,20 +4731,72 @@ function apply_object_relocations(
             continue;
         }
 
-        const target_res = resolve_reloc_target(alloc: alloc, obj: obj, globals: globals, sym: &syms[USize(value: rel.sym_idx)])?;
+        // Local Dynamic `R_X86_64_TLSLD` returns base TP (`%fs:0`) in `%rax` regardless of specific TLS symbol offset
+        if (rel.rel_type == elf64.R_X86_64_TLSLD) {
+            _ = resolve_reloc_target(alloc: alloc, obj: obj, globals: globals, sym: sym)?;
+            switch (link_reloc.apply_tls_ld_rewrite(buf: buf, patch_off: patch_off)) {
+                case .Ok(_): {}
+                case .Err(e): { return .Err(map_reloc_err(e: e)); }
+            }
+            ri++;
+            continue;
+        }
 
-        if (rel.rel_type == elf64.R_X86_64_TPOFF32) {
-            const aligned_tls = align_up_u64(val: lay.tls_mem_sz, align: max_u64(a: lay.tls_align, b: 1u64))?;
-            if (target_res.addr > aligned_tls) {
-                return .Err(.RelocationOverflow);
+        var target_res = resolve_reloc_target(alloc: alloc, obj: obj, globals: globals, sym: sym)?;
+        var eff_addend = rel.addend;
+        if (sym.bind == elf64.STB_LOCAL && sym.sym_type == elf64.STT_SECTION && !sym.is_abs && !sym.is_common) {
+            const sidx = USize(value: sym.shndx);
+            if (sidx < len(value: states) && states[sidx].is_merged) {
+                const mst = &states[sidx];
+                if (sec_class_eq(a: tstate.class, b: .Text)
+                    && (rel.rel_type == elf64.R_X86_64_PC32 || rel.rel_type == elf64.R_X86_64_PLT32)) {
+                    const q = if (rel.addend + 4i64 >= 0i64) { UInt64.bit_cast(value: rel.addend + 4i64) } else { 0u64 };
+                    target_res.addr = mst.vaddr + mst.pieces.lookup_out_off(query: q);
+                    eff_addend = -4i64;
+                } else {
+                    const q = if (rel.addend >= 0i64) { UInt64.bit_cast(value: rel.addend) } else { 0u64 };
+                    target_res.addr = mst.vaddr + mst.pieces.lookup_out_off(query: q);
+                    eff_addend = 0i64;
+                }
             }
-            const delta = aligned_tls - target_res.addr;
-            if (delta > MAX_I32_U64) {
-                return .Err(.RelocationOverflow);
-            }
-            const tp_off = 0u64.wrapping_sub(other: delta);
-            const final_off = add_signed_u64(base: tp_off, addend: rel.addend);
+        }
+
+        if (rel.rel_type == elf64.R_X86_64_TPOFF32 || rel.rel_type == elf64.R_X86_64_DTPOFF32) {
+            const tp_off = compute_variant2_tpoff(lay: lay, tls_sym_addr: target_res.addr)?;
+            const final_off = add_signed_u64(base: tp_off, addend: eff_addend);
             write_signed_reloc32(buf: buf, patch_off: patch_off, bits: final_off)?;
+            ri++;
+            continue;
+        }
+        if (rel.rel_type == elf64.R_X86_64_TPOFF64 || rel.rel_type == elf64.R_X86_64_DTPOFF64) {
+            const tp_off = compute_variant2_tpoff(lay: lay, tls_sym_addr: target_res.addr)?;
+            const final_off = add_signed_u64(base: tp_off, addend: eff_addend);
+            write_reloc64(buf: buf, patch_off: patch_off, val: final_off)?;
+            ri++;
+            continue;
+        }
+        if (rel.rel_type == elf64.R_X86_64_DTPMOD64) {
+            write_reloc64(buf: buf, patch_off: patch_off, val: 1u64)?;
+            ri++;
+            continue;
+        }
+        if (rel.rel_type == elf64.R_X86_64_GOTTPOFF) {
+            const tp_off = compute_variant2_tpoff(lay: lay, tls_sym_addr: target_res.addr)?;
+            const final_off = add_signed_u64(base: tp_off, addend: eff_addend + 4i64);
+            switch (link_reloc.apply_tls_gottpoff_rewrite(buf: buf, patch_off: patch_off, final_tpoff: final_off)) {
+                case .Ok(_): {}
+                case .Err(e): { return .Err(map_reloc_err(e: e)); }
+            }
+            ri++;
+            continue;
+        }
+        if (rel.rel_type == elf64.R_X86_64_TLSGD) {
+            const tp_off = compute_variant2_tpoff(lay: lay, tls_sym_addr: target_res.addr)?;
+            const final_off = add_signed_u64(base: tp_off, addend: eff_addend + 4i64);
+            switch (link_reloc.apply_tls_gd_rewrite(buf: buf, patch_off: patch_off, final_tpoff: final_off)) {
+                case .Ok(_): {}
+                case .Err(e): { return .Err(map_reloc_err(e: e)); }
+            }
             ri++;
             continue;
         }
@@ -3214,7 +4811,7 @@ function apply_object_relocations(
             }
         }
 
-        const target_addr = add_signed_u64(base: target_res.addr, addend: rel.addend);
+        const target_addr = add_signed_u64(base: target_res.addr, addend: eff_addend);
         if (rel.rel_type == elf64.R_X86_64_PC32 || rel.rel_type == elf64.R_X86_64_PLT32) {
             write_signed_reloc32(buf: buf, patch_off: patch_off, bits: target_addr.wrapping_sub(other: place_vaddr))?;
         } else if (rel.rel_type == elf64.R_X86_64_64) {
@@ -3226,7 +4823,7 @@ function apply_object_relocations(
         } else if (rel.rel_type == elf64.R_X86_64_PC64) {
             write_reloc64(buf: buf, patch_off: patch_off, val: target_addr.wrapping_sub(other: place_vaddr))?;
         } else if (rel.rel_type == elf64.R_X86_64_32) {
-            write_unsigned_reloc32(buf: buf, patch_off: patch_off, sym_addr: target_res.addr, addend: rel.addend)?;
+            write_unsigned_reloc32(buf: buf, patch_off: patch_off, sym_addr: target_res.addr, addend: eff_addend)?;
         } else if (rel.rel_type == elf64.R_X86_64_32S) {
             write_signed_reloc32(buf: buf, patch_off: patch_off, bits: target_addr)?;
         } else {
@@ -3248,6 +4845,8 @@ type RelocApplyWork struct {
     objects: *const collections.Vec<LinkObject>
     lay: *LinkLayout
     globals: *const SymMap
+    pre_syms: *const SymMap
+    img_small: Bool
     slots: []RelocObjectSlot
     start: USize
     stride: USize
@@ -3267,6 +4866,8 @@ function apply_relocs_worker(arg: USize) {
             oi: oi,
             lay: w.lay,
             globals: w.globals,
+            pre_syms: w.pre_syms,
+            img_small: w.img_small,
             pie_relocs: &sl.pie_relocs,
         )) {
             case .Ok(value: _): {}
@@ -3284,8 +4885,10 @@ function apply_all_relocations(
     objects: *const collections.Vec<LinkObject>,
     lay: *LinkLayout,
     globals: *const SymMap,
+    pre_syms: *const SymMap,
     pie_relocs: *collections.Vec<RelativeReloc>,
 ): result.Result<Void, LinkError> {
+    const img_small = estimate_loadable_size_small(objects: objects);
     const n_objs = objects.len();
     var total_relocs = 0usize;
     var count_i = 0usize;
@@ -3329,6 +4932,8 @@ function apply_all_relocations(
                 objects: objects,
                 lay: lay,
                 globals: globals,
+                pre_syms: pre_syms,
+                img_small: img_small,
                 slots: slots.as_mut_slice(),
                 start: wi,
                 stride: nw,
@@ -3374,7 +4979,7 @@ function apply_all_relocations(
     var oi = 0usize;
     for (oi < n_objs) {
         const obj = &objects.as_slice()[oi];
-        apply_object_relocations(alloc: alloc, obj: obj, oi: oi, lay: lay, globals: globals, pie_relocs: pie_relocs)?;
+        apply_object_relocations(alloc: alloc, obj: obj, oi: oi, lay: lay, globals: globals, pre_syms: pre_syms, img_small: img_small, pie_relocs: pie_relocs)?;
         oi++;
     }
     return .Ok(());
@@ -3917,18 +5522,19 @@ function collect_output_syms(
             const sym = &syms[si];
             if (!sym.name.is_empty() && !sym.is_undef() && !sym.is_abs && !sym.is_common
                 && sym.sym_type != elf64.STT_SECTION && USize(value: sym.shndx) < len(value: states)) {
-                const st = states[USize(value: sym.shndx)];
+                const st = &states[USize(value: sym.shndx)];
                 const skey = sec_class_output_name(c: st.class);
                 if (len(value: skey) > 0usize) {
                     var stype = sym.sym_type;
                     if (sec_class_eq(a: st.class, b: .Tdata) || sec_class_eq(a: st.class, b: .Tbss)) {
                         stype = elf64.STT_TLS;
                     }
+                    const sym_va = if (st.is_merged) { st.vaddr + st.pieces.lookup_out_off(query: sym.value) } else { st.vaddr + sym.value };
                     var n = collections.String.from_bytes(alloc: alloc, bytes: sym.name.as_bytes())?;
                     errdefer n.deinit(alloc: alloc);
                     const sk = collections.String.from_bytes(alloc: alloc, bytes: skey)?;
                     _ = out.push(alloc: alloc, value: OutSymEntry(
-                        name: n, vaddr: st.vaddr + sym.value, size: sym.size,
+                        name: n, vaddr: sym_va, size: sym.size,
                         bind: sym.bind, sym_type: stype, sec_key: sk,
                     ))?;
                 }
@@ -4088,11 +5694,296 @@ function build_split_debug(
     return builder.finish_into(alloc: alloc);
 }
 
+type DebugInputPlacement struct {
+    has_debug: Bool
+    merged_idx: USize
+    out_off: UInt64
+    is_str_merged: Bool
+    pieces: MergePieceMap
+}
+
+implement DebugInputPlacement {
+    function init(): DebugInputPlacement {
+        return DebugInputPlacement(
+            has_debug: false,
+            merged_idx: 0usize,
+            out_off: 0u64,
+            is_str_merged: false,
+            pieces: MergePieceMap.init(),
+        );
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.pieces.deinit(alloc: alloc);
+    }
+}
+
+function is_non_alloc_debug_section(psec: *const elf64.ParsedSection): Bool {
+    return (psec.flags & elf64.SHF_ALLOC) == 0u64
+        && psec.sh_type != elf64.SHT_NOBITS
+        && psec.sh_type != elf64.SHT_RELA
+        && !psec.data.is_empty()
+        && slices.starts_with(haystack: psec.name.as_bytes(), prefix: ".debug_");
+}
+
+function find_or_create_extra_sec(
+    alloc: mem.Allocator,
+    out_secs: *collections.Vec<ExtraSection>,
+    name: []const Byte,
+    align: UInt64,
+): result.Result<USize, mem.AllocError> {
+    var i = 0usize;
+    for (i < out_secs.len()) {
+        if (out_secs.as_slice()[i].name.eq_bytes(other: name)) {
+            if let .Some(ep) = out_secs.get_mut_ptr(index: i) {
+                ep.align = max_u64(a: ep.align, b: align);
+            }
+            return .Ok(i);
+        }
+        i++;
+    }
+    const idx = out_secs.len();
+    const empty_b: []const Byte = "";
+    const es = ExtraSection.init(alloc: alloc, name: name, data: empty_b, align: max_u64(a: align, b: 1u64))?;
+    _ = out_secs.push(alloc: alloc, value: es)?;
+    return .Ok(idx);
+}
+
+function build_merged_extra_and_debug_sections(
+    alloc: mem.Allocator,
+    objects: *const collections.Vec<LinkObject>,
+    globals: *const SymMap,
+    opts: *const LinkOptions,
+): result.Result<collections.Vec<ExtraSection>, LinkError> {
+    var merged = collections.vec_empty<ExtraSection>();
+    errdefer {
+        var i = 0usize;
+        for (i < merged.len()) {
+            if let .Some(s) = merged.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        merged.deinit(alloc: alloc);
+    }
+
+    const want_debug = (opts.strip is .None) || !opts.split_debug_path.is_empty();
+
+    // 1. Seed `merged` from `opts.extra_sections`
+    var ei = 0usize;
+    for (ei < opts.extra_sections.len()) {
+        const es = &opts.extra_sections.as_slice()[ei];
+        const is_dbg = slices.starts_with(haystack: es.name.as_bytes(), prefix: ".debug_");
+        if (!is_dbg || want_debug) {
+            const copy_es = ExtraSection.init(alloc: alloc, name: es.name.as_bytes(), data: es.data.as_slice(), align: es.align)?;
+            _ = merged.push(alloc: alloc, value: copy_es)?;
+        }
+        ei++;
+    }
+
+    if (!want_debug) {
+        return .Ok(merged);
+    }
+
+    // Check if any input object actually contains non-alloc `.debug_*` sections
+    var has_obj_debug = false;
+    var obj_sec_base = collections.vec_empty<USize>();
+    defer obj_sec_base.deinit(alloc: alloc);
+    var total_secs = 0usize;
+    var oi = 0usize;
+    for (oi < objects.len()) {
+        _ = obj_sec_base.push(alloc: alloc, value: total_secs)?;
+        const secs = objects.as_slice()[oi].parsed.sections.as_slice();
+        total_secs += len(value: secs);
+        var si = 0usize;
+        for (si < len(value: secs)) {
+            if (is_non_alloc_debug_section(psec: &secs[si])) {
+                has_obj_debug = true;
+            }
+            si++;
+        }
+        oi++;
+    }
+    if (!has_obj_debug) {
+        return .Ok(merged);
+    }
+
+    var placements = collections.vec_empty<DebugInputPlacement>();
+    defer {
+        var pi = 0usize;
+        for (pi < placements.len()) {
+            if let .Some(p) = placements.get_mut_ptr(index: pi) { p.deinit(alloc: alloc); }
+            pi++;
+        }
+        placements.deinit(alloc: alloc);
+    }
+    var pi0 = 0usize;
+    for (pi0 < total_secs) {
+        _ = placements.push(alloc: alloc, value: DebugInputPlacement.init())?;
+        pi0++;
+    }
+
+    // 2. Merge input `.debug_*` sections (with `SHF_MERGE | SHF_STRINGS` deduplication for `.debug_str` / `.debug_line_str`)
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const secs = objects.as_slice()[oi].parsed.sections.as_slice();
+        const sbase = obj_sec_base.as_slice()[oi];
+        var si = 0usize;
+        for (si < len(value: secs)) {
+            const psec = &secs[si];
+            if (is_non_alloc_debug_section(psec: psec)) {
+                const midx = find_or_create_extra_sec(alloc: alloc, out_secs: &merged, name: psec.name.as_bytes(), align: psec.align)?;
+                const mptr = merged.get_mut_ptr(index: midx).expect(message: "mptr");
+                const pl = placements.get_mut_ptr(index: sbase + si).expect(message: "pl");
+                pl.has_debug = true;
+                pl.merged_idx = midx;
+
+                const raw = psec.data.as_slice();
+                const is_mstr = (psec.flags & (elf64.SHF_MERGE | elf64.SHF_STRINGS)) == (elf64.SHF_MERGE | elf64.SHF_STRINGS)
+                    && psec.entsize <= 1u64
+                    && raw[len(value: raw) - 1usize] == 0u8;
+                if (is_mstr) {
+                    pl.is_str_merged = true;
+                    pl.out_off = 0u64;
+                    var pos = 0usize;
+                    for (pos < len(value: raw)) {
+                        var nul = pos;
+                        for (nul < len(value: raw) && raw[nul] != 0u8) { nul++; }
+                        const needle = raw[pos:nul + 1usize]; // includes trailing NUL so match is NUL-terminated!
+                        var found_off = option.Option<UInt64>.None;
+                        if (mptr.data.len() >= len(value: needle)) {
+                            if let .Some(idx_in_buf) = slices.index_of(haystack: mptr.data.as_slice(), needle: needle) {
+                                found_off = .Some(UInt64(value: idx_in_buf));
+                            }
+                        }
+                        var out_off = 0u64;
+                        switch (found_off) {
+                            case .Some(value: fo): { out_off = fo; }
+                            case .None: {
+                                out_off = UInt64(value: mptr.data.len());
+                                _ = mptr.data.extend_from_slice(alloc: alloc, slice: needle)?;
+                            }
+                        }
+                        _ = pl.pieces.in_offs.push(alloc: alloc, value: UInt64(value: pos))?;
+                        _ = pl.pieces.end_offs.push(alloc: alloc, value: UInt64(value: nul + 1usize))?;
+                        _ = pl.pieces.out_offs.push(alloc: alloc, value: out_off)?;
+                        pos = nul + 1usize;
+                    }
+                } else {
+                    elf64.pad_vec_to(out: &mptr.data, alloc: alloc, align: max_u64(a: psec.align, b: 1u64))?;
+                    pl.out_off = UInt64(value: mptr.data.len());
+                    _ = mptr.data.extend_from_slice(alloc: alloc, slice: raw)?;
+                }
+            }
+            si++;
+        }
+        oi++;
+    }
+
+    // 3. Apply static `.rela.debug_*` relocations (never emitting `.rela.dyn`; GC-discarded targets resolve to tombstone `0`)
+    oi = 0usize;
+    for (oi < objects.len()) {
+        const obj = &objects.as_slice()[oi];
+        const rels = obj.parsed.relocs.as_slice();
+        const syms = obj.parsed.symbols.as_slice();
+        const states = obj.sec_states.as_slice();
+        const sbase = obj_sec_base.as_slice()[oi];
+        var ri = 0usize;
+        for (ri < len(value: rels)) {
+            const rel = rels[ri];
+            if (rel.rel_type != elf64.R_X86_64_NONE && rel.target_sec < obj.parsed.sections.len()) {
+                const pl = &placements.as_slice()[sbase + rel.target_sec];
+                if (pl.has_debug && !pl.is_str_merged) {
+                    if (USize(value: rel.sym_idx) >= len(value: syms)) {
+                        return .Err(.InvalidObject);
+                    }
+                    const rw = reloc_width(rel_type: rel.rel_type);
+                    if (rw == 0u64) {
+                        return .Err(.InvalidObject);
+                    }
+                    const mptr = merged.get_mut_ptr(index: pl.merged_idx).expect(message: "mptr");
+                    const patch_u64 = pl.out_off + rel.offset;
+                    if (patch_u64 > UInt64(value: mptr.data.len()) || rw > UInt64(value: mptr.data.len()) - patch_u64) {
+                        return .Err(.InvalidObject);
+                    }
+                    const patch_off = USize(value: patch_u64);
+                    const sym = &syms[USize(value: rel.sym_idx)];
+
+                    var target_val = 0u64;
+                    var eff_addend = rel.addend;
+                    var is_tombstone = false;
+
+                    if (sym.bind == elf64.STB_LOCAL) {
+                        if (sym.is_abs) {
+                            target_val = sym.value;
+                        } else if (sym.is_undef() || sym.is_common || USize(value: sym.shndx) >= obj.parsed.sections.len()) {
+                            is_tombstone = true;
+                        } else {
+                            const ts_idx = USize(value: sym.shndx);
+                            const tgt_pl = &placements.as_slice()[sbase + ts_idx];
+                            if (tgt_pl.has_debug) {
+                                if (tgt_pl.is_str_merged) {
+                                    if (sym.sym_type == elf64.STT_SECTION) {
+                                        const q = if (rel.addend >= 0i64) { UInt64.bit_cast(value: rel.addend) } else { 0u64 };
+                                        target_val = tgt_pl.pieces.lookup_out_off(query: q);
+                                        eff_addend = 0i64;
+                                    } else {
+                                        target_val = tgt_pl.pieces.lookup_out_off(query: sym.value);
+                                    }
+                                } else {
+                                    target_val = if (sym.sym_type == elf64.STT_SECTION) { tgt_pl.out_off } else { tgt_pl.out_off + sym.value };
+                                }
+                            } else if (ts_idx < len(value: states) && !sec_class_eq(a: states[ts_idx].class, b: .Ignore)) {
+                                const sv = symbol_vaddr(obj: obj, sym: sym)?;
+                                if (sv.found) { target_val = sv.vaddr; } else { is_tombstone = true; }
+                            } else {
+                                // Target section was stripped by COMDAT / `--gc-sections` -> LLD DWARF tombstone `0`
+                                is_tombstone = true;
+                            }
+                        }
+                    } else {
+                        const gfound = globals.get(alloc: alloc, name: sym.name.as_bytes())?;
+                        switch (gfound) {
+                            case .Some(value: gs): { target_val = gs.vaddr; }
+                            case .None: {
+                                // Global symbol stripped by `--gc-sections` or undefined weak -> tombstone `0`
+                                is_tombstone = true;
+                            }
+                        }
+                    }
+
+                    if (is_tombstone) {
+                        target_val = 0u64;
+                        eff_addend = 0i64;
+                    }
+
+                    const buf = mptr.data.as_mut_slice();
+                    const final_v = add_signed_u64(base: target_val, addend: eff_addend);
+                    if (rel.rel_type == elf64.R_X86_64_64) {
+                        write_reloc64(buf: buf, patch_off: patch_off, val: final_v)?;
+                    } else if (rel.rel_type == elf64.R_X86_64_32) {
+                        write_unsigned_reloc32(buf: buf, patch_off: patch_off, sym_addr: target_val, addend: eff_addend)?;
+                    } else if (rel.rel_type == elf64.R_X86_64_32S) {
+                        write_signed_reloc32(buf: buf, patch_off: patch_off, bits: final_v)?;
+                    } else if (rel.rel_type == elf64.R_X86_64_PC32 || rel.rel_type == elf64.R_X86_64_PLT32) {
+                        write_signed_reloc32(buf: buf, patch_off: patch_off, bits: final_v.wrapping_sub(other: patch_u64))?;
+                    } else if (rel.rel_type == elf64.R_X86_64_PC64) {
+                        write_reloc64(buf: buf, patch_off: patch_off, val: final_v.wrapping_sub(other: patch_u64))?;
+                    }
+                }
+            }
+            ri++;
+        }
+        oi++;
+    }
+
+    return .Ok(merged);
+}
+
 function finalize_executable(
     alloc: mem.Allocator,
     lay: *LinkLayout,
     entry_vaddr: UInt64,
     objects: *const collections.Vec<LinkObject>,
+    globals: *const SymMap,
     opts: *const LinkOptions,
 ): result.Result<LinkOutput, LinkError> {
     const digest = compute_build_id(lay: lay, entry_vaddr: entry_vaddr);
@@ -4138,6 +6029,18 @@ function finalize_executable(
         syms.deinit(alloc: alloc);
     }
 
+    var merged_extras = build_merged_extra_and_debug_sections(
+        alloc: alloc, objects: objects, globals: globals, opts: opts,
+    )?;
+    defer {
+        var mei = 0usize;
+        for (mei < merged_extras.len()) {
+            if let .Some(me) = merged_extras.get_mut_ptr(index: mei) { me.deinit(alloc: alloc); }
+            mei++;
+        }
+        merged_extras.deinit(alloc: alloc);
+    }
+
     var split_opt = option.Option<collections.Vec<Byte>>.None;
     var debuglink = collections.vec_empty<Byte>();
     defer debuglink.deinit(alloc: alloc);
@@ -4146,7 +6049,7 @@ function finalize_executable(
         var sd = build_split_debug(
             alloc: alloc, lay: lay, entry_vaddr: entry_vaddr,
             build_id_note: bid_note[0usize:36usize], syms: syms.as_slice(),
-            extra_secs: opts.extra_sections.as_slice(),
+            extra_secs: merged_extras.as_slice(),
         )?;
         const crc = hash.crc32(data: sd.as_slice());
         debuglink = encode_gnu_debuglink(alloc: alloc, path: opts.split_debug_path.as_bytes(), crc: crc)?;
@@ -4182,8 +6085,8 @@ function finalize_executable(
         noi++;
     }
 
-    // Append extra sections (skip .sframe if already allocated, skip .debug_* if stripped or split)
-    const extras = opts.extra_sections.as_slice();
+    // Append extra + merged external `.debug_*` sections (skip .sframe if already allocated, skip .debug_* if stripped or split)
+    const extras = merged_extras.as_slice();
     var ei = 0usize;
     for (ei < len(value: extras)) {
         const es = &extras[ei];

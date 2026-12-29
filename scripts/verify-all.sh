@@ -646,6 +646,50 @@ function main(): Int32 {
           and "dead_func" not in gc_syms
           and run([gc_bin]).returncode == 0)
 
+    # Safe ICF + SHF_MERGE string tail-merging + .eh_frame CIE deduplication gate
+    icf_src = os.path.join(TMP, "icf_merge.tmznr")
+    open(icf_src, "w").write(
+        '@noinline\nfunction icf_fold_a(x: Int32): Int32 { return x * 13i32 + 7i32; }\n'
+        '@noinline\nfunction icf_fold_b(x: Int32): Int32 { return x * 13i32 + 7i32; }\n'
+        '@noinline\nfunction icf_addr_a(x: Int32): Int32 { return x * 19i32 + 3i32; }\n'
+        '@noinline\nfunction icf_addr_b(x: Int32): Int32 { return x * 19i32 + 3i32; }\n'
+        'function call_fn(f: function(x: Int32): Int32, v: Int32): Int32 { return f(x: v); }\n'
+        'function main(): Int32 {\n'
+        '    const s1 = "temzunari_tail_merge_anchor";\n'
+        '    const s2 = "tail_merge_anchor";\n'
+        '    const r = icf_fold_a(x: 1i32) + icf_fold_b(x: 1i32) + call_fn(f: icf_addr_a, v: 1i32) - call_fn(f: icf_addr_b, v: 1i32);\n'
+        '    return r + Int32.truncate(value: len(value: s1) - len(value: s2)) - 50i32;\n'
+        '}\n'
+    )
+    icf_bin = os.path.join(TMP, "icf_bin")
+    r_icf = run([BIN, "compile", icf_src, "-o", icf_bin, "--mode=release-safe", "--sframe", f"--jobs={BUDGET}"])
+    icf_syms_txt = run(["readelf", "-sW", icf_bin]).stdout.decode() if r_icf.returncode == 0 else ""
+    def find_sym_va(txt, sub):
+        for ln in txt.splitlines():
+            parts = ln.split()
+            if len(parts) >= 8 and sub in parts[-1]:
+                try:
+                    return int(parts[1], 16)
+                except ValueError:
+                    pass
+        return None
+    va_fa = find_sym_va(icf_syms_txt, "icf_ufold_ua")
+    va_fb = find_sym_va(icf_syms_txt, "icf_ufold_ub")
+    va_aa = find_sym_va(icf_syms_txt, "icf_uaddr_ua")
+    va_ab = find_sym_va(icf_syms_txt, "icf_uaddr_ub")
+    icf_frames = run(["readelf", "--debug-dump=frames", icf_bin]).stdout.decode() if r_icf.returncode == 0 else ""
+    cie_headers = [ln for ln in icf_frames.splitlines() if " CIE" in ln and ln.strip().endswith("CIE")]
+    icf_raw = open(icf_bin, "rb").read() if r_icf.returncode == 0 else b""
+    tail_count = icf_raw.count(b"tail_merge_anchor")
+    check("Safe ICF (non-addr folded, addr distinct) + SHF_MERGE tail-merge + 1 CIE",
+          r_icf.returncode == 0
+          and va_fa is not None and va_fa == va_fb
+          and va_aa is not None and va_ab is not None and va_aa != va_ab
+          and len(cie_headers) == 1
+          and tail_count == 1
+          and run([icf_bin]).returncode == 0,
+          f"fold=({va_fa},{va_fb}) addr=({va_aa},{va_ab}) cies={len(cie_headers)} tail_count={tail_count}")
+
     sd_bin = os.path.join(TMP, "sd_bin")
     sd_dbg = os.path.join(TMP, "sd_bin.debug")
     r = run([BIN, "compile", sec_src, "-o", sd_bin, "--mode=release-safe", "-g", f"--split-debug={sd_dbg}", f"--remap-path-prefix={TMP}=/remapped", f"--jobs={BUDGET}"])
