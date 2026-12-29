@@ -435,6 +435,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=budget) as ex:
 for mode in modes:
     mres = [r for r in res if r[2] == mode]
     passed = sum(1 for s, *_ in mres if s == "pass")
+    skipped = sum(1 for s, *_ in mres if s == "skip")
     failed = [(p, msg) for s, p, _, msg, _ in mres if s == "fail"]
     nodir = [p for s, p, _, _, _ in mres if s == "skip_nodir"]
     note = f" ({len(nodir)} helper/no-directive files)" if nodir else ""
@@ -442,6 +443,10 @@ for mode in modes:
     if failed:
         for p, msg in failed:
             print(f"    FAIL {p}: {msg}")
+        sys.exit(1)
+    min_pass = 135 if mode == "release-fast" else 160
+    if passed < min_pass or (passed + skipped) < 160:
+        print(f"    FAIL [{mode}]: expected >=160 active E2E specs (passed={passed}, skipped={skipped})", file=sys.stderr)
         sys.exit(1)
 
 if len(modes) >= 2:
@@ -604,9 +609,31 @@ function main(): Int32 {
 
     can_src = os.path.join(TMP, "canary.tmznr")
     open(can_src, "w").write("import builtin;\nfunction smash_canary(): Int32 { var buf: [8usize]UInt64; buf[0usize] = 1u64; const mp = builtin.ptr_from_addr<UInt64>(addr: builtin.slice_ptr<UInt64>(slice: buf[0usize:8usize])); var i = 0usize; for (i < 16usize) { mp[i] = 0xdeadbeefcafebabeu64; i++; } return 0i32; }\nfunction main(): Int32 { return smash_canary(); }\n")
-    can_bin = os.path.join(TMP, "can_bin")
-    r = run([BIN, "compile", can_src, "-o", can_bin, "--mode=release-safe", "--stack-protector", f"--jobs={BUDGET}"])
-    check("Stack Protector Canary smash abort (rc==134)", r.returncode == 0 and run([can_bin]).returncode == 134)
+    # Verify Stack Canary is enabled BY DEFAULT (without --stack-protector) in debug and release-safe,
+    # and omitted in release-fast and when --no-stack-protector is passed!
+    for cmode in ["debug", "release-safe"]:
+        cbin = os.path.join(TMP, f"can_def_{cmode}")
+        rc_can = run([BIN, "compile", can_src, "-o", cbin, f"--mode={cmode}", f"--jobs={BUDGET}"])
+        cdis = run(["objdump", "-d", cbin]).stdout.decode() if rc_can.returncode == 0 else ""
+        check(f"Default Stack Canary ({cmode}: %fs:0x28 + __stack_chk_fail + rc==134)",
+              rc_can.returncode == 0 and "%fs:0x28" in cdis and "__stack_chk_fail" in cdis and run([cbin]).returncode == 134)
+    cbin_fast = os.path.join(TMP, "can_fast")
+    rc_fast = run([BIN, "compile", can_src, "-o", cbin_fast, "--mode=release-fast", f"--jobs={BUDGET}"])
+    cbin_off = os.path.join(TMP, "can_off")
+    rc_off = run([BIN, "compile", can_src, "-o", cbin_off, "--mode=release-safe", "--no-stack-protector", f"--jobs={BUDGET}"])
+    def fn_disasm(elf_p, sym_sub):
+        lines = run(["objdump", "-d", elf_p]).stdout.decode().splitlines()
+        out_l, active = [], False
+        for ln in lines:
+            if ln.endswith(">:"):
+                active = sym_sub in ln
+            if active:
+                out_l.append(ln)
+        return "\n".join(out_l)
+    check("Stack Canary omitted in release-fast & --no-stack-protector",
+          rc_fast.returncode == 0 and rc_off.returncode == 0
+          and "%fs:0x28" not in fn_disasm(cbin_fast, "smash_ucanary")
+          and "%fs:0x28" not in fn_disasm(cbin_off, "smash_ucanary"))
 
     gc_src = os.path.join(TMP, "gc.tmznr")
     open(gc_src, "w").write('function dead_func(): Int32 { const s = "DEAD_PAYLOAD_SHOULD_BE_STRIPPED_99999"; return Int32.truncate(value: len(value: s)); }\nfunction live_func(): Int32 { return 7i32; }\nfunction main(): Int32 { return live_func() - 7i32; }\n')
@@ -724,29 +751,112 @@ function main(): Int32 {
     dt = time.monotonic() - t0
     check("50k LOC compile <= 60s + exit==0", r.returncode == 0 and dt <= 60.0 and run([big_bin]).returncode == 0, f"{dt:.2f}s")
 
-    core_mods = ["std/core.tmznr", "std/option.tmznr", "std/result.tmznr", "std/slices.tmznr", "std/hash.tmznr", "std/encoding.tmznr", "std/parse.tmznr"]
-    bad = [
-        (cm, fb)
-        for cm in core_mods if os.path.exists(cm)
-        for fb in ["import std.os", "import std.fs", "import std.net", "import std.process", "import std.thread", "import std.heap"]
-        if fb in open(cm).read()
-    ]
-    check("std 3-layer boundary", len(bad) == 0, str(bad))
+    # 5,000-function synthetic compile + link scalability & peak RSS regression gate
+    fn5k_src = os.path.join(TMP, "synth5k.tmznr")
+    with open(fn5k_src, "w") as f:
+        for i in range(5000):
+            prev_call = f"fn_{i - 1}(x: x ^ {i}i64)" if (i > 0 and i % 5 != 0) else f"(x + {i}i64)"
+            f.write(
+                f"function fn_{i}(x: Int64): Int64 {{\n"
+                f"    var a = {prev_call};\n"
+                f"    var b = (a ^ 0x55i64) + {(i & 31) + 1}i64;\n"
+                f"    return (a + b) & 0x7fffi64;\n"
+                f"}}\n"
+            )
+        f.write("function main(): Int32 {\n    var acc: Int64 = 0i64;\n")
+        for i in range(4, 5000, 25):
+            f.write(f"    acc = (acc + fn_{i}(x: {i}i64)) & 0xffffi64;\n")
+        f.write("    return if (acc >= 0i64) { 0i32 } else { 1i32 };\n}\n")
+    fn5k_bin = os.path.join(TMP, "synth5k_bin")
+    import threading
+    t0_5k = time.monotonic()
+    p5k = subprocess.Popen([BIN, "compile", fn5k_src, "-o", fn5k_bin, "--mode=release-safe", "-g", "--sframe", f"--jobs={BUDGET}"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    peak_kb = [0]
+    def poll_rss():
+        st_path = f"/proc/{p5k.pid}/status"
+        while p5k.poll() is None:
+            try:
+                for ln in open(st_path):
+                    if ln.startswith(("VmHWM:", "VmRSS:")):
+                        kb = int(ln.split()[1])
+                        if kb > peak_kb[0]:
+                            peak_kb[0] = kb
+            except OSError:
+                break
+            time.sleep(0.02)
+    mon = threading.Thread(target=poll_rss, daemon=True)
+    mon.start()
+    out5k, err5k = p5k.communicate(timeout=90)
+    mon.join(timeout=1.0)
+    dt_5k = time.monotonic() - t0_5k
+    peak_mib = peak_kb[0] / 1024.0
+    check("5,000-function compile+link (-g --sframe) <= 60s & peak RSS <= 2048 MiB",
+          p5k.returncode == 0 and dt_5k <= 60.0 and peak_mib <= 2048.0 and run([fn5k_bin]).returncode == 0,
+          f"{dt_5k:.2f}s, peak_rss={peak_mib:.1f} MiB")
+
+    # Full 34-module `std/*.tmznr` 3-layer dependency boundary verification (Core 16, Alloc 4, OS/IO 14)
+    import glob as _glob
+    CORE_MODS = {
+        "atomic", "bits", "core", "encoding", "hash", "iter", "macro", "math",
+        "mmio", "option", "parse", "rand", "range", "result", "toml", "utf8",
+    }
+    ALLOC_MODS = {"mem", "path", "slices", "collections"}
+    OS_MODS = {
+        "cli", "fmt", "fs", "heap", "io", "json", "net", "os",
+        "process", "start", "sync", "testing", "thread", "time",
+    }
+    ALL_KNOWN_MODS = CORE_MODS | ALLOC_MODS | OS_MODS
+    discovered_mods = {os.path.splitext(os.path.basename(p))[0] for p in _glob.glob("std/*.tmznr")}
+    unclassified = sorted(discovered_mods ^ ALL_KNOWN_MODS)
+    layer_violations = []
+    if unclassified:
+        layer_violations.append(("unclassified_or_missing_std_mods", unclassified))
+    for mod in sorted(discovered_mods):
+        src_txt = open(f"std/{mod}.tmznr", encoding="utf-8").read()
+        imps = re.findall(r"^\s*import\s+([A-Za-z0-9_.]+)\s*;", src_txt, flags=re.MULTILINE)
+        for imp in imps:
+            if imp == "builtin":
+                continue
+            if not imp.startswith("std."):
+                layer_violations.append((mod, f"non-std import {imp}"))
+                continue
+            dep = imp.split(".", 1)[1]
+            if mod in CORE_MODS and dep not in CORE_MODS:
+                layer_violations.append((mod, f"Core Layer imported non-Core {imp}"))
+            elif mod in ALLOC_MODS and dep not in (CORE_MODS | ALLOC_MODS):
+                layer_violations.append((mod, f"Alloc Layer imported OS/IO {imp}"))
+            elif dep not in ALL_KNOWN_MODS:
+                layer_violations.append((mod, f"unknown std dependency {imp}"))
+    check("Full 34-module std 3-layer boundary (Core 16 / Alloc 4 / OS 14)",
+          len(layer_violations) == 0,
+          f"{len(discovered_mods)} modules verified" if not layer_violations else str(layer_violations))
 
     def frame(obj):
         b = json.dumps(obj).encode("utf-8")
         return f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+    lsp_doc_uri = "file:///tmp/lsp_verify.tmznr"
+    lsp_doc_txt = (
+        "import std.io;\n"
+        "function add(a: Int32, b: Int32): Int32 { return a + b; }\n"
+        "function broken(): Int32 { return missing_ident_xyz; }\n"
+    )
     msgs = b"".join([
         frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}}),
         frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
-        frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///tmp/d.tmznr", "languageId": "temzunari", "version": 1, "text": "function add(a: Int32, b: Int32): Int32 { return a + b; }\n"}}}),
-        frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///tmp/d.tmznr"}, "position": {"line": 0, "character": 10}}}),
-        frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None}),
+        frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": lsp_doc_uri, "languageId": "temzunari", "version": 1, "text": lsp_doc_txt}}}),
+        frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": lsp_doc_uri}, "position": {"line": 1, "character": 10}}}),
+        frame({"jsonrpc": "2.0", "id": 3, "method": "textDocument/completion", "params": {"textDocument": {"uri": lsp_doc_uri}, "position": {"line": 1, "character": 50}}}),
+        frame({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": {"textDocument": {"uri": lsp_doc_uri}, "position": {"line": 0, "character": 11}}}),
+        frame({"jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": lsp_doc_uri}}}),
+        frame({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 999}}),
+        frame({"jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": None}),
         frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
     ])
     lr = run([LSP], input_bytes=msgs)
     lraw = lr.stdout
     lsp_msgs = {}
+    lsp_notifs = []
     pos = 0
     while pos < len(lraw):
         hdr_end = lraw.find(b"\r\n\r\n", pos)
@@ -764,14 +874,37 @@ function main(): Int32 {
         obj = json.loads(lraw[body_start:body_end].decode("utf-8"))
         if "id" in obj:
             lsp_msgs[obj["id"]] = obj
+        else:
+            lsp_notifs.append(obj)
         pos = body_end
+
+    pub_diags = [n for n in lsp_notifs if n.get("method") == "textDocument/publishDiagnostics"]
+    diag_has_err = any(len(n.get("params", {}).get("diagnostics", [])) >= 1 for n in pub_diags)
+    hover_txt = json.dumps(lsp_msgs.get(2, {}).get("result", {}))
+    comp_res = lsp_msgs.get(3, {}).get("result")
+    comp_items = comp_res.get("items", []) if isinstance(comp_res, dict) else (comp_res if isinstance(comp_res, list) else [])
+    def_res = lsp_msgs.get(4, {}).get("result")
+    def_uri = ""
+    if isinstance(def_res, dict):
+        def_uri = def_res.get("uri", "")
+    elif isinstance(def_res, list) and def_res:
+        def_uri = def_res[0].get("uri", "")
+    def_path = def_uri[len("file://"):] if def_uri.startswith("file://") else ""
+    def_disk_ok = def_path.endswith("/std/io.tmznr") and os.path.isfile(def_path)
+    syms_txt = json.dumps(lsp_msgs.get(5, {}).get("result", []))
+
     lsp_ok = (
         lr.returncode == 0
-        and 1 in lsp_msgs and "error" not in lsp_msgs[1] and lsp_msgs[1].get("result") is not None
-        and 2 in lsp_msgs and "error" not in lsp_msgs[2] and lsp_msgs[2].get("result") is not None
-        and 3 in lsp_msgs and "error" not in lsp_msgs[3]
+        and all(i in lsp_msgs and "error" not in lsp_msgs[i] for i in (1, 2, 3, 4, 5, 6))
+        and diag_has_err
+        and "add" in hover_txt and "Int32" in hover_txt
+        and len(comp_items) >= 1
+        and def_disk_ok
+        and "add" in syms_txt and "broken" in syms_txt
     )
-    check("temzunari-lsp JSON-RPC smoke (no error responses)", lsp_ok, str(lsp_msgs))
+    check("temzunari-lsp expanded JSON-RPC E2E (diagnostics, hover, completion, std definition, symbols, cancel)",
+          lsp_ok,
+          f"def_uri={def_uri} comp={len(comp_items)}" if lsp_ok else f"notifs={pub_diags} msgs={lsp_msgs}")
 
     if fails:
         sys.exit(1)
