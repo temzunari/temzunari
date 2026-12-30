@@ -1,0 +1,656 @@
+//! Pure-Temzunari ELF64 executable/DYN binary inspector (`tmz_binfmt.elf64_image`).
+//! Parses ELF64 headers, Program Headers (`PT_INTERP`, `PT_GNU_RELRO`, `PT_GNU_PROPERTY`,
+//! `PT_GNU_STACK`, `PT_TLS`, `PT_DYNAMIC`), Section Headers (preserving `sh_addr`),
+//! `.symtab` symbols, Intel CET `IBT|SHSTK` notes + `endbr64` prologues, VTable `RELRO`
+//! bounds, DWARF 5 CU/DIE/line/names headers, `.eh_frame` CIE/FDE records, `.sframe` V3
+//! signed PC-rel sorted FDEs & 5-byte `sframe_func_desc_attr` sums, and `.gnu_debuglink`.
+
+import std.collections;
+import std.encoding;
+import std.mem;
+import std.option;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_binfmt.dwarf5_sframe;
+import tmz_binfmt.elf64;
+
+public const PT_INTERP: UInt32 = 3u32;
+
+public type ImagePhdr struct {
+    public p_type: UInt32
+    public p_flags: UInt32
+    public p_offset: UInt64
+    public p_vaddr: UInt64
+    public p_filesz: UInt64
+    public p_memsz: UInt64
+    public p_align: UInt64
+}
+
+public type ImageShdr struct {
+    public name: collections.String
+    public sh_type: UInt32
+    public sh_flags: UInt64
+    public sh_addr: UInt64
+    public sh_offset: UInt64
+    public sh_size: UInt64
+    public sh_link: UInt32
+    public sh_info: UInt32
+    public sh_addralign: UInt64
+    public sh_entsize: UInt64
+}
+
+implement ImageShdr {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+    }
+}
+
+public type ImageSym struct {
+    public name: collections.String
+    public st_info: UInt8
+    public st_other: UInt8
+    public st_shndx: UInt16
+    public st_value: UInt64
+    public st_size: UInt64
+}
+
+implement ImageSym {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+    }
+
+    public function sym_type(self: *const Self): UInt8 {
+        return self.st_info & 0xfu8;
+    }
+
+    public function sym_bind(self: *const Self): UInt8 {
+        return self.st_info >> 4u8;
+    }
+}
+
+public type Elf64Image struct {
+    public raw: []const Byte
+    public e_type: UInt16
+    public e_machine: UInt16
+    public e_entry: UInt64
+    public phdrs: collections.Vec<ImagePhdr>
+    public shdrs: collections.Vec<ImageShdr>
+    public syms: collections.Vec<ImageSym>
+}
+
+implement Elf64Image {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.phdrs.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.shdrs.len()) {
+            if let .Some(s) = self.shdrs.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        self.shdrs.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.syms.len()) {
+            if let .Some(sym) = self.syms.get_mut_ptr(index: i) { sym.deinit(alloc: alloc); }
+            i++;
+        }
+        self.syms.deinit(alloc: alloc);
+    }
+
+    public function has_phdr(self: *const Self, p_type: UInt32): Bool {
+        var i = 0usize;
+        for (i < self.phdrs.len()) {
+            if (self.phdrs.as_slice()[i].p_type == p_type) { return true; }
+            i++;
+        }
+        return false;
+    }
+
+    public function find_phdr(self: *const Self, p_type: UInt32): option.Option<ImagePhdr> {
+        var i = 0usize;
+        for (i < self.phdrs.len()) {
+            const p = self.phdrs.as_slice()[i];
+            if (p.p_type == p_type) { return .Some(p); }
+            i++;
+        }
+        return .None;
+    }
+
+    public function find_section(self: *const Self, name: []const Byte): option.Option<ImageShdr> {
+        var i = 0usize;
+        for (i < self.shdrs.len()) {
+            const s = &self.shdrs.as_slice()[i];
+            if (s.name.as_bytes() == name) {
+                return .Some(ImageShdr(
+                    name: collections.String.init(),
+                    sh_type: s.sh_type,
+                    sh_flags: s.sh_flags,
+                    sh_addr: s.sh_addr,
+                    sh_offset: s.sh_offset,
+                    sh_size: s.sh_size,
+                    sh_link: s.sh_link,
+                    sh_info: s.sh_info,
+                    sh_addralign: s.sh_addralign,
+                    sh_entsize: s.sh_entsize,
+                ));
+            }
+            i++;
+        }
+        return .None;
+    }
+
+    public function section_bytes(self: *const Self, name: []const Byte): option.Option<[]const Byte> {
+        if let .Some(sh) = self.find_section(name: name) {
+            if (sh.sh_type == elf64.SHT_NOBITS) { return .None; }
+            const off = USize(value: sh.sh_offset);
+            const sz = USize(value: sh.sh_size);
+            if (off <= len(value: self.raw) && sz <= len(value: self.raw) - off) {
+                return .Some(self.raw[off:off + sz]);
+            }
+        }
+        return .None;
+    }
+
+    public function vaddr_slice(self: *const Self, vaddr: UInt64, size: UInt64): option.Option<[]const Byte> {
+        var i = 0usize;
+        for (i < self.phdrs.len()) {
+            const p = self.phdrs.as_slice()[i];
+            if (p.p_type == elf64.PT_LOAD && vaddr >= p.p_vaddr) {
+                const rel = vaddr - p.p_vaddr;
+                if (rel <= p.p_filesz && size <= p.p_filesz - rel) {
+                    const foff = USize(value: p.p_offset + rel);
+                    const fsz = USize(value: size);
+                    if (foff <= len(value: self.raw) && fsz <= len(value: self.raw) - foff) {
+                        return .Some(self.raw[foff:foff + fsz]);
+                    }
+                }
+            }
+            i++;
+        }
+        return .None;
+    }
+
+    public function verify_wx_and_nx_stack(self: *const Self): Bool {
+        var saw_gnu_stack = false;
+        var i = 0usize;
+        for (i < self.phdrs.len()) {
+            const p = self.phdrs.as_slice()[i];
+            if ((p.p_flags & (elf64.PF_W | elf64.PF_X)) == (elf64.PF_W | elf64.PF_X)) {
+                return false;
+            }
+            if (p.p_type == elf64.PT_GNU_STACK) {
+                saw_gnu_stack = true;
+                if ((p.p_flags & elf64.PF_X) != 0u32) { return false; }
+            }
+            i++;
+        }
+        return saw_gnu_stack;
+    }
+
+    public function cet_feature_bits(self: *const Self): UInt32 {
+        if let .Some(ph) = self.find_phdr(p_type: elf64.PT_GNU_PROPERTY) {
+            const off = USize(value: ph.p_offset);
+            const sz = USize(value: ph.p_filesz);
+            if (off <= len(value: self.raw) && sz <= len(value: self.raw) - off && sz >= 32usize) {
+                const nb = self.raw[off:off + sz];
+                const namesz = encoding.read_u32_le(src: nb[0usize:4usize]);
+                const descsz = USize(value: encoding.read_u32_le(src: nb[4usize:8usize]));
+                const ntype = encoding.read_u32_le(src: nb[8usize:12usize]);
+                if (namesz == 4u32 && ntype == elf64.NT_GNU_PROPERTY_TYPE_0 && nb[12usize:16usize] == "GNU\x00") {
+                    if (16usize + descsz <= len(value: nb)) {
+                        var p = 16usize;
+                        const end = 16usize + descsz;
+                        for (p + 8usize <= end) {
+                            const pr_type = encoding.read_u32_le(src: nb[p:p + 4usize]);
+                            const pr_datasz = USize(value: encoding.read_u32_le(src: nb[p + 4usize:p + 8usize]));
+                            if (p + 8usize + pr_datasz > end) { break; }
+                            if (pr_type == elf64.GNU_PROPERTY_X86_FEATURE_1_AND && pr_datasz >= 4usize) {
+                                return encoding.read_u32_le(src: nb[p + 8usize:p + 12usize]);
+                            }
+                            const step = (8usize + pr_datasz + 7usize) & ~7usize;
+                            p += step;
+                        }
+                    }
+                }
+            }
+        }
+        return 0u32;
+    }
+
+    public function verify_all_funcs_have_endbr64(self: *const Self): (Bool, USize) {
+        var checked = 0usize;
+        var i = 0usize;
+        for (i < self.syms.len()) {
+            const sym = &self.syms.as_slice()[i];
+            if (sym.sym_type() == elf64.STT_FUNC && sym.st_size >= 4u64 && sym.st_shndx != elf64.SHN_UNDEF) {
+                if let .Some(code) = self.vaddr_slice(vaddr: sym.st_value, size: 4u64) {
+                    if (code[0usize] != 0xf3u8 || code[1usize] != 0x0fu8 || code[2usize] != 0x1eu8 || code[3usize] != 0xfau8) {
+                        return (false, checked);
+                    }
+                    checked++;
+                } else {
+                    return (false, checked);
+                }
+            }
+            i++;
+        }
+        return (checked > 0usize, checked);
+    }
+
+    public function verify_vtables_in_relro(self: *const Self, require_at_least_one: Bool): (Bool, USize) {
+        var vtable_cnt = 0usize;
+        const relro_opt = self.find_phdr(p_type: elf64.PT_GNU_RELRO);
+        var i = 0usize;
+        for (i < self.syms.len()) {
+            const sym = &self.syms.as_slice()[i];
+            if (slices.starts_with(haystack: sym.name.as_bytes(), prefix: "tmznr__vtable__")) {
+                vtable_cnt++;
+                if let .Some(relro) = relro_opt {
+                    const relro_end = relro.p_vaddr + relro.p_memsz;
+                    const sym_end = sym.st_value + sym.st_size;
+                    if (sym.st_value < relro.p_vaddr || sym_end > relro_end || sym.st_size == 0u64) {
+                        return (false, vtable_cnt);
+                    }
+                } else {
+                    return (false, vtable_cnt);
+                }
+            }
+            i++;
+        }
+        if (require_at_least_one && vtable_cnt == 0usize) {
+            return (false, 0usize);
+        }
+        return (true, vtable_cnt);
+    }
+
+    public function find_symbol_vaddr(self: *const Self, name_sub: []const Byte): option.Option<UInt64> {
+        var i = 0usize;
+        for (i < self.syms.len()) {
+            const sym = &self.syms.as_slice()[i];
+            if (slices.contains(haystack: sym.name.as_bytes(), needle: name_sub)) {
+                return .Some(sym.st_value);
+            }
+            i++;
+        }
+        return .None;
+    }
+
+    public function find_symbol_code(self: *const Self, name_sub: []const Byte): option.Option<[]const Byte> {
+        var i = 0usize;
+        for (i < self.syms.len()) {
+            const sym = &self.syms.as_slice()[i];
+            if (sym.sym_type() == elf64.STT_FUNC && sym.st_size > 0u64
+                && slices.contains(haystack: sym.name.as_bytes(), needle: name_sub)) {
+                return self.vaddr_slice(vaddr: sym.st_value, size: sym.st_size);
+            }
+            i++;
+        }
+        return .None;
+    }
+}
+
+function read_cstr(strtab: []const Byte, off: USize): []const Byte {
+    if (off >= len(value: strtab)) { return ""; }
+    var end = off;
+    for (end < len(value: strtab) && strtab[end] != 0u8) {
+        end++;
+    }
+    return strtab[off:end];
+}
+
+function parse_image_symtab(
+    alloc: mem.Allocator,
+    raw: []const Byte,
+    img: *Elf64Image,
+): result.Result<Void, elf64.ElfError> {
+    var si = 0usize;
+    for (si < img.shdrs.len()) {
+        const sh = &img.shdrs.as_slice()[si];
+        if (sh.sh_type == elf64.SHT_SYMTAB && USize(value: sh.sh_link) < img.shdrs.len()) {
+            const str_sh = &img.shdrs.as_slice()[USize(value: sh.sh_link)];
+            const st_off = USize(value: str_sh.sh_offset);
+            const st_sz = USize(value: str_sh.sh_size);
+            const sym_off = USize(value: sh.sh_offset);
+            const sym_sz = USize(value: sh.sh_size);
+            if (st_off <= len(value: raw) && st_sz <= len(value: raw) - st_off
+                && sym_off <= len(value: raw) && sym_sz <= len(value: raw) - sym_off) {
+                const strtab = raw[st_off:st_off + st_sz];
+                const nsyms = sym_sz / elf64.ELF_SYM_SIZE;
+                var k = 0usize;
+                for (k < nsyms) {
+                    const sb = sym_off + k * elf64.ELF_SYM_SIZE;
+                    const snoff = USize(value: encoding.read_u32_le(src: raw[sb:sb + 4usize]));
+                    const snm = collections.String.from_bytes(alloc: alloc, bytes: read_cstr(strtab: strtab, off: snoff))?;
+                    _ = img.syms.push(alloc: alloc, value: ImageSym(
+                        name: snm,
+                        st_info: raw[sb + 4usize],
+                        st_other: raw[sb + 5usize],
+                        st_shndx: encoding.read_u16_le(src: raw[sb + 6usize:sb + 8usize]),
+                        st_value: encoding.read_u64_le(src: raw[sb + 8usize:sb + 16usize]),
+                        st_size: encoding.read_u64_le(src: raw[sb + 16usize:sb + 24usize]),
+                    ))?;
+                    k++;
+                }
+            }
+        }
+        si++;
+    }
+    return .Ok(());
+}
+
+public function parse_elf64_image(
+    alloc: mem.Allocator,
+    raw: []const Byte,
+): result.Result<Elf64Image, elf64.ElfError> {
+    if (len(value: raw) < elf64.ELF_HEADER_SIZE) {
+        return .Err(.Truncated);
+    }
+    if (raw[0usize] != elf64.ELF_MAGIC_0 || raw[1usize] != elf64.ELF_MAGIC_1
+        || raw[2usize] != elf64.ELF_MAGIC_2 || raw[3usize] != elf64.ELF_MAGIC_3) {
+        return .Err(.InvalidMagic);
+    }
+    if (raw[4usize] != elf64.ELF_CLASS_64 || raw[5usize] != elf64.ELF_DATA_2LSB) {
+        return .Err(.UnsupportedClassOrEndian);
+    }
+    const e_type = encoding.read_u16_le(src: raw[16usize:18usize]);
+    const e_machine = encoding.read_u16_le(src: raw[18usize:20usize]);
+    if (e_machine != elf64.EM_X86_64 || (e_type != elf64.ET_DYN && e_type != elf64.ET_EXEC && e_type != elf64.ET_REL)) {
+        return .Err(.UnsupportedTypeOrMachine);
+    }
+    const e_entry = encoding.read_u64_le(src: raw[24usize:32usize]);
+    const e_phoff = USize(value: encoding.read_u64_le(src: raw[32usize:40usize]));
+    const e_shoff = USize(value: encoding.read_u64_le(src: raw[40usize:48usize]));
+    const e_phentsize = USize(value: encoding.read_u16_le(src: raw[54usize:56usize]));
+    const e_phnum = USize(value: encoding.read_u16_le(src: raw[56usize:58usize]));
+    const e_shentsize = USize(value: encoding.read_u16_le(src: raw[58usize:60usize]));
+    const e_shnum = USize(value: encoding.read_u16_le(src: raw[60usize:62usize]));
+    const e_shstrndx = USize(value: encoding.read_u16_le(src: raw[62usize:64usize]));
+
+    var img = Elf64Image(
+        raw: raw,
+        e_type: e_type,
+        e_machine: e_machine,
+        e_entry: e_entry,
+        phdrs: collections.vec_empty<ImagePhdr>(),
+        shdrs: collections.vec_empty<ImageShdr>(),
+        syms: collections.vec_empty<ImageSym>(),
+    );
+    errdefer img.deinit(alloc: alloc);
+
+    if (e_phnum > 0usize) {
+        if (e_phentsize < elf64.ELF_PHDR_SIZE || e_phoff > len(value: raw) || e_phnum > (len(value: raw) - e_phoff) / e_phentsize) {
+            return .Err(.Truncated);
+        }
+        var pi = 0usize;
+        for (pi < e_phnum) {
+            const b = e_phoff + pi * e_phentsize;
+            _ = img.phdrs.push(alloc: alloc, value: ImagePhdr(
+                p_type: encoding.read_u32_le(src: raw[b:b + 4usize]),
+                p_flags: encoding.read_u32_le(src: raw[b + 4usize:b + 8usize]),
+                p_offset: encoding.read_u64_le(src: raw[b + 8usize:b + 16usize]),
+                p_vaddr: encoding.read_u64_le(src: raw[b + 16usize:b + 24usize]),
+                p_filesz: encoding.read_u64_le(src: raw[b + 32usize:b + 40usize]),
+                p_memsz: encoding.read_u64_le(src: raw[b + 40usize:b + 48usize]),
+                p_align: encoding.read_u64_le(src: raw[b + 48usize:b + 56usize]),
+            ))?;
+            pi++;
+        }
+    }
+
+    if (e_shnum > 0usize) {
+        if (e_shentsize < elf64.ELF_SHDR_SIZE || e_shoff > len(value: raw) || e_shnum > (len(value: raw) - e_shoff) / e_shentsize) {
+            return .Err(.InvalidSectionHeader);
+        }
+        var shstr: []const Byte = "";
+        if (e_shstrndx < e_shnum) {
+            const sb = e_shoff + e_shstrndx * e_shentsize;
+            const soff = USize(value: encoding.read_u64_le(src: raw[sb + 24usize:sb + 32usize]));
+            const ssz = USize(value: encoding.read_u64_le(src: raw[sb + 32usize:sb + 40usize]));
+            if (soff <= len(value: raw) && ssz <= len(value: raw) - soff) {
+                shstr = raw[soff:soff + ssz];
+            }
+        }
+        var si = 0usize;
+        for (si < e_shnum) {
+            const b = e_shoff + si * e_shentsize;
+            const noff = USize(value: encoding.read_u32_le(src: raw[b:b + 4usize]));
+            const nm = collections.String.from_bytes(alloc: alloc, bytes: read_cstr(strtab: shstr, off: noff))?;
+            _ = img.shdrs.push(alloc: alloc, value: ImageShdr(
+                name: nm,
+                sh_type: encoding.read_u32_le(src: raw[b + 4usize:b + 8usize]),
+                sh_flags: encoding.read_u64_le(src: raw[b + 8usize:b + 16usize]),
+                sh_addr: encoding.read_u64_le(src: raw[b + 16usize:b + 24usize]),
+                sh_offset: encoding.read_u64_le(src: raw[b + 24usize:b + 32usize]),
+                sh_size: encoding.read_u64_le(src: raw[b + 32usize:b + 40usize]),
+                sh_link: encoding.read_u32_le(src: raw[b + 40usize:b + 44usize]),
+                sh_info: encoding.read_u32_le(src: raw[b + 44usize:b + 48usize]),
+                sh_addralign: encoding.read_u64_le(src: raw[b + 48usize:b + 56usize]),
+                sh_entsize: encoding.read_u64_le(src: raw[b + 56usize:b + 64usize]),
+            ))?;
+            si++;
+        }
+        parse_image_symtab(alloc: alloc, raw: raw, img: &img)?;
+    }
+    return .Ok(img);
+}
+
+function read_uleb128(data: []const Byte, pos_ptr: *USize): option.Option<UInt64> {
+    var acc = 0u64;
+    var shift = 0u64;
+    var p = pos_ptr.*;
+    for (p < len(value: data) && shift < 64u64) {
+        const b = data[p];
+        p++;
+        acc = acc | (UInt64(value: b & 0x7fu8) << shift);
+        if ((b & 0x80u8) == 0u8) {
+            pos_ptr.* = p;
+            return .Some(acc);
+        }
+        shift += 7u64;
+    }
+    return .None;
+}
+
+/// Validates DWARF 5 `.debug_info`, `.debug_abbrev` (`DW_TAG_compile_unit` + `DW_TAG_subprogram`),
+/// `.debug_line` (version 5), and optional `.debug_names` (`augmentation_string_size % 4 == 0`).
+public function verify_image_dwarf5(img: *const Elf64Image, require_debug_names: Bool): Bool {
+    const info_b = switch (img.section_bytes(name: ".debug_info")) {
+        case .Some(b): b
+        case .None: { return false; }
+    };
+    const abbr_b = switch (img.section_bytes(name: ".debug_abbrev")) {
+        case .Some(b): b
+        case .None: { return false; }
+    };
+    const line_b = switch (img.section_bytes(name: ".debug_line")) {
+        case .Some(b): b
+        case .None: { return false; }
+    };
+    if (len(value: info_b) < 12usize || len(value: line_b) < 8usize) {
+        return false;
+    }
+    const cu_ver = encoding.read_u16_le(src: info_b[4usize:6usize]);
+    const unit_type = info_b[6usize];
+    const addr_sz = info_b[7usize];
+    if (cu_ver != 5u16 || unit_type != 1u8 || addr_sz != 8u8) {
+        return false;
+    }
+    const line_ver = encoding.read_u16_le(src: line_b[4usize:6usize]);
+    if (line_ver != 5u16) {
+        return false;
+    }
+
+    // Scan `.debug_abbrev` ULEB128 table for `DW_TAG_compile_unit` (0x11) and `DW_TAG_subprogram` (0x2e)
+    var saw_cu = false;
+    var saw_subprog = false;
+    var ap = 0usize;
+    for (ap < len(value: abbr_b)) {
+        const code = switch (read_uleb128(data: abbr_b, pos_ptr: &ap)) {
+            case .Some(v): v
+            case .None: { return false; }
+        };
+        if (code == 0u64) { break; }
+        const tag = switch (read_uleb128(data: abbr_b, pos_ptr: &ap)) {
+            case .Some(v): v
+            case .None: { return false; }
+        };
+        if (tag == 0x11u64) { saw_cu = true; }
+        if (tag == 0x2eu64) { saw_subprog = true; }
+        if (ap >= len(value: abbr_b)) { return false; }
+        ap++; // DW_CHILDREN_yes / DW_CHILDREN_no
+        for (ap < len(value: abbr_b)) {
+            const at_name = switch (read_uleb128(data: abbr_b, pos_ptr: &ap)) {
+                case .Some(v): v
+                case .None: { return false; }
+            };
+            const at_form = switch (read_uleb128(data: abbr_b, pos_ptr: &ap)) {
+                case .Some(v): v
+                case .None: { return false; }
+            };
+            if (at_name == 0u64 && at_form == 0u64) { break; }
+            if (at_form == 0x21u64) {
+                // DW_FORM_implicit_const carries an extra SLEB/ULEB constant
+                _ = read_uleb128(data: abbr_b, pos_ptr: &ap);
+            }
+        }
+    }
+    if (!saw_cu || !saw_subprog) {
+        return false;
+    }
+
+    if (require_debug_names) {
+        const dn_b = switch (img.section_bytes(name: ".debug_names")) {
+            case .Some(b): b
+            case .None: { return false; }
+        };
+        if (len(value: dn_b) < 36usize) { return false; }
+        const dn_ver = encoding.read_u16_le(src: dn_b[4usize:6usize]);
+        const aug_sz = USize(value: encoding.read_u32_le(src: dn_b[32usize:36usize]));
+        if (dn_ver != 5u16 || (aug_sz % 4usize) != 0usize || 36usize + aug_sz > len(value: dn_b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Walks `.eh_frame` records and returns `(valid, cie_count, fde_count)`.
+public function count_image_eh_frame(img: *const Elf64Image): (Bool, USize, USize) {
+    const eh = switch (img.section_bytes(name: ".eh_frame")) {
+        case .Some(b): b
+        case .None: { return (false, 0usize, 0usize); }
+    };
+    var pos = 0usize;
+    var cies = 0usize;
+    var fdes = 0usize;
+    for (pos + 4usize <= len(value: eh)) {
+        const rec_len = USize(value: encoding.read_u32_le(src: eh[pos:pos + 4usize]));
+        pos += 4usize;
+        if (rec_len == 0usize) { break; }
+        if (rec_len < 4usize || pos + rec_len > len(value: eh)) {
+            return (false, cies, fdes);
+        }
+        const cie_id = encoding.read_u32_le(src: eh[pos:pos + 4usize]);
+        if (cie_id == 0u32) { cies++; } else { fdes++; }
+        pos += rec_len;
+    }
+    return (cies > 0usize && fdes > 0usize, cies, fdes);
+}
+
+/// Decodes `.sframe` V3 header, FDE table, and 5-byte `sframe_func_desc_attr` blocks,
+/// enforcing `magic == 0xdee2`, `version == 3`, `FDE_SORTED | FDE_FUNC_START_PCREL`,
+/// non-decreasing signed PC-relative function addresses, and `sum(nfre) == num_fres`.
+public function verify_image_sframe_v3(img: *const Elf64Image): Bool {
+    const sh = switch (img.find_section(name: ".sframe")) {
+        case .Some(s): s
+        case .None: { return false; }
+    };
+    const sf_b = switch (img.section_bytes(name: ".sframe")) {
+        case .Some(b): b
+        case .None: { return false; }
+    };
+    const hdr = switch (dwarf5_sframe.parse_sframe_v3_header(data: sf_b)) {
+        case .Some(h): h
+        case .None: { return false; }
+    };
+    const req_flags = dwarf5_sframe.SFRAME_FLAG_FDE_SORTED | dwarf5_sframe.SFRAME_FLAG_FDE_FUNC_START_PCREL;
+    if (hdr.num_fdes == 0u32 || (hdr.flags & req_flags) != req_flags) {
+        return false;
+    }
+    const fre_end = hdr.fre_start + hdr.fre_len;
+    var attr_sum = 0u64;
+    var prev_pc = 0u64;
+    var has_prev = false;
+    var i = 0usize;
+    for (i < USize(value: hdr.num_fdes)) {
+        const fo = hdr.fde_start + i * dwarf5_sframe.SFRAME_FDE_IDX_V3_SIZE;
+        const rel_pc = encoding.read_u64_le(src: sf_b[fo:fo + 8usize]);
+        const func_fre_off = USize(value: encoding.read_u32_le(src: sf_b[fo + 12usize:fo + 16usize]));
+        const fn_pc = if ((hdr.flags & dwarf5_sframe.SFRAME_FLAG_FDE_FUNC_START_PCREL) != 0u8) {
+            (sh.sh_addr + UInt64(value: fo)).wrapping_add(other: rel_pc)
+        } else {
+            sh.sh_addr.wrapping_add(other: rel_pc)
+        };
+        if (has_prev && fn_pc < prev_pc) {
+            return false;
+        }
+        prev_pc = fn_pc;
+        has_prev = true;
+
+        const ao = hdr.fre_start + func_fre_off;
+        if (ao + dwarf5_sframe.SFRAME_FDE_ATTR_V3_SIZE > fre_end) {
+            return false;
+        }
+        const nfre = encoding.read_u16_le(src: sf_b[ao:ao + 2usize]);
+        attr_sum += UInt64(value: nfre);
+        i++;
+    }
+    return attr_sum == UInt64(value: hdr.num_fres);
+}
+
+/// Checks if a machine-code slice contains `sub $0x1000, %rsp` (`48 81 ec 00 10 00 00`).
+public function code_has_stack_clash_probe(code: []const Byte): Bool {
+    if (len(value: code) < 7usize) { return false; }
+    var i = 0usize;
+    for (i + 7usize <= len(value: code)) {
+        if (code[i] == 0x48u8 && code[i + 1usize] == 0x81u8 && code[i + 2usize] == 0xecu8
+            && code[i + 3usize] == 0x00u8 && code[i + 4usize] == 0x10u8
+            && code[i + 5usize] == 0x00u8 && code[i + 6usize] == 0x00u8) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+/// Checks if a machine-code slice accesses the Linux x86-64 TLS canary at `%fs:0x28`
+/// (`64 48 8b/33 <ModRM> 25 28 00 00 00`).
+public function code_has_fs_stack_canary(code: []const Byte): Bool {
+    if (len(value: code) < 9usize) { return false; }
+    var i = 0usize;
+    for (i + 9usize <= len(value: code)) {
+        if (code[i] == 0x64u8 && (code[i + 1usize] & 0xf8u8) == 0x48u8
+            && (code[i + 2usize] == 0x8bu8 || code[i + 2usize] == 0x33u8)
+            && code[i + 4usize] == 0x25u8
+            && code[i + 5usize] == 0x28u8 && code[i + 6usize] == 0x00u8
+            && code[i + 7usize] == 0x00u8 && code[i + 8usize] == 0x00u8) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+@test
+function test_elf64_image_code_pattern_scanners(tc: *testing.TestContext) {
+    _ = tc;
+    const probe_bytes: [11usize]Byte = [11usize]Byte{
+        0xf3u8, 0x0fu8, 0x1eu8, 0xfau8,
+        0x48u8, 0x81u8, 0xecu8, 0x00u8, 0x10u8, 0x00u8, 0x00u8,
+    };
+    testing.expect_true(cond: code_has_stack_clash_probe(code: probe_bytes[0usize:11usize]), message: "4KiB probe matched");
+
+    const canary_bytes: [9usize]Byte = [9usize]Byte{
+        0x64u8, 0x48u8, 0x8bu8, 0x04u8, 0x25u8, 0x28u8, 0x00u8, 0x00u8, 0x00u8,
+    };
+    testing.expect_true(cond: code_has_fs_stack_canary(code: canary_bytes[0usize:9usize]), message: "%fs:0x28 matched");
+    testing.expect_true(cond: !code_has_fs_stack_canary(code: probe_bytes[0usize:11usize]), message: "no canary in probe");
+}

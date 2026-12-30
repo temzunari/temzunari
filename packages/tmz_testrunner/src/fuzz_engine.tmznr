@@ -1,0 +1,1001 @@
+//! Coverage-guided in-process fuzzer (`tmz_testrunner.fuzz_engine`).
+//! Uses compiler-instrumented 64 KiB NeverZero edge-coverage bitmaps (`builtin.cov_bitmap()`,
+//! `builtin.cov_prev_loc()`), 8-bucket hit-count feedback, 8 adaptive buffer mutators up to
+//! 4,096 B (including 2-corpus crossover splicing), persistent `--corpus-dir` storage, and
+//! automatic hierarchical delta-debugging (`ddmin`) crash input shrinking.
+
+import builtin;
+import std.collections;
+import std.fs;
+import std.heap;
+import std.io;
+import std.mem;
+import std.path;
+import std.result;
+import std.slices;
+import std.testing;
+import std.thread;
+import tmz_core;
+import tmz_driver;
+import tmz_testrunner.discover;
+import tmz_testrunner.runner_util;
+
+package const DEFAULT_FUZZ_ITERS: UInt64 = 128u64;
+package const DEFAULT_FUZZ_SEED: UInt64 = 0x544d5a4eu64;
+
+public type FuzzOptions struct {
+    public filter: collections.String
+    public seed: UInt64
+    public iters: UInt64
+    public quiet: Bool
+    public verbose: Bool
+    public corpus_dir: collections.String
+    public artifact_dir: collections.String
+    public package_name: collections.String
+    public package_root_dir: collections.String
+    public package_deps: collections.Vec<tmz_driver.PackageDep>
+    public std_dir: collections.String
+    public timeout_ms: UInt64
+    public jobs: USize
+}
+
+implement FuzzOptions {
+    public function init(): FuzzOptions {
+        return FuzzOptions(
+            filter: collections.String.init(),
+            seed: 0u64,
+            iters: 0u64,
+            quiet: false,
+            verbose: false,
+            corpus_dir: collections.String.init(),
+            artifact_dir: collections.String.init(),
+            package_name: collections.String.init(),
+            package_root_dir: collections.String.init(),
+            package_deps: collections.vec_empty<tmz_driver.PackageDep>(),
+            std_dir: collections.String.init(),
+            timeout_ms: 0u64,
+            jobs: 0usize,
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.filter.deinit(alloc: alloc);
+        self.corpus_dir.deinit(alloc: alloc);
+        self.artifact_dir.deinit(alloc: alloc);
+        self.package_name.deinit(alloc: alloc);
+        self.package_root_dir.deinit(alloc: alloc);
+        self.std_dir.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.package_deps.len()) {
+            if let .Some(cd) = self.package_deps.get_mut_ptr(index: i) {
+                cd.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.package_deps.deinit(alloc: alloc);
+    }
+}
+
+package type FuzzRunOutcome struct {
+    public passed: USize
+    public failed: USize
+    public skipped: USize
+    public report: collections.String
+}
+
+type PreparedFuzz struct {
+    disp_name: collections.String
+    item_idx: USize
+    param_name: collections.String
+    pkg_name: collections.String
+    pkg_root: collections.String
+    mod_import: collections.String
+    corpus_subdir: collections.String
+    artifact_subdir: collections.String
+    can_pkg_batch: Bool
+    done: Bool
+    outcome: UInt8 // 0=ok, 1=crash, 2=timeout, 3=spawn_err, 4=compile_err
+    edges: UInt64
+    corpus_size: UInt64
+    detail: collections.String
+}
+
+implement PreparedFuzz {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.disp_name.deinit(alloc: alloc);
+        self.param_name.deinit(alloc: alloc);
+        self.pkg_name.deinit(alloc: alloc);
+        self.pkg_root.deinit(alloc: alloc);
+        self.mod_import.deinit(alloc: alloc);
+        self.corpus_subdir.deinit(alloc: alloc);
+        self.artifact_subdir.deinit(alloc: alloc);
+        self.detail.deinit(alloc: alloc);
+    }
+}
+
+type FuzzExecSlot struct {
+    bin_path: []const Byte
+    idx_str: [24usize]Byte
+    idx_len: USize
+    corpus_dir: []const Byte
+    artifact_dir: []const Byte
+    timeout_ms: UInt64
+    outcome: UInt8
+    edges: UInt64
+    corpus_size: UInt64
+    detail_buf: [2048usize]Byte
+    detail_len: USize
+}
+
+type FuzzPoolCtx struct {
+    slots_addr: USize
+    count: USize
+    next_idx: UInt64
+}
+
+function parse_u64_tag(line: []const Byte, tag: []const Byte): UInt64 {
+    if let .Some(pos) = slices.index_of(haystack: line, needle: tag) {
+        var i = pos + len(value: tag);
+        var acc = 0u64;
+        for (i < len(value: line)) {
+            const b = line[i];
+            if (b < '0' || b > '9') { break; }
+            acc = acc * 10u64 + UInt64(value: b - '0');
+            i++;
+        }
+        return acc;
+    }
+    return 0u64;
+}
+
+function fuzz_exec_one(slot: *FuzzExecSlot) {
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+    var pa = heap.PageAllocator.init();
+    const w_alloc = pa.allocator();
+    var args: [3usize][]const Byte = [3usize][]const Byte{
+        slot.idx_str[0usize:slot.idx_len],
+        slot.corpus_dir,
+        slot.artifact_dir,
+    };
+    switch (runner_util.run_bin_args_with_timeout(
+        ctx: real_io,
+        alloc: w_alloc,
+        bin_path: slot.bin_path,
+        extra_args: args[0usize:3usize],
+        timeout_ms: slot.timeout_ms,
+    )) {
+        case .Ok(value: o): {
+            var ov = o;
+            defer ov.stdout.deinit(alloc: w_alloc);
+            defer ov.stderr.deinit(alloc: w_alloc);
+            if (ov.timed_out) {
+                slot.outcome = 2u8;
+            } else if (ov.status.success()) {
+                slot.outcome = 0u8;
+                const out_b = ov.stdout.as_slice();
+                slot.edges = parse_u64_tag(line: out_b, tag: "edges=");
+                slot.corpus_size = parse_u64_tag(line: out_b, tag: "corpus=");
+            } else {
+                slot.outcome = 1u8;
+                const err_trim = slices.trim(s: ov.stderr.as_slice());
+                const n = if (len(value: err_trim) < 2048usize) { len(value: err_trim) } else { 2048usize };
+                var ci = 0usize;
+                for (ci < n) {
+                    slot.detail_buf[ci] = err_trim[ci];
+                    ci++;
+                }
+                slot.detail_len = n;
+            }
+        }
+        case .Err(error: _): {
+            slot.outcome = 3u8;
+        }
+    }
+}
+
+function fuzz_pool_worker(arg: USize) {
+    const p_mp = builtin.ptr_from_addr<FuzzPoolCtx>(addr: arg);
+    var pool: *FuzzPoolCtx = &p_mp[0usize];
+    const slots_mp = builtin.ptr_from_addr<FuzzExecSlot>(addr: pool.slots_addr);
+    for (true) {
+        const idx_u64 = builtin.atomic_rmw_add<UInt64>(ptr: &pool.next_idx, value: 1u64, order: builtin.AtomicOrder.AcqRel);
+        const idx = USize.truncate(value: idx_u64);
+        if (idx >= pool.count) {
+            return;
+        }
+        var slot: *FuzzExecSlot = &slots_mp[idx];
+        fuzz_exec_one(slot: slot);
+    }
+}
+
+function sanitize_target_slug(
+    alloc: mem.Allocator,
+    mod_path: []const Byte,
+    fn_name: []const Byte,
+): result.Result<collections.String, mem.AllocError> {
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    var i = 0usize;
+    for (i < len(value: mod_path)) {
+        const b = mod_path[i];
+        const ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+        _ = out.push_byte(alloc: alloc, b: if (ok) { b } else { '_' })?;
+        i++;
+    }
+    if (!out.is_empty()) {
+        _ = out.push_byte(alloc: alloc, b: '_')?;
+    }
+    _ = out.push_str(alloc: alloc, text: fn_name)?;
+    return .Ok(out);
+}
+
+function append_fuzz_runtime_core(
+    out: *collections.String,
+    alloc: mem.Allocator,
+): result.Result<Void, mem.AllocError> {
+    _ = out.push_str(alloc: alloc, text: "\nconst __TMZ_FUZZ_MAX_LEN: USize = 4096usize;\nconst __TMZ_FUZZ_SHM_BYTES: USize = 16384usize;\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_step(state: UInt64): UInt64 {\n    var x = state;\n    if (x == 0u64) { x = 0x544d5a4e9e3779b9u64; }\n    x = x ^ (x >> 12u64);\n    x = x ^ (x << 25u64);\n    x = x ^ (x >> 27u64);\n    return x;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_mix(state: UInt64): UInt64 { return state.wrapping_mul(other: 0x2545f4914f6cdd1du64); }\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_fnv1a(data: []const Byte): UInt64 {\n    var h = 0xcbf29ce484222325u64;\n    var i = 0usize;\n    for (i < len(value: data)) { h = (h ^ UInt64(value: data[i])).wrapping_mul(other: 0x100000001b3u64); i++; }\n    return h;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_interesting(idx: USize): Byte {\n    const tbl: [20usize]Byte = [20usize]Byte{0u8, 1u8, 10u8, 32u8, 34u8, 40u8, 41u8, 43u8, 45u8, 48u8, 58u8, 59u8, 64u8, 65u8, 91u8, 93u8, 123u8, 125u8, 127u8, 255u8};\n    return tbl[idx % 20usize];\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_bucket(cnt: Byte): Byte {\n    if (cnt == 0u8) { return 0u8; }\n    if (cnt == 1u8) { return 1u8; }\n    if (cnt == 2u8) { return 2u8; }\n    if (cnt == 3u8) { return 4u8; }\n    if (cnt < 8u8) { return 8u8; }\n    if (cnt < 16u8) { return 16u8; }\n    if (cnt < 32u8) { return 32u8; }\n    if (cnt < 128u8) { return 64u8; }\n    return 128u8;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_clear_cov() {\n    const bm = __tmznr_fuzz_builtin.cov_bitmap();\n    const wp = __tmznr_fuzz_builtin.ptr_from_addr<UInt64>(addr: __tmznr_fuzz_builtin.slice_ptr<Byte>(slice: bm));\n    var i = 0usize;\n    for (i < 8192usize) { wp[i] = 0u64; i++; }\n    __tmznr_fuzz_builtin.cov_prev_loc().* = 0u64;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_scan_cov(seen: []Byte): USize {\n    const bm = __tmznr_fuzz_builtin.cov_bitmap();\n    const wp = __tmznr_fuzz_builtin.ptr_from_addr<UInt64>(addr: __tmznr_fuzz_builtin.slice_ptr<Byte>(slice: bm));\n    var gained = 0usize;\n    var wi = 0usize;\n    for (wi < 8192usize) {\n        if (wp[wi] != 0u64) {\n            const base = wi * 8usize;\n            var k = 0usize;\n            for (k < 8usize) {\n                const c = bm[base + k];\n                if (c != 0u8) {\n                    const b = __tmznr_fuzz_bucket(cnt: c);\n                    const prev = seen[base + k];\n                    if ((b & (prev ^ 0xffu8)) != 0u8) {\n                        seen[base + k] = prev | b;\n                        gained++;\n                    }\n                }\n                k++;\n            }\n        }\n        wi++;\n    }\n    return gained;\n}\n\n")?;
+    return .Ok(());
+}
+
+function append_fuzz_mutators_and_io(
+    out: *collections.String,
+    alloc: mem.Allocator,
+): result.Result<Void, mem.AllocError> {
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_mutate(seed_in: UInt64, buf: []Byte, cur_len_in: USize, mate: []const Byte): USize {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const max_len = len(value: buf);\n    var cur_len = cur_len_in;\n    var s = __tmznr_fuzz_step(state: seed_in);\n    const steps = USize.truncate(value: (__tmznr_fuzz_mix(state: s) % 4u64) + 1u64);\n    var st = 0usize;\n")?;
+    _ = out.push_str(alloc: alloc, text: "    for (st < steps) {\n        s = __tmznr_fuzz_step(state: s);\n        const op = __tmznr_fuzz_mix(state: s) % 8u64;\n        s = __tmznr_fuzz_step(state: s);\n        const v = __tmznr_fuzz_mix(state: s);\n")?;
+    _ = out.push_str(alloc: alloc, text: "        if (cur_len == 0usize) {\n            const ins = USize.truncate(value: (v % 8u64) + 1u64);\n            var k = 0usize;\n            for (k < ins && k < max_len) { s = __tmznr_fuzz_step(state: s); buf[k] = __tmznr_fuzz_interesting(idx: USize.truncate(value: __tmznr_fuzz_mix(state: s))); k++; }\n            cur_len = k;\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (op == 0u64) {\n            const pos = USize.truncate(value: v) % cur_len;\n            buf[pos] = buf[pos] ^ (1u8 << Byte.truncate(value: (v >> 16u64) & 7u64));\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (op == 1u64) {\n            const pos = USize.truncate(value: v) % cur_len;\n            buf[pos] = Byte.truncate(value: (v >> 8u64) & 0xffu64);\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (op == 2u64) {\n            const pos = USize.truncate(value: v) % cur_len;\n            buf[pos] = __tmznr_fuzz_interesting(idx: USize.truncate(value: v >> 12u64));\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (op == 3u64) {\n            const pos = USize.truncate(value: v) % cur_len;\n            const d = Byte.truncate(value: ((v >> 8u64) % 35u64) + 1u64);\n            buf[pos] = if (((v >> 7u64) & 1u64) == 0u64) { buf[pos].wrapping_add(other: d) } else { buf[pos].wrapping_sub(other: d) };\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (op == 4u64 && cur_len < max_len) {\n            const room = max_len - cur_len;\n            var add_n = USize.truncate(value: ((v >> 8u64) % 32u64) + 1u64);\n            if (add_n > room) { add_n = room; }\n            const pos = USize.truncate(value: v) % (cur_len + 1usize);\n            var m = cur_len;\n            for (m > pos) { m--; buf[m + add_n] = buf[m]; }\n            var k = 0usize;\n            for (k < add_n) { s = __tmznr_fuzz_step(state: s); const rv = __tmznr_fuzz_mix(state: s); buf[pos + k] = if ((rv & 1u64) == 0u64) { Byte.truncate(value: (rv >> 8u64) & 0xffu64) } else { __tmznr_fuzz_interesting(idx: USize.truncate(value: rv >> 8u64)) }; k++; }\n            cur_len += add_n;\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (op == 5u64 && cur_len > 1usize) {\n            var del_n = USize.truncate(value: ((v >> 8u64) % 16u64) + 1u64);\n            if (del_n >= cur_len) { del_n = cur_len - 1usize; }\n            const pos = USize.truncate(value: v) % (cur_len - del_n + 1usize);\n            var m = pos;\n            for (m + del_n < cur_len) { buf[m] = buf[m + del_n]; m++; }\n            cur_len -= del_n;\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (op == 6u64 && cur_len >= 2usize && cur_len < max_len) {\n            var blk = USize.truncate(value: ((v >> 8u64) % 16u64) + 1u64);\n            if (blk > cur_len) { blk = cur_len; }\n            if (cur_len + blk <= max_len) {\n                const src_p = USize.truncate(value: v) % (cur_len - blk + 1usize);\n                var k = 0usize;\n                for (k < blk) { buf[cur_len + k] = buf[src_p + k]; k++; }\n                cur_len += blk;\n            }\n")?;
+    _ = out.push_str(alloc: alloc, text: "        } else if (len(value: mate) > 0usize) {\n            const cut_a = USize.truncate(value: v) % (cur_len + 1usize);\n            const cut_b = USize.truncate(value: v >> 16u64) % len(value: mate);\n            var tail = len(value: mate) - cut_b;\n            if (cut_a + tail > max_len) { tail = max_len - cut_a; }\n            var k = 0usize;\n            for (k < tail) { buf[cut_a + k] = mate[cut_b + k]; k++; }\n            cur_len = cut_a + tail;\n        }\n        st++;\n    }\n    return cur_len;\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_write(fd: USize, data: []const Byte) {\n    const p = __tmznr_fuzz_builtin.slice_ptr<Byte>(slice: data);\n    _ = __tmznr_fuzz_os.syscall3(num: 1usize, a1: fd, a2: p, a3: len(value: data));\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_write_u64(fd: USize, val: UInt64) {\n    var d: [24usize]Byte;\n    var p = 24usize;\n    var v = val;\n    if (v == 0u64) { p--; d[p] = 48u8; }\n    else { for (v > 0u64) { p--; d[p] = Byte.truncate(value: 48u64 + (v % 10u64)); v = v / 10u64; } }\n    __tmznr_fuzz_write(fd: fd, data: d[p:24usize]);\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_write_hex(fd: USize, data: []const Byte) {\n    const hex = \"0123456789abcdef\";\n    var pair: [2usize]Byte;\n    var i = 0usize;\n    for (i < len(value: data)) { const b = data[i]; pair[0usize] = hex[USize(value: (b >> 4u8) & 0xfu8)]; pair[1usize] = hex[USize(value: b & 0xfu8)]; __tmznr_fuzz_write(fd: fd, data: pair[0usize:2usize]); i++; }\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_save_blob(dir: []const Byte, prefix: []const Byte, data: []const Byte, out_path: *__tmznr_fuzz_col.String, alloc: __tmznr_fuzz_mem.Allocator) {\n    if (len(value: dir) == 0usize) { return; }\n    var sys = __tmznr_fuzz_io.SystemIo.init();\n    const rio = sys.io();\n    _ = __tmznr_fuzz_fs.create_dir_all(ctx: rio, path: dir);\n    const hex = \"0123456789abcdef\";\n    const h = __tmznr_fuzz_fnv1a(data: data);\n    out_path.clear();\n    _ = out_path.push_str(alloc: alloc, text: dir);\n    _ = out_path.push_byte(alloc: alloc, b: '/');\n    _ = out_path.push_str(alloc: alloc, text: prefix);\n    var s = 60u64;\n    for (true) { _ = out_path.push_byte(alloc: alloc, b: hex[USize.truncate(value: (h >> s) & 0xfu64)]); if (s == 0u64) { break; } s -= 4u64; }\n    _ = out_path.push_str(alloc: alloc, text: \".bin\");\n    _ = __tmznr_fuzz_fs.write_file(ctx: rio, path: out_path.as_bytes(), data: data);\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_load_corpus(dir: []const Byte, corpus: *__tmznr_fuzz_col.Vec<__tmznr_fuzz_col.Vec<Byte>>, alloc: __tmznr_fuzz_mem.Allocator) {\n    if (len(value: dir) == 0usize) { return; }\n    var sys = __tmznr_fuzz_io.SystemIo.init();\n    const rio = sys.io();\n    if let .Ok(ents) = __tmznr_fuzz_fs.read_dir(ctx: rio, alloc: alloc, path: dir) {\n        var ev = ents;\n        defer {\n            var di = 0usize;\n            for (di < ev.len()) { ev.as_mut_slice()[di].deinit(alloc: alloc); di++; }\n            ev.deinit(alloc: alloc);\n        }\n        var i = 0usize;\n        for (i < ev.len() && corpus.len() < 256usize) {\n            const en = &ev.as_slice()[i];\n            if (!en.is_dir()) {\n                var fp = __tmznr_fuzz_col.String.init();\n                defer fp.deinit(alloc: alloc);\n                _ = fp.push_str(alloc: alloc, text: dir);\n                _ = fp.push_byte(alloc: alloc, b: '/');\n                _ = fp.push_str(alloc: alloc, text: en.name.as_bytes());\n                if let .Ok(bytes) = __tmznr_fuzz_fs.read_file(ctx: rio, alloc: alloc, path: fp.as_bytes()) {\n                    var bv = bytes;\n                    if (bv.len() <= __TMZ_FUZZ_MAX_LEN) { _ = corpus.push(alloc: alloc, value: bv); }\n                    else { bv.deinit(alloc: alloc); }\n                }\n            }\n            i++;\n        }\n    }\n}\n\n")?;
+    return .Ok(());
+}
+
+function append_fuzz_loop_and_shrinker(
+    out: *collections.String,
+    alloc: mem.Allocator,
+    eff_seed: UInt64,
+    eff_iters: UInt64,
+): result.Result<Void, mem.AllocError> {
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_store_u32(shm: []Byte, off: USize, val: USize) {\n    shm[off] = Byte.truncate(value: val & 0xffusize);\n    shm[off + 1usize] = Byte.truncate(value: (val >> 8usize) & 0xffusize);\n    shm[off + 2usize] = Byte.truncate(value: (val >> 16usize) & 0xffusize);\n    shm[off + 3usize] = Byte.truncate(value: (val >> 24usize) & 0xffusize);\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_load_u32(shm: []const Byte, off: USize): USize {\n    return USize(value: shm[off]) | (USize(value: shm[off + 1usize]) << 8usize) | (USize(value: shm[off + 2usize]) << 16usize) | (USize(value: shm[off + 3usize]) << 24usize);\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_child_loop(shm_addr: USize, idx: []const Byte, corpus_dir: []const Byte) {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    var pa = __tmznr_fuzz_heap.PageAllocator.init();\n    const alloc = pa.allocator();\n    const shm = __tmznr_fuzz_builtin.slice_from_raw<Byte>(ptr: shm_addr, len: __TMZ_FUZZ_SHM_BYTES);\n")?;
+    _ = out.push_str(alloc: alloc, text: "    var seen_vec = __tmznr_fuzz_col.vec_empty<Byte>();\n    _ = seen_vec.resize(alloc: alloc, new_len: 65536usize, fill: 0u8);\n    var buf_vec = __tmznr_fuzz_col.vec_empty<Byte>();\n    _ = buf_vec.resize(alloc: alloc, new_len: __TMZ_FUZZ_MAX_LEN, fill: 0u8);\n    const buf = buf_vec.as_mut_slice();\n")?;
+    _ = out.push_str(alloc: alloc, text: "    var corpus = __tmznr_fuzz_col.vec_empty<__tmznr_fuzz_col.Vec<Byte>>();\n    __tmznr_fuzz_load_corpus(dir: corpus_dir, corpus: &corpus, alloc: alloc);\n    if (corpus.len() == 0usize) {\n        _ = corpus.push(alloc: alloc, value: __tmznr_fuzz_col.vec_empty<Byte>());\n        var a1 = __tmznr_fuzz_col.vec_empty<Byte>();\n        _ = a1.push(alloc: alloc, value: 65u8);\n        _ = corpus.push(alloc: alloc, value: a1);\n    }\n    const init_cnt = corpus.len();\n    var scratch_path = __tmznr_fuzz_col.String.init();\n    var total_edges = 0usize;\n    var state = ")?;
+    runner_util.append_u64(out: out, alloc: alloc, val: eff_seed)?;
+    _ = out.push_str(alloc: alloc, text: "u64 ^ 0x9e3779b97f4a7c15u64;\n    var iter = 0u64;\n    const limit = ")?;
+    runner_util.append_u64(out: out, alloc: alloc, val: eff_iters)?;
+    _ = out.push_str(alloc: alloc, text: "u64;\n    for (iter < limit) {\n        state = __tmznr_fuzz_step(state: state);\n        var cur_len = 0usize;\n        if (USize.truncate(value: iter) < init_cnt) {\n            const seed_sl = corpus.as_slice()[USize.truncate(value: iter)].as_slice();\n            cur_len = len(value: seed_sl);\n            var k = 0usize;\n            for (k < cur_len) { buf[k] = seed_sl[k]; k++; }\n        } else {\n            const rv = __tmznr_fuzz_mix(state: state);\n            const clen = corpus.len();\n            var pidx = USize.truncate(value: rv) % clen;\n            if (clen > 4usize && ((rv >> 32u64) & 3u64) != 0u64) { pidx = clen - 1usize - (USize.truncate(value: rv >> 40u64) % 4usize); }\n            const psl = corpus.as_slice()[pidx].as_slice();\n            cur_len = len(value: psl);\n            var k = 0usize;\n            for (k < cur_len) { buf[k] = psl[k]; k++; }\n            state = __tmznr_fuzz_step(state: state);\n            const midx = USize.truncate(value: __tmznr_fuzz_mix(state: state)) % clen;\n            cur_len = __tmznr_fuzz_mutate(seed_in: state, buf: buf, cur_len_in: cur_len, mate: corpus.as_slice()[midx].as_slice());\n        }\n")?;
+    _ = out.push_str(alloc: alloc, text: "        __tmznr_fuzz_store_u32(shm: shm, off: 0usize, val: cur_len);\n        var ci = 0usize;\n        for (ci < cur_len) { shm[64usize + ci] = buf[ci]; ci++; }\n        __tmznr_fuzz_clear_cov();\n        __tmznr_fuzz_dispatch(idx: idx, data: buf[0usize:cur_len]);\n        const gained = __tmznr_fuzz_scan_cov(seen: seen_vec.as_mut_slice());\n")?;
+    _ = out.push_str(alloc: alloc, text: "        if (gained > 0usize) {\n            total_edges += gained;\n            __tmznr_fuzz_store_u32(shm: shm, off: 4usize, val: total_edges);\n            if (USize.truncate(value: iter) >= init_cnt && corpus.len() < 512usize) {\n                var entry = __tmznr_fuzz_col.vec_empty<Byte>();\n                _ = entry.extend_from_slice(alloc: alloc, slice: buf[0usize:cur_len]);\n                _ = corpus.push(alloc: alloc, value: entry);\n                __tmznr_fuzz_save_blob(dir: corpus_dir, prefix: \"seed-\", data: buf[0usize:cur_len], out_path: &scratch_path, alloc: alloc);\n            }\n            __tmznr_fuzz_store_u32(shm: shm, off: 8usize, val: corpus.len());\n        }\n        iter++;\n    }\n    __tmznr_fuzz_store_u32(shm: shm, off: 8usize, val: corpus.len());\n    _ = __tmznr_fuzz_os.syscall1(num: 231usize, a1: 0usize);\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_probe_crash(idx: []const Byte, cand: []const Byte): Bool {\n    const f = __tmznr_fuzz_os.syscall0(num: 57usize);\n    if (f < 0isize) { return false; }\n    if (f == 0isize) {\n        _ = __tmznr_fuzz_os.syscall1(num: 3usize, a1: 2usize);\n        __tmznr_fuzz_dispatch(idx: idx, data: cand);\n        _ = __tmznr_fuzz_os.syscall1(num: 231usize, a1: 0usize);\n    }\n    var st = 0i32;\n    const st_ptr = __tmznr_fuzz_builtin.ptr_to_addr<Int32>(ptr: __tmznr_fuzz_builtin.multi_from_single<Int32>(ptr: &st));\n    _ = __tmznr_fuzz_os.syscall4(num: 61usize, a1: USize.bit_cast(value: f), a2: st_ptr, a3: 0usize, a4: 0usize);\n    const ok = (st & 0x7fi32) == 0i32 && ((st >> 8i32) & 0xffi32) == 0i32;\n    return !ok;\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_shrink_crash(idx: []const Byte, best: []Byte, init_len: USize, scratch: []Byte): USize {\n    var cur_len = init_len;\n    if (cur_len == 0usize) { return 0usize; }\n    if (__tmznr_fuzz_probe_crash(idx: idx, cand: scratch[0usize:0usize])) { return 0usize; }\n    var probes = 1usize;\n    var gran = cur_len / 2usize;\n    if (gran == 0usize) { gran = 1usize; }\n    for (probes < 192usize) {\n        var pos = 0usize;\n        for (pos + gran <= cur_len && probes < 192usize) {\n            var w = 0usize;\n            var k = 0usize;\n            for (k < pos) { scratch[w] = best[k]; w++; k++; }\n            k = pos + gran;\n            for (k < cur_len) { scratch[w] = best[k]; w++; k++; }\n            probes++;\n            if (__tmznr_fuzz_probe_crash(idx: idx, cand: scratch[0usize:w])) {\n                var c = 0usize;\n                for (c < w) { best[c] = scratch[c]; c++; }\n                cur_len = w;\n            } else {\n                pos += gran;\n            }\n        }\n        if (gran == 1usize) { break; }\n        gran = gran / 2usize;\n        if (gran == 0usize) { gran = 1usize; }\n    }\n    if (cur_len <= 64usize) {\n        var bi = 0usize;\n        for (bi < cur_len && probes < 240usize) {\n            const orig = best[bi];\n            if (orig != 48u8 && orig != 0u8) {\n                best[bi] = 48u8;\n                probes++;\n                if (!__tmznr_fuzz_probe_crash(idx: idx, cand: best[0usize:cur_len])) { best[bi] = orig; }\n            }\n            bi++;\n        }\n    }\n    return cur_len;\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_parent_wait(child_pid: USize, shm_addr: USize, idx: []const Byte, artifact_dir: []const Byte) {\n")?;
+    _ = out.push_str(alloc: alloc, text: "    var status = 0i32;\n    const st_ptr = __tmznr_fuzz_builtin.ptr_to_addr<Int32>(ptr: __tmznr_fuzz_builtin.multi_from_single<Int32>(ptr: &status));\n    _ = __tmznr_fuzz_os.syscall4(num: 61usize, a1: child_pid, a2: st_ptr, a3: 0usize, a4: 0usize);\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const shm = __tmznr_fuzz_builtin.slice_from_raw<Byte>(ptr: shm_addr, len: __TMZ_FUZZ_SHM_BYTES);\n    const exited_ok = (status & 0x7fi32) == 0i32 && ((status >> 8i32) & 0xffi32) == 0i32;\n")?;
+    _ = out.push_str(alloc: alloc, text: "    if (!exited_ok) {\n        var pa = __tmznr_fuzz_heap.PageAllocator.init();\n        const alloc = pa.allocator();\n        var orig_len = __tmznr_fuzz_load_u32(shm: shm, off: 0usize);\n        if (orig_len > __TMZ_FUZZ_MAX_LEN) { orig_len = __TMZ_FUZZ_MAX_LEN; }\n        var best_v = __tmznr_fuzz_col.vec_empty<Byte>();\n        _ = best_v.resize(alloc: alloc, new_len: __TMZ_FUZZ_MAX_LEN, fill: 0u8);\n        var scratch_v = __tmznr_fuzz_col.vec_empty<Byte>();\n        _ = scratch_v.resize(alloc: alloc, new_len: __TMZ_FUZZ_MAX_LEN, fill: 0u8);\n        var i = 0usize;\n        for (i < orig_len) { best_v.as_mut_slice()[i] = shm[64usize + i]; i++; }\n        const shrunk_len = __tmznr_fuzz_shrink_crash(idx: idx, best: best_v.as_mut_slice(), init_len: orig_len, scratch: scratch_v.as_mut_slice());\n        const final_sl = best_v.as_slice()[0usize:shrunk_len];\n        var art_path = __tmznr_fuzz_col.String.init();\n        __tmznr_fuzz_save_blob(dir: artifact_dir, prefix: \"crash-\", data: final_sl, out_path: &art_path, alloc: alloc);\n        __tmznr_fuzz_write(fd: 2usize, data: \"CRASH input_hex=\");\n        __tmznr_fuzz_write_hex(fd: 2usize, data: final_sl);\n        __tmznr_fuzz_write(fd: 2usize, data: \" orig_len=\");\n        __tmznr_fuzz_write_u64(fd: 2usize, val: UInt64(value: orig_len));\n        __tmznr_fuzz_write(fd: 2usize, data: \" shrunk_len=\");\n        __tmznr_fuzz_write_u64(fd: 2usize, val: UInt64(value: shrunk_len));\n        if (!art_path.is_empty()) { __tmznr_fuzz_write(fd: 2usize, data: \" artifact=\"); __tmznr_fuzz_write(fd: 2usize, data: art_path.as_bytes()); }\n        __tmznr_fuzz_write(fd: 2usize, data: \"\\n\");\n        _ = __tmznr_fuzz_os.syscall2(num: 11usize, a1: shm_addr, a2: __TMZ_FUZZ_SHM_BYTES);\n        _ = __tmznr_fuzz_os.syscall1(num: 231usize, a1: 1usize);\n    }\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const edges = __tmznr_fuzz_load_u32(shm: shm, off: 4usize);\n    const csize = __tmznr_fuzz_load_u32(shm: shm, off: 8usize);\n    __tmznr_fuzz_write(fd: 1usize, data: \"OK edges=\");\n    __tmznr_fuzz_write_u64(fd: 1usize, val: UInt64(value: edges));\n    __tmznr_fuzz_write(fd: 1usize, data: \" corpus=\");\n    __tmznr_fuzz_write_u64(fd: 1usize, val: UInt64(value: csize));\n    __tmznr_fuzz_write(fd: 1usize, data: \"\\n\");\n    _ = __tmznr_fuzz_os.syscall2(num: 11usize, a1: shm_addr, a2: __TMZ_FUZZ_SHM_BYTES);\n}\n\n")?;
+
+    _ = out.push_str(alloc: alloc, text: "function main() {\n    const __init = __tmznr_fuzz_start.get_init();\n    const __idx: []const Byte = if let .Some(a1) = __init.arg(index: 1usize) { a1 } else { \"0\" };\n    const __cdir: []const Byte = if let .Some(a2) = __init.arg(index: 2usize) { a2 } else { \"\" };\n    const __adir: []const Byte = if let .Some(a3) = __init.arg(index: 3usize) { a3 } else { \"\" };\n")?;
+    _ = out.push_str(alloc: alloc, text: "    const shm_raw = __tmznr_fuzz_os.syscall6(num: 9usize, a1: 0usize, a2: __TMZ_FUZZ_SHM_BYTES, a3: 3usize, a4: 0x21usize, a5: 0xffffffffffffffffusize, a6: 0usize);\n    if (shm_raw < 0isize && shm_raw >= -4095isize) { _ = __tmznr_fuzz_os.syscall1(num: 231usize, a1: 2usize); }\n    const shm_addr = USize.bit_cast(value: shm_raw);\n    const fork_raw = __tmznr_fuzz_os.syscall0(num: 57usize);\n    if (fork_raw < 0isize) { _ = __tmznr_fuzz_os.syscall1(num: 231usize, a1: 2usize); }\n    if (fork_raw == 0isize) { __tmznr_fuzz_child_loop(shm_addr: shm_addr, idx: __idx, corpus_dir: __cdir); }\n    else { __tmznr_fuzz_parent_wait(child_pid: USize.bit_cast(value: fork_raw), shm_addr: shm_addr, idx: __idx, artifact_dir: __adir); }\n}\n")?;
+    return .Ok(());
+}
+
+function append_fuzz_imports(out: *collections.String, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+    _ = out.push_str(alloc: alloc, text: "import builtin as __tmznr_fuzz_builtin;\nimport std.collections as __tmznr_fuzz_col;\nimport std.fs as __tmznr_fuzz_fs;\nimport std.heap as __tmznr_fuzz_heap;\nimport std.io as __tmznr_fuzz_io;\nimport std.mem as __tmznr_fuzz_mem;\nimport std.os as __tmznr_fuzz_os;\nimport std.start as __tmznr_fuzz_start;\n")?;
+    return .Ok(());
+}
+
+public function generate_fuzz_harness(
+    alloc: mem.Allocator,
+    entry_mod: []const Byte,
+    item: *const discover.DiscoveredItem,
+    seed: UInt64,
+    iters: UInt64,
+): result.Result<collections.String, mem.AllocError> {
+    const eff_seed = if (seed == 0u64) { DEFAULT_FUZZ_SEED } else { seed };
+    const eff_iters = if (iters == 0u64) { DEFAULT_FUZZ_ITERS } else { iters };
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+
+    append_fuzz_imports(out: &out, alloc: alloc)?;
+    var prefix: []const Byte = "";
+    if (len(value: entry_mod) > 0usize) {
+        _ = out.push_str(alloc: alloc, text: "import ")?;
+        _ = out.push_str(alloc: alloc, text: entry_mod)?;
+        _ = out.push_str(alloc: alloc, text: " as __tmznr_target;\n")?;
+        prefix = "__tmznr_target.";
+    }
+    append_fuzz_runtime_core(out: &out, alloc: alloc)?;
+    append_fuzz_mutators_and_io(out: &out, alloc: alloc)?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_dispatch(idx: []const Byte, data: []const Byte) {\n    _ = idx;\n    ")?;
+    _ = out.push_str(alloc: alloc, text: prefix)?;
+    _ = out.push_str(alloc: alloc, text: item.name.as_bytes())?;
+    _ = out.push_str(alloc: alloc, text: "(data: data);\n}\n\n")?;
+    append_fuzz_loop_and_shrinker(out: &out, alloc: alloc, eff_seed: eff_seed, eff_iters: eff_iters)?;
+    return .Ok(out);
+}
+
+function synthesize_inline_fuzz_source(
+    alloc: mem.Allocator,
+    raw_src: []const Byte,
+    item: *const discover.DiscoveredItem,
+    param_name: []const Byte,
+    seed: UInt64,
+    iters: UInt64,
+): result.Result<collections.String, mem.AllocError> {
+    const eff_seed = if (seed == 0u64) { DEFAULT_FUZZ_SEED } else { seed };
+    const eff_iters = if (iters == 0u64) { DEFAULT_FUZZ_ITERS } else { iters };
+    const pname = if (len(value: param_name) > 0usize) { param_name } else { "data" };
+    const sb_end = discover.split_shebang(src: raw_src);
+    const shebang = raw_src[0usize:sb_end];
+    const rest = raw_src[sb_end:len(value: raw_src)];
+
+    var stripped = discover.strip_main_function(alloc: alloc, src: rest)?;
+    defer stripped.deinit(alloc: alloc);
+
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: shebang)?;
+    append_fuzz_imports(out: &out, alloc: alloc)?;
+    _ = out.push_str(alloc: alloc, text: stripped.as_bytes())?;
+    _ = out.push_byte(alloc: alloc, b: '\n')?;
+    append_fuzz_runtime_core(out: &out, alloc: alloc)?;
+    append_fuzz_mutators_and_io(out: &out, alloc: alloc)?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_dispatch(idx: []const Byte, data: []const Byte) {\n    _ = idx;\n    ")?;
+    _ = out.push_str(alloc: alloc, text: item.name.as_bytes())?;
+    _ = out.push_byte(alloc: alloc, b: '(')?;
+    _ = out.push_str(alloc: alloc, text: pname)?;
+    _ = out.push_str(alloc: alloc, text: ": data);\n}\n\n")?;
+    append_fuzz_loop_and_shrinker(out: &out, alloc: alloc, eff_seed: eff_seed, eff_iters: eff_iters)?;
+    return .Ok(out);
+}
+
+function synthesize_package_fuzz_source(
+    alloc: mem.Allocator,
+    all_items: []const discover.DiscoveredItem,
+    fpreps: []const PreparedFuzz,
+    group_indices: []const USize,
+    seed: UInt64,
+    iters: UInt64,
+): result.Result<collections.String, mem.AllocError> {
+    const eff_seed = if (seed == 0u64) { DEFAULT_FUZZ_SEED } else { seed };
+    const eff_iters = if (iters == 0u64) { DEFAULT_FUZZ_ITERS } else { iters };
+
+    var unique_mods = collections.vec_empty<[]const Byte>();
+    defer unique_mods.deinit(alloc: alloc);
+    var item_mod_alias = collections.vec_empty<USize>();
+    defer item_mod_alias.deinit(alloc: alloc);
+
+    var gi = 0usize;
+    for (gi < len(value: group_indices)) {
+        const fp = &fpreps[group_indices[gi]];
+        const mbytes = fp.mod_import.as_bytes();
+        var midx = unique_mods.len();
+        var ui = 0usize;
+        for (ui < unique_mods.len()) {
+            if (unique_mods.as_slice()[ui] == mbytes) {
+                midx = ui;
+                break;
+            }
+            ui++;
+        }
+        if (midx == unique_mods.len()) {
+            _ = unique_mods.push(alloc: alloc, value: mbytes)?;
+        }
+        _ = item_mod_alias.push(alloc: alloc, value: midx)?;
+        gi++;
+    }
+
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    append_fuzz_imports(out: &out, alloc: alloc)?;
+    var ui = 0usize;
+    for (ui < unique_mods.len()) {
+        _ = out.push_str(alloc: alloc, text: "import ")?;
+        _ = out.push_str(alloc: alloc, text: unique_mods.as_slice()[ui])?;
+        _ = out.push_str(alloc: alloc, text: " as __tmznr_m")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: ui))?;
+        _ = out.push_str(alloc: alloc, text: ";\n")?;
+        ui++;
+    }
+    append_fuzz_runtime_core(out: &out, alloc: alloc)?;
+    append_fuzz_mutators_and_io(out: &out, alloc: alloc)?;
+
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_fuzz_dispatch(idx: []const Byte, data: []const Byte) {\n")?;
+    gi = 0usize;
+    for (gi < len(value: group_indices)) {
+        const fp = &fpreps[group_indices[gi]];
+        const it = &all_items[fp.item_idx];
+        const pname = if (fp.param_name.is_empty()) { "data" } else { fp.param_name.as_bytes() };
+        if (gi == 0usize) {
+            _ = out.push_str(alloc: alloc, text: "    if (idx == \"0\") {\n")?;
+        } else {
+            _ = out.push_str(alloc: alloc, text: "    } else if (idx == \"")?;
+            runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: gi))?;
+            _ = out.push_str(alloc: alloc, text: "\") {\n")?;
+        }
+        _ = out.push_str(alloc: alloc, text: "        __tmznr_m")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: item_mod_alias.as_slice()[gi]))?;
+        _ = out.push_byte(alloc: alloc, b: '.')?;
+        _ = out.push_str(alloc: alloc, text: it.name.as_bytes())?;
+        _ = out.push_byte(alloc: alloc, b: '(')?;
+        _ = out.push_str(alloc: alloc, text: pname)?;
+        _ = out.push_str(alloc: alloc, text: ": data);\n")?;
+        gi++;
+    }
+    if (len(value: group_indices) > 0usize) {
+        _ = out.push_str(alloc: alloc, text: "    }\n")?;
+    }
+    _ = out.push_str(alloc: alloc, text: "}\n\n")?;
+    append_fuzz_loop_and_shrinker(out: &out, alloc: alloc, eff_seed: eff_seed, eff_iters: eff_iters)?;
+    return .Ok(out);
+}
+
+function resolve_fuzz_dirs(
+    alloc: mem.Allocator,
+    opts: *const FuzzOptions,
+    pkg_root: []const Byte,
+    target_path: []const Byte,
+    slug: []const Byte,
+): result.Result<(collections.String, collections.String), mem.AllocError> {
+    const base_root = if (len(value: pkg_root) > 0usize) {
+        pkg_root
+    } else if (slices.ends_with(haystack: target_path, suffix: ".tmznr")) {
+        path.dirname(p: target_path)
+    } else {
+        target_path
+    };
+    var cdir = collections.String.init();
+    errdefer cdir.deinit(alloc: alloc);
+    if (!opts.corpus_dir.is_empty()) {
+        const joined = path.join(alloc: alloc, a: opts.corpus_dir.as_bytes(), b: slug)?;
+        defer alloc.free<Byte>(slice: joined);
+        cdir = collections.String.from_bytes(alloc: alloc, bytes: joined)?;
+    } else {
+        const tdir = path.join(alloc: alloc, a: base_root, b: "target/fuzz-corpus")?;
+        defer alloc.free<Byte>(slice: tdir);
+        const joined = path.join(alloc: alloc, a: tdir, b: slug)?;
+        defer alloc.free<Byte>(slice: joined);
+        cdir = collections.String.from_bytes(alloc: alloc, bytes: joined)?;
+    }
+
+    var adir = collections.String.init();
+    errdefer adir.deinit(alloc: alloc);
+    if (!opts.artifact_dir.is_empty()) {
+        adir = collections.String.from_bytes(alloc: alloc, bytes: opts.artifact_dir.as_bytes())?;
+    } else {
+        const tdir = path.join(alloc: alloc, a: base_root, b: "target/fuzz-artifacts")?;
+        defer alloc.free<Byte>(slice: tdir);
+        adir = collections.String.from_bytes(alloc: alloc, bytes: tdir)?;
+    }
+    return .Ok((cdir, adir));
+}
+
+function run_fuzz_slots_pool(alloc: mem.Allocator, fslots: *collections.Vec<FuzzExecSlot>, jobs: USize) {
+    const max_w = tmz_driver.resolve_worker_count(configured: jobs);
+    if (max_w > 1usize && fslots.len() > 1usize) {
+        const nw = if (fslots.len() < max_w) { fslots.len() } else { max_w };
+        const s0_ptr = &fslots.as_mut_slice()[0usize];
+        var fpool = FuzzPoolCtx(
+            slots_addr: builtin.ptr_to_addr<FuzzExecSlot>(ptr: builtin.multi_from_single<FuzzExecSlot>(ptr: s0_ptr)),
+            count: fslots.len(),
+            next_idx: 0u64,
+        );
+        const fpool_addr = builtin.ptr_to_addr<FuzzPoolCtx>(ptr: builtin.multi_from_single<FuzzPoolCtx>(ptr: &fpool));
+        var handles = collections.vec_empty<thread.JoinHandle>();
+        defer handles.deinit(alloc: alloc);
+        var wi = 1usize;
+        for (wi < nw) {
+            if let .Ok(h) = thread.spawn(entry: fuzz_pool_worker, arg: fpool_addr) {
+                var hv = h;
+                if (handles.push(alloc: alloc, value: hv).is_err()) {
+                    fuzz_pool_worker(arg: fpool_addr);
+                    hv.join();
+                }
+            }
+            wi++;
+        }
+        fuzz_pool_worker(arg: fpool_addr);
+        var hi = 0usize;
+        for (hi < handles.len()) {
+            if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+            hi++;
+        }
+    } else {
+        var gk = 0usize;
+        for (gk < fslots.len()) {
+            fuzz_exec_one(slot: &fslots.as_mut_slice()[gk]);
+            gk++;
+        }
+    }
+}
+
+function run_package_fuzz_group(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    opts: *const FuzzOptions,
+    work_dir: []const Byte,
+    all_items: []const discover.DiscoveredItem,
+    fpreps: *collections.Vec<PreparedFuzz>,
+    grp_idxs: []const USize,
+    eff_seed: UInt64,
+    eff_iters: UInt64,
+    next_fbin: *USize,
+): result.Result<Void, tmz_driver.DriverError> {
+    var pkg_fsrc = synthesize_package_fuzz_source(
+        alloc: alloc, all_items: all_items, fpreps: fpreps.as_slice(),
+        group_indices: grp_idxs, seed: eff_seed, iters: eff_iters,
+    )?;
+    defer pkg_fsrc.deinit(alloc: alloc);
+
+    var bin_path = runner_util.build_bin_path(alloc: alloc, work_dir: work_dir, prefix: "pkg_fuzz_", idx: next_fbin.*)?;
+    defer bin_path.deinit(alloc: alloc);
+    next_fbin.* = next_fbin.* + 1usize;
+
+    const first_idx = grp_idxs[0usize];
+    const first_it = &all_items[fpreps.as_slice()[first_idx].item_idx];
+    var comp_opts = tmz_driver.CompileOptions.init();
+    defer comp_opts.deinit(alloc: alloc);
+    comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
+    comp_opts.mode = .ReleaseSafe;
+    comp_opts.test_mode = true;
+    comp_opts.instrument_coverage = true;
+    comp_opts.jobs = opts.jobs;
+    if (!opts.std_dir.is_empty()) {
+        comp_opts.std_dir = collections.String.from_bytes(alloc: alloc, bytes: opts.std_dir.as_bytes())?;
+    }
+    runner_util.populate_compile_package_opts(
+        ctx: ctx, alloc: alloc, comp: &comp_opts, target_path: target_path,
+        file_path: first_it.file_path.as_bytes(), package_name: opts.package_name.as_bytes(),
+        package_root_dir: opts.package_root_dir.as_bytes(), package_deps: opts.package_deps.as_slice(),
+    )?;
+    _ = runner_util.register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: &comp_opts)?;
+
+    const harness_vpath = path.join(alloc: alloc, a: fpreps.as_slice()[first_idx].pkg_root.as_bytes(), b: "__tmznr_pkg_harness.tmznr")?;
+    defer alloc.free<Byte>(slice: harness_vpath);
+
+    var comp_res = tmz_driver.compile_source(
+        ctx: ctx, alloc: alloc, file_path: harness_vpath,
+        source_bytes: pkg_fsrc.as_bytes(), opts: &comp_opts,
+    )?;
+    defer comp_res.deinit(alloc: alloc);
+    if (!comp_res.ok) { return .Ok(()); }
+
+    var fslots = collections.vec_empty<FuzzExecSlot>();
+    defer fslots.deinit(alloc: alloc);
+    var gk = 0usize;
+    for (gk < len(value: grp_idxs)) {
+        const fp = &fpreps.as_slice()[grp_idxs[gk]];
+        var abuf: [24usize]Byte;
+        const alen = runner_util.format_usize_buf(val: gk, buf: abuf[0usize:24usize]);
+        var dbuf: [2048usize]Byte;
+        _ = fslots.push(alloc: alloc, value: FuzzExecSlot(
+            bin_path: bin_path.as_bytes(), idx_str: abuf, idx_len: alen,
+            corpus_dir: fp.corpus_subdir.as_bytes(), artifact_dir: fp.artifact_subdir.as_bytes(),
+            timeout_ms: opts.timeout_ms, outcome: 0u8, edges: 0u64, corpus_size: 0u64,
+            detail_buf: dbuf, detail_len: 0usize,
+        ))?;
+        gk++;
+    }
+    run_fuzz_slots_pool(alloc: alloc, fslots: &fslots, jobs: opts.jobs);
+    _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes());
+
+    gk = 0usize;
+    for (gk < len(value: grp_idxs)) {
+        const fidx = grp_idxs[gk];
+        const sl = &fslots.as_slice()[gk];
+        if let .Some(fp) = fpreps.get_mut_ptr(index: fidx) {
+            fp.outcome = sl.outcome;
+            fp.edges = sl.edges;
+            fp.corpus_size = sl.corpus_size;
+            if (sl.detail_len > 0usize) {
+                fp.detail = collections.String.from_bytes(alloc: alloc, bytes: sl.detail_buf[0usize:sl.detail_len])?;
+            }
+            fp.done = true;
+        }
+        gk++;
+    }
+    return .Ok(());
+}
+
+function prepare_fuzz_entries(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    opts: *const FuzzOptions,
+    all_items: []const discover.DiscoveredItem,
+    selected: []const USize,
+    fpreps: *collections.Vec<PreparedFuzz>,
+): result.Result<Void, tmz_driver.DriverError> {
+    var si = 0usize;
+    for (si < len(value: selected)) {
+        const item_idx = selected[si];
+        const it = &all_items[item_idx];
+        var disp = it.display_name(alloc: alloc)?;
+        errdefer disp.deinit(alloc: alloc);
+
+        var raw_bytes = switch (fs.read_file(ctx: ctx, alloc: alloc, path: it.file_path.as_bytes())) {
+            case .Ok(value: b): b
+            case .Err(error: _): { disp.deinit(alloc: alloc); return .Err(.IoError); }
+        };
+        defer raw_bytes.deinit(alloc: alloc);
+
+        var sig = discover.inspect_func_sig(alloc: alloc, src: raw_bytes.as_slice(), func_name: it.name.as_bytes())?;
+        defer sig.deinit(alloc: alloc);
+        var pname = collections.String.from_bytes(alloc: alloc, bytes: sig.param_name.as_bytes())?;
+        errdefer pname.deinit(alloc: alloc);
+
+        var probe_opts = tmz_driver.CompileOptions.init();
+        defer probe_opts.deinit(alloc: alloc);
+        runner_util.populate_compile_package_opts(
+            ctx: ctx, alloc: alloc, comp: &probe_opts, target_path: target_path,
+            file_path: it.file_path.as_bytes(), package_name: opts.package_name.as_bytes(),
+            package_root_dir: opts.package_root_dir.as_bytes(), package_deps: opts.package_deps.as_slice(),
+        )?;
+        const has_man = runner_util.register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: &probe_opts)?;
+        var pkg_n = collections.String.init();
+        var pkg_r = collections.String.init();
+        var mod_imp = collections.String.init();
+        var can_batch = false;
+        if (has_man) {
+            if let .Some(mi) = runner_util.derive_package_import_path(
+                ctx: ctx, alloc: alloc, pkg_name: probe_opts.package_name.as_bytes(),
+                pkg_root: probe_opts.package_root_dir.as_bytes(), file_path: it.file_path.as_bytes(),
+            ) {
+                mod_imp = mi;
+                pkg_n = collections.String.from_bytes(alloc: alloc, bytes: probe_opts.package_name.as_bytes())?;
+                pkg_r = collections.String.from_bytes(alloc: alloc, bytes: probe_opts.package_root_dir.as_bytes())?;
+                can_batch = true;
+            }
+        }
+        var slug = sanitize_target_slug(alloc: alloc, mod_path: it.module_path.as_bytes(), fn_name: it.name.as_bytes())?;
+        defer slug.deinit(alloc: alloc);
+        const (cdir, adir) = resolve_fuzz_dirs(
+            alloc: alloc, opts: opts, pkg_root: probe_opts.package_root_dir.as_bytes(),
+            target_path: target_path, slug: slug.as_bytes(),
+        )?;
+        _ = fpreps.push(alloc: alloc, value: PreparedFuzz(
+            disp_name: disp, item_idx: item_idx, param_name: pname,
+            pkg_name: pkg_n, pkg_root: pkg_r, mod_import: mod_imp,
+            corpus_subdir: cdir, artifact_subdir: adir,
+            can_pkg_batch: can_batch, done: false, outcome: 0u8,
+            edges: 0u64, corpus_size: 0u64, detail: collections.String.init(),
+        ))?;
+        si++;
+    }
+    return .Ok(());
+}
+
+function run_single_fuzz_fallback(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    opts: *const FuzzOptions,
+    work_dir: []const Byte,
+    it: *const discover.DiscoveredItem,
+    fp: *PreparedFuzz,
+    eff_seed: UInt64,
+    eff_iters: UInt64,
+    next_fbin: *USize,
+): result.Result<Void, tmz_driver.DriverError> {
+    var raw_bytes = switch (fs.read_file(ctx: ctx, alloc: alloc, path: it.file_path.as_bytes())) {
+        case .Ok(value: b): b
+        case .Err(error: _): { return .Err(.IoError); }
+    };
+    defer raw_bytes.deinit(alloc: alloc);
+
+    var harness_src = synthesize_inline_fuzz_source(
+        alloc: alloc, raw_src: raw_bytes.as_slice(), item: it,
+        param_name: fp.param_name.as_bytes(), seed: eff_seed, iters: eff_iters,
+    )?;
+    defer harness_src.deinit(alloc: alloc);
+
+    var bin_path = runner_util.build_bin_path(alloc: alloc, work_dir: work_dir, prefix: "fuzz_", idx: next_fbin.*)?;
+    defer bin_path.deinit(alloc: alloc);
+    next_fbin.* = next_fbin.* + 1usize;
+
+    var comp_opts = tmz_driver.CompileOptions.init();
+    defer comp_opts.deinit(alloc: alloc);
+    comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path.as_bytes())?;
+    comp_opts.mode = .ReleaseSafe;
+    comp_opts.test_mode = true;
+    comp_opts.instrument_coverage = true;
+    comp_opts.jobs = opts.jobs;
+    if (!opts.std_dir.is_empty()) {
+        comp_opts.std_dir = collections.String.from_bytes(alloc: alloc, bytes: opts.std_dir.as_bytes())?;
+    }
+    runner_util.populate_compile_package_opts(
+        ctx: ctx, alloc: alloc, comp: &comp_opts, target_path: target_path,
+        file_path: it.file_path.as_bytes(), package_name: opts.package_name.as_bytes(),
+        package_root_dir: opts.package_root_dir.as_bytes(), package_deps: opts.package_deps.as_slice(),
+    )?;
+
+    var comp_res = tmz_driver.compile_source(
+        ctx: ctx, alloc: alloc, file_path: it.file_path.as_bytes(),
+        source_bytes: harness_src.as_bytes(), opts: &comp_opts,
+    )?;
+    defer comp_res.deinit(alloc: alloc);
+
+    if (!comp_res.ok) {
+        fp.outcome = 4u8;
+        const diag_trim = slices.trim(s: comp_res.diagnostics.as_bytes());
+        if (len(value: diag_trim) > 0usize) {
+            fp.detail = collections.String.from_bytes(alloc: alloc, bytes: diag_trim)?;
+        }
+        fp.done = true;
+        return .Ok(());
+    }
+
+    var args: [3usize][]const Byte = [3usize][]const Byte{"0", fp.corpus_subdir.as_bytes(), fp.artifact_subdir.as_bytes()};
+    switch (runner_util.run_bin_args_with_timeout(
+        ctx: ctx, alloc: alloc, bin_path: bin_path.as_bytes(),
+        extra_args: args[0usize:3usize], timeout_ms: opts.timeout_ms,
+    )) {
+        case .Ok(value: o): {
+            var ov = o;
+            defer ov.stdout.deinit(alloc: alloc);
+            defer ov.stderr.deinit(alloc: alloc);
+            if (ov.timed_out) {
+                fp.outcome = 2u8;
+            } else if (ov.status.success()) {
+                fp.outcome = 0u8;
+                fp.edges = parse_u64_tag(line: ov.stdout.as_slice(), tag: "edges=");
+                fp.corpus_size = parse_u64_tag(line: ov.stdout.as_slice(), tag: "corpus=");
+            } else {
+                fp.outcome = 1u8;
+                const err_trim = slices.trim(s: ov.stderr.as_slice());
+                if (len(value: err_trim) > 0usize) {
+                    fp.detail = collections.String.from_bytes(alloc: alloc, bytes: err_trim)?;
+                }
+            }
+            fp.done = true;
+        }
+        case .Err(error: _): {
+            fp.outcome = 3u8;
+            fp.done = true;
+        }
+    }
+    _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes());
+    return .Ok(());
+}
+
+function append_fuzz_item_report(
+    report: *collections.String,
+    alloc: mem.Allocator,
+    opts: *const FuzzOptions,
+    fp: *const PreparedFuzz,
+    eff_iters: UInt64,
+    eff_seed: UInt64,
+    passed_ptr: *USize,
+    failed_ptr: *USize,
+): result.Result<Void, mem.AllocError> {
+    if (fp.outcome == 0u8) {
+        passed_ptr.* = passed_ptr.* + 1usize;
+        if (!opts.quiet) {
+            _ = report.push_str(alloc: alloc, text: "fuzz ")?;
+            _ = report.push_str(alloc: alloc, text: fp.disp_name.as_bytes())?;
+            _ = report.push_str(alloc: alloc, text: ": ")?;
+            runner_util.append_u64(out: report, alloc: alloc, val: eff_iters)?;
+            _ = report.push_str(alloc: alloc, text: " execs, OK (cov=")?;
+            runner_util.append_u64(out: report, alloc: alloc, val: fp.edges)?;
+            _ = report.push_str(alloc: alloc, text: ", corpus=")?;
+            runner_util.append_u64(out: report, alloc: alloc, val: fp.corpus_size)?;
+            if (opts.verbose) {
+                _ = report.push_str(alloc: alloc, text: ", seed=")?;
+                runner_util.append_u64(out: report, alloc: alloc, val: eff_seed)?;
+            }
+            _ = report.push_str(alloc: alloc, text: ")\n")?;
+        }
+        return .Ok(());
+    }
+    failed_ptr.* = failed_ptr.* + 1usize;
+    _ = report.push_str(alloc: alloc, text: "fuzz ")?;
+    _ = report.push_str(alloc: alloc, text: fp.disp_name.as_bytes())?;
+    if (fp.outcome == 2u8) {
+        _ = report.push_str(alloc: alloc, text: ": TIMEOUT\n")?;
+    } else if (fp.outcome == 3u8) {
+        _ = report.push_str(alloc: alloc, text: ": SPAWN ERROR\n")?;
+    } else if (fp.outcome == 4u8) {
+        _ = report.push_str(alloc: alloc, text: ": COMPILE ERROR")?;
+        if (!fp.detail.is_empty()) {
+            _ = report.push_str(alloc: alloc, text: ": ")?;
+            _ = report.push_str(alloc: alloc, text: fp.detail.as_bytes())?;
+        }
+        _ = report.push_byte(alloc: alloc, b: '\n')?;
+    } else {
+        _ = report.push_str(alloc: alloc, text: ": CRASH")?;
+        if (!fp.detail.is_empty()) {
+            _ = report.push_str(alloc: alloc, text: " -> ")?;
+            _ = report.push_str(alloc: alloc, text: fp.detail.as_bytes())?;
+        }
+        _ = report.push_byte(alloc: alloc, b: '\n')?;
+    }
+    return .Ok(());
+}
+
+package function run_fuzz_impl(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    opts: *const FuzzOptions,
+): result.Result<FuzzRunOutcome, tmz_driver.DriverError> {
+    if (fs.stat(ctx: ctx, path: target_path).is_err()) { return .Err(.IoError); }
+    var all_items = discover.discover_in_dir(ctx: ctx, alloc: alloc, dir_path: target_path)?;
+    defer discover.deinit_items(items: &all_items, alloc: alloc);
+
+    var selected = collections.vec_empty<USize>();
+    defer selected.deinit(alloc: alloc);
+    var skipped = 0usize;
+    var i = 0usize;
+    for (i < all_items.len()) {
+        const it = &all_items.as_slice()[i];
+        if (it.kind is .Fuzz) {
+            var disp = it.display_name(alloc: alloc)?;
+            const keep = runner_util.matches_filter(item: it, display: disp.as_bytes(), filter: opts.filter.as_bytes());
+            disp.deinit(alloc: alloc);
+            if (keep) {
+                if (it.is_skipped) { skipped++; } else { _ = selected.push(alloc: alloc, value: i)?; }
+            }
+        }
+        i++;
+    }
+
+    const eff_iters = if (opts.iters == 0u64) { DEFAULT_FUZZ_ITERS } else { opts.iters };
+    const eff_seed = if (opts.seed == 0u64) { DEFAULT_FUZZ_SEED } else { opts.seed };
+    var passed = 0usize;
+    var failed = 0usize;
+    var report = collections.String.init();
+    errdefer report.deinit(alloc: alloc);
+
+    if (selected.len() > 0usize) {
+        var work_dir = runner_util.make_temp_work_dir(ctx: ctx, alloc: alloc, tag: "fuzz")?;
+        defer {
+            _ = fs.remove_dir_all(ctx: ctx, alloc: alloc, path: work_dir.as_bytes());
+            work_dir.deinit(alloc: alloc);
+        }
+        var fpreps = collections.vec_empty<PreparedFuzz>();
+        defer {
+            var pi = 0usize;
+            for (pi < fpreps.len()) {
+                if let .Some(fp) = fpreps.get_mut_ptr(index: pi) { fp.deinit(alloc: alloc); }
+                pi++;
+            }
+            fpreps.deinit(alloc: alloc);
+        }
+        prepare_fuzz_entries(
+            ctx: ctx, alloc: alloc, target_path: target_path, opts: opts,
+            all_items: all_items.as_slice(), selected: selected.as_slice(), fpreps: &fpreps,
+        )?;
+
+        var next_fbin = 0usize;
+        if (!ctx.is_mock && fpreps.len() >= 2usize) {
+            var pi = 0usize;
+            for (pi < fpreps.len()) {
+                if (!fpreps.as_slice()[pi].done && fpreps.as_slice()[pi].can_pkg_batch) {
+                    var grp_idxs = collections.vec_empty<USize>();
+                    defer grp_idxs.deinit(alloc: alloc);
+                    _ = grp_idxs.push(alloc: alloc, value: pi)?;
+                    var pj = pi + 1usize;
+                    for (pj < fpreps.len()) {
+                        if (!fpreps.as_slice()[pj].done && fpreps.as_slice()[pj].can_pkg_batch
+                            && fpreps.as_slice()[pj].pkg_root.as_bytes() == fpreps.as_slice()[pi].pkg_root.as_bytes()
+                            && fpreps.as_slice()[pj].pkg_name.as_bytes() == fpreps.as_slice()[pi].pkg_name.as_bytes()) {
+                            _ = grp_idxs.push(alloc: alloc, value: pj)?;
+                        }
+                        pj++;
+                    }
+                    if (grp_idxs.len() >= 2usize) {
+                        run_package_fuzz_group(
+                            ctx: ctx, alloc: alloc, target_path: target_path, opts: opts,
+                            work_dir: work_dir.as_bytes(), all_items: all_items.as_slice(),
+                            fpreps: &fpreps, grp_idxs: grp_idxs.as_slice(),
+                            eff_seed: eff_seed, eff_iters: eff_iters, next_fbin: &next_fbin,
+                        )?;
+                    }
+                }
+                pi++;
+            }
+        }
+        var si = 0usize;
+        for (si < fpreps.len()) {
+            if (!fpreps.as_slice()[si].done) {
+                const it_idx = fpreps.as_slice()[si].item_idx;
+                if let .Some(fp) = fpreps.get_mut_ptr(index: si) {
+                    run_single_fuzz_fallback(
+                        ctx: ctx, alloc: alloc, target_path: target_path, opts: opts,
+                        work_dir: work_dir.as_bytes(), it: &all_items.as_slice()[it_idx],
+                        fp: fp, eff_seed: eff_seed, eff_iters: eff_iters, next_fbin: &next_fbin,
+                    )?;
+                }
+            }
+            append_fuzz_item_report(
+                report: &report, alloc: alloc, opts: opts, fp: &fpreps.as_slice()[si],
+                eff_iters: eff_iters, eff_seed: eff_seed, passed_ptr: &passed, failed_ptr: &failed,
+            )?;
+            si++;
+        }
+    }
+
+    return .Ok(FuzzRunOutcome(passed: passed, failed: failed, skipped: skipped, report: report));
+}
+
+@test
+function test_coverage_guided_fuzzer_corpus_and_crash_shrinking(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+
+    var dir = runner_util.make_temp_work_dir(ctx: real_io, alloc: alloc, tag: "covfuzz").expect(message: "tmpdir");
+    defer {
+        _ = fs.remove_dir_all(ctx: real_io, alloc: alloc, path: dir.as_bytes());
+        dir.deinit(alloc: alloc);
+    }
+
+    const cdir = path.join(alloc: alloc, a: dir.as_bytes(), b: "corpus").expect(message: "cdir");
+    defer alloc.free<Byte>(slice: cdir);
+    const adir = path.join(alloc: alloc, a: dir.as_bytes(), b: "artifacts").expect(message: "adir");
+    defer alloc.free<Byte>(slice: adir);
+
+    // 1. Multi-branch target discovers deeper edges and persists corpus seeds on disk
+    const ok_file = path.join(alloc: alloc, a: dir.as_bytes(), b: "branch_fuzz.tmznr").expect(message: "okf");
+    defer alloc.free<Byte>(slice: ok_file);
+    const ok_src = "function parse_steps(d: []const Byte): Int32 {\n    if (len(value: d) == 0usize) { return 0i32; }\n    if (d[0usize] == 64u8) {\n        if (len(value: d) > 1usize && d[1usize] == 58u8) { return 3i32; }\n        return 2i32;\n    }\n    if (d[0usize] == 123u8) { return 4i32; }\n    return 1i32;\n}\n@fuzz\nfunction fuzz_steps(data: []const Byte) {\n    _ = parse_steps(d: data);\n}\n";
+    _ = fs.write_file(ctx: real_io, path: ok_file, data: ok_src).expect(message: "write ok");
+
+    var fopts = FuzzOptions.init();
+    defer fopts.deinit(alloc: alloc);
+    fopts.seed = 1337u64;
+    fopts.iters = 120u64;
+    fopts.corpus_dir = collections.String.from_bytes(alloc: alloc, bytes: cdir).expect(message: "cd");
+    fopts.artifact_dir = collections.String.from_bytes(alloc: alloc, bytes: adir).expect(message: "ad");
+    var res_ok = run_fuzz_impl(ctx: real_io, alloc: alloc, target_path: ok_file, opts: &fopts).expect(message: "run ok");
+    defer res_ok.report.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: res_ok.passed, expected: 1usize, message: "branch fuzz passed");
+    testing.expect_true(cond: !slices.contains(haystack: res_ok.report.as_bytes(), needle: "cov=0,"), message: "non-zero edge coverage recorded");
+    testing.expect_true(cond: fs.exists(ctx: real_io, path: cdir), message: "corpus directory created");
+
+    // 2. Bloated crashing seed is automatically shrunk by ddmin down to minimal trigger bytes!
+    const crash_file = path.join(alloc: alloc, a: dir.as_bytes(), b: "crash_fuzz.tmznr").expect(message: "cf");
+    defer alloc.free<Byte>(slice: crash_file);
+    const crash_src = "import builtin;\n@fuzz\nfunction fuzz_boom(data: []const Byte) {\n    var i = 0usize;\n    for (i + 4usize <= len(value: data)) {\n        if (data[i] == 66u8 && data[i + 1usize] == 79u8 && data[i + 2usize] == 79u8 && data[i + 3usize] == 77u8) {\n            builtin.trap(message: \"boom\");\n        }\n        i++;\n    }\n}\n";
+    _ = fs.write_file(ctx: real_io, path: crash_file, data: crash_src).expect(message: "write crash");
+
+    const crash_cdir = path.join(alloc: alloc, a: cdir, b: "crash_fuzz_fuzz_boom").expect(message: "ccdir");
+    defer alloc.free<Byte>(slice: crash_cdir);
+    _ = fs.create_dir_all(ctx: real_io, path: crash_cdir).expect(message: "mkdir ccdir");
+    const bloated_seed_p = path.join(alloc: alloc, a: crash_cdir, b: "seed0.bin").expect(message: "s0");
+    defer alloc.free<Byte>(slice: bloated_seed_p);
+    _ = fs.write_file(ctx: real_io, path: bloated_seed_p, data: "xxxxxxxxxxxxBOOMyyyyyyyyyyyy").expect(message: "write seed0");
+
+    var res_cr = run_fuzz_impl(ctx: real_io, alloc: alloc, target_path: crash_file, opts: &fopts).expect(message: "run crash");
+    defer res_cr.report.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: res_cr.failed, expected: 1usize, message: "crash detected");
+    // "BOOM" in hex is "424f4f4d" (4 bytes shrunk from 28 bytes!)
+    testing.expect_true(cond: slices.contains(haystack: res_cr.report.as_bytes(), needle: "CRASH input_hex=424f4f4d orig_len=28 shrunk_len=4"), message: "ddmin shrunk 28B -> exact 4B BOOM");
+}

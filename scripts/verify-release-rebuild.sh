@@ -176,30 +176,15 @@ if [ "${SKIP_MINISIGN}" = "0" ]; then
 		printf 'error: SHA256SUMS.minisig is missing (pass --skip-minisign for unsigned draft artifacts)\n' >&2
 		exit 1
 	fi
-	python3 - "${KEYRING_PATH}" "${OFFICIAL_DIR}/SHA256SUMS" "${OFFICIAL_DIR}/SHA256SUMS.minisig" <<'PY'
-import json, subprocess, sys
-keyring_path, sums_path, sig_path = sys.argv[1], sys.argv[2], sys.argv[3]
-data = json.load(open(keyring_path, "r", encoding="utf-8"))
-verified = None
-for entry in data.get("keys", []):
-    pub = entry.get("public_key", "").strip()
-    status = entry.get("status", "").strip()
-    kid = entry.get("key_id", "")
-    if not pub:
-        continue
-    r = subprocess.run(["minisign", "-Vm", sums_path, "-H", "-P", pub, "-x", sig_path], capture_output=True, text=True)
-    if r.returncode == 0:
-        if status == "revoked":
-            sys.stderr.write(f"error: release signed by REVOKED key {kid}\n")
-            sys.exit(1)
-        if status in ("active", "retired"):
-            verified = f"{kid} ({status})"
-            break
-if not verified:
-    sys.stderr.write("error: Minisign verification failed against keyring.json\n")
-    sys.exit(1)
-print(f"  [OK] Offline Minisign signature verified ({verified})")
-PY
+	KEYRING_VERIFIER="${SCRIPT_DIR}/verify-minisign-keyring.py"
+	if [ ! -f "${KEYRING_VERIFIER}" ] && [ -f "${EXTRACTED_SRC}/scripts/verify-minisign-keyring.py" ]; then
+		KEYRING_VERIFIER="${EXTRACTED_SRC}/scripts/verify-minisign-keyring.py"
+	fi
+	python3 "${KEYRING_VERIFIER}" \
+		--keyring "${KEYRING_PATH}" \
+		--tag "v${VERSION}" \
+		--sums "${OFFICIAL_DIR}/SHA256SUMS" \
+		--sig "${OFFICIAL_DIR}/SHA256SUMS.minisig"
 else
 	printf '  [SKIP] Minisign signature check skipped (--skip-minisign)\n'
 fi

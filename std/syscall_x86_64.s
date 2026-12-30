@@ -6,6 +6,7 @@
 .globl tmznr_syscall0
 .type tmznr_syscall0, @function
 tmznr_syscall0:
+	endbr64
 	movq %rdi, %rax
 	syscall
 	ret
@@ -15,6 +16,7 @@ tmznr_syscall0:
 .globl tmznr_syscall1
 .type tmznr_syscall1, @function
 tmznr_syscall1:
+	endbr64
 	movq %rdi, %rax
 	movq %rsi, %rdi
 	syscall
@@ -25,6 +27,7 @@ tmznr_syscall1:
 .globl tmznr_syscall2
 .type tmznr_syscall2, @function
 tmznr_syscall2:
+	endbr64
 	movq %rdi, %rax
 	movq %rsi, %rdi
 	movq %rdx, %rsi
@@ -36,6 +39,7 @@ tmznr_syscall2:
 .globl tmznr_syscall3
 .type tmznr_syscall3, @function
 tmznr_syscall3:
+	endbr64
 	movq %rdi, %rax
 	movq %rsi, %rdi
 	movq %rdx, %rsi
@@ -48,6 +52,7 @@ tmznr_syscall3:
 .globl tmznr_syscall4
 .type tmznr_syscall4, @function
 tmznr_syscall4:
+	endbr64
 	movq %rdi, %rax
 	movq %rsi, %rdi
 	movq %rdx, %rsi
@@ -61,6 +66,7 @@ tmznr_syscall4:
 .globl tmznr_syscall5
 .type tmznr_syscall5, @function
 tmznr_syscall5:
+	endbr64
 	movq %rdi, %rax
 	movq %rsi, %rdi
 	movq %rdx, %rsi
@@ -75,6 +81,7 @@ tmznr_syscall5:
 .globl tmznr_syscall6
 .type tmznr_syscall6, @function
 tmznr_syscall6:
+	endbr64
 	movq %rdi, %rax
 	movq %rsi, %rdi
 	movq %rdx, %rsi
@@ -90,6 +97,7 @@ tmznr_syscall6:
 .globl tmznr_rt_sigreturn
 .type tmznr_rt_sigreturn, @function
 tmznr_rt_sigreturn:
+	endbr64
 	movq $15, %rax
 	syscall
 .size tmznr_rt_sigreturn, .-tmznr_rt_sigreturn

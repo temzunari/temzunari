@@ -22,7 +22,32 @@ import tmz_core;
 import tmz_middle;
 import tmz_sema;
 import tmz_x86_64;
+public import tmz_driver.debug_emit as debug_emit;
 public import tmz_driver.dump as dump;
+
+public type ColorMode enum {
+    Never,
+    Auto,
+    Always,
+}
+
+implement ColorMode {
+    public function should_color_stderr(self: Self): Bool {
+        switch (self) {
+            case .Never: { return false; }
+            case .Always: { return true; }
+            case .Auto: {
+                if let .Some(nc) = start.get_init().getenv(name: "NO_COLOR") {
+                    if (len(value: nc) > 0usize) { return false; }
+                }
+                if let .Some(term) = start.get_init().getenv(name: "TERM") {
+                    if (term == "dumb") { return false; }
+                }
+                return os.isatty(fd: 2u32);
+            }
+        }
+    }
+}
 
 public type DriverError enum {
     OutOfMemory,
@@ -37,18 +62,6 @@ implement From<mem.AllocError> for DriverError {
     public function from(value: mem.AllocError): DriverError {
         _ = value;
         return .OutOfMemory;
-    }
-}
-
-public type PathRemap struct {
-    public from: collections.String
-    public to: collections.String
-}
-
-implement PathRemap {
-    public function deinit(self: *Self, alloc: mem.Allocator) {
-        self.from.deinit(alloc: alloc);
-        self.to.deinit(alloc: alloc);
     }
 }
 
@@ -84,7 +97,7 @@ public type CompileOptions struct {
     public gc_sections: Bool
     public icf: option.Option<Bool>
     public debug_level: UInt8 // 0=none, 1=line, 2=full
-    public remap_prefixes: collections.Vec<PathRemap>
+    public remap_prefixes: collections.Vec<debug_emit.PathRemap>
     public check_only: Bool
     public no_require_main: Bool
     public test_mode: Bool
@@ -92,10 +105,21 @@ public type CompileOptions struct {
     public show_stats: Bool
     public show_size_report: Bool
     public json_output: Bool
+    public color_mode: ColorMode
+    public max_errors: USize
+    public quiet: Bool
+    public verbose: Bool
+    public instrument_coverage: Bool
+    public inject_mutants: Bool
+    public max_mutants: USize
+    public mutant_scope_dir: collections.String
     public package_name: collections.String
     public package_root_dir: collections.String
     public package_deps: collections.Vec<PackageDep>
     public std_dir: collections.String
+    public std_cache_addr: USize
+    public preassembled_std_syscall_obj: []const Byte
+    public also_emit_diag_json: Bool
     public jobs: USize // 0 = auto (TEMZUNARI_JOBS or sched_getaffinity)
 }
 
@@ -119,7 +143,7 @@ implement CompileOptions {
             gc_sections: false,
             icf: .None,
             debug_level: 1u8,
-            remap_prefixes: collections.vec_empty<PathRemap>(),
+            remap_prefixes: collections.vec_empty<debug_emit.PathRemap>(),
             check_only: false,
             no_require_main: false,
             test_mode: false,
@@ -127,10 +151,21 @@ implement CompileOptions {
             show_stats: false,
             show_size_report: false,
             json_output: false,
+            color_mode: .Never,
+            max_errors: 0usize,
+            quiet: false,
+            verbose: false,
+            instrument_coverage: false,
+            inject_mutants: false,
+            max_mutants: 0usize,
+            mutant_scope_dir: collections.String.init(),
             package_name: collections.String.init(),
             package_root_dir: collections.String.init(),
             package_deps: collections.vec_empty<PackageDep>(),
             std_dir: collections.String.init(),
+            std_cache_addr: 0usize,
+            preassembled_std_syscall_obj: "",
+            also_emit_diag_json: false,
             jobs: 0usize,
         );
     }
@@ -150,6 +185,7 @@ implement CompileOptions {
             i++;
         }
         self.remap_prefixes.deinit(alloc: alloc);
+        self.mutant_scope_dir.deinit(alloc: alloc);
         self.package_name.deinit(alloc: alloc);
         self.package_root_dir.deinit(alloc: alloc);
         self.std_dir.deinit(alloc: alloc);
@@ -196,9 +232,11 @@ public type CompileResult struct {
     public output_bytes: collections.Vec<Byte>
     public text_output: collections.String
     public diagnostics: collections.String
+    public diagnostics_json: collections.String
     public size_report: collections.String
     public timings: CompileTimings
     public stats: CompileStats
+    public mutants: collections.Vec<tmz_middle.mir_mutate.MutantSite>
 }
 
 implement CompileResult {
@@ -208,9 +246,11 @@ implement CompileResult {
             output_bytes: collections.vec_empty<Byte>(),
             text_output: collections.String.init(),
             diagnostics: collections.String.init(),
+            diagnostics_json: collections.String.init(),
             size_report: collections.String.init(),
             timings: CompileTimings(frontend_ns: 0u64, middle_ns: 0u64, codegen_ns: 0u64, link_ns: 0u64),
             stats: CompileStats(modules: 0usize, mono_instances: 0usize, mir_funcs: 0usize, ir_funcs: 0usize, output_bytes: 0usize),
+            mutants: collections.vec_empty<tmz_middle.mir_mutate.MutantSite>(),
         );
     }
 
@@ -218,7 +258,9 @@ implement CompileResult {
         self.output_bytes.deinit(alloc: alloc);
         self.text_output.deinit(alloc: alloc);
         self.diagnostics.deinit(alloc: alloc);
+        self.diagnostics_json.deinit(alloc: alloc);
         self.size_report.deinit(alloc: alloc);
+        tmz_middle.mir_mutate.deinit_mutant_sites(sites: &self.mutants, alloc: alloc);
     }
 }
 
@@ -269,46 +311,32 @@ function write_file_atomic(
     }
 }
 
-function classify_param_sysv_slots(
+function populate_diags_for_opts(
+    res: *CompileResult,
     alloc: mem.Allocator,
-    prog: *tmz_sema.symbols.Program,
-    lay: *tmz_sema.layout.LayoutEngine,
-    ty: UInt32,
-): (UInt64, Bool, Bool, Bool) {
-    // Returns (size_bytes, is_sse_lo, has_hi, is_sse_hi) for SysV AMD64 parameter passing.
-    var sz = 8u64;
-    if let .Ok(pair) = lay.size_align_of(alloc: alloc, prog: prog, ty: ty) {
-        sz = pair.0;
+    bag: *const tmz_core.diag.Bag,
+    sm: *const tmz_core.source.SourceMap,
+    opts: *const CompileOptions,
+): result.Result<Void, mem.AllocError> {
+    res.diagnostics.deinit(alloc: alloc);
+    res.diagnostics = render_bag_for_opts(alloc: alloc, bag: bag, sm: sm, opts: opts)?;
+    if (opts.also_emit_diag_json) {
+        res.diagnostics_json.deinit(alloc: alloc);
+        res.diagnostics_json = bag.render_json(alloc: alloc, sm: sm)?;
     }
-    if (sz == 0u64) { return (0u64, false, false, false); }
-    if (sz > 16u64) { return (sz, false, false, false); }
-    switch (prog.types.get(id: ty)) {
-        case .Float(bits: _): { return (sz, true, false, false); }
-        case .Struct(def_id: _, type_args: _), .Tuple(elems: _): {
-            if let .Ok(lid) = lay.layout_id_of(alloc: alloc, prog: prog, ty: ty) {
-                const fls = lay.layouts_slice()[USize(value: lid)].fields.as_slice();
-                var lo_has_int = false;
-                var lo_has_flt = false;
-                var hi_has_int = false;
-                var hi_has_flt = false;
-                var fi = 0usize;
-                for (fi < len(value: fls)) {
-                    const is_f = prog.types.is_float(id: fls[fi].ty);
-                    if (fls[fi].offset < 8u64) {
-                        if (is_f) { lo_has_flt = true; } else { lo_has_int = true; }
-                    } else {
-                        if (is_f) { hi_has_flt = true; } else { hi_has_int = true; }
-                    }
-                    fi++;
-                }
-                const lo_sse = lo_has_flt && !lo_has_int;
-                const hi_sse = hi_has_flt && !hi_has_int;
-                return (sz, lo_sse, sz > 8u64, hi_sse);
-            }
-        }
-        default: {}
+    return .Ok(());
+}
+
+function render_bag_for_opts(
+    alloc: mem.Allocator,
+    bag: *const tmz_core.diag.Bag,
+    sm: *const tmz_core.source.SourceMap,
+    opts: *const CompileOptions,
+): result.Result<collections.String, mem.AllocError> {
+    if (opts.diag_json) {
+        return bag.render_json(alloc: alloc, sm: sm);
     }
-    return (sz, false, sz > 8u64, false);
+    return bag.render_human_styled(alloc: alloc, sm: sm, use_color: opts.color_mode.should_color_stderr());
 }
 
 public function compile_file(
@@ -352,10 +380,21 @@ public function compile_in_memory(
     mem_opts.emit_sframe = opts.emit_sframe;
     mem_opts.diag_json = opts.diag_json;
     mem_opts.json_output = opts.json_output;
+    mem_opts.color_mode = opts.color_mode;
+    mem_opts.max_errors = opts.max_errors;
+    mem_opts.quiet = opts.quiet;
+    mem_opts.verbose = opts.verbose;
+    mem_opts.instrument_coverage = opts.instrument_coverage;
+    mem_opts.inject_mutants = opts.inject_mutants;
+    mem_opts.max_mutants = opts.max_mutants;
+    mem_opts.mutant_scope_dir = collections.String.from_bytes(alloc: alloc, bytes: opts.mutant_scope_dir.as_bytes())?;
     mem_opts.show_timings = opts.show_timings;
     mem_opts.show_stats = opts.show_stats;
     mem_opts.show_size_report = opts.show_size_report;
     mem_opts.jobs = opts.jobs;
+    mem_opts.std_cache_addr = opts.std_cache_addr;
+    mem_opts.preassembled_std_syscall_obj = opts.preassembled_std_syscall_obj;
+    mem_opts.also_emit_diag_json = opts.also_emit_diag_json;
     mem_opts.package_name = collections.String.from_bytes(alloc: alloc, bytes: opts.package_name.as_bytes())?;
     mem_opts.std_dir = collections.String.from_bytes(alloc: alloc, bytes: opts.std_dir.as_bytes())?;
     var empty_out: [1usize]Byte = [1usize]Byte{0u8};
@@ -447,6 +486,33 @@ public function resolve_std_dir(
     return tmz_sema.loader.resolve_std_dir(alloc: alloc, explicit_dir: explicit_dir);
 }
 
+/// Preloads all `std/*.tmznr` sources into a lock-free `StdSourceCache` and pre-assembles
+/// `<std_dir>/syscall_x86_64.s` once into an ELF64 relocatable `.o` buffer for in-process workers.
+public function load_std_cache_and_syscall(
+    alloc: mem.Allocator,
+    explicit_dir: []const Byte,
+): result.Result<(tmz_sema.loader.StdSourceCache, collections.Vec<Byte>), DriverError> {
+    var cache = tmz_sema.loader.StdSourceCache.load_from_dir(alloc: alloc, explicit_std_dir: explicit_dir)?;
+    errdefer cache.deinit(alloc: alloc);
+    var syscall_obj = collections.vec_empty<Byte>();
+    errdefer syscall_obj.deinit(alloc: alloc);
+    if (!cache.std_dir.is_empty()) {
+        var sys_holder = io.SystemIo.init();
+        const sys_io = sys_holder.io();
+        const sys_p = path.join(alloc: alloc, a: cache.std_dir.as_bytes(), b: "syscall_x86_64.s")?;
+        defer alloc.free<Byte>(slice: sys_p);
+        if let .Ok(raw_s) = fs.read_file(ctx: sys_io, alloc: alloc, path: sys_p) {
+            var rs = raw_s;
+            defer rs.deinit(alloc: alloc);
+            switch (tmz_binfmt.asm_x86.assemble_elf64(alloc: alloc, filename: sys_p, src: rs.as_slice())) {
+                case .Ok(value: obj_b): { syscall_obj = obj_b; }
+                case .Err(error: _): { return .Err(.LinkFailed); }
+            }
+        }
+    }
+    return .Ok((cache, syscall_obj));
+}
+
 public function compile_source(
     ctx: io.Io,
     alloc: mem.Allocator,
@@ -467,8 +533,16 @@ public function compile_source(
 
     var loader = tmz_sema.loader.ModuleLoader.init(alloc: alloc, io_ctx: ctx, root_dir: package_dir, package_name: cname)?;
     defer loader.deinit(alloc: alloc);
+    loader.std_cache_addr = opts.std_cache_addr;
     if (!opts.std_dir.is_empty()) {
         loader.set_std_dir(alloc: alloc, explicit_dir: opts.std_dir.as_bytes())?;
+    } else if (opts.std_cache_addr != 0usize) {
+        const sc_mp = builtin.ptr_from_addr<tmz_sema.loader.StdSourceCache>(addr: opts.std_cache_addr);
+        const sc_ptr: *const tmz_sema.loader.StdSourceCache = &sc_mp[0usize];
+        if (!sc_ptr.std_dir.is_empty()) {
+            loader.std_dir.deinit(alloc: alloc);
+            loader.std_dir = collections.String.from_bytes(alloc: alloc, bytes: sc_ptr.std_dir.as_bytes())?;
+        }
     }
     var di = 0usize;
     for (di < opts.package_deps.len()) {
@@ -480,6 +554,9 @@ public function compile_source(
     var chk = tmz_sema.checker.Checker.init(alloc: alloc)?;
     defer chk.deinit(alloc: alloc);
     chk.test_mode = opts.test_mode;
+    if (opts.max_errors > 0usize) {
+        chk.bag.max_diagnostics = opts.max_errors;
+    }
     const entry_mname = if (opts.test_mode && slices.ends_with(haystack: file_path, suffix: "__tmznr_pkg_harness.tmznr")) {
         "__tmznr_pkg_harness"
     } else {
@@ -498,11 +575,7 @@ public function compile_source(
     res.stats.modules = chk.prog.modules.len();
 
     if (chk.bag.has_errors()) {
-        if (opts.diag_json) {
-            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
-        } else {
-            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
-        }
+        populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
         res.ok = false;
         return .Ok(res);
     }
@@ -531,31 +604,36 @@ public function compile_source(
         _ = chk.bag.error(alloc: alloc, code: "E0324", span: tmz_core.source.Span.empty(), message: "missing trait method implementation for `*dyn` vtable")?;
     }
     if (chk.bag.has_errors()) {
-        if (opts.diag_json) {
-            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
-        } else {
-            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
-        }
+        populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
         res.ok = false;
         return .Ok(res);
     }
 
     if (opts.emit is .Binary && !opts.check_only && !opts.no_require_main && !opts.test_mode && opts.extra_link_paths.len() == 0usize && unit.entry == tmz_sema.mono.NO_INSTANCE) {
         _ = chk.bag.error(alloc: alloc, code: "E0322", span: tmz_core.source.Span.empty(), message: "binary target is missing a valid `main` entrypoint function")?;
-        if (opts.diag_json) {
-            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
-        } else {
-            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
-        }
+        populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
         res.ok = false;
         return .Ok(res);
     }
 
-    // MIR build + verify + Capless escape analysis
+    // MIR build + optional MIR Mutant Schemata injection + verify + Capless escape analysis
     var mir_prog = tmz_middle.mir_build.build_mir(
         alloc: alloc, prog: &chk.prog, lay: &chk.lay, unit: &unit, interner: &chk.interner, mode: opts.mode,
     )?;
     defer mir_prog.deinit(alloc: alloc);
+    if (opts.inject_mutants) {
+        const mscope = if (!opts.mutant_scope_dir.is_empty()) { opts.mutant_scope_dir.as_bytes() } else { package_dir };
+        res.mutants = tmz_middle.mir_mutate.inject_mir_mutants(
+            alloc: alloc,
+            prog: &chk.prog,
+            sm: &chk.sm,
+            interner: &chk.interner,
+            unit: &unit,
+            mir_prog: &mir_prog,
+            scope_dir: mscope,
+            max_mutants: opts.max_mutants,
+        )?;
+    }
     res.stats.mir_funcs = mir_prog.funcs.len();
 
     const mir_ok = tmz_middle.mir_verify.verify_program(alloc: alloc, prog: &mir_prog, bag: &chk.bag)?;
@@ -564,11 +642,7 @@ public function compile_source(
     }
     _ = tmz_middle.mir_escape.check_escapes_with_unit(alloc: alloc, sema_prog: &chk.prog, unit: &unit, prog: &mir_prog, bag: &chk.bag)?;
     if (!mir_ok || chk.bag.has_errors() || opts.check_only) {
-        if (opts.diag_json) {
-            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
-        } else {
-            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
-        }
+        populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
         res.ok = !chk.bag.has_errors();
         return .Ok(res);
     }
@@ -588,22 +662,17 @@ public function compile_source(
     defer ir_mod.deinit(alloc: alloc);
     const ir_ok_pre = tmz_middle.ir_opt.verify_ir_module(alloc: alloc, ir_mod: &ir_mod, bag: &chk.bag)?;
     if (!ir_ok_pre || chk.bag.has_errors()) {
-        if (opts.diag_json) {
-            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
-        } else {
-            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
-        }
+        populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
         res.ok = false;
         return .Ok(res);
     }
     _ = tmz_middle.ir_opt.optimize_module_parallel(alloc: alloc, ir_mod: &ir_mod, interner: &chk.interner, mode: opts.mode, workers: workers)?;
+    if (opts.instrument_coverage) {
+        _ = tmz_middle.ir_cov.instrument_module_coverage(alloc: alloc, ir_mod: &ir_mod, interner: &chk.interner)?;
+    }
     const ir_ok_post = tmz_middle.ir_opt.verify_ir_module(alloc: alloc, ir_mod: &ir_mod, bag: &chk.bag)?;
     if (!ir_ok_post || chk.bag.has_errors()) {
-        if (opts.diag_json) {
-            res.diagnostics = chk.bag.render_json(alloc: alloc, sm: &chk.sm)?;
-        } else {
-            res.diagnostics = chk.bag.render_human(alloc: alloc, sm: &chk.sm)?;
-        }
+        populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
         res.ok = false;
         return .Ok(res);
     }
@@ -688,426 +757,31 @@ public function compile_source(
         obj_extra_secs.deinit(alloc: alloc);
     }
 
-    // Build DWARF 5 debug sections (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`, etc.)
     if (want_dwarf) {
-        const prefix_map_env = start.get_init().getenv(name: "BUILD_PATH_PREFIX_MAP");
-        var dw_unit = tmz_binfmt.dwarf5.Unit.init();
-        defer dw_unit.deinit(alloc: alloc);
-        var prod = collections.String.from_bytes(alloc: alloc, bytes: "temzunari ")?;
-        errdefer prod.deinit(alloc: alloc);
-        _ = prod.push_str(alloc: alloc, text: tmz_core.buildinfo.VERSION)?;
-        dw_unit.producer = prod;
-        dw_unit.comp_dir = apply_path_remaps(alloc: alloc, raw_path: ".", remaps: opts.remap_prefixes.as_slice(), prefix_map_env: prefix_map_env)?;
-        dw_unit.main_file = apply_path_remaps(alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice(), prefix_map_env: prefix_map_env)?;
-        // SourceMap IDs are 1-based (`NO_FILE_ID = 0`), whereas DWARF 5 file indices are 0-based.
-        const sm_cnt = chk.sm.count();
-        if (sm_cnt > 0usize) {
-            var fidx_i = 0usize;
-            const std_prefix = loader.std_dir.as_bytes();
-            for (fidx_i < sm_cnt) {
-                if let .Some(sf) = chk.sm.get(id: UInt32.truncate(value: fidx_i + 1usize)) {
-                    const raw_sf_p = sf.path_bytes();
-                    var norm_std = collections.String.init();
-                    defer norm_std.deinit(alloc: alloc);
-                    var dwarf_raw = raw_sf_p;
-                    if (len(value: std_prefix) > 0usize
-                        && slices.starts_with(haystack: raw_sf_p, prefix: std_prefix)
-                        && len(value: raw_sf_p) > len(value: std_prefix)
-                        && raw_sf_p[len(value: std_prefix)] == '/') {
-                        _ = norm_std.push_str(alloc: alloc, text: "std/")?;
-                        _ = norm_std.push_str(alloc: alloc, text: raw_sf_p[len(value: std_prefix) + 1usize:len(value: raw_sf_p)])?;
-                        dwarf_raw = norm_std.as_bytes();
-                    }
-                    const rem = apply_path_remaps(alloc: alloc, raw_path: dwarf_raw, remaps: opts.remap_prefixes.as_slice(), prefix_map_env: prefix_map_env)?;
-                    _ = dw_unit.files.push(alloc: alloc, value: rem)?;
-                } else {
-                    const fb = apply_path_remaps(alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice(), prefix_map_env: prefix_map_env)?;
-                    _ = dw_unit.files.push(alloc: alloc, value: fb)?;
-                }
-                fidx_i++;
-            }
-        } else {
-            const f0 = apply_path_remaps(alloc: alloc, raw_path: file_path, remaps: opts.remap_prefixes.as_slice(), prefix_map_env: prefix_map_env)?;
-            _ = dw_unit.files.push(alloc: alloc, value: f0)?;
-        }
-
-        // Populate fundamental base types in DWARF 5 DIE type table.
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Bool", byte_size: 1u64, enc: tmz_binfmt.dwarf5.DW_ATE_BOOLEAN)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int8", byte_size: 1u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int16", byte_size: 2u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int32", byte_size: 4u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Int64", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_SIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt8", byte_size: 1u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt16", byte_size: 2u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt32", byte_size: 4u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "UInt64", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_UNSIGNED)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Float32", byte_size: 4u64, enc: tmz_binfmt.dwarf5.DW_ATE_FLOAT)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Float64", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_FLOAT)?)?;
-        _ = dw_unit.types.push(alloc: alloc, value: tmz_binfmt.dwarf5.TypeInfo.init_base(alloc: alloc, name: "Pointer", byte_size: 8u64, enc: tmz_binfmt.dwarf5.DW_ATE_ADDRESS)?)?;
-
-        dw_unit.low_pc = 0u64;
-        dw_unit.high_pc = UInt64(value: obj.text.len());
-        var inst_by_hash = collections.hashmap_with_seed<UInt64, USize>(seed: 0x44573546u64);
-        defer inst_by_hash.deinit(alloc: alloc);
-        var mii = 0usize;
-        for (mii < unit.instances.len()) {
-            const h = hash.wyhash(seed: 0x44573546u64, data: unit.instances.as_slice()[mii].link_name.as_bytes());
-            if (!inst_by_hash.contains(key: h)) {
-                _ = inst_by_hash.insert(alloc: alloc, key: h, value: mii)?;
-            }
-            mii++;
-        }
-        var syi = 0usize;
-        for (syi < obj.symbols.len()) {
-            const sym = &obj.symbols.as_slice()[syi];
-            if (sym.is_func && sym.size > 0u64) {
-                var fn_file_idx = 0u64;
-                var fn_line = 1u64;
-                var fn_col = 1u64;
-                var fn_disp_name = sym.name.as_bytes();
-                var fn_ret_idx: Int32 = -1i32;
-                var matched_fdef: UInt32 = tmz_sema.symbols.NO_SYM;
-                const sh = hash.wyhash(seed: 0x44573546u64, data: sym.name.as_bytes());
-                if let .Some(cand_i) = inst_by_hash.get(key: sh) {
-                    const cinst = &unit.instances.as_slice()[cand_i];
-                    if (cinst.link_name.as_bytes() == sym.name.as_bytes()) {
-                        matched_fdef = cinst.func_def_id;
-                    } else {
-                        var mi_i = 0usize;
-                        for (mi_i < unit.instances.len()) {
-                            const inst = &unit.instances.as_slice()[mi_i];
-                            if (inst.link_name.as_bytes() == sym.name.as_bytes()) {
-                                matched_fdef = inst.func_def_id;
-                                break;
-                            }
-                            mi_i++;
-                        }
-                    }
-                }
-                if (matched_fdef != tmz_sema.symbols.NO_SYM && USize(value: matched_fdef) < chk.prog.funcs.len()) {
-                    const fdef = &chk.prog.funcs.as_slice()[USize(value: matched_fdef)];
-                    const dname = chk.interner.get(id: fdef.name);
-                    if (len(value: dname) > 0usize) { fn_disp_name = dname; }
-                    switch (chk.prog.types.get(id: fdef.ret_ty)) {
-                        case .Bool: { fn_ret_idx = 0i32; }
-                        case .Int(bits: b, signed: sgn, is_ptr_sized: ips): {
-                            if (ips) { fn_ret_idx = if (sgn) { 4i32 } else { 8i32 }; }
-                            else if (b == 8u8) { fn_ret_idx = if (sgn) { 1i32 } else { 5i32 }; }
-                            else if (b == 16u8) { fn_ret_idx = if (sgn) { 2i32 } else { 6i32 }; }
-                            else if (b == 32u8) { fn_ret_idx = if (sgn) { 3i32 } else { 7i32 }; }
-                            else { fn_ret_idx = if (sgn) { 4i32 } else { 8i32 }; }
-                        }
-                        case .Float(bits: b): { fn_ret_idx = if (b == 32u8) { 9i32 } else { 10i32 }; }
-                        case .Pointer(_, _), .MultiPointer(_, _), .Func(_, _, _, _): { fn_ret_idx = 11i32; }
-                        default: {}
-                    }
-                    const d_idx = fdef.ast_decl_idx;
-                    const fmod = fdef.mod_id;
-                    if (d_idx != 0xffffffffu32 && (d_idx & 0x80000000u32) == 0u32 && USize(value: fmod) < chk.prog.modules.len() && chk.prog.modules.as_slice()[USize(value: fmod)].has_ast) {
-                        const sp = chk.prog.modules.as_slice()[USize(value: fmod)].ast.decls.as_slice()[USize(value: d_idx)].span;
-                        const sp_file = sp.file();
-                        if (sp_file != tmz_core.source.NO_FILE_ID && USize(value: sp_file - 1u32) < dw_unit.files.len()) {
-                            fn_file_idx = UInt64(value: sp_file - 1u32);
-                            if let .Some(sf) = chk.sm.get(id: sp_file) {
-                                const pos = sf.pos_of(offset: sp.start());
-                                fn_line = UInt64(value: pos.line);
-                                fn_col = UInt64(value: pos.col);
-                            }
-                        }
-                    }
-                }
-                var finfo = tmz_binfmt.dwarf5.FuncInfo.init(
-                    alloc: alloc,
-                    name: fn_disp_name,
-                    linkage_name: sym.name.as_bytes(),
-                    file_idx: fn_file_idx,
-                    line: fn_line,
-                    low_pc: sym.offset,
-                    high_pc: sym.offset + sym.size,
-                    ret_type_idx: fn_ret_idx,
-                )?;
-                errdefer finfo.deinit(alloc: alloc);
-                if (matched_fdef != tmz_sema.symbols.NO_SYM && USize(value: matched_fdef) < chk.prog.funcs.len()) {
-                    const fdef = &chk.prog.funcs.as_slice()[USize(value: matched_fdef)];
-                    var gpr_i = 0usize;
-                    var xmm_i = 0usize;
-                    var stk_i = 0i64;
-                    var pi_i = 0usize;
-                    for (pi_i < fdef.params.len()) {
-                        const prm = fdef.params.as_slice()[pi_i];
-                        var pt_idx: Int32 = -1i32;
-                        switch (chk.prog.types.get(id: prm.ty)) {
-                            case .Bool: { pt_idx = 0i32; }
-                            case .Int(bits: b, signed: sgn, is_ptr_sized: ips): {
-                                if (ips) { pt_idx = if (sgn) { 4i32 } else { 8i32 }; }
-                                else if (b == 8u8) { pt_idx = if (sgn) { 1i32 } else { 5i32 }; }
-                                else if (b == 16u8) { pt_idx = if (sgn) { 2i32 } else { 6i32 }; }
-                                else if (b == 32u8) { pt_idx = if (sgn) { 3i32 } else { 7i32 }; }
-                                else { pt_idx = if (sgn) { 4i32 } else { 8i32 }; }
-                            }
-                            case .Float(bits: b): {
-                                pt_idx = if (b == 32u8) { 9i32 } else { 10i32 };
-                            }
-                            case .Pointer(_, _), .MultiPointer(_, _), .Func(_, _, _, _): { pt_idx = 11i32; }
-                            default: {}
-                        }
-                        const (psz, lo_sse, has_hi, hi_sse) = classify_param_sysv_slots(alloc: alloc, prog: &chk.prog, lay: &chk.lay, ty: prm.ty);
-                        var in_reg = false;
-                        var dreg = 0u8;
-                        var foff = 0i64;
-                        var has_hi_piece = false;
-                        var lo_piece_sz = 0u64;
-                        var hi_in_reg = false;
-                        var hi_dreg = 0u8;
-                        var hi_foff = 0i64;
-                        var hi_piece_sz = 0u64;
-                        if (psz == 0u64) {
-                            // ZST parameter occupies no register or stack slot.
-                        } else if (psz > 16u64) {
-                            // SysV AMD64 §3.2.3 MEMORY class: passed on caller stack.
-                            foff = 16i64 + stk_i * 8i64;
-                            stk_i += Int64.bit_cast(value: (psz + 7u64) / 8u64);
-                        } else {
-                            // First eightbyte
-                            if (lo_sse) {
-                                if (xmm_i < 8usize) {
-                                    in_reg = true;
-                                    dreg = 17u8 + UInt8.truncate(value: xmm_i);
-                                    xmm_i++;
-                                } else {
-                                    foff = 16i64 + stk_i * 8i64;
-                                    stk_i++;
-                                }
-                            } else if (gpr_i < 6usize) {
-                                in_reg = true;
-                                dreg = if (gpr_i == 0usize) { 5u8 } else if (gpr_i == 1usize) { 4u8 } else if (gpr_i == 2usize) { 1u8 } else if (gpr_i == 3usize) { 2u8 } else if (gpr_i == 4usize) { 8u8 } else { 9u8 };
-                                gpr_i++;
-                            } else {
-                                foff = 16i64 + stk_i * 8i64;
-                                stk_i++;
-                            }
-                            // Second eightbyte for 9..16B aggregates/slices/tuples/enums -> emit DW_OP_piece!
-                            if (has_hi) {
-                                has_hi_piece = true;
-                                lo_piece_sz = 8u64;
-                                hi_piece_sz = psz - 8u64;
-                                if (hi_sse) {
-                                    if (xmm_i < 8usize) {
-                                        hi_in_reg = true;
-                                        hi_dreg = 17u8 + UInt8.truncate(value: xmm_i);
-                                        xmm_i++;
-                                    } else {
-                                        hi_foff = 16i64 + stk_i * 8i64;
-                                        stk_i++;
-                                    }
-                                } else if (gpr_i < 6usize) {
-                                    hi_in_reg = true;
-                                    hi_dreg = if (gpr_i == 0usize) { 5u8 } else if (gpr_i == 1usize) { 4u8 } else if (gpr_i == 2usize) { 1u8 } else if (gpr_i == 3usize) { 2u8 } else if (gpr_i == 4usize) { 8u8 } else { 9u8 };
-                                    gpr_i++;
-                                } else {
-                                    hi_foff = 16i64 + stk_i * 8i64;
-                                    stk_i++;
-                                }
-                            }
-                        }
-                        const pnm = chk.interner.get(id: prm.name);
-                        if (len(value: pnm) > 0usize) {
-                            const ps = collections.String.from_bytes(alloc: alloc, bytes: pnm)?;
-                            _ = finfo.vars.push(alloc: alloc, value: tmz_binfmt.dwarf5.VarInfo(
-                                name: ps,
-                                file_idx: fn_file_idx,
-                                line: fn_line,
-                                type_idx: pt_idx,
-                                is_param: true,
-                                in_reg: in_reg,
-                                dwarf_reg: dreg,
-                                frame_offset: foff,
-                                has_hi_piece: has_hi_piece,
-                                lo_piece_size: lo_piece_sz,
-                                hi_in_reg: hi_in_reg,
-                                hi_dwarf_reg: hi_dreg,
-                                hi_frame_offset: hi_foff,
-                                hi_piece_size: hi_piece_sz,
-                                ranges: collections.vec_empty<tmz_binfmt.dwarf5.LocRange>(),
-                            ))?;
-                        }
-                        pi_i++;
-                    }
-                }
-                _ = finfo.lines.push(alloc: alloc, value: tmz_binfmt.dwarf5.LineRow(
-                    address: sym.offset, file_idx: fn_file_idx, line: fn_line, column: fn_col, is_stmt: true,
-                ))?;
-                _ = dw_unit.funcs.push(alloc: alloc, value: finfo)?;
-            }
-            syi++;
-        }
-        const dlevel: tmz_binfmt.dwarf5.DebugLevel = if (opts.debug_level >= 2u8) { .Full } else { .Line };
-        var dsecs = tmz_binfmt.dwarf5.build_dwarf5(alloc: alloc, unit: &dw_unit, level: dlevel)?;
-        defer dsecs.deinit(alloc: alloc);
-        if (!dsecs.debug_info.is_empty()) {
-            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_info", data: dsecs.debug_info.as_slice(), align: 1u64)?)?;
-        }
-        if (!dsecs.debug_abbrev.is_empty()) {
-            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_abbrev", data: dsecs.debug_abbrev.as_slice(), align: 1u64)?)?;
-        }
-        if (!dsecs.debug_line.is_empty()) {
-            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_line", data: dsecs.debug_line.as_slice(), align: 1u64)?)?;
-        }
-        if (!dsecs.debug_line_str.is_empty()) {
-            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_line_str", data: dsecs.debug_line_str.as_slice(), align: 1u64)?)?;
-        }
-        if (!dsecs.debug_str.is_empty()) {
-            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_str", data: dsecs.debug_str.as_slice(), align: 1u64)?)?;
-        }
-        if (!dsecs.debug_loclists.is_empty()) {
-            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_loclists", data: dsecs.debug_loclists.as_slice(), align: 1u64)?)?;
-        }
-        if (!dsecs.debug_names.is_empty()) {
-            _ = lopts.extra_sections.push(alloc: alloc, value: tmz_binfmt.linker.ExtraSection.init(alloc: alloc, name: ".debug_names", data: dsecs.debug_names.as_slice(), align: 1u64)?)?;
-        }
-        if (emit_obj_or_ar) {
-            var dxi = 0usize;
-            for (dxi < lopts.extra_sections.len()) {
-                const es = &lopts.extra_sections.as_slice()[dxi];
-                var dsec = tmz_binfmt.elf64.OutputSection.init(alloc: alloc, name: es.name.as_bytes(), kind: .Debug, align: es.align)?;
-                errdefer dsec.deinit(alloc: alloc);
-                _ = dsec.data.extend_from_slice(alloc: alloc, slice: es.data.as_slice())?;
-                _ = obj_extra_secs.push(alloc: alloc, value: dsec)?;
-                dxi++;
-            }
-        }
+        debug_emit.emit_dwarf_sections(
+            alloc: alloc,
+            chk: &chk,
+            unit: &unit,
+            obj: &obj,
+            std_prefix: loader.std_dir.as_bytes(),
+            file_path: file_path,
+            remaps: opts.remap_prefixes.as_slice(),
+            debug_level: opts.debug_level,
+            emit_obj_or_ar: emit_obj_or_ar,
+            lopts: &lopts,
+            obj_extra_secs: &obj_extra_secs,
+        )?;
     }
 
-    // Build Linux `.sframe` V3 unwind sections when `--sframe` is requested.
-    // Emit one `.sframe.<fn>` section per function with an `R_X86_64_PC64` relocation on
-    // `sfdi_func_start_offset` so `--gc-sections` and the linker's post-reloc signed PC-rel
-    // sorter keep `.sframe` exact even across dead-code stripping and multiple objects.
     if (opts.emit_sframe) {
-        var sf_secs = collections.vec_empty<tmz_binfmt.elf64.OutputSection>();
-        defer {
-            var ssi = 0usize;
-            for (ssi < sf_secs.len()) {
-                if let .Some(ss) = sf_secs.get_mut_ptr(index: ssi) { ss.deinit(alloc: alloc); }
-                ssi++;
-            }
-            sf_secs.deinit(alloc: alloc);
-        }
-        var mfunc_by_hash = collections.hashmap_with_seed<UInt64, USize>(seed: 0x5346524du64);
-        defer mfunc_by_hash.deinit(alloc: alloc);
-        var mfi_idx = 0usize;
-        for (mfi_idx < mmod.funcs.len()) {
-            const h = hash.wyhash(seed: 0x5346524du64, data: mmod.funcs.as_slice()[mfi_idx].name.as_bytes());
-            if (!mfunc_by_hash.contains(key: h)) {
-                _ = mfunc_by_hash.insert(alloc: alloc, key: h, value: mfi_idx)?;
-            }
-            mfi_idx++;
-        }
-        var syi = 0usize;
-        for (syi < obj.symbols.len()) {
-            const sym = &obj.symbols.as_slice()[syi];
-            if (sym.is_func && sym.size > 0u64) {
-                var is_naked = false;
-                const sh = hash.wyhash(seed: 0x5346524du64, data: sym.name.as_bytes());
-                if let .Some(cand_i) = mfunc_by_hash.get(key: sh) {
-                    if (mmod.funcs.as_slice()[cand_i].name.as_bytes() == sym.name.as_bytes()) {
-                        is_naked = mmod.funcs.as_slice()[cand_i].is_naked;
-                    } else {
-                        var mfi = 0usize;
-                        for (mfi < mmod.funcs.len()) {
-                            if (mmod.funcs.as_slice()[mfi].name.as_bytes() == sym.name.as_bytes()) {
-                                is_naked = mmod.funcs.as_slice()[mfi].is_naked;
-                                break;
-                            }
-                            mfi++;
-                        }
-                    }
-                }
-                var sf = tmz_binfmt.dwarf5.SFrameV3Func.init(start_off: 0u64, func_size: UInt32.truncate(value: sym.size));
-                errdefer sf.deinit(alloc: alloc);
-                const use_fp = !is_naked;
-                if (use_fp) {
-                    const cet_skip: Byte = if (mmod.emit_cet) { 4u8 } else { 0u8 };
-                    const push_end: Byte = cet_skip + 1u8;
-                    const mov_end: Byte = push_end + 3u8;
-                    // FRE 0: pc+0 -> CFA = sp+8
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0x03u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 8u8)?;
-                    // FRE 1: push rbp -> CFA = sp+16, FP = cfa-16
-                    _ = sf.fre_bytes.push(alloc: alloc, value: push_end)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0x05u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 16u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0xf0u8)?;
-                    // FRE 2: mov rbp, rsp -> CFA = fp+16, FP = cfa-16
-                    _ = sf.fre_bytes.push(alloc: alloc, value: mov_end)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0x04u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 16u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0xf0u8)?;
-                    sf.fre_count = 3u32;
-                } else {
-                    // Leaf/naked function without frame pointer prologue: CFA = sp+8
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 0x03u8)?;
-                    _ = sf.fre_bytes.push(alloc: alloc, value: 8u8)?;
-                    sf.fre_count = 1u32;
-                }
-                var one_sf: [1usize]tmz_binfmt.dwarf5.SFrameV3Func = [1usize]tmz_binfmt.dwarf5.SFrameV3Func{sf};
-                var sfb = tmz_binfmt.dwarf5.build_sframe_v3(alloc: alloc, funcs: one_sf[0usize:1usize], use_frame_pointer: use_fp)?;
-                defer sfb.deinit(alloc: alloc);
-                sf.deinit(alloc: alloc);
-
-                var sf_sec_name = collections.String.init();
-                defer sf_sec_name.deinit(alloc: alloc);
-                _ = sf_sec_name.push_str(alloc: alloc, text: ".sframe.")?;
-                _ = sf_sec_name.push_str(alloc: alloc, text: sym.name.as_bytes())?;
-                var sf_sec = tmz_binfmt.elf64.OutputSection.init(alloc: alloc, name: sf_sec_name.as_bytes(), kind: .SFrame, align: 8u64)?;
-                errdefer sf_sec.deinit(alloc: alloc);
-                _ = sf_sec.data.extend_from_slice(alloc: alloc, slice: sfb.as_slice())?;
-                const r_sf = tmz_binfmt.elf64.Reloc.init(
-                    alloc: alloc,
-                    offset: UInt64(value: tmz_binfmt.dwarf5.SFRAME_HEADER_SIZE),
-                    symbol: sym.name.as_bytes(),
-                    rel_type: tmz_binfmt.elf64.R_X86_64_PC64,
-                    addend: 0i64,
-                )?;
-                _ = sf_sec.relocs.push(alloc: alloc, value: r_sf)?;
-                _ = sf_secs.push(alloc: alloc, value: sf_sec)?;
-            }
-            syi++;
-        }
-        if (emit_obj_or_ar) {
-            var sxi = 0usize;
-            for (sxi < sf_secs.len()) {
-                const sfs = &sf_secs.as_slice()[sxi];
-                var copy_sf = tmz_binfmt.elf64.OutputSection.init(alloc: alloc, name: sfs.name.as_bytes(), kind: sfs.kind, align: sfs.align)?;
-                errdefer copy_sf.deinit(alloc: alloc);
-                _ = copy_sf.data.extend_from_slice(alloc: alloc, slice: sfs.data.as_slice())?;
-                var rci = 0usize;
-                for (rci < sfs.relocs.len()) {
-                    const rr = &sfs.relocs.as_slice()[rci];
-                    _ = copy_sf.relocs.push(alloc: alloc, value: tmz_binfmt.elf64.Reloc.init(alloc: alloc, offset: rr.offset, symbol: rr.symbol.as_bytes(), rel_type: rr.rel_type, addend: rr.addend)?)?;
-                    rci++;
-                }
-                _ = obj_extra_secs.push(alloc: alloc, value: copy_sf)?;
-                sxi++;
-            }
-        }
-        if (!sf_secs.is_empty() && !emit_obj_or_ar) {
-            // Include matching CET `.note.gnu.property` so the linker's input-intersection
-            // preserves `PT_GNU_PROPERTY` (IBT | SHSTK) when linking `sframe.o`.
-            if (mmod.emit_cet) {
-                var cet_sec = tmz_binfmt.elf64.OutputSection.init(alloc: alloc, name: ".note.gnu.property", kind: .NoteProperty, align: 8u64)?;
-                errdefer cet_sec.deinit(alloc: alloc);
-                var payload = tmz_binfmt.elf64.build_gnu_property_cet_note(
-                    alloc: alloc,
-                    feature_bits: tmz_binfmt.elf64.GNU_PROPERTY_X86_FEATURE_1_IBT | tmz_binfmt.elf64.GNU_PROPERTY_X86_FEATURE_1_SHSTK,
-                )?;
-                defer payload.deinit(alloc: alloc);
-                _ = cet_sec.data.extend_from_slice(alloc: alloc, slice: payload.as_slice())?;
-                _ = sf_secs.push(alloc: alloc, value: cet_sec)?;
-            }
-            sf_obj_bytes = tmz_binfmt.elf64.write_segmented_object(alloc: alloc, sections: sf_secs.as_slice())?;
-        }
+        debug_emit.emit_sframe_sections(
+            alloc: alloc,
+            mmod: &mmod,
+            obj: &obj,
+            emit_obj_or_ar: emit_obj_or_ar,
+            obj_extra_secs: &obj_extra_secs,
+            sf_obj_bytes_out: &sf_obj_bytes,
+        )?;
     }
 
     if (emit_obj_or_ar) {
@@ -1191,25 +865,31 @@ public function compile_source(
                     }
                     if (unsafe_asm_path) {
                         _ = chk.bag.error(alloc: alloc, code: "E0520", span: ad.span, message: "import asm path must be relative and cannot contain '..' or leading '/'")?;
-                        res.diagnostics = if (opts.diag_json) { chk.bag.render_json(alloc: alloc, sm: &chk.sm)? } else { chk.bag.render_human(alloc: alloc, sm: &chk.sm)? };
+                        populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
                         res.ok = false;
                         return .Ok(res);
                     }
                     const full_p = path.join(alloc: alloc, a: mfile_dir, b: rel)?;
                     defer alloc.free<Byte>(slice: full_p);
-                    var asm_src = collections.vec_empty<Byte>();
-                    var sys_io_asm = io.SystemIo.init();
                     const std_root_b = loader.std_dir.as_bytes();
                     const is_std_asm = len(value: std_root_b) > 0usize
                         && slices.starts_with(haystack: full_p, prefix: std_root_b)
                         && len(value: full_p) > len(value: std_root_b)
                         && full_p[len(value: std_root_b)] == '/';
+                    if (is_std_asm && slices.ends_with(haystack: full_p, suffix: "/syscall_x86_64.s") && len(value: opts.preassembled_std_syscall_obj) > 0usize) {
+                        const pre_inp = tmz_binfmt.linker.NamedInput.init(alloc: alloc, name: full_p, bytes: opts.preassembled_std_syscall_obj)?;
+                        _ = inputs.push(alloc: alloc, value: pre_inp)?;
+                        adi++;
+                        continue;
+                    }
+                    var asm_src = collections.vec_empty<Byte>();
+                    var sys_io_asm = io.SystemIo.init();
                     const asm_io = if (is_std_asm) { sys_io_asm.io() } else { ctx };
                     switch (fs.read_file(ctx: asm_io, alloc: alloc, path: full_p)) {
                         case .Ok(value: b): { asm_src = b; }
                         case .Err(error: _): {
                             _ = chk.bag.error(alloc: alloc, code: "E0521", span: ad.span, message: "cannot read imported asm file")?;
-                            res.diagnostics = if (opts.diag_json) { chk.bag.render_json(alloc: alloc, sm: &chk.sm)? } else { chk.bag.render_human(alloc: alloc, sm: &chk.sm)? };
+                            populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
                             res.ok = false;
                             return .Ok(res);
                         }
@@ -1220,7 +900,7 @@ public function compile_source(
                         case .Ok(value: b): { asm_obj = b; }
                         case .Err(error: _): {
                             _ = chk.bag.error(alloc: alloc, code: "E0522", span: ad.span, message: "failed to assemble imported asm file")?;
-                            res.diagnostics = if (opts.diag_json) { chk.bag.render_json(alloc: alloc, sm: &chk.sm)? } else { chk.bag.render_human(alloc: alloc, sm: &chk.sm)? };
+                            populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
                             res.ok = false;
                             return .Ok(res);
                         }
@@ -1271,7 +951,7 @@ public function compile_source(
                 case .PieRelocationForbidden: "linker error: non-PIE relocation forbidden in Static-PIE mode"
             };
             _ = chk.bag.error(alloc: alloc, code: "E0530", span: tmz_core.source.Span.empty(), message: emsg)?;
-            res.diagnostics = if (opts.diag_json) { chk.bag.render_json(alloc: alloc, sm: &chk.sm)? } else { chk.bag.render_human(alloc: alloc, sm: &chk.sm)? };
+            populate_diags_for_opts(res: &res, alloc: alloc, bag: &chk.bag, sm: &chk.sm, opts: opts)?;
             res.ok = false;
             return .Ok(res);
         }
@@ -1303,151 +983,6 @@ public function compile_source(
     linked.executable = collections.vec_empty<Byte>();
     res.ok = true;
     return .Ok(res);
-}
-
-function decode_prefix_map_unescape(
-    alloc: mem.Allocator,
-    raw: []const Byte,
-    out: *collections.String,
-): result.Result<Bool, mem.AllocError> {
-    var i = 0usize;
-    const n = len(value: raw);
-    for (i < n) {
-        const b = raw[i];
-        if (b == '%') {
-            if (i + 1usize >= n) {
-                return .Ok(false);
-            }
-            const next = raw[i + 1usize];
-            if (next == '#') {
-                _ = out.push_byte(alloc: alloc, b: '%')?;
-            } else if (next == '.') {
-                _ = out.push_byte(alloc: alloc, b: '=')?;
-            } else if (next == '+') {
-                _ = out.push_byte(alloc: alloc, b: ':')?;
-            } else {
-                // Invalid escape sequence per BUILD_PATH_PREFIX_MAP Spec 1.0.
-                return .Ok(false);
-            }
-            i += 2usize;
-        } else {
-            _ = out.push_byte(alloc: alloc, b: b)?;
-            i++;
-        }
-    }
-    return .Ok(true);
-}
-
-function apply_path_remaps(
-    alloc: mem.Allocator,
-    raw_path: []const Byte,
-    remaps: []const PathRemap,
-    prefix_map_env: option.Option<[]const Byte>,
-): result.Result<collections.String, mem.AllocError> {
-    // Explicit CLI --remap-path-prefix entries take priority.
-    var ri = 0usize;
-    for (ri < len(value: remaps)) {
-        const from = remaps[ri].from.as_bytes();
-        const to = remaps[ri].to.as_bytes();
-        if (len(value: from) > 0usize && slices.starts_with(haystack: raw_path, prefix: from)) {
-            var out = collections.String.init();
-            errdefer out.deinit(alloc: alloc);
-            _ = out.push_str(alloc: alloc, text: to)?;
-            _ = out.push_str(alloc: alloc, text: raw_path[len(value: from):len(value: raw_path)])?;
-            return .Ok(out);
-        }
-        ri++;
-    }
-    // Check Reproducible Builds BUILD_PATH_PREFIX_MAP Spec 1.0 (`dst=src:dst2=src2`).
-    // Escapes: `%#` -> `%`, `%.` -> `=`, `%+` -> `:`. Rightmost matching mapping wins.
-    if let .Some(val) = prefix_map_env {
-        var best_matched = false;
-        var best_out = collections.String.init();
-        errdefer best_out.deinit(alloc: alloc);
-        var seg_start = 0usize;
-        const vlen = len(value: val);
-        for (seg_start <= vlen) {
-            var seg_end = seg_start;
-            for (seg_end < vlen && val[seg_end] != ':') { seg_end++; }
-            const seg = val[seg_start:seg_end];
-            var eq = len(value: seg);
-            var k = 0usize;
-            for (k < len(value: seg)) {
-                if (seg[k] == '=') { eq = k; break; }
-                k++;
-            }
-            if (eq < len(value: seg)) {
-                const raw_dst = seg[0usize:eq];
-                const raw_src = seg[eq + 1usize:len(value: seg)];
-                var dst = collections.String.init();
-                defer dst.deinit(alloc: alloc);
-                var src = collections.String.init();
-                defer src.deinit(alloc: alloc);
-                const dst_ok = decode_prefix_map_unescape(alloc: alloc, raw: raw_dst, out: &dst)?;
-                const src_ok = decode_prefix_map_unescape(alloc: alloc, raw: raw_src, out: &src)?;
-                if (dst_ok && src_ok && !src.is_empty() && slices.starts_with(haystack: raw_path, prefix: src.as_bytes())) {
-                    var cand = collections.String.init();
-                    errdefer cand.deinit(alloc: alloc);
-                    _ = cand.push_str(alloc: alloc, text: dst.as_bytes())?;
-                    _ = cand.push_str(alloc: alloc, text: raw_path[src.len():len(value: raw_path)])?;
-                    best_out.deinit(alloc: alloc);
-                    best_out = cand;
-                    best_matched = true;
-                }
-            }
-            if (seg_end >= vlen) { break; }
-            seg_start = seg_end + 1usize;
-        }
-        if (best_matched) {
-            return .Ok(best_out);
-        }
-        best_out.deinit(alloc: alloc);
-    }
-    // Default absolute path sanitization: strip host directory prefix to avoid leaking it in DWARF.
-    if (len(value: raw_path) > 0usize && raw_path[0usize] == '/') {
-        const base = path.basename(p: raw_path);
-        if (len(value: base) > 0usize) {
-            return collections.String.from_bytes(alloc: alloc, bytes: base);
-        }
-    }
-    return collections.String.from_bytes(alloc: alloc, bytes: raw_path);
-}
-
-@test
-function test_build_path_prefix_map_spec_and_sanitize(tc: *testing.TestContext) {
-    const alloc = tc.allocator();
-    const empty_remaps: [0usize]PathRemap = [0usize]PathRemap{};
-    // Rightmost match wins and escapes (%# -> %, %. -> =, %+ -> :) are decoded.
-    const env_val = "/first=/home/user/src:/second%#1%.2%+3=/home/user/src";
-    var r1 = apply_path_remaps(
-        alloc: alloc,
-        raw_path: "/home/user/src/main.tmznr",
-        remaps: empty_remaps[0usize:0usize],
-        prefix_map_env: .Some(env_val),
-    ).expect(message: "remap spec");
-    defer r1.deinit(alloc: alloc);
-    testing.expect_true(cond: r1.as_bytes() == "/second%1=2:3/main.tmznr", message: "rightmost + unescape");
-
-    // Invalid escape sequence is skipped per specification.
-    const env_bad = "/bad%z=/home/user/src:/good=/home/user";
-    var r2 = apply_path_remaps(
-        alloc: alloc,
-        raw_path: "/home/user/src/a.tmznr",
-        remaps: empty_remaps[0usize:0usize],
-        prefix_map_env: .Some(env_bad),
-    ).expect(message: "invalid escape skipped");
-    defer r2.deinit(alloc: alloc);
-    testing.expect_true(cond: r2.as_bytes() == "/good/src/a.tmznr", message: "invalid escape skipped");
-
-    // Default absolute path normalization strips host directory.
-    var r3 = apply_path_remaps(
-        alloc: alloc,
-        raw_path: "/secret/host/dir/app.tmznr",
-        remaps: empty_remaps[0usize:0usize],
-        prefix_map_env: .None,
-    ).expect(message: "abs sanitize");
-    defer r3.deinit(alloc: alloc);
-    testing.expect_true(cond: r3.as_bytes() == "app.tmznr", message: "host dir stripped");
 }
 
 @test

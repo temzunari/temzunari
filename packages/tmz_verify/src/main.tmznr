@@ -1,0 +1,417 @@
+//! Pure-Temzunari self-hosted integrated verification suite (`target/temzunari-verify`).
+//! Replaces the legacy polyglot `scripts/verify-all.sh` shell + inline Python runner (`T01`).
+
+import builtin;
+import std.collections;
+import std.fs;
+import std.hash;
+import std.heap;
+import std.io;
+import std.mem;
+import std.os;
+import std.parse;
+import std.path;
+import std.process;
+import std.result;
+import std.slices;
+import std.start;
+import tmz_core;
+import tmz_driver;
+import tmz_sema;
+import tmz_verify.arch_lint as arch_lint;
+import tmz_verify.bin_gates as bin_gates;
+import tmz_verify.e2e_gates as e2e_gates;
+import tmz_verify.keyring_verify as keyring_verify;
+import tmz_verify.system_gates as system_gates;
+
+type VerifyConfig struct {
+    prebuilt_bin: collections.String
+    prebuilt_lsp: collections.String
+    e2e_modes_csv: collections.String
+    stage1_only: Bool
+    skip_fuzz: Bool
+    only_fuzz: Bool
+    fuzz_iters: UInt64
+    skip_pkg_tests: Bool
+    skip_stage0_gate: Bool
+    require_container: Bool
+    update_goldens: Bool
+    show_help: Bool
+}
+
+implement VerifyConfig {
+    function init_from_env(alloc: mem.Allocator): result.Result<VerifyConfig, mem.AllocError> {
+        const init = start.get_init();
+        var pb = collections.String.init();
+        if let .Some(v) = init.getenv(name: "TEMZUNARI_PREBUILT_BIN") { pb = collections.String.from_bytes(alloc: alloc, bytes: v)?; }
+        var pl = collections.String.init();
+        if let .Some(v) = init.getenv(name: "TEMZUNARI_PREBUILT_LSP") { pl = collections.String.from_bytes(alloc: alloc, bytes: v)?; }
+        var em = collections.String.from_bytes(alloc: alloc, bytes: "debug,release-safe,release-fast")?;
+        if let .Some(v) = init.getenv(name: "VERIFY_E2E_MODES") {
+            if (len(value: v) > 0usize) { em.deinit(alloc: alloc); em = collections.String.from_bytes(alloc: alloc, bytes: v)?; }
+        }
+        var iters = 200u64;
+        if let .Some(v) = init.getenv(name: "VERIFY_FUZZ_ITERS") {
+            if let .Ok(n) = parse.parse_uint64(text: v) { if (n > 0u64) { iters = n; } }
+        }
+        const s1 = if let .Some(v) = init.getenv(name: "VERIFY_STAGE1_ONLY") { v == "1" } else { false };
+        const sf = if let .Some(v) = init.getenv(name: "SKIP_FUZZ") { v == "1" } else { false };
+        const of = if let .Some(v) = init.getenv(name: "ONLY_FUZZ") { v == "1" } else { false };
+        const sp = if let .Some(v) = init.getenv(name: "SKIP_PACKAGE_TESTS") { v == "1" } else { false };
+        return .Ok(VerifyConfig(
+            prebuilt_bin: pb, prebuilt_lsp: pl, e2e_modes_csv: em,
+            stage1_only: s1, skip_fuzz: sf, only_fuzz: of, fuzz_iters: iters,
+            skip_pkg_tests: sp, skip_stage0_gate: false, require_container: false,
+            update_goldens: false, show_help: false,
+        ));
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.prebuilt_bin.deinit(alloc: alloc);
+        self.prebuilt_lsp.deinit(alloc: alloc);
+        self.e2e_modes_csv.deinit(alloc: alloc);
+    }
+}
+
+function try_take_str_opt(
+    alloc: mem.Allocator,
+    init: start.Init,
+    argc: USize,
+    idx_ptr: *USize,
+    flag: []const Byte,
+    flag_eq: []const Byte,
+    dst: *collections.String,
+): result.Result<Bool, mem.AllocError> {
+    const a = init.arg(index: idx_ptr.*).unwrap_or(fallback: "");
+    if (a == flag && (idx_ptr.* + 1usize) < argc) {
+        idx_ptr.* = idx_ptr.* + 1usize;
+        dst.deinit(alloc: alloc);
+        dst.* = collections.String.from_bytes(alloc: alloc, bytes: init.arg(index: idx_ptr.*).unwrap_or(fallback: ""))?;
+        return .Ok(true);
+    }
+    if (slices.starts_with(haystack: a, prefix: flag_eq)) {
+        dst.deinit(alloc: alloc);
+        dst.* = collections.String.from_bytes(alloc: alloc, bytes: a[len(value: flag_eq):len(value: a)])?;
+        return .Ok(true);
+    }
+    return .Ok(false);
+}
+
+function try_apply_bool_flag(a: []const Byte, cfg: *VerifyConfig): Bool {
+    if (a == "-h" || a == "--help") { cfg.show_help = true; return true; }
+    if (a == "--stage1-only") { cfg.stage1_only = true; return true; }
+    if (a == "--skip-fuzz") { cfg.skip_fuzz = true; return true; }
+    if (a == "--only-fuzz") { cfg.only_fuzz = true; return true; }
+    if (a == "--skip-package-tests") { cfg.skip_pkg_tests = true; return true; }
+    if (a == "--skip-stage0-gate") { cfg.skip_stage0_gate = true; return true; }
+    if (a == "--require-container") { cfg.require_container = true; return true; }
+    if (a == "--update-stderr-goldens") { cfg.update_goldens = true; return true; }
+    return false;
+}
+
+function parse_cli_args(alloc: mem.Allocator, cfg: *VerifyConfig): result.Result<Bool, mem.AllocError> {
+    const init = start.get_init();
+    const argc = init.argc();
+    var i = 1usize;
+    for (i < argc) {
+        const a = init.arg(index: i).unwrap_or(fallback: "");
+        if (try_apply_bool_flag(a: a, cfg: cfg)) {
+            i++;
+            continue;
+        }
+        const took_str = try_take_str_opt(alloc: alloc, init: init, argc: argc, idx_ptr: &i, flag: "--prebuilt-bin", flag_eq: "--prebuilt-bin=", dst: &cfg.prebuilt_bin)?
+            || try_take_str_opt(alloc: alloc, init: init, argc: argc, idx_ptr: &i, flag: "--prebuilt-lsp", flag_eq: "--prebuilt-lsp=", dst: &cfg.prebuilt_lsp)?
+            || try_take_str_opt(alloc: alloc, init: init, argc: argc, idx_ptr: &i, flag: "--e2e-modes", flag_eq: "--e2e-modes=", dst: &cfg.e2e_modes_csv)?;
+        if (!took_str) {
+            var iters_str = collections.String.init();
+            defer iters_str.deinit(alloc: alloc);
+            if (!try_take_str_opt(alloc: alloc, init: init, argc: argc, idx_ptr: &i, flag: "--fuzz-iters", flag_eq: "--fuzz-iters=", dst: &iters_str)?) {
+                return .Ok(false);
+            }
+            if let .Ok(n) = parse.parse_uint64(text: iters_str.as_bytes()) { cfg.fuzz_iters = n; }
+            else { return .Ok(false); }
+        }
+        i++;
+    }
+    return .Ok(true);
+}
+
+function parse_e2e_modes(alloc: mem.Allocator, csv: []const Byte): result.Result<collections.Vec<tmz_core.target.BuildMode>, mem.AllocError> {
+    var out = collections.vec_empty<tmz_core.target.BuildMode>();
+    errdefer out.deinit(alloc: alloc);
+    var pos = 0usize;
+    for (pos < len(value: csv)) {
+        const st = pos;
+        for (pos < len(value: csv) && csv[pos] != ',') { pos++; }
+        const tok = slices.trim(s: csv[st:pos]);
+        if (pos < len(value: csv)) { pos++; }
+        if (len(value: tok) > 0usize) {
+            if (tok == "debug") { _ = out.push(alloc: alloc, value: .Debug)?; }
+            else if (tok == "release-safe") { _ = out.push(alloc: alloc, value: .ReleaseSafe)?; }
+            else if (tok == "release-fast") { _ = out.push(alloc: alloc, value: .ReleaseFast)?; }
+            else { out.deinit(alloc: alloc); return .Ok(collections.vec_empty<tmz_core.target.BuildMode>()); }
+        }
+    }
+    return .Ok(out);
+}
+
+function sha256_of_file(ctx: io.Io, alloc: mem.Allocator, file_path: []const Byte): [32usize]Byte {
+    var zero: [32usize]Byte;
+    var k = 0usize;
+    for (k < 32usize) { zero[k] = 0u8; k++; }
+    if let .Ok(raw0) = fs.read_file(ctx: ctx, alloc: alloc, path: file_path) {
+        var raw = raw0;
+        const d = hash.sha256(data: raw.as_slice());
+        raw.deinit(alloc: alloc);
+        return d.bytes;
+    }
+    return zero;
+}
+
+function is_forbidden_go_name(nm: []const Byte): Bool {
+    return slices.ends_with(haystack: nm, suffix: ".go") || nm == "go.mod" || nm == "go.sum" || nm == ".golangci.yml";
+}
+
+function visit_zero_go_entry(ctx: io.Io, alloc: mem.Allocator, dir: []const Byte, en: *const fs.DirEntry, depth: USize): Bool {
+    const nm = en.name.as_bytes();
+    if (nm == ".git" || nm == "target" || nm == "dist") { return true; }
+    if (is_forbidden_go_name(nm: nm)) { return false; }
+    if (!en.is_dir()) { return true; }
+    if let .Ok(full) = path.join(alloc: alloc, a: dir, b: nm) {
+        const ok = scan_zero_go_rec(ctx: ctx, alloc: alloc, dir: full, depth: depth + 1usize);
+        alloc.free<Byte>(slice: full);
+        return ok;
+    }
+    return true;
+}
+
+function scan_zero_go_rec(ctx: io.Io, alloc: mem.Allocator, dir: []const Byte, depth: USize): Bool {
+    if (depth > 4usize) { return true; }
+    const ents_res = fs.read_dir(ctx: ctx, alloc: alloc, path: dir);
+    if (ents_res.is_err()) { return true; }
+    var ents = ents_res.unwrap_or(fallback: collections.vec_empty<fs.DirEntry>());
+    defer {
+        var k = 0usize;
+        for (k < ents.len()) { ents.as_mut_slice()[k].deinit(alloc: alloc); k++; }
+        ents.deinit(alloc: alloc);
+    }
+    var i = 0usize;
+    for (i < ents.len()) {
+        if (!visit_zero_go_entry(ctx: ctx, alloc: alloc, dir: dir, en: &ents.as_slice()[i], depth: depth)) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+function make_verify_work_dir(ctx: io.Io, alloc: mem.Allocator): result.Result<collections.String, mem.AllocError> {
+    var rnd: [8usize]Byte;
+    _ = os.getrandom(buf: rnd[0usize:8usize], flags: 0usize);
+    var out = collections.String.from_bytes(alloc: alloc, bytes: "/tmp/tmz_verify_")?;
+    errdefer out.deinit(alloc: alloc);
+    const hex = "0123456789abcdef";
+    var i = 0usize;
+    for (i < 8usize) {
+        _ = out.push_byte(alloc: alloc, b: hex[USize(value: rnd[i] >> 4u8)])?;
+        _ = out.push_byte(alloc: alloc, b: hex[USize(value: rnd[i] & 0xfu8)])?;
+        i++;
+    }
+    _ = fs.create_dir_all(ctx: ctx, path: out.as_bytes());
+    return .Ok(out);
+}
+
+function empty_toolchain_res(): (Bool, collections.String, collections.String) {
+    return (false, collections.String.init(), collections.String.init());
+}
+
+type PrebuiltDigest struct {
+    enabled: Bool
+    sha: [32usize]Byte
+}
+
+function capture_prebuilt_digest(ctx: io.Io, alloc: mem.Allocator, path_b: []const Byte, enabled: Bool): PrebuiltDigest {
+    var z: [32usize]Byte;
+    var i = 0usize;
+    for (i < 32usize) { z[i] = 0u8; i++; }
+    if (!enabled) { return PrebuiltDigest(enabled: false, sha: z); }
+    return PrebuiltDigest(enabled: true, sha: sha256_of_file(ctx: ctx, alloc: alloc, file_path: path_b));
+}
+
+function check_prebuilt_digest(ctx: io.Io, alloc: mem.Allocator, g: *bin_gates.GateCtx, d: *const PrebuiltDigest, bin_path: []const Byte, label: []const Byte) {
+    if (d.enabled && sha256_of_file(ctx: ctx, alloc: alloc, file_path: bin_path)[0usize:32usize] != d.sha[0usize:32usize]) {
+        g.record(name: label, ok: false, detail: "binary mutated during verification");
+    }
+}
+
+function resolve_toolchain(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    cfg: *const VerifyConfig,
+): result.Result<(Bool, collections.String, collections.String), mem.AllocError> {
+    if (!cfg.prebuilt_bin.is_empty()) {
+        const missing_bin = !fs.exists(ctx: ctx, path: cfg.prebuilt_bin.as_bytes());
+        const missing_lsp = !cfg.only_fuzz && (cfg.prebuilt_lsp.is_empty() || !fs.exists(ctx: ctx, path: cfg.prebuilt_lsp.as_bytes()));
+        if (missing_bin || missing_lsp) { return .Ok(empty_toolchain_res()); }
+        const b = collections.String.from_bytes(alloc: alloc, bytes: cfg.prebuilt_bin.as_bytes())?;
+        const l = collections.String.from_bytes(alloc: alloc, bytes: cfg.prebuilt_lsp.as_bytes())?;
+        return .Ok((true, b, l));
+    }
+
+    var bcmd = process.Command.new(program: "./scripts/bootstrap.sh");
+    bcmd.arg(value: "--stages");
+    bcmd.arg(value: if (cfg.stage1_only) { "1" } else { "3" });
+    bcmd.arg(value: "--no-verify-bin");
+    bcmd.arg(value: "--out-dir");
+    bcmd.arg(value: "target");
+    if let .Ok(po0) = bcmd.output(ctx: ctx, alloc: alloc) {
+        var po = po0;
+        const ok = po.status.success();
+        if (!ok) { bin_gates.write_err_ln(ctx: ctx, s: po.stderr); }
+        po.deinit(alloc: alloc);
+        if (!ok) { return .Ok(empty_toolchain_res()); }
+    } else {
+        return .Ok(empty_toolchain_res());
+    }
+    const b = collections.String.from_bytes(alloc: alloc, bytes: "target/temzunari")?;
+    const l = collections.String.from_bytes(alloc: alloc, bytes: "target/temzunari-lsp")?;
+    return .Ok((true, b, l));
+}
+
+function print_help(ctx: io.Io) {
+    bin_gates.write_out_ln(ctx: ctx, s: "Usage: temzunari-verify [options]\n  --prebuilt-bin <path>     Verify existing temzunari binary directly\n  --prebuilt-lsp <path>     Verify existing temzunari-lsp binary directly\n  --stage1-only             Build 1-stage toolchain instead of 3-stage fixed point\n  --e2e-modes <csv>         Comma-separated modes (default: debug,release-safe,release-fast)\n  --skip-fuzz               Skip coverage-guided fuzz gate\n  --only-fuzz               Run only the parallel coverage-guided fuzz gate\n  --fuzz-iters <n>          Fuzz iterations per target (default: 200)\n  --skip-package-tests      Skip workspace package unit test suites\n  --skip-stage0-gate        Skip Stage0 bootstrap seed compatibility gate\n  --require-container       Fail if no docker/podman daemon is available for FROM scratch gate\n  --update-stderr-goldens   Refresh e2e/**/*.stderr UI golden files\n  -h, --help                Show this help");
+}
+
+function run_hygiene_and_lint_phase(ctx: io.Io, alloc: mem.Allocator, g: *bin_gates.GateCtx): result.Result<Void, mem.AllocError> {
+    bin_gates.write_out_ln(ctx: ctx, s: "==> [1/7] Hygiene, Anti-AI-Slop AST Guardrails, Keyring & @bootstrap_bridge Gates");
+    g.record(name: "Zero Go files in worktree", ok: scan_zero_go_rec(ctx: ctx, alloc: alloc, dir: ".", depth: 0usize), detail: "");
+    var lint_err = collections.String.init();
+    defer lint_err.deinit(alloc: alloc);
+    const (lint_ok, _) = arch_lint.run_all_arch_lints(ctx: ctx, alloc: alloc, err_out: &lint_err)?;
+    g.record(name: "T05/T06 AST Guardrails (LOC, Cognitive Complexity, 30-tok Clone, No-op CLI, CST lossless, std 3-layer, editors)", ok: lint_ok, detail: lint_err.as_bytes());
+    if let .Ok(krb0) = fs.read_file(ctx: ctx, alloc: alloc, path: "keys/minisign/keyring.json") {
+        var krb = krb0;
+        var kr_ok = false;
+        if let .Some(kr0) = keyring_verify.parse_keyring_json(alloc: alloc, raw: krb.as_slice())? {
+            var kr = kr0;
+            kr_ok = keyring_verify.validate_keyring(kr: &kr);
+            kr.deinit(alloc: alloc);
+        }
+        krb.deinit(alloc: alloc);
+        g.record(name: "T02 keys/minisign/keyring.json schema & SemVer tag-boundary integrity", ok: kr_ok, detail: "");
+    } else {
+        g.record(name: "T02 keys/minisign/keyring.json schema & SemVer tag-boundary integrity", ok: false, detail: "missing keyring.json");
+    }
+    return .Ok(());
+}
+
+function run_verify_pipeline(ctx: io.Io, alloc: mem.Allocator, cfg: *const VerifyConfig): result.Result<Int32, mem.AllocError> {
+    const jobs = tmz_driver.resolve_worker_count(configured: 0usize);
+    var work_dir = make_verify_work_dir(ctx: ctx, alloc: alloc)?;
+    defer {
+        _ = fs.remove_dir_all(ctx: ctx, alloc: alloc, path: work_dir.as_bytes());
+        work_dir.deinit(alloc: alloc);
+    }
+
+    const (tc_ok, bin_str0, lsp_str0) = resolve_toolchain(ctx: ctx, alloc: alloc, cfg: cfg)?;
+    var bin_str = bin_str0;
+    var lsp_str = lsp_str0;
+    defer bin_str.deinit(alloc: alloc);
+    defer lsp_str.deinit(alloc: alloc);
+    if (!tc_ok) {
+        bin_gates.write_err_ln(ctx: ctx, s: "error: failed to resolve or bootstrap toolchain");
+        return .Ok(1i32);
+    }
+
+    const pre_bin = capture_prebuilt_digest(ctx: ctx, alloc: alloc, path_b: bin_str.as_bytes(), enabled: !cfg.prebuilt_bin.is_empty());
+    const pre_lsp = capture_prebuilt_digest(ctx: ctx, alloc: alloc, path_b: lsp_str.as_bytes(), enabled: !cfg.prebuilt_lsp.is_empty());
+
+    var g = bin_gates.GateCtx(
+        io_ctx: ctx, alloc: alloc, work_dir: work_dir.as_bytes(),
+        std_cache_addr: 0usize, syscall_obj: "", jobs: jobs, fails: 0usize,
+    );
+    if (cfg.only_fuzz) {
+        bin_gates.write_out_ln(ctx: ctx, s: "==> [Fuzz] Running parallel coverage-guided fuzz gate");
+        system_gates.run_parallel_fuzz_gate(g: &g, temzunari_bin: bin_str.as_bytes(), fuzz_iters: cfg.fuzz_iters)?;
+        check_prebuilt_digest(ctx: ctx, alloc: alloc, g: &g, d: &pre_bin, bin_path: bin_str.as_bytes(), label: "Prebuilt temzunari SHA-256 immutability");
+        return .Ok(if (g.fails == 0usize) { 0i32 } else { 1i32 });
+    }
+
+    run_hygiene_and_lint_phase(ctx: ctx, alloc: alloc, g: &g)?;
+
+    var std_cache_pair = switch (tmz_driver.load_std_cache_and_syscall(alloc: alloc, explicit_dir: "")) {
+        case .Ok(value: p): p
+        case .Err(error: _): { bin_gates.write_err_ln(ctx: ctx, s: "error: failed to preload sysroot std cache"); return .Ok(1i32); }
+    };
+    var std_cache = std_cache_pair.0;
+    var syscall_obj = std_cache_pair.1;
+    defer std_cache.deinit(alloc: alloc);
+    defer syscall_obj.deinit(alloc: alloc);
+    g.std_cache_addr = builtin.ptr_to_addr<tmz_sema.loader.StdSourceCache>(ptr: builtin.multi_from_single<tmz_sema.loader.StdSourceCache>(ptr: &std_cache));
+    g.syscall_obj = syscall_obj.as_slice();
+
+    if (!cfg.skip_pkg_tests) {
+        bin_gates.write_out_ln(ctx: ctx, s: "==> [2/7] Running all 14 workspace package unit test suites (LPT parallel)");
+        system_gates.run_workspace_package_tests(g: &g, temzunari_bin: bin_str.as_bytes())?;
+    }
+
+    bin_gates.write_out_ln(ctx: ctx, s: "==> [3/7] Running in-process parallel E2E suite (JSON + .stderr golden + Trap R000X + diff)");
+    var modes = parse_e2e_modes(alloc: alloc, csv: cfg.e2e_modes_csv.as_bytes())?;
+    defer modes.deinit(alloc: alloc);
+    const e2e_ok = e2e_gates.run_all_e2e_gates(
+        ctx: ctx, alloc: alloc, modes: modes.as_slice(),
+        std_cache_addr: g.std_cache_addr, syscall_obj: g.syscall_obj,
+        work_dir: work_dir.as_bytes(), workers: jobs, update_goldens: cfg.update_goldens,
+    )?;
+    g.record(name: "In-process parallel E2E suite + cross-mode differential equivalence", ok: e2e_ok, detail: "");
+
+    bin_gates.write_out_ln(ctx: ctx, s: "==> [4/7] Running Pure-Temzunari ELF64/CET/RELRO/DWARF5/SFrameV3/Canary/ICF/GC binary gates");
+    bin_gates.run_all_binary_gates(g: &g, temzunari_bin: bin_str.as_bytes(), lsp_bin: lsp_str.as_bytes())?;
+
+    bin_gates.write_out_ln(ctx: ctx, s: "==> [5/7] Running Stage0 compatibility, Scaling/50k-LOC/RSS, CLI/Mutate, and LSP JSON-RPC gates");
+    if (!cfg.skip_stage0_gate) { system_gates.run_stage0_compatibility_gate(g: &g)?; }
+    system_gates.run_scaling_and_perf_gates(g: &g, temzunari_bin: bin_str.as_bytes())?;
+    system_gates.run_cli_flag_and_mutate_smoke_gate(g: &g, temzunari_bin: bin_str.as_bytes())?;
+    system_gates.run_lsp_jsonrpc_gate(g: &g, lsp_bin: lsp_str.as_bytes())?;
+
+    bin_gates.write_out_ln(ctx: ctx, s: "==> [6/7] Running examples/tmz-kvs 3-mode tests, benchmarks, and live TCP/RESP2/HTTP/WAL smoke");
+    system_gates.run_tmz_kvs_gates(g: &g, temzunari_bin: bin_str.as_bytes())?;
+
+    bin_gates.write_out_ln(ctx: ctx, s: "==> [7/7] Running parallel coverage-guided fuzz & zero-libc FROM scratch container gates");
+    if (!cfg.skip_fuzz) { system_gates.run_parallel_fuzz_gate(g: &g, temzunari_bin: bin_str.as_bytes(), fuzz_iters: cfg.fuzz_iters)?; }
+    system_gates.run_zero_libc_scratch_container_gate(g: &g, temzunari_bin: bin_str.as_bytes(), require_container: cfg.require_container)?;
+
+    check_prebuilt_digest(ctx: ctx, alloc: alloc, g: &g, d: &pre_bin, bin_path: bin_str.as_bytes(), label: "Prebuilt temzunari SHA-256 immutability");
+    check_prebuilt_digest(ctx: ctx, alloc: alloc, g: &g, d: &pre_lsp, bin_path: lsp_str.as_bytes(), label: "Prebuilt temzunari-lsp SHA-256 immutability");
+    if (g.fails == 0usize) {
+        bin_gates.write_out_ln(ctx: ctx, s: "==> ALL PURE-TEMZUNARI VERIFICATION GATES PASSED!");
+        return .Ok(0i32);
+    }
+    bin_gates.write_err_ln(ctx: ctx, s: "==> VERIFICATION FAILED");
+    return .Ok(1i32);
+}
+
+public function main(): Int32 {
+    var sys = io.SystemIo.init();
+    const ctx = sys.io();
+    var pa = heap.PageAllocator.init();
+    const alloc = pa.allocator();
+
+    var cfg = switch (VerifyConfig.init_from_env(alloc: alloc)) {
+        case .Ok(value: c): c
+        case .Err(error: _): { return 2i32; }
+    };
+    defer cfg.deinit(alloc: alloc);
+
+    const parsed_ok = parse_cli_args(alloc: alloc, cfg: &cfg).unwrap_or(fallback: false);
+    if (!parsed_ok) {
+        bin_gates.write_err_ln(ctx: ctx, s: "error: invalid CLI arguments for temzunari-verify");
+        print_help(ctx: ctx);
+        return 2i32;
+    }
+    if (cfg.show_help) {
+        print_help(ctx: ctx);
+        return 0i32;
+    }
+    return run_verify_pipeline(ctx: ctx, alloc: alloc, cfg: &cfg).unwrap_or(fallback: 1i32);
+}

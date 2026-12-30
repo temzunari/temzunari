@@ -96,9 +96,15 @@ module.exports = grammar({
 
     attribute: $ => seq(
       '@',
-      optional('!'),
       field('name', $.identifier),
-      optional(seq('(', optional(field('argument', $._expression)), ')')),
+      optional(seq(
+        '(',
+        optional(choice(
+          prec.dynamic(1, seq(field('label', $.identifier), ':', field('argument', $._expression))),
+          field('argument', $._expression),
+        )),
+        ')',
+      )),
     ),
 
     import_declaration: $ => seq(

@@ -2,6 +2,7 @@
 //! (`--std-dir`, `TEMZUNARI_STD_DIR`, `../lib/std`, or workspace `./std`),
 //! local package modules, and workspace/path dependency packages.
 
+import builtin;
 import std.collections;
 import std.fs;
 import std.io;
@@ -27,11 +28,127 @@ implement PackageRoot {
     }
 }
 
+public type StdSourceEntry struct {
+    public mod_path: collections.String
+    public virtual_path: collections.String
+    public content: collections.String
+}
+
+implement StdSourceEntry {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.mod_path.deinit(alloc: alloc);
+        self.virtual_path.deinit(alloc: alloc);
+        self.content.deinit(alloc: alloc);
+    }
+}
+
+/// Lock-free immutable in-memory cache of `std/*.tmznr` sources shared across worker threads.
+public type StdSourceCache struct {
+    public std_dir: collections.String
+    public entries: collections.Vec<StdSourceEntry>
+}
+
+implement StdSourceCache {
+    public function load_from_dir(
+        alloc: mem.Allocator,
+        explicit_std_dir: []const Byte,
+    ): result.Result<StdSourceCache, mem.AllocError> {
+        var sys_holder = io.SystemIo.init();
+        const sys_io = sys_holder.io();
+        var sdir = resolve_std_dir(alloc: alloc, explicit_dir: explicit_std_dir)?;
+        errdefer sdir.deinit(alloc: alloc);
+
+        var entries = collections.vec_empty<StdSourceEntry>();
+        errdefer {
+            var k = 0usize;
+            for (k < entries.len()) {
+                if let .Some(e) = entries.get_mut_ptr(index: k) { e.deinit(alloc: alloc); }
+                k++;
+            }
+            entries.deinit(alloc: alloc);
+        }
+
+        if (!sdir.is_empty()) {
+            if let .Ok(dir_ents) = fs.read_dir(ctx: sys_io, alloc: alloc, path: sdir.as_bytes()) {
+                var dv = dir_ents;
+                defer {
+                    var dk = 0usize;
+                    for (dk < dv.len()) { dv.as_mut_slice()[dk].deinit(alloc: alloc); dk++; }
+                    dv.deinit(alloc: alloc);
+                }
+                var i = 0usize;
+                for (i < dv.len()) {
+                    const en = &dv.as_slice()[i];
+                    const nm = en.name.as_bytes();
+                    if (!en.is_dir() && slices.ends_with(haystack: nm, suffix: ".tmznr") && len(value: nm) > 6usize) {
+                        const stem = nm[0usize:len(value: nm) - 6usize];
+                        const full_p = path.join(alloc: alloc, a: sdir.as_bytes(), b: nm)?;
+                        defer alloc.free<Byte>(slice: full_p);
+                        if let .Ok(raw_b) = fs.read_file(ctx: sys_io, alloc: alloc, path: full_p) {
+                            var rb = raw_b;
+                            defer rb.deinit(alloc: alloc);
+                            var mp = collections.String.from_bytes(alloc: alloc, bytes: "std.")?;
+                            errdefer mp.deinit(alloc: alloc);
+                            _ = mp.push_str(alloc: alloc, text: stem)?;
+                            var vp = collections.String.from_bytes(alloc: alloc, bytes: full_p)?;
+                            errdefer vp.deinit(alloc: alloc);
+                            var ct = collections.String.from_bytes(alloc: alloc, bytes: rb.as_slice())?;
+                            errdefer ct.deinit(alloc: alloc);
+                            _ = entries.push(alloc: alloc, value: StdSourceEntry(mod_path: mp, virtual_path: vp, content: ct))?;
+                        }
+                    }
+                    i++;
+                }
+            }
+        }
+        return .Ok(StdSourceCache(std_dir: sdir, entries: entries));
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.std_dir.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.entries.len()) {
+            if let .Some(e) = self.entries.get_mut_ptr(index: i) { e.deinit(alloc: alloc); }
+            i++;
+        }
+        self.entries.deinit(alloc: alloc);
+    }
+
+    public function lookup_clone(
+        self: *const Self,
+        alloc: mem.Allocator,
+        mod_path: []const Byte,
+    ): option.Option<LoadedSource> {
+        var i = 0usize;
+        for (i < self.entries.len()) {
+            const e = &self.entries.as_slice()[i];
+            if (e.mod_path.as_bytes() == mod_path) {
+                var vp = switch (collections.String.from_bytes(alloc: alloc, bytes: e.virtual_path.as_bytes())) {
+                    case .Ok(v): v
+                    case .Err(_): { return .None; }
+                };
+                var ct = switch (collections.String.from_bytes(alloc: alloc, bytes: e.content.as_bytes())) {
+                    case .Ok(v): v
+                    case .Err(_): { vp.deinit(alloc: alloc); return .None; }
+                };
+                var pd = switch (collections.String.from_bytes(alloc: alloc, bytes: self.std_dir.as_bytes())) {
+                    case .Ok(v): v
+                    case .Err(_): { vp.deinit(alloc: alloc); ct.deinit(alloc: alloc); return .None; }
+                };
+                return .Some(LoadedSource(virtual_path: vp, content: ct, package_dir: pd));
+            }
+            i++;
+        }
+        return .None;
+    }
+}
+
 public type ModuleLoader struct {
     public io_ctx: io.Io
     public root_dir: collections.String
     public package_name: collections.String
     public std_dir: collections.String
+    public std_cache_addr: USize
     public package_roots: collections.Vec<PackageRoot>
 }
 
@@ -269,6 +386,7 @@ implement ModuleLoader {
             root_dir: rd,
             package_name: cn,
             std_dir: sd,
+            std_cache_addr: 0usize,
             package_roots: collections.vec_empty<PackageRoot>(),
         ));
     }
@@ -335,8 +453,17 @@ implement ModuleLoader {
         mod_path: []const Byte,
         caller_dir: []const Byte,
     ): option.Option<LoadedSource> {
-        // 1. Sysroot standard library (`std.*`) resolved directly from `self.std_dir` on disk.
+        // 1. Sysroot standard library (`std.*`) resolved from lock-free `StdSourceCache` or disk `self.std_dir`.
         if (slices.starts_with(haystack: mod_path, prefix: "std.")) {
+            if (self.std_cache_addr != 0usize) {
+                const sc_mp = builtin.ptr_from_addr<StdSourceCache>(addr: self.std_cache_addr);
+                const sc: *const StdSourceCache = &sc_mp[0usize];
+                if (sc.std_dir.as_bytes() == self.std_dir.as_bytes()) {
+                    if let .Some(cached) = sc.lookup_clone(alloc: alloc, mod_path: mod_path) {
+                        return .Some(cached);
+                    }
+                }
+            }
             const std_root = self.std_dir.as_bytes();
             if (len(value: std_root) == 0usize) {
                 return .None;

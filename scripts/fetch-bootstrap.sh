@@ -1,10 +1,11 @@
 #!/bin/sh
 # Zero-Trust pinned stage0 bootstrap seed fetcher and verifier for Temzunari.
-# Verifies:
+# Verifies on EVERY invocation (even on warm download cache hits):
 #   1. Pinned archive SHA-256 against bootstrap.lock (prevents TOFU / origin tampering)
-#   2. Offline Minisign signature against non-revoked keys in keys/minisign/keyring.json
-#   3. Optional GitHub SLSA Build provenance (--verify-attestation)
-#   4. Pinned extracted compiler binary SHA-256 against bootstrap.lock
+#   2. SHA256SUMS agreement with bootstrap.lock
+#   3. Offline Minisign signature + SemVer tag-boundary policy against keys/minisign/keyring.json
+#   4. Optional GitHub SLSA Build provenance (--verify-attestation)
+#   5. Pinned extracted compiler binary SHA-256 AND extracted lib/std SHA-256 manifest
 # Prints the verified executable path to stdout.
 set -eu
 
@@ -13,6 +14,7 @@ REPO_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 LOCK_FILE="${REPO_ROOT}/bootstrap.lock"
 KEYRING_FILE="${REPO_ROOT}/keys/minisign/keyring.json"
+KEYRING_VERIFIER="${SCRIPT_DIR}/verify-minisign-keyring.py"
 CACHE_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/temzunari/bootstrap"
 REQUIRE_MINISIGN="0"
 VERIFY_ATTESTATION="0"
@@ -77,6 +79,13 @@ if [ ! -f "${LOCK_FILE}" ]; then
 	exit 1
 fi
 
+for cmd in sha256sum tar zstd python3; do
+	if ! command -v "${cmd}" >/dev/null 2>&1; then
+		printf 'error: required command not found: %s\n' "${cmd}" >&2
+		exit 1
+	fi
+done
+
 read_lock_val() {
 	python3 - "${LOCK_FILE}" "$1" <<'PY'
 import sys
@@ -113,6 +122,7 @@ PY
 }
 
 BOOTSTRAP_VERSION="$(read_lock_val BOOTSTRAP_VERSION)"
+BOOTSTRAP_TAG="$(read_lock_val BOOTSTRAP_TAG)"
 BOOTSTRAP_ARCH="$(read_lock_val BOOTSTRAP_ARCH)"
 BOOTSTRAP_URL="$(read_lock_val BOOTSTRAP_URL)"
 BOOTSTRAP_SUMS_URL="$(read_lock_val BOOTSTRAP_SUMS_URL)"
@@ -120,7 +130,11 @@ BOOTSTRAP_MINISIG_URL="$(read_lock_val BOOTSTRAP_MINISIG_URL)"
 BOOTSTRAP_ARCHIVE_SHA256="$(read_lock_val BOOTSTRAP_ARCHIVE_SHA256)"
 BOOTSTRAP_BIN_SHA256="$(read_lock_val BOOTSTRAP_BIN_SHA256)"
 
-for req in BOOTSTRAP_VERSION BOOTSTRAP_ARCH BOOTSTRAP_URL BOOTSTRAP_SUMS_URL BOOTSTRAP_MINISIG_URL BOOTSTRAP_ARCHIVE_SHA256 BOOTSTRAP_BIN_SHA256; do
+if [ -z "${BOOTSTRAP_TAG}" ] && [ -n "${BOOTSTRAP_VERSION}" ]; then
+	BOOTSTRAP_TAG="v${BOOTSTRAP_VERSION}"
+fi
+
+for req in BOOTSTRAP_VERSION BOOTSTRAP_TAG BOOTSTRAP_ARCH BOOTSTRAP_URL BOOTSTRAP_SUMS_URL BOOTSTRAP_MINISIG_URL BOOTSTRAP_ARCHIVE_SHA256 BOOTSTRAP_BIN_SHA256; do
 	eval "val=\${${req}}"
 	if [ -z "${val}" ]; then
 		printf 'error: %s is missing or empty in %s\n' "${req}" "${LOCK_FILE}" >&2
@@ -143,37 +157,42 @@ esac
 
 PKG_DIR="temzunari-${BOOTSTRAP_VERSION}-${BOOTSTRAP_ARCH}"
 ARCHIVE_NAME="${PKG_DIR}.tar.zst"
+DL_CACHE_DIR="${CACHE_DIR}/downloads/${BOOTSTRAP_VERSION}-${BOOTSTRAP_ARCH}"
 DEST_DIR="${CACHE_DIR}/${BOOTSTRAP_VERSION}-${BOOTSTRAP_ARCH}"
 DEST_BIN="${DEST_DIR}/bin/temzunari"
-
-if [ -x "${DEST_BIN}" ]; then
-	GOT_BIN_SHA="$(sha256sum "${DEST_BIN}" | awk '{print $1}')"
-	if [ "${GOT_BIN_SHA}" = "${BOOTSTRAP_BIN_SHA256}" ]; then
-		log "==> [bootstrap] Using verified cached stage0 seed (${BOOTSTRAP_VERSION}): ${DEST_BIN}"
-		printf '%s\n' "${DEST_BIN}"
-		exit 0
-	fi
-	log "==> [bootstrap] Cached seed checksum mismatch; re-fetching verified seed"
-	rm -rf "${DEST_DIR}"
-fi
-
-for cmd in curl sha256sum tar zstd python3; do
-	if ! command -v "${cmd}" >/dev/null 2>&1; then
-		printf 'error: required command not found: %s\n' "${cmd}" >&2
-		exit 1
-	fi
-done
+STD_MANIFEST="${DEST_DIR}/.std.sha256"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/temzunari-seed-XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 
-log "==> [bootstrap] Fetching pinned stage0 seed v${BOOTSTRAP_VERSION} (${BOOTSTRAP_ARCH})"
-curl -fsSL "${BOOTSTRAP_URL}" -o "${WORK_DIR}/${ARCHIVE_NAME}"
-curl -fsSL "${BOOTSTRAP_SUMS_URL}" -o "${WORK_DIR}/SHA256SUMS"
-curl -fsSL "${BOOTSTRAP_MINISIG_URL}" -o "${WORK_DIR}/SHA256SUMS.minisig"
+HAVE_CACHED_DL="0"
+if [ -f "${DL_CACHE_DIR}/${ARCHIVE_NAME}" ] && [ -f "${DL_CACHE_DIR}/SHA256SUMS" ] && [ -f "${DL_CACHE_DIR}/SHA256SUMS.minisig" ]; then
+	CACHED_AR_SHA="$(sha256sum "${DL_CACHE_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
+	if [ "${CACHED_AR_SHA}" = "${BOOTSTRAP_ARCHIVE_SHA256}" ]; then
+		HAVE_CACHED_DL="1"
+		SRC_ARCHIVE="${DL_CACHE_DIR}/${ARCHIVE_NAME}"
+		SRC_SUMS="${DL_CACHE_DIR}/SHA256SUMS"
+		SRC_SIG="${DL_CACHE_DIR}/SHA256SUMS.minisig"
+		log "==> [bootstrap] Re-verifying cached stage0 download bundle (${BOOTSTRAP_TAG})"
+	fi
+fi
+
+if [ "${HAVE_CACHED_DL}" = "0" ]; then
+	if ! command -v curl >/dev/null 2>&1; then
+		printf 'error: required command not found: curl\n' >&2
+		exit 1
+	fi
+	log "==> [bootstrap] Fetching pinned stage0 seed ${BOOTSTRAP_TAG} (${BOOTSTRAP_ARCH})"
+	curl -fsSL "${BOOTSTRAP_URL}" -o "${WORK_DIR}/${ARCHIVE_NAME}"
+	curl -fsSL "${BOOTSTRAP_SUMS_URL}" -o "${WORK_DIR}/SHA256SUMS"
+	curl -fsSL "${BOOTSTRAP_MINISIG_URL}" -o "${WORK_DIR}/SHA256SUMS.minisig"
+	SRC_ARCHIVE="${WORK_DIR}/${ARCHIVE_NAME}"
+	SRC_SUMS="${WORK_DIR}/SHA256SUMS"
+	SRC_SIG="${WORK_DIR}/SHA256SUMS.minisig"
+fi
 
 # 1. Verify pinned archive SHA-256 against bootstrap.lock.
-GOT_ARCHIVE_SHA="$(sha256sum "${WORK_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
+GOT_ARCHIVE_SHA="$(sha256sum "${SRC_ARCHIVE}" | awk '{print $1}')"
 if [ "${GOT_ARCHIVE_SHA}" != "${BOOTSTRAP_ARCHIVE_SHA256}" ]; then
 	printf 'error: bootstrap archive SHA-256 mismatch!\n  expected: %s\n  actual:   %s\n' \
 		"${BOOTSTRAP_ARCHIVE_SHA256}" "${GOT_ARCHIVE_SHA}" >&2
@@ -182,55 +201,31 @@ fi
 log "  [OK] Archive SHA-256 matches bootstrap.lock"
 
 # 2. Verify SHA256SUMS entry agrees with pinned archive digest.
-SUMS_ENTRY="$(grep -F "  ${ARCHIVE_NAME}" "${WORK_DIR}/SHA256SUMS" | awk '{print $1}' | head -n 1 || true)"
+SUMS_ENTRY="$(grep -F "  ${ARCHIVE_NAME}" "${SRC_SUMS}" | awk '{print $1}' | head -n 1 || true)"
 if [ "${SUMS_ENTRY}" != "${BOOTSTRAP_ARCHIVE_SHA256}" ]; then
 	printf 'error: SHA256SUMS entry for %s does not match bootstrap.lock\n' "${ARCHIVE_NAME}" >&2
 	exit 1
 fi
 
-# 3. Verify offline Minisign signature against non-revoked keys in keys/minisign/keyring.json.
+# 3. Verify offline Minisign signature + SemVer tag-boundary policy against keys/minisign/keyring.json.
 if command -v minisign >/dev/null 2>&1; then
 	if [ ! -f "${KEYRING_FILE}" ]; then
 		printf 'error: public keyring not found: %s\n' "${KEYRING_FILE}" >&2
 		exit 1
 	fi
-	python3 - "${KEYRING_FILE}" "${WORK_DIR}/SHA256SUMS" "${WORK_DIR}/SHA256SUMS.minisig" <<'PY'
-import json, subprocess, sys
-
-keyring_path, sums_path, sig_path = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(keyring_path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
-
-keys = data.get("keys", [])
-revoked_matched = False
-verified_key = None
-
-for entry in keys:
-    pub = entry.get("public_key", "").strip()
-    status = entry.get("status", "").strip()
-    key_id = entry.get("key_id", "")
-    if not pub:
-        continue
-    r = subprocess.run(
-        ["minisign", "-Vm", sums_path, "-H", "-P", pub, "-x", sig_path],
-        capture_output=True,
-        text=True,
-    )
-    if r.returncode == 0:
-        if status == "revoked":
-            revoked_matched = True
-            sys.stderr.write(f"error: bootstrap seed signed by REVOKED key {key_id}\n")
-            sys.exit(1)
-        if status in ("active", "retired"):
-            verified_key = f"{key_id} ({status})"
-            break
-
-if not verified_key:
-    sys.stderr.write("error: offline Minisign signature verification failed against keyring.json\n")
-    sys.exit(1)
-
-sys.stderr.write(f"  [OK] Offline Minisign signature verified by key {verified_key}\n")
-PY
+	if [ "${QUIET}" = "1" ]; then
+		python3 "${KEYRING_VERIFIER}" \
+			--keyring "${KEYRING_FILE}" \
+			--tag "${BOOTSTRAP_TAG}" \
+			--sums "${SRC_SUMS}" \
+			--sig "${SRC_SIG}" 2>/dev/null
+	else
+		python3 "${KEYRING_VERIFIER}" \
+			--keyring "${KEYRING_FILE}" \
+			--tag "${BOOTSTRAP_TAG}" \
+			--sums "${SRC_SUMS}" \
+			--sig "${SRC_SIG}"
+	fi
 elif [ "${REQUIRE_MINISIGN}" = "1" ]; then
 	printf 'error: --require-minisign set but `minisign` is not installed\n' >&2
 	exit 1
@@ -244,14 +239,43 @@ if [ "${VERIFY_ATTESTATION}" = "1" ]; then
 		printf 'error: --verify-attestation set but `gh` CLI is not installed\n' >&2
 		exit 1
 	fi
-	gh attestation verify "${WORK_DIR}/${ARCHIVE_NAME}" \
+	gh attestation verify "${SRC_ARCHIVE}" \
 		-R temzunari/temzunari \
 		--signer-workflow temzunari/temzunari/.github/workflows/_build-release.yml >&2
 	log "  [OK] GitHub SLSA Build provenance verified"
 fi
 
-# 5. Extract and verify extracted binary SHA-256 against bootstrap.lock.
-zstd -d -q -c "${WORK_DIR}/${ARCHIVE_NAME}" | tar -xf - -C "${WORK_DIR}"
+# Persist verified download bundle into DL_CACHE_DIR atomically when freshly fetched.
+if [ "${HAVE_CACHED_DL}" = "0" ]; then
+	mkdir -p "${CACHE_DIR}/downloads"
+	STAGE_DL="${CACHE_DIR}/downloads/.tmp-${BOOTSTRAP_VERSION}-${BOOTSTRAP_ARCH}-$$"
+	rm -rf "${STAGE_DL}"
+	mkdir -p "${STAGE_DL}"
+	cp "${SRC_ARCHIVE}" "${STAGE_DL}/${ARCHIVE_NAME}"
+	cp "${SRC_SUMS}" "${STAGE_DL}/SHA256SUMS"
+	cp "${SRC_SIG}" "${STAGE_DL}/SHA256SUMS.minisig"
+	if [ ! -d "${DL_CACHE_DIR}" ]; then
+		mv "${STAGE_DL}" "${DL_CACHE_DIR}" 2>/dev/null || rm -rf "${STAGE_DL}"
+	else
+		rm -rf "${STAGE_DL}"
+	fi
+fi
+
+# 5. If extracted DEST_DIR already matches both BOOTSTRAP_BIN_SHA256 and recorded .std.sha256, reuse in-place.
+if [ -x "${DEST_BIN}" ] && [ -f "${STD_MANIFEST}" ]; then
+	GOT_BIN_SHA="$(sha256sum "${DEST_BIN}" | awk '{print $1}')"
+	if [ "${GOT_BIN_SHA}" = "${BOOTSTRAP_BIN_SHA256}" ]; then
+		if (cd "${DEST_DIR}" && sha256sum -c ".std.sha256" >/dev/null 2>&1); then
+			log "  [OK] Verified stage0 binary & sysroot std manifest (${DEST_BIN})"
+			printf '%s\n' "${DEST_BIN}"
+			exit 0
+		fi
+	fi
+	log "  [WARN] Extracted stage0 tree checksum mismatch; re-extracting from verified archive"
+fi
+
+# 6. Cleanly extract archive and verify extracted binary SHA-256 against bootstrap.lock.
+zstd -d -q -c "${SRC_ARCHIVE}" | tar -xf - -C "${WORK_DIR}"
 EXTRACTED_BIN="${WORK_DIR}/${PKG_DIR}/bin/temzunari"
 if [ ! -f "${EXTRACTED_BIN}" ]; then
 	printf 'error: extracted archive missing %s/bin/temzunari\n' "${PKG_DIR}" >&2
@@ -269,13 +293,22 @@ log "  [OK] Extracted binary SHA-256 matches bootstrap.lock"
 
 mkdir -p "${CACHE_DIR}"
 STAGE_DEST="${CACHE_DIR}/.tmp-${BOOTSTRAP_VERSION}-${BOOTSTRAP_ARCH}-$$"
-rm -rf "${STAGE_DEST}" "${DEST_DIR}"
+rm -rf "${STAGE_DEST}"
 mkdir -p "${STAGE_DEST}/bin"
 cp "${EXTRACTED_BIN}" "${STAGE_DEST}/bin/temzunari"
 chmod 0755 "${STAGE_DEST}/bin/temzunari"
 if [ -d "${WORK_DIR}/${PKG_DIR}/lib" ]; then
 	cp -a "${WORK_DIR}/${PKG_DIR}/lib" "${STAGE_DEST}/lib"
 fi
+(
+	cd "${STAGE_DEST}"
+	if [ -d "lib/std" ]; then
+		find bin/temzunari lib/std -type f | LC_ALL=C sort | xargs sha256sum > ".std.sha256"
+	else
+		sha256sum bin/temzunari > ".std.sha256"
+	fi
+)
+rm -rf "${DEST_DIR}"
 mv "${STAGE_DEST}" "${DEST_DIR}"
 
 printf '%s\n' "${DEST_BIN}"

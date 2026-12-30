@@ -1,0 +1,154 @@
+//! Static `.rodata` evaluation for constant scalar array globals during MIR -> SSA IR lowering.
+
+import builtin;
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_front;
+import tmz_sema;
+
+function eval_rodata_scalar(
+    prog: *const tmz_sema.symbols.Program,
+    cmod_id: UInt32,
+    expr_idx: UInt32,
+    depth: UInt32,
+): option.Option<UInt64> {
+    if (depth > 12u32 || USize(value: cmod_id) >= prog.modules.len() || !prog.modules.as_slice()[USize(value: cmod_id)].has_ast) {
+        return .None;
+    }
+    const expr = prog.modules.as_slice()[USize(value: cmod_id)].ast.exprs.as_slice()[USize(value: expr_idx)];
+    switch (expr.kind) {
+        case .IntLit(val: v, suffix: _): { return .Some(v); }
+        case .ByteLit(val: b): { return .Some(UInt64(value: b)); }
+        case .BoolLit(val: b): { return .Some(if (b) { 1u64 } else { 0u64 }); }
+        case .FloatLit(val: f, suffix: suf): {
+            if (suf is .F32) {
+                return .Some(UInt64(value: builtin.bit_cast<UInt32, Float32>(value: Float32(value: f))));
+            }
+            return .Some(builtin.bit_cast<UInt64, Float64>(value: f));
+        }
+        case .Paren(inner: inner): { return eval_rodata_scalar(prog: prog, cmod_id: cmod_id, expr_idx: inner, depth: depth + 1u32); }
+        case .Unary(op: op, operand: o): {
+            if let .Some(v) = eval_rodata_scalar(prog: prog, cmod_id: cmod_id, expr_idx: o, depth: depth + 1u32) {
+                if (op is .Neg) { return .Some((0u64).wrapping_sub(other: v)); }
+                if (op is .BitNot) { return .Some(v ^ 0xffffffffffffffffu64); }
+            }
+            return .None;
+        }
+        case .Binary(op: op, left: l, right: r): {
+            if let .Some(a) = eval_rodata_scalar(prog: prog, cmod_id: cmod_id, expr_idx: l, depth: depth + 1u32) {
+                if let .Some(b) = eval_rodata_scalar(prog: prog, cmod_id: cmod_id, expr_idx: r, depth: depth + 1u32) {
+                    switch (op) {
+                        case .Add: { return .Some(a.wrapping_add(other: b)); }
+                        case .Sub: { return .Some(a.wrapping_sub(other: b)); }
+                        case .Mul: { return .Some(a.wrapping_mul(other: b)); }
+                        case .Div: { return if (b != 0u64) { .Some(a / b) } else { .None }; }
+                        case .Rem: { return if (b != 0u64) { .Some(a % b) } else { .None }; }
+                        case .BitOr: { return .Some(a | b); }
+                        case .BitAnd: { return .Some(a & b); }
+                        case .BitXor: { return .Some(a ^ b); }
+                        case .Shl: { return .Some(a << (b & 63u64)); }
+                        case .Shr: { return .Some(a >> (b & 63u64)); }
+                        default: { return .None; }
+                    }
+                }
+            }
+            return .None;
+        }
+        case .Ident(name: _), .Selector(base: _, member: _, tuple_idx: _): {
+            const esym = prog.modules.as_slice()[USize(value: cmod_id)].expr_syms.as_slice()[USize(value: expr_idx)];
+            if (esym != tmz_sema.symbols.NO_SYM) {
+                const sym = prog.symbols.as_slice()[USize(value: esym)];
+                if ((sym.kind is .Const) && !sym.is_extern && USize(value: sym.mod_id) < prog.modules.len() && prog.modules.as_slice()[USize(value: sym.mod_id)].has_ast) {
+                    const smod = &prog.modules.as_slice()[USize(value: sym.mod_id)];
+                    if (sym.def_id != tmz_front.ast.NO_IDX && USize(value: sym.def_id) < smod.ast.decls.len()) {
+                        if let .Const(vis: _, name: _, ty: _, init: init_e) = smod.ast.decls.as_slice()[USize(value: sym.def_id)].kind {
+                            if (init_e != tmz_front.ast.NO_IDX) {
+                                return eval_rodata_scalar(prog: prog, cmod_id: sym.mod_id, expr_idx: init_e, depth: depth + 1u32);
+                            }
+                        }
+                    }
+                }
+            }
+            return .None;
+        }
+        case .Call(callee: _, type_args: _, args: args_r): {
+            if let .Some(cinfo) = prog.modules.as_slice()[USize(value: cmod_id)].call_infos.get(key: expr_idx) {
+                if (cinfo.kind is .PrimitiveCast && args_r.count >= 1u32) {
+                    const a0 = prog.modules.as_slice()[USize(value: cmod_id)].ast.args.as_slice()[USize(value: args_r.start)].value;
+                    return eval_rodata_scalar(prog: prog, cmod_id: cmod_id, expr_idx: a0, depth: depth + 1u32);
+                }
+            }
+            return .None;
+        }
+        default: { return .None; }
+    }
+}
+
+package function try_init_const_array_bytes(
+    alloc: mem.Allocator,
+    prog: *const tmz_sema.symbols.Program,
+    sym_id: UInt32,
+    ty: UInt32,
+    out_bytes: *collections.Vec<Byte>,
+): result.Result<Bool, mem.AllocError> {
+    const sym = prog.symbols.as_slice()[USize(value: sym_id)];
+    if (!(sym.kind is .Const) || sym.is_extern) { return .Ok(false); }
+    if (USize(value: sym.mod_id) >= prog.modules.len() || !prog.modules.as_slice()[USize(value: sym.mod_id)].has_ast) {
+        return .Ok(false);
+    }
+    var elem_ty = tmz_sema.types.TY_INVALID;
+    var arr_len = 0u64;
+    if let .Array(elem: et, length: al) = prog.types.get(id: ty) {
+        elem_ty = et;
+        arr_len = al;
+    } else {
+        return .Ok(false);
+    }
+    var esz = 0usize;
+    var is_f32 = false;
+    switch (prog.types.get(id: elem_ty)) {
+        case .Bool: { esz = 1usize; }
+        case .Int(bits: b, signed: _, is_ptr_sized: ips): {
+            esz = if (ips || b == 64u8) { 8usize } else if (b == 32u8) { 4usize } else if (b == 16u8) { 2usize } else { 1usize };
+        }
+        case .Float(bits: b): {
+            if (b == 32u8) { esz = 4usize; is_f32 = true; } else { esz = 8usize; }
+        }
+        default: { return .Ok(false); }
+    }
+    if (is_f32) { return .Ok(false); }
+    const smod = &prog.modules.as_slice()[USize(value: sym.mod_id)];
+    if (sym.def_id == tmz_front.ast.NO_IDX || USize(value: sym.def_id) >= smod.ast.decls.len()) { return .Ok(false); }
+    var init_e = tmz_front.ast.NO_IDX;
+    if let .Const(vis: _, name: _, ty: _, init: ie) = smod.ast.decls.as_slice()[USize(value: sym.def_id)].kind {
+        init_e = ie;
+    }
+    if (init_e == tmz_front.ast.NO_IDX) { return .Ok(false); }
+    if let .ArrayLit(arr_ty: _, elems: er) = smod.ast.exprs.as_slice()[USize(value: init_e)].kind {
+        var tmp = collections.vec_empty<Byte>();
+        defer tmp.deinit(alloc: alloc);
+        var ei = 0usize;
+        for (ei < USize(value: er.count)) {
+            const sub = smod.ast.idx_pool.as_slice()[USize(value: er.start) + ei];
+            if let .Some(v) = eval_rodata_scalar(prog: prog, cmod_id: sym.mod_id, expr_idx: sub, depth: 0u32) {
+                var bi = 0usize;
+                for (bi < esz) {
+                    _ = tmp.push(alloc: alloc, value: Byte.truncate(value: (v >> UInt64(value: bi * 8usize)) & 0xffu64))?;
+                    bi++;
+                }
+            } else {
+                return .Ok(false);
+            }
+            ei++;
+        }
+        const total_bytes = USize(value: arr_len) * esz;
+        for (tmp.len() < total_bytes) {
+            _ = tmp.push(alloc: alloc, value: 0u8)?;
+        }
+        _ = out_bytes.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(true);
+    }
+    return .Ok(false);
+}

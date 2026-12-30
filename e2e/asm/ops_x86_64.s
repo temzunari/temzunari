@@ -23,6 +23,7 @@ ops_scratch:
 .globl tmznr_sum_and_bump
 .type tmznr_sum_and_bump, @function
 tmznr_sum_and_bump:
+	endbr64
 	pushq %rbx
 	xorl %eax, %eax
 	xorl %ebx, %ebx
@@ -45,6 +46,7 @@ tmznr_sum_and_bump:
 .globl tmznr_scale_add
 .type tmznr_scale_add, @function
 tmznr_scale_add:
+	endbr64
 	mov eax, edi
 	imul eax, dword ptr [rip + tmznr_ops_scale]
 	add eax, esi

@@ -242,54 +242,24 @@ case "${BUDGET_JOBS}" in
 	''|*[!0-9]*|0) BUDGET_JOBS=4 ;;
 esac
 
-# Stage 1 -> Stage 2 -> Stage 3 self-hosted fixed-point build with remapped paths (cache disabled).
-(
-	cd "${BUILD_SRC}"
-	export TEMZUNARI_NO_CACHE=1
-	export TEMZUNARI_STD_DIR="${BUILD_SRC}/std"
-	TEMZUNARI_JOBS="${BUDGET_JOBS}" "${BOOTSTRAP_BIN}" build packages/tmz_cli -o "${WORK_DIR}/s1/temzunari" --mode=release-safe --remap-path-prefix="${BUILD_SRC}=/temzunari"
+# Delegate 3-stage self-hosted fixed-point build to the single canonical `scripts/bootstrap.sh` entry point.
+STAGE_OUT="${WORK_DIR}/stage-out"
+mkdir -p "${STAGE_OUT}"
+TEMZUNARI_JOBS="${BUDGET_JOBS}" "${REPO_ROOT}/scripts/bootstrap.sh" \
+	--src-dir "${BUILD_SRC}" \
+	--std-dir "${BUILD_SRC}/std" \
+	--seed "${BOOTSTRAP_BIN}" \
+	--out-dir "${STAGE_OUT}" \
+	--mode release-safe \
+	--stages 3 \
+	--no-verify-bin
 
-	if [ "${BUDGET_JOBS}" -ge 2 ]; then
-		PAR_JOBS=$((BUDGET_JOBS / 2))
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-		P2_CLI=$!
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-		P2_LSP=$!
-		wait "${P2_CLI}"
-		wait "${P2_LSP}"
-
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-		P3_CLI=$!
-		TEMZUNARI_JOBS="${PAR_JOBS}" "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari" &
-		P3_LSP=$!
-		wait "${P3_CLI}"
-		wait "${P3_LSP}"
-	else
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s2/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s1/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s2/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
-
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_cli -o "${WORK_DIR}/s3/temzunari" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
-		TEMZUNARI_JOBS=1 "${WORK_DIR}/s2/temzunari" build packages/tmz_lsp_bin -o "${WORK_DIR}/s3/temzunari-lsp" --mode=release-safe --std-dir="${BUILD_SRC}/std" --remap-path-prefix="${BUILD_SRC}=/temzunari"
-	fi
-)
-
-H2_CLI="$(sha256sum "${WORK_DIR}/s2/temzunari" | awk '{print $1}')"
-H3_CLI="$(sha256sum "${WORK_DIR}/s3/temzunari" | awk '{print $1}')"
-H2_LSP="$(sha256sum "${WORK_DIR}/s2/temzunari-lsp" | awk '{print $1}')"
-H3_LSP="$(sha256sum "${WORK_DIR}/s3/temzunari-lsp" | awk '{print $1}')"
-
-if [ "${H2_CLI}" != "${H3_CLI}" ]; then
-	printf 'error: release fixed-point mismatch for temzunari (s2=%s != s3=%s)\n' "${H2_CLI}" "${H3_CLI}" >&2
-	exit 1
-fi
-if [ "${H2_LSP}" != "${H3_LSP}" ]; then
-	printf 'error: release fixed-point mismatch for temzunari-lsp (s2=%s != s3=%s)\n' "${H2_LSP}" "${H3_LSP}" >&2
-	exit 1
-fi
+H3_CLI="$(sha256sum "${STAGE_OUT}/temzunari" | awk '{print $1}')"
+H3_LSP="$(sha256sum "${STAGE_OUT}/temzunari-lsp" | awk '{print $1}')"
 printf '  [OK] 3-stage fixed point verified (temzunari=%s, temzunari-lsp=%s)\n' "${H3_CLI}" "${H3_LSP}"
 
-cp "${WORK_DIR}/s3/temzunari" "${STAGE_DIR}/bin/temzunari"
-cp "${WORK_DIR}/s3/temzunari-lsp" "${STAGE_DIR}/bin/temzunari-lsp"
+cp "${STAGE_OUT}/temzunari" "${STAGE_DIR}/bin/temzunari"
+cp "${STAGE_OUT}/temzunari-lsp" "${STAGE_DIR}/bin/temzunari-lsp"
 cp -a "${BUILD_SRC}/std/." "${STAGE_DIR}/lib/std/"
 chmod 0755 "${STAGE_DIR}" "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/temzunari" "${STAGE_DIR}/bin/temzunari-lsp" "${STAGE_DIR}/lib" "${STAGE_DIR}/lib/std"
 find "${STAGE_DIR}/lib/std" -type d -exec chmod 0755 {} +

@@ -1,0 +1,623 @@
+//! Typed MIR Mutant Schemata enumerator and single-binary Meta-Mutant injector
+//! (Untch, Offutt & Harrold, ISSTA 1993).
+//! Mutates relational operators (negation + boundary off-by-one), arithmetic swaps,
+//! bitwise swaps, and conditional branches on resolved MIR with exact source spans,
+//! excluding `@test`/`@bench`/`@fuzz`, `std`, and external dependency packages.
+
+import std.collections;
+import std.hash;
+import std.mem;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_core;
+import tmz_front;
+import tmz_middle.mir;
+import tmz_middle.mir_verify;
+import tmz_sema;
+
+public const DEFAULT_MAX_MUTANTS: USize = 512usize;
+
+public type MutantKind enum {
+    CmpFlip,
+    CmpBoundary,
+    ArithSwap,
+    BitwiseSwap,
+    BranchInvert,
+}
+
+implement MutantKind {
+    public function as_str(self: Self): []const Byte {
+        switch (self) {
+            case .CmpFlip: { return "cmp-flip"; }
+            case .CmpBoundary: { return "cmp-boundary"; }
+            case .ArithSwap: { return "arith-swap"; }
+            case .BitwiseSwap: { return "bitwise-swap"; }
+            case .BranchInvert: { return "branch-invert"; }
+        }
+    }
+}
+
+public type MutantSite struct {
+    public id: UInt32
+    public kind: MutantKind
+    public file_path: collections.String
+    public line: UInt32
+    public col: UInt32
+    public func_name: collections.String
+    public desc: collections.String
+}
+
+implement MutantSite {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.file_path.deinit(alloc: alloc);
+        self.func_name.deinit(alloc: alloc);
+        self.desc.deinit(alloc: alloc);
+    }
+}
+
+public function deinit_mutant_sites(sites: *collections.Vec<MutantSite>, alloc: mem.Allocator) {
+    var i = 0usize;
+    for (i < sites.len()) {
+        if let .Some(s) = sites.get_mut_ptr(index: i) {
+            s.deinit(alloc: alloc);
+        }
+        i++;
+    }
+    sites.deinit(alloc: alloc);
+}
+
+type BinaryCandidate struct {
+    mut_op: tmz_front.ast.BinaryOp
+    kind: MutantKind
+    desc: []const Byte
+    mutant_id: UInt32
+}
+
+function path_in_scope(file_path: []const Byte, scope: []const Byte): Bool {
+    if (len(value: file_path) == 0usize) { return false; }
+    if (slices.ends_with(haystack: file_path, suffix: "__tmznr_pkg_harness.tmznr")) { return false; }
+    if (slices.starts_with(haystack: file_path, prefix: "std/") || slices.contains(haystack: file_path, needle: "/std/")) {
+        if (len(value: scope) == 0usize || !slices.starts_with(haystack: file_path, prefix: scope)) {
+            return false;
+        }
+    }
+    if (len(value: scope) == 0usize || scope == ".") {
+        return true;
+    }
+    if (file_path == scope) {
+        return true;
+    }
+    if (slices.starts_with(haystack: file_path, prefix: scope)) {
+        if (scope[len(value: scope) - 1usize] == '/') { return true; }
+        if (len(value: file_path) > len(value: scope) && file_path[len(value: scope)] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+function op_as_copy(op: mir.MirOperand): mir.MirOperand {
+    if let .Move(place: pl) = op {
+        return .Copy(place: pl);
+    }
+    return op;
+}
+
+function operand_ty(mf: *const mir.MirFunc, op: mir.MirOperand): UInt32 {
+    switch (op) {
+        case .Copy(place: pl), .Move(place: pl): {
+            if (pl.ty != tmz_sema.types.TY_INVALID) { return pl.ty; }
+            if ((pl.local & 0x80000000u32) == 0u32 && USize(value: pl.local) < mf.locals.len()) {
+                return mf.locals.as_slice()[USize(value: pl.local)].ty;
+            }
+            return tmz_sema.types.TY_INVALID;
+        }
+        case .ConstInt(val: _, ty: ty), .ConstFloat(bits: _, ty: ty): { return ty; }
+        case .ConstBool(val: _): { return tmz_sema.types.TY_BOOL; }
+        default: { return tmz_sema.types.TY_INVALID; }
+    }
+}
+
+function is_int_ty(prog: *const tmz_sema.symbols.Program, ty: UInt32): Bool {
+    if (ty == tmz_sema.types.TY_INVALID) { return false; }
+    return prog.types.get(id: ty) is .Int(_, _, _);
+}
+
+function collect_binary_ops(
+    prog: *const tmz_sema.symbols.Program,
+    mf: *const mir.MirFunc,
+    op: tmz_front.ast.BinaryOp,
+    lhs: mir.MirOperand,
+    out_buf: *[2usize]BinaryCandidate,
+): USize {
+    const lty = operand_ty(mf: mf, op: lhs);
+    switch (op) {
+        case .Eq: {
+            out_buf.*[0usize] = BinaryCandidate(mut_op: .Ne, kind: .CmpFlip, desc: "== -> !=", mutant_id: 0u32);
+            return 1usize;
+        }
+        case .Ne: {
+            out_buf.*[0usize] = BinaryCandidate(mut_op: .Eq, kind: .CmpFlip, desc: "!= -> ==", mutant_id: 0u32);
+            return 1usize;
+        }
+        case .Lt: {
+            out_buf.*[0usize] = BinaryCandidate(mut_op: .Le, kind: .CmpBoundary, desc: "< -> <=", mutant_id: 0u32);
+            out_buf.*[1usize] = BinaryCandidate(mut_op: .Ge, kind: .CmpFlip, desc: "< -> >=", mutant_id: 0u32);
+            return 2usize;
+        }
+        case .Le: {
+            out_buf.*[0usize] = BinaryCandidate(mut_op: .Lt, kind: .CmpBoundary, desc: "<= -> <", mutant_id: 0u32);
+            out_buf.*[1usize] = BinaryCandidate(mut_op: .Gt, kind: .CmpFlip, desc: "<= -> >", mutant_id: 0u32);
+            return 2usize;
+        }
+        case .Gt: {
+            out_buf.*[0usize] = BinaryCandidate(mut_op: .Ge, kind: .CmpBoundary, desc: "> -> >=", mutant_id: 0u32);
+            out_buf.*[1usize] = BinaryCandidate(mut_op: .Le, kind: .CmpFlip, desc: "> -> <=", mutant_id: 0u32);
+            return 2usize;
+        }
+        case .Ge: {
+            out_buf.*[0usize] = BinaryCandidate(mut_op: .Gt, kind: .CmpBoundary, desc: ">= -> >", mutant_id: 0u32);
+            out_buf.*[1usize] = BinaryCandidate(mut_op: .Lt, kind: .CmpFlip, desc: ">= -> <", mutant_id: 0u32);
+            return 2usize;
+        }
+        case .Add: {
+            if (lty != tmz_sema.types.TY_INVALID && prog.types.is_numeric(id: lty)) {
+                out_buf.*[0usize] = BinaryCandidate(mut_op: .Sub, kind: .ArithSwap, desc: "+ -> -", mutant_id: 0u32);
+                return 1usize;
+            }
+        }
+        case .Sub: {
+            if (lty != tmz_sema.types.TY_INVALID && prog.types.is_numeric(id: lty)) {
+                out_buf.*[0usize] = BinaryCandidate(mut_op: .Add, kind: .ArithSwap, desc: "- -> +", mutant_id: 0u32);
+                return 1usize;
+            }
+        }
+        case .BitAnd: {
+            if (is_int_ty(prog: prog, ty: lty)) {
+                out_buf.*[0usize] = BinaryCandidate(mut_op: .BitOr, kind: .BitwiseSwap, desc: "& -> |", mutant_id: 0u32);
+                return 1usize;
+            }
+        }
+        case .BitOr: {
+            if (is_int_ty(prog: prog, ty: lty)) {
+                out_buf.*[0usize] = BinaryCandidate(mut_op: .BitAnd, kind: .BitwiseSwap, desc: "| -> &", mutant_id: 0u32);
+                return 1usize;
+            }
+        }
+        default: {}
+    }
+    return 0usize;
+}
+
+function get_or_register_site(
+    alloc: mem.Allocator,
+    sites: *collections.Vec<MutantSite>,
+    site_map: *collections.HashMap<UInt64, UInt32>,
+    sf: *const tmz_core.source.SourceFile,
+    span: tmz_core.source.Span,
+    func_name: []const Byte,
+    kind: MutantKind,
+    desc: []const Byte,
+    max_mutants: USize,
+): result.Result<UInt32, mem.AllocError> {
+    const pos = sf.pos_of(offset: span.start());
+    const h0 = hash.wyhash(seed: 0x4d555431u64 ^ UInt64(value: span.file()), data: desc);
+    const key = h0 ^ (UInt64(value: span.start()) << 32u64) ^ UInt64(value: span.end());
+    if let .Some(existing_id) = site_map.get(key: key) {
+        const idx = USize(value: existing_id - 1u32);
+        if (idx < sites.len()) {
+            const s = &sites.as_slice()[idx];
+            if (s.line == pos.line && s.col == pos.col && s.desc.as_bytes() == desc && s.file_path.as_bytes() == sf.path_bytes()) {
+                return .Ok(existing_id);
+            }
+        }
+    }
+    if (sites.len() >= max_mutants) {
+        return .Ok(0u32);
+    }
+    const new_id = UInt32.truncate(value: sites.len() + 1usize);
+    var fp = collections.String.from_bytes(alloc: alloc, bytes: sf.path_bytes())?;
+    errdefer fp.deinit(alloc: alloc);
+    var fnm = collections.String.from_bytes(alloc: alloc, bytes: func_name)?;
+    errdefer fnm.deinit(alloc: alloc);
+    var dstr = collections.String.from_bytes(alloc: alloc, bytes: desc)?;
+    errdefer dstr.deinit(alloc: alloc);
+    _ = sites.push(alloc: alloc, value: MutantSite(
+        id: new_id,
+        kind: kind,
+        file_path: fp,
+        line: pos.line,
+        col: pos.col,
+        func_name: fnm,
+        desc: dstr,
+    ))?;
+    _ = site_map.insert(alloc: alloc, key: key, value: new_id)?;
+    return .Ok(new_id);
+}
+
+function add_temp_local(
+    alloc: mem.Allocator,
+    mf: *mir.MirFunc,
+    ty: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    return mf.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 0u32,
+        name: tmz_core.intern.STR_EMPTY,
+        ty: ty,
+        is_mut: true,
+        is_param: false,
+        is_ret: false,
+        is_addr_taken: false,
+        span: span,
+    ));
+}
+
+function set_block_term(mf: *mir.MirFunc, bb: UInt32, term: mir.MirTerm) {
+    if let .Some(b) = mf.blocks.get_mut_ptr(index: USize(value: bb)) {
+        b.term = term;
+        b.has_term = true;
+    }
+}
+
+function push_block_stmt(
+    alloc: mem.Allocator,
+    mf: *mir.MirFunc,
+    bb: UInt32,
+    stmt: mir.MirStmt,
+): result.Result<Void, mem.AllocError> {
+    if let .Some(b) = mf.blocks.get_mut_ptr(index: USize(value: bb)) {
+        _ = b.stmts.push(alloc: alloc, value: stmt)?;
+    }
+    return .Ok(());
+}
+
+function emit_binary_mutant_chain(
+    alloc: mem.Allocator,
+    mf: *mir.MirFunc,
+    cur_bb_ptr: *UInt32,
+    mid_loc: UInt32,
+    span: tmz_core.source.Span,
+    dest: *const mir.MirPlace,
+    orig_op: tmz_front.ast.BinaryOp,
+    lhs: *const mir.MirOperand,
+    rhs: *const mir.MirOperand,
+    checked: Bool,
+    cands: []const BinaryCandidate,
+): result.Result<Void, mem.AllocError> {
+    const join_bb = mf.add_block(alloc: alloc)?;
+    const lhs_c = op_as_copy(op: lhs.*);
+    const rhs_c = op_as_copy(op: rhs.*);
+    var cur_bb = cur_bb_ptr.*;
+
+    var ci = 0usize;
+    for (ci < len(value: cands)) {
+        const cand = cands[ci];
+        if (cand.mutant_id != 0u32) {
+            const cmp_loc = add_temp_local(alloc: alloc, mf: mf, ty: tmz_sema.types.TY_BOOL, span: span)?;
+            push_block_stmt(alloc: alloc, mf: mf, bb: cur_bb, stmt: mir.MirStmt(
+                span: span,
+                kind: .Assign(
+                    dest: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL),
+                    rval: .Binary(
+                        op: .Eq,
+                        lhs: .Copy(place: mir.MirPlace.of_local(local: mid_loc, ty: tmz_sema.types.TY_U32)),
+                        rhs: .ConstInt(val: UInt64(value: cand.mutant_id), ty: tmz_sema.types.TY_U32),
+                        checked: false,
+                    ),
+                ),
+            ))?;
+            const mut_bb = mf.add_block(alloc: alloc)?;
+            const else_bb = mf.add_block(alloc: alloc)?;
+            set_block_term(mf: mf, bb: cur_bb, term: mir.MirTerm(
+                span: span,
+                kind: .Branch(
+                    cond: .Copy(place: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL)),
+                    then_bb: mut_bb,
+                    else_bb: else_bb,
+                ),
+            ));
+            push_block_stmt(alloc: alloc, mf: mf, bb: mut_bb, stmt: mir.MirStmt(
+                span: span,
+                kind: .Assign(
+                    dest: dest.*,
+                    rval: .Binary(op: cand.mut_op, lhs: lhs_c, rhs: rhs_c, checked: false),
+                ),
+            ))?;
+            set_block_term(mf: mf, bb: mut_bb, term: mir.MirTerm(span: span, kind: .Goto(target: join_bb)));
+            cur_bb = else_bb;
+        }
+        ci++;
+    }
+
+    push_block_stmt(alloc: alloc, mf: mf, bb: cur_bb, stmt: mir.MirStmt(
+        span: span,
+        kind: .Assign(
+            dest: dest.*,
+            rval: .Binary(op: orig_op, lhs: lhs_c, rhs: rhs_c, checked: checked),
+        ),
+    ))?;
+    set_block_term(mf: mf, bb: cur_bb, term: mir.MirTerm(span: span, kind: .Goto(target: join_bb)));
+    cur_bb_ptr.* = join_bb;
+    return .Ok(());
+}
+
+function try_mutate_branch_term(
+    alloc: mem.Allocator,
+    sf: *const tmz_core.source.SourceFile,
+    mod_file_id: UInt32,
+    func_name: []const Byte,
+    mf: *mir.MirFunc,
+    cur_bb: UInt32,
+    mid_loc_ptr: *UInt32,
+    orig_term: *const mir.MirTerm,
+    last_cmp_start: UInt32,
+    sites: *collections.Vec<MutantSite>,
+    site_map: *collections.HashMap<UInt64, UInt32>,
+    max_mutants: USize,
+): result.Result<Bool, mem.AllocError> {
+    if (orig_term.span.file() != mod_file_id || orig_term.span.start() == last_cmp_start) {
+        return .Ok(false);
+    }
+    if let .Branch(cond: cond, then_bb: tb, else_bb: eb) = orig_term.kind {
+        if (tb == eb) { return .Ok(false); }
+        const bmid = get_or_register_site(
+            alloc: alloc, sites: sites, site_map: site_map, sf: sf,
+            span: orig_term.span, func_name: func_name, kind: .BranchInvert,
+            desc: "if (cond) -> if (!cond)", max_mutants: max_mutants,
+        )?;
+        if (bmid == 0u32) { return .Ok(false); }
+        if (mid_loc_ptr.* == mir.NO_LOCAL) {
+            mid_loc_ptr.* = add_temp_local(alloc: alloc, mf: mf, ty: tmz_sema.types.TY_U32, span: orig_term.span)?;
+        }
+        const cmp_loc = add_temp_local(alloc: alloc, mf: mf, ty: tmz_sema.types.TY_BOOL, span: orig_term.span)?;
+        push_block_stmt(alloc: alloc, mf: mf, bb: cur_bb, stmt: mir.MirStmt(
+            span: orig_term.span,
+            kind: .Assign(
+                dest: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL),
+                rval: .Binary(
+                    op: .Eq,
+                    lhs: .Copy(place: mir.MirPlace.of_local(local: mid_loc_ptr.*, ty: tmz_sema.types.TY_U32)),
+                    rhs: .ConstInt(val: UInt64(value: bmid), ty: tmz_sema.types.TY_U32),
+                    checked: false,
+                ),
+            ),
+        ))?;
+        const inv_bb = mf.add_block(alloc: alloc)?;
+        const norm_bb = mf.add_block(alloc: alloc)?;
+        const cond_c = op_as_copy(op: cond);
+        set_block_term(mf: mf, bb: cur_bb, term: mir.MirTerm(
+            span: orig_term.span,
+            kind: .Branch(
+                cond: .Copy(place: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL)),
+                then_bb: inv_bb,
+                else_bb: norm_bb,
+            ),
+        ));
+        set_block_term(mf: mf, bb: inv_bb, term: mir.MirTerm(
+            span: orig_term.span,
+            kind: .Branch(cond: cond_c, then_bb: eb, else_bb: tb),
+        ));
+        set_block_term(mf: mf, bb: norm_bb, term: mir.MirTerm(
+            span: orig_term.span,
+            kind: .Branch(cond: cond_c, then_bb: tb, else_bb: eb),
+        ));
+        return .Ok(true);
+    }
+    return .Ok(false);
+}
+
+function mutate_one_func(
+    alloc: mem.Allocator,
+    prog: *const tmz_sema.symbols.Program,
+    sf: *const tmz_core.source.SourceFile,
+    mod_file_id: UInt32,
+    func_name: []const Byte,
+    mf: *mir.MirFunc,
+    sites: *collections.Vec<MutantSite>,
+    site_map: *collections.HashMap<UInt64, UInt32>,
+    max_mutants: USize,
+): result.Result<Void, mem.AllocError> {
+    if (mf.blocks.len() == 0usize || mf.is_extern) { return .Ok(()); }
+    const orig_nb = mf.blocks.len();
+    var mid_loc = mir.NO_LOCAL;
+
+    var bi = 0usize;
+    for (bi < orig_nb) {
+        var orig_stmts = mf.blocks.as_slice()[bi].stmts;
+        const orig_term = mf.blocks.as_slice()[bi].term;
+        const orig_has_term = mf.blocks.as_slice()[bi].has_term;
+        mf.blocks.as_mut_slice()[bi].stmts = collections.vec_empty<mir.MirStmt>();
+        defer orig_stmts.deinit(alloc: alloc);
+
+        var cur_bb = UInt32.truncate(value: bi);
+        var last_cmp_start = 0xffffffffu32;
+
+        var si = 0usize;
+        for (si < orig_stmts.len()) {
+            const st = orig_stmts.as_slice()[si];
+            var handled = false;
+            if (st.span.file() == mod_file_id) {
+                if let .Assign(dest: dest, rval: rv) = st.kind {
+                    if let .Binary(op: bop, lhs: lhs, rhs: rhs, checked: chk_flag) = rv {
+                        var cands: [2usize]BinaryCandidate;
+                        const ncand = collect_binary_ops(prog: prog, mf: mf, op: bop, lhs: lhs, out_buf: &cands);
+                        if (ncand > 0usize) {
+                            var any_id = false;
+                            var cj = 0usize;
+                            for (cj < ncand) {
+                                const mid = get_or_register_site(
+                                    alloc: alloc, sites: sites, site_map: site_map, sf: sf,
+                                    span: st.span, func_name: func_name, kind: cands[cj].kind,
+                                    desc: cands[cj].desc, max_mutants: max_mutants,
+                                )?;
+                                cands[cj].mutant_id = mid;
+                                if (mid != 0u32) { any_id = true; }
+                                cj++;
+                            }
+                            if (any_id) {
+                                if (mid_loc == mir.NO_LOCAL) {
+                                    mid_loc = add_temp_local(alloc: alloc, mf: mf, ty: tmz_sema.types.TY_U32, span: st.span)?;
+                                }
+                                if (cands[0usize].kind is .CmpFlip || cands[0usize].kind is .CmpBoundary) {
+                                    last_cmp_start = st.span.start();
+                                }
+                                emit_binary_mutant_chain(
+                                    alloc: alloc, mf: mf, cur_bb_ptr: &cur_bb, mid_loc: mid_loc,
+                                    span: st.span, dest: &dest, orig_op: bop, lhs: &lhs, rhs: &rhs,
+                                    checked: chk_flag, cands: cands[0usize:ncand],
+                                )?;
+                                handled = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!handled) {
+                push_block_stmt(alloc: alloc, mf: mf, bb: cur_bb, stmt: st)?;
+            }
+            si++;
+        }
+
+        var term_mutated = false;
+        if (orig_has_term) {
+            term_mutated = try_mutate_branch_term(
+                alloc: alloc, sf: sf, mod_file_id: mod_file_id, func_name: func_name,
+                mf: mf, cur_bb: cur_bb, mid_loc_ptr: &mid_loc, orig_term: &orig_term,
+                last_cmp_start: last_cmp_start, sites: sites, site_map: site_map, max_mutants: max_mutants,
+            )?;
+        }
+        if (!term_mutated && orig_has_term) {
+            set_block_term(mf: mf, bb: cur_bb, term: orig_term);
+        }
+        bi++;
+    }
+
+    if (mid_loc != mir.NO_LOCAL) {
+        var entry_stmts = collections.vec_empty<mir.MirStmt>();
+        errdefer entry_stmts.deinit(alloc: alloc);
+        _ = entry_stmts.push(alloc: alloc, value: mir.MirStmt(
+            span: tmz_core.source.Span.empty(),
+            kind: .Assign(
+                dest: mir.MirPlace.of_local(local: mid_loc, ty: tmz_sema.types.TY_U32),
+                rval: .Builtin(
+                    bid: .ActiveMutantId,
+                    args: tmz_front.ast.IdxRange.empty(),
+                    type_arg: tmz_sema.types.TY_U32,
+                ),
+            ),
+        ))?;
+        _ = entry_stmts.extend_from_slice(alloc: alloc, slice: mf.blocks.as_slice()[0usize].stmts.as_slice())?;
+        mf.blocks.as_mut_slice()[0usize].stmts.deinit(alloc: alloc);
+        mf.blocks.as_mut_slice()[0usize].stmts = entry_stmts;
+    }
+    return .Ok(());
+}
+
+/// Enumerates and injects typed MIR Mutant Schemata across all in-scope non-test functions
+/// in `mir_prog`, returning the ordered catalog of `1..=M` `MutantSite`s.
+public function inject_mir_mutants(
+    alloc: mem.Allocator,
+    prog: *const tmz_sema.symbols.Program,
+    sm: *const tmz_core.source.SourceMap,
+    interner: *const tmz_core.intern.Interner,
+    unit: *const tmz_sema.mono.MonoUnit,
+    mir_prog: *mir.MirProgram,
+    scope_dir: []const Byte,
+    max_mutants: USize,
+): result.Result<collections.Vec<MutantSite>, mem.AllocError> {
+    var sites = collections.vec_empty<MutantSite>();
+    errdefer deinit_mutant_sites(sites: &sites, alloc: alloc);
+    var site_map = collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x4d55545349544531u64);
+    defer site_map.deinit(alloc: alloc);
+    const cap = if (max_mutants == 0usize) { DEFAULT_MAX_MUTANTS } else { max_mutants };
+
+    var fi = 0usize;
+    for (fi < mir_prog.funcs.len()) {
+        if (sites.len() >= cap) { break; }
+        if let .Some(mf) = mir_prog.funcs.get_mut_ptr(index: fi) {
+            const iid = USize(value: mf.inst_id);
+            if (!mf.is_extern && iid < unit.instances.len()) {
+                const fdef_id = USize(value: unit.instances.as_slice()[iid].func_def_id);
+                if (fdef_id < prog.funcs.len()) {
+                    const fdef = &prog.funcs.as_slice()[fdef_id];
+                    const fname = interner.get(id: fdef.name);
+                    const is_harness_fn = fname == "main"
+                        || slices.starts_with(haystack: fname, prefix: "__tmznr_")
+                        || slices.starts_with(haystack: mf.link_name.as_bytes(), prefix: "__tmznr_");
+                    if (!fdef.is_extern && !fdef.is_test && !fdef.is_bench && !fdef.is_fuzz && !is_harness_fn) {
+                        const mid = USize(value: fdef.mod_id);
+                        if (mid < prog.modules.len()) {
+                            const mfile_id = prog.modules.as_slice()[mid].file_id;
+                            if let .Some(sf) = sm.get(id: mfile_id) {
+                                if (path_in_scope(file_path: sf.path_bytes(), scope: scope_dir)) {
+                                    mutate_one_func(
+                                        alloc: alloc,
+                                        prog: prog,
+                                        sf: sf,
+                                        mod_file_id: mfile_id,
+                                        func_name: fname,
+                                        mf: mf,
+                                        sites: &sites,
+                                        site_map: &site_map,
+                                        max_mutants: cap,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fi++;
+    }
+    return .Ok(sites);
+}
+
+@test
+function test_mir_mutate_injects_valid_verified_cfg(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var prog = tmz_sema.symbols.Program.init(alloc: alloc).expect(message: "prog");
+    defer prog.deinit(alloc: alloc);
+    var sm = tmz_core.source.SourceMap.init();
+    defer sm.deinit(alloc: alloc);
+    const fid = sm.add_file(alloc: alloc, path: "pkg/src/lib.tmznr", content: "function clamp(x: Int32): Bool { return x < 10i32; }\n").expect(message: "sf");
+    const sp = tmz_core.source.Span.new(file: fid, start: 40u32, end: 49u32);
+
+    var mf = mir.MirFunc.init(alloc: alloc, inst_id: 0u32, link_name: "pkg__clamp", ret_ty: tmz_sema.types.TY_BOOL).expect(message: "mf");
+    defer mf.deinit(alloc: alloc);
+    const ret_loc = add_temp_local(alloc: alloc, mf: &mf, ty: tmz_sema.types.TY_BOOL, span: sp).expect(message: "ret");
+    mf.locals.as_mut_slice()[USize(value: ret_loc)].is_ret = true;
+    const x_loc = add_temp_local(alloc: alloc, mf: &mf, ty: tmz_sema.types.TY_I32, span: sp).expect(message: "x");
+    const b0 = mf.add_block(alloc: alloc).expect(message: "b0");
+    push_block_stmt(alloc: alloc, mf: &mf, bb: b0, stmt: mir.MirStmt(
+        span: sp,
+        kind: .Assign(
+            dest: mir.MirPlace.of_local(local: ret_loc, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(
+                op: .Lt,
+                lhs: .Copy(place: mir.MirPlace.of_local(local: x_loc, ty: tmz_sema.types.TY_I32)),
+                rhs: .ConstInt(val: 10u64, ty: tmz_sema.types.TY_I32),
+                checked: false,
+            ),
+        ),
+    )).expect(message: "stmt");
+    set_block_term(mf: &mf, bb: b0, term: mir.MirTerm(span: sp, kind: .Return));
+
+    var sites = collections.vec_empty<MutantSite>();
+    defer deinit_mutant_sites(sites: &sites, alloc: alloc);
+    var site_map = collections.hashmap_with_seed<UInt64, UInt32>(seed: 1u64);
+    defer site_map.deinit(alloc: alloc);
+    if let .Some(sf) = sm.get(id: fid) {
+        mutate_one_func(
+            alloc: alloc, prog: &prog, sf: sf, mod_file_id: fid,
+            func_name: "clamp", mf: &mf, sites: &sites, site_map: &site_map, max_mutants: 32usize,
+        ).expect(message: "mutate");
+    }
+    testing.expect_eq_usize(actual: sites.len(), expected: 2usize, message: "< -> <= and < -> >=");
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    const ok = mir_verify.verify_func(alloc: alloc, f: &mf, bag: &bag).expect(message: "verify");
+    testing.expect_true(cond: ok && !bag.has_errors(), message: "mutated MIR passes mir_verify");
+}

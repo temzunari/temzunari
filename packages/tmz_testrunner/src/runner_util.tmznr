@@ -1,0 +1,595 @@
+//! Shared process-execution, timeout, package-import resolution, and formatting
+//! utilities for `tmz_testrunner` (`test`, `bench`, `fuzz`, and `mutate`).
+
+import builtin;
+import std.collections;
+import std.fs;
+import std.io;
+import std.mem;
+import std.option;
+import std.os;
+import std.path;
+import std.process;
+import std.result;
+import std.slices;
+import std.time;
+import tmz_driver;
+import tmz_project;
+import tmz_testrunner.discover;
+
+const TR_O_NONBLOCK: USize = 0x800usize;
+
+package type TimedExecResult struct {
+    public status: process.ExitStatus
+    public stdout: collections.Vec<Byte>
+    public stderr: collections.Vec<Byte>
+    public timed_out: Bool
+}
+
+package function append_u64(out: *collections.String, alloc: mem.Allocator, val: UInt64): result.Result<Void, mem.AllocError> {
+    if (val == 0u64) {
+        _ = out.push_byte(alloc: alloc, b: '0')?;
+        return .Ok(());
+    }
+    var buf: [24usize]Byte;
+    var n = 0usize;
+    var v = val;
+    for (v > 0u64) {
+        buf[n] = Byte.truncate(value: (v % 10u64) + 48u64);
+        v = v / 10u64;
+        n++;
+    }
+    for (n > 0usize) {
+        n--;
+        _ = out.push_byte(alloc: alloc, b: buf[n])?;
+    }
+    return .Ok(());
+}
+
+package function append_i32(out: *collections.String, alloc: mem.Allocator, val: Int32): result.Result<Void, mem.AllocError> {
+    if (val < 0i32) {
+        _ = out.push_byte(alloc: alloc, b: '-')?;
+        const pos = UInt64.bit_cast(value: 0i64 - Int64(value: val));
+        return append_u64(out: out, alloc: alloc, val: pos);
+    }
+    return append_u64(out: out, alloc: alloc, val: UInt64(value: UInt32.bit_cast(value: val)));
+}
+
+package function append_json_escaped(out: *collections.String, alloc: mem.Allocator, s: []const Byte): result.Result<Void, mem.AllocError> {
+    _ = out.push_byte(alloc: alloc, b: '"')?;
+    const hex = "0123456789abcdef";
+    var i = 0usize;
+    for (i < len(value: s)) {
+        const b = s[i];
+        if (b == '"') {
+            _ = out.push_str(alloc: alloc, text: "\\\"")?;
+        } else if (b == '\\') {
+            _ = out.push_str(alloc: alloc, text: "\\\\")?;
+        } else if (b == '\n') {
+            _ = out.push_str(alloc: alloc, text: "\\n")?;
+        } else if (b == '\r') {
+            _ = out.push_str(alloc: alloc, text: "\\r")?;
+        } else if (b == '\t') {
+            _ = out.push_str(alloc: alloc, text: "\\t")?;
+        } else if (b < 0x20u8) {
+            _ = out.push_str(alloc: alloc, text: "\\u00")?;
+            _ = out.push_byte(alloc: alloc, b: hex[USize(value: (b >> 4u8) & 0xfu8)])?;
+            _ = out.push_byte(alloc: alloc, b: hex[USize(value: b & 0xfu8)])?;
+        } else {
+            _ = out.push_byte(alloc: alloc, b: b)?;
+        }
+        i++;
+    }
+    _ = out.push_byte(alloc: alloc, b: '"')?;
+    return .Ok(());
+}
+
+package function format_usize_buf(val: USize, buf: []Byte): USize {
+    if (val == 0usize) {
+        buf[0usize] = '0';
+        return 1usize;
+    }
+    var tmp: [24usize]Byte;
+    var n = 0usize;
+    var v = UInt64(value: val);
+    for (v > 0u64) {
+        tmp[n] = Byte.truncate(value: (v % 10u64) + 48u64);
+        v = v / 10u64;
+        n++;
+    }
+    var out = 0usize;
+    for (n > 0usize) {
+        n--;
+        buf[out] = tmp[n];
+        out++;
+    }
+    return out;
+}
+
+package function matches_filter(item: *const discover.DiscoveredItem, display: []const Byte, filter: []const Byte): Bool {
+    if (len(value: filter) == 0usize) {
+        return true;
+    }
+    return slices.contains(haystack: display, needle: filter)
+        || slices.contains(haystack: item.name.as_bytes(), needle: filter);
+}
+
+package function make_temp_work_dir(ctx: io.Io, alloc: mem.Allocator, tag: []const Byte): result.Result<collections.String, tmz_driver.DriverError> {
+    var dir = collections.String.init();
+    errdefer dir.deinit(alloc: alloc);
+    _ = dir.push_str(alloc: alloc, text: "/tmp/tmz_")?;
+    _ = dir.push_str(alloc: alloc, text: tag)?;
+    _ = dir.push_byte(alloc: alloc, b: '_')?;
+    append_i32(out: &dir, alloc: alloc, val: os.getpid())?;
+    _ = dir.push_byte(alloc: alloc, b: '_')?;
+    const now_ns = UInt64.bit_cast(value: time.SystemTime.now().unix_nanos());
+    append_u64(out: &dir, alloc: alloc, val: now_ns)?;
+    switch (fs.create_dir_all(ctx: ctx, path: dir.as_bytes())) {
+        case .Ok(value: _): {}
+        case .Err(error: _): { return .Err(.IoError); }
+    }
+    return .Ok(dir);
+}
+
+package function build_bin_path(alloc: mem.Allocator, work_dir: []const Byte, prefix: []const Byte, idx: USize): result.Result<collections.String, mem.AllocError> {
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: work_dir)?;
+    _ = out.push_byte(alloc: alloc, b: '/')?;
+    _ = out.push_str(alloc: alloc, text: prefix)?;
+    append_u64(out: &out, alloc: alloc, val: UInt64(value: idx))?;
+    return .Ok(out);
+}
+
+package function is_trap_status(status: process.ExitStatus): Bool {
+    if (!status.signaled()) {
+        return false;
+    }
+    if let .Some(sig) = status.signal() {
+        return sig == 4i32 || sig == 5i32 || sig == 6i32 || sig == 7i32 || sig == 8i32 || sig == 11i32;
+    }
+    return false;
+}
+
+package function describe_exit_failure(alloc: mem.Allocator, status: process.ExitStatus): result.Result<collections.String, mem.AllocError> {
+    var msg = collections.String.init();
+    errdefer msg.deinit(alloc: alloc);
+    if (status.signaled()) {
+        _ = msg.push_str(alloc: alloc, text: "process terminated by signal ")?;
+        if let .Some(sig) = status.signal() {
+            append_i32(out: &msg, alloc: alloc, val: sig)?;
+        }
+    } else {
+        _ = msg.push_str(alloc: alloc, text: "process exited with code ")?;
+        append_i32(out: &msg, alloc: alloc, val: status.code())?;
+    }
+    return .Ok(msg);
+}
+
+package function populate_compile_package_opts(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    comp: *tmz_driver.CompileOptions,
+    target_path: []const Byte,
+    file_path: []const Byte,
+    package_name: []const Byte,
+    package_root_dir: []const Byte,
+    package_deps: []const tmz_driver.PackageDep,
+): result.Result<Void, mem.AllocError> {
+    _ = target_path;
+    if (len(value: package_name) > 0usize) {
+        comp.package_name = collections.String.from_bytes(alloc: alloc, bytes: package_name)?;
+    }
+    if (len(value: package_root_dir) > 0usize) {
+        comp.package_root_dir = collections.String.from_bytes(alloc: alloc, bytes: package_root_dir)?;
+    }
+    var i = 0usize;
+    for (i < len(value: package_deps)) {
+        const cd = &package_deps[i];
+        var cn = collections.String.from_bytes(alloc: alloc, bytes: cd.name.as_bytes())?;
+        errdefer cn.deinit(alloc: alloc);
+        var sd = collections.String.from_bytes(alloc: alloc, bytes: cd.src_dir.as_bytes())?;
+        errdefer sd.deinit(alloc: alloc);
+        var ef = collections.String.from_bytes(alloc: alloc, bytes: cd.entry_file.as_bytes())?;
+        errdefer ef.deinit(alloc: alloc);
+        _ = comp.package_deps.push(alloc: alloc, value: tmz_driver.PackageDep(name: cn, src_dir: sd, entry_file: ef))?;
+        i++;
+    }
+
+    if (comp.package_name.is_empty() && comp.package_root_dir.is_empty() && comp.package_deps.is_empty() && !ctx.is_mock) {
+        var cur = collections.String.from_bytes(alloc: alloc, bytes: path.dirname(p: file_path))?;
+        defer cur.deinit(alloc: alloc);
+        var depth = 0usize;
+        for (depth < 16usize && !cur.is_empty()) {
+            if let .Ok(man) = tmz_project.manifest.load_manifest(ctx: ctx, alloc: alloc, dir: cur.as_bytes()) {
+                var man_mut = man;
+                defer man_mut.deinit(alloc: alloc);
+                if (!man_mut.pkg.name.is_empty()) {
+                    comp.package_name = collections.String.from_bytes(alloc: alloc, bytes: man_mut.pkg.name.as_bytes())?;
+                    comp.package_root_dir = collections.String.from_bytes(alloc: alloc, bytes: man_mut.root_dir.as_bytes())?;
+                    if let .Ok(dep_map) = tmz_project.workspace.resolve_package_dep_map(ctx: ctx, alloc: alloc, root_manifest: &man_mut) {
+                        var dm = dep_map;
+                        defer dm.deinit(alloc: alloc);
+                        var di = 0usize;
+                        for (di < dm.entries.len()) {
+                            const e = &dm.entries.as_slice()[di];
+                            var dn = collections.String.from_bytes(alloc: alloc, bytes: e.name.as_bytes())?;
+                            errdefer dn.deinit(alloc: alloc);
+                            var dsd = collections.String.from_bytes(alloc: alloc, bytes: e.root_dir.as_bytes())?;
+                            errdefer dsd.deinit(alloc: alloc);
+                            var def = collections.String.from_bytes(alloc: alloc, bytes: e.entry_path.as_bytes())?;
+                            errdefer def.deinit(alloc: alloc);
+                            _ = comp.package_deps.push(alloc: alloc, value: tmz_driver.PackageDep(name: dn, src_dir: dsd, entry_file: def))?;
+                            di++;
+                        }
+                    }
+                    break;
+                }
+            }
+            const parent = path.dirname(p: cur.as_bytes());
+            if (len(value: parent) == 0usize || parent == cur.as_bytes()) {
+                break;
+            }
+            const next_cur = collections.String.from_bytes(alloc: alloc, bytes: parent)?;
+            cur.deinit(alloc: alloc);
+            cur = next_cur;
+            depth++;
+        }
+    }
+
+    if (comp.package_root_dir.is_empty()) {
+        comp.package_root_dir = collections.String.from_bytes(alloc: alloc, bytes: path.dirname(p: file_path))?;
+    }
+    return .Ok(());
+}
+
+function is_valid_mod_ident(seg: []const Byte): Bool {
+    const n = len(value: seg);
+    if (n == 0usize) { return false; }
+    const b0 = seg[0usize];
+    if (!((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_')) {
+        return false;
+    }
+    var i = 1usize;
+    for (i < n) {
+        const b = seg[i];
+        if (!((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_')) {
+            return false;
+        }
+        i++;
+    }
+    if (seg == "function" || seg == "type" || seg == "var" || seg == "const" || seg == "import"
+        || seg == "public" || seg == "package" || seg == "return" || seg == "if" || seg == "else"
+        || seg == "for" || seg == "switch" || seg == "case" || seg == "default" || seg == "defer"
+        || seg == "errdefer" || seg == "trait" || seg == "implement" || seg == "where" || seg == "as"
+        || seg == "is" || seg == "let" || seg == "static" || seg == "extern" || seg == "true" || seg == "false") {
+        return false;
+    }
+    return true;
+}
+
+package function derive_package_import_path(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    pkg_name: []const Byte,
+    pkg_root: []const Byte,
+    file_path: []const Byte,
+): option.Option<collections.String> {
+    if (!is_valid_mod_ident(seg: pkg_name) || len(value: pkg_root) == 0usize || !slices.ends_with(haystack: file_path, suffix: ".tmznr")) {
+        return .None;
+    }
+    var abs_root_str = collections.String.init();
+    defer abs_root_str.deinit(alloc: alloc);
+    var abs_file_str = collections.String.init();
+    defer abs_file_str.deinit(alloc: alloc);
+    var eff_root = pkg_root;
+    var eff_file = file_path;
+    if (!ctx.is_mock) {
+        if let .Ok(ar) = tmz_project.manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: pkg_root) {
+            abs_root_str = ar;
+            eff_root = abs_root_str.as_bytes();
+        }
+        if let .Ok(af) = tmz_project.manifest.resolve_abs_path(ctx: ctx, alloc: alloc, p: file_path) {
+            abs_file_str = af;
+            eff_file = abs_file_str.as_bytes();
+        }
+    }
+    var root_trim = eff_root;
+    for (len(value: root_trim) > 1usize && root_trim[len(value: root_trim) - 1usize] == '/') {
+        root_trim = root_trim[0usize:len(value: root_trim) - 1usize];
+    }
+    if (!slices.starts_with(haystack: eff_file, prefix: root_trim)) {
+        return .None;
+    }
+    const rlen = len(value: root_trim);
+    if (len(value: eff_file) <= rlen + 7usize || eff_file[rlen] != '/') {
+        return .None;
+    }
+    var rel = eff_file[rlen + 1usize : len(value: eff_file) - 6usize];
+    if (slices.starts_with(haystack: rel, prefix: "src/")) {
+        rel = rel[4usize:len(value: rel)];
+    }
+    if (slices.ends_with(haystack: rel, suffix: "/mod")) {
+        rel = rel[0usize:len(value: rel) - 4usize];
+    } else if (slices.ends_with(haystack: rel, suffix: "/lib")) {
+        rel = rel[0usize:len(value: rel) - 4usize];
+    }
+    if (len(value: rel) == 0usize) {
+        return .None;
+    }
+    var out = collections.String.init();
+    if (out.push_str(alloc: alloc, text: pkg_name).is_err()) { out.deinit(alloc: alloc); return .None; }
+    var seg_start = 0usize;
+    var i = 0usize;
+    for (i <= len(value: rel)) {
+        if (i == len(value: rel) || rel[i] == '/') {
+            const seg = rel[seg_start:i];
+            if (!is_valid_mod_ident(seg: seg)) {
+                out.deinit(alloc: alloc);
+                return .None;
+            }
+            if (out.push_byte(alloc: alloc, b: '.').is_err() || out.push_str(alloc: alloc, text: seg).is_err()) {
+                out.deinit(alloc: alloc);
+                return .None;
+            }
+            seg_start = i + 1usize;
+        }
+        i++;
+    }
+    return .Some(out);
+}
+
+package function register_self_package_root_if_manifest(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    comp: *tmz_driver.CompileOptions,
+): result.Result<Bool, mem.AllocError> {
+    if (ctx.is_mock || comp.package_name.is_empty() || comp.package_root_dir.is_empty()) {
+        return .Ok(false);
+    }
+    if let .Ok(man) = tmz_project.manifest.load_manifest(ctx: ctx, alloc: alloc, dir: comp.package_root_dir.as_bytes()) {
+        var man_mut = man;
+        defer man_mut.deinit(alloc: alloc);
+        if (!man_mut.pkg.name.is_empty() && !man_mut.pkg.entry.is_empty()) {
+            var already = false;
+            var di = 0usize;
+            for (di < comp.package_deps.len()) {
+                if (comp.package_deps.as_slice()[di].name.as_bytes() == man_mut.pkg.name.as_bytes()) {
+                    already = true;
+                    break;
+                }
+                di++;
+            }
+            if (!already) {
+                const ep = path.join(alloc: alloc, a: man_mut.root_dir.as_bytes(), b: man_mut.pkg.entry.as_bytes())?;
+                defer alloc.free<Byte>(slice: ep);
+                var dn = collections.String.from_bytes(alloc: alloc, bytes: man_mut.pkg.name.as_bytes())?;
+                errdefer dn.deinit(alloc: alloc);
+                var dsd = collections.String.from_bytes(alloc: alloc, bytes: man_mut.root_dir.as_bytes())?;
+                errdefer dsd.deinit(alloc: alloc);
+                var def = collections.String.from_bytes(alloc: alloc, bytes: ep)?;
+                errdefer def.deinit(alloc: alloc);
+                _ = comp.package_deps.push(alloc: alloc, value: tmz_driver.PackageDep(name: dn, src_dir: dsd, entry_file: def))?;
+            }
+            return .Ok(true);
+        }
+    }
+    return .Ok(false);
+}
+
+function append_fd_nonblock(alloc: mem.Allocator, fd: UInt32, dst: *collections.Vec<Byte>): Bool {
+    var chunk: [4096usize]Byte;
+    for (true) {
+        switch (os.read(fd: fd, buf: chunk[0usize:4096usize])) {
+            case .Ok(value: n): {
+                if (n == 0usize) { return true; }
+                if (dst.len() < 1048576usize) {
+                    _ = dst.extend_from_slice(alloc: alloc, slice: chunk[0usize:n]);
+                }
+            }
+            case .Err(error: os.OsError.Again): { return false; }
+            case .Err(error: os.OsError.Intr): { continue; }
+            case .Err(error: _): { return true; }
+        }
+    }
+    return true;
+}
+
+function wait4_retry_eintr(pid: Int32, status_ptr: USize, options: USize): result.Result<Int32, os.OsError> {
+    for (true) {
+        switch (os.wait4(pid: pid, status_ptr: status_ptr, options: options)) {
+            case .Err(error: os.OsError.Intr): { continue; }
+            case .Ok(value: r): { return .Ok(r); }
+            case .Err(error: e): { return .Err(e); }
+        }
+    }
+    return .Err(os.OsError.Io);
+}
+
+function drain_child_with_timeout(
+    alloc: mem.Allocator,
+    child_pid: Int32,
+    out_read_fd: UInt32,
+    err_read_fd: UInt32,
+    timeout_ms: UInt64,
+): TimedExecResult {
+    var out_v = collections.vec_empty<Byte>();
+    var err_v = collections.vec_empty<Byte>();
+    var out_eof = false;
+    var err_eof = false;
+    var timed_out = false;
+    const t0 = time.Instant.now();
+    var status = 0i32;
+    const status_addr = os.addr_of<Int32>(ptr: &status);
+    var reaped = false;
+
+    for (!reaped || !out_eof || !err_eof) {
+        if (!out_eof) { out_eof = append_fd_nonblock(alloc: alloc, fd: out_read_fd, dst: &out_v); }
+        if (!err_eof) { err_eof = append_fd_nonblock(alloc: alloc, fd: err_read_fd, dst: &err_v); }
+        if (!reaped) {
+            if let .Ok(wp) = wait4_retry_eintr(pid: child_pid, status_ptr: status_addr, options: os.WNOHANG) {
+                if (wp == child_pid) { reaped = true; continue; }
+            }
+            const elapsed = t0.elapsed().as_millis();
+            if (elapsed >= timeout_ms) {
+                timed_out = true;
+                _ = os.kill(pid: child_pid, sig: 9i32);
+                _ = wait4_retry_eintr(pid: child_pid, status_ptr: status_addr, options: 0usize);
+                reaped = true;
+                break;
+            }
+            const rem = timeout_ms - elapsed;
+            const wait_ms: Int32 = if (rem > 50u64) { 50i32 } else { Int32.truncate(value: rem) };
+            var pfds: [2usize]os.PollFd = [2usize]os.PollFd{
+                os.PollFd(fd: if (out_eof) { -1i32 } else { Int32.bit_cast(value: out_read_fd) }, events: os.POLLIN, revents: 0i16),
+                os.PollFd(fd: if (err_eof) { -1i32 } else { Int32.bit_cast(value: err_read_fd) }, events: os.POLLIN, revents: 0i16),
+            };
+            _ = os.poll(fds: pfds[0usize:2usize], timeout_ms: wait_ms);
+        } else {
+            break;
+        }
+    }
+    if (!reaped) {
+        _ = wait4_retry_eintr(pid: child_pid, status_ptr: status_addr, options: 0usize);
+    }
+    return TimedExecResult(status: process.ExitStatus(raw: status), stdout: out_v, stderr: err_v, timed_out: timed_out);
+}
+
+function exec_child_pipes(out_pipe: os.PipeFds, err_pipe: os.PipeFds, argv_ptr: USize, envp_ptr: USize) {
+    _ = os.close(fd: out_pipe.read_fd);
+    _ = os.close(fd: err_pipe.read_fd);
+    var ow = out_pipe.write_fd;
+    var ew = err_pipe.write_fd;
+    if (ew == 1u32 && ow != 1u32) {
+        if let .Ok(nfd) = os.fcntl(fd: ew, cmd: 1030usize, arg: 3usize) {
+            ew = UInt32.truncate(value: nfd);
+        } else { os.exit_group(status: 126i32); }
+    }
+    _ = os.dup2(oldfd: ow, newfd: 1u32);
+    _ = os.dup2(oldfd: ew, newfd: 2u32);
+    if (ow != 1u32 && ow != 2u32) { _ = os.close(fd: ow); }
+    if (ew != 1u32 && ew != 2u32 && ew != ow) { _ = os.close(fd: ew); }
+    const argv_mp = builtin.ptr_from_addr<USize>(addr: argv_ptr);
+    _ = os.syscall3(num: os.SYS_EXECVE, a1: argv_mp[0usize], a2: argv_ptr, a3: envp_ptr);
+    os.exit_group(status: 127i32);
+}
+
+package function run_bin_args_with_timeout(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    bin_path: []const Byte,
+    extra_args: []const []const Byte,
+    timeout_ms: UInt64,
+): result.Result<TimedExecResult, os.OsError> {
+    var std_env_kv = collections.String.init();
+    defer std_env_kv.deinit(alloc: alloc);
+    if let .Ok(rstd) = tmz_driver.resolve_std_dir(alloc: alloc, explicit_dir: "") {
+        var rs = rstd;
+        defer rs.deinit(alloc: alloc);
+        if (!rs.is_empty()) {
+            _ = std_env_kv.push_str(alloc: alloc, text: "TEMZUNARI_STD_DIR=");
+            _ = std_env_kv.push_str(alloc: alloc, text: rs.as_bytes());
+        }
+    }
+
+    if (timeout_ms == 0u64) {
+        var cmd = process.Command.new(program: bin_path);
+        var ai = 0usize;
+        for (ai < len(value: extra_args)) { cmd.arg(value: extra_args[ai]); ai++; }
+        if (!std_env_kv.is_empty()) { cmd.env_entry(kv: std_env_kv.as_bytes()); }
+        var po = cmd.output(ctx: ctx, alloc: alloc)?;
+        defer po.deinit(alloc: alloc);
+        var out_v = collections.vec_empty<Byte>();
+        var err_v = collections.vec_empty<Byte>();
+        _ = out_v.extend_from_slice(alloc: alloc, slice: po.stdout);
+        _ = err_v.extend_from_slice(alloc: alloc, slice: po.stderr);
+        return .Ok(TimedExecResult(status: po.status, stdout: out_v, stderr: err_v, timed_out: false));
+    }
+
+    if (len(value: extra_args) > 6usize || len(value: bin_path) == 0usize || len(value: bin_path) >= 4096usize) {
+        return .Err(os.OsError.Inval);
+    }
+    var cstr_arena = collections.vec_empty<Byte>();
+    defer cstr_arena.deinit(alloc: alloc);
+    var offsets: [8usize]USize = [8usize]USize{0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize};
+    if (cstr_arena.extend_from_slice(alloc: alloc, slice: bin_path).is_err()
+        || cstr_arena.push(alloc: alloc, value: 0u8).is_err()) {
+        return .Err(os.OsError.Io);
+    }
+    var ai = 0usize;
+    for (ai < len(value: extra_args)) {
+        offsets[ai + 1usize] = cstr_arena.len();
+        if (cstr_arena.extend_from_slice(alloc: alloc, slice: extra_args[ai]).is_err()
+            || cstr_arena.push(alloc: alloc, value: 0u8).is_err()) {
+            return .Err(os.OsError.Io);
+        }
+        ai++;
+    }
+    const base_addr = builtin.slice_ptr<Byte>(slice: cstr_arena.as_slice());
+    var argv: [8usize]USize = [8usize]USize{0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize};
+    argv[0usize] = base_addr;
+    ai = 0usize;
+    for (ai < len(value: extra_args)) { argv[ai + 1usize] = base_addr + offsets[ai + 1usize]; ai++; }
+
+    var std_env_cstr: [4128usize]Byte;
+    var envp: [2usize]USize = [2usize]USize{0usize, 0usize};
+    if (!std_env_kv.is_empty() && std_env_kv.len() < 4127usize) {
+        const eb = std_env_kv.as_bytes();
+        var ei = 0usize;
+        for (ei < len(value: eb)) { std_env_cstr[ei] = eb[ei]; ei++; }
+        std_env_cstr[len(value: eb)] = 0u8;
+        envp[0usize] = builtin.slice_ptr<Byte>(slice: std_env_cstr[0usize:len(value: eb) + 1usize]);
+    }
+
+    const out_pipe = os.pipe2(flags: os.O_CLOEXEC | TR_O_NONBLOCK)?;
+    const err_pipe = switch (os.pipe2(flags: os.O_CLOEXEC | TR_O_NONBLOCK)) {
+        case .Ok(value: p): p
+        case .Err(error: e): {
+            _ = os.close(fd: out_pipe.read_fd);
+            _ = os.close(fd: out_pipe.write_fd);
+            return .Err(e);
+        }
+    };
+    const child_pid = switch (os.fork()) {
+        case .Ok(value: pid_v): pid_v
+        case .Err(error: e): {
+            _ = os.close(fd: out_pipe.read_fd);
+            _ = os.close(fd: out_pipe.write_fd);
+            _ = os.close(fd: err_pipe.read_fd);
+            _ = os.close(fd: err_pipe.write_fd);
+            return .Err(e);
+        }
+    };
+    if (child_pid == 0i32) {
+        exec_child_pipes(
+            out_pipe: out_pipe, err_pipe: err_pipe,
+            argv_ptr: builtin.slice_ptr<USize>(slice: argv[0usize:8usize]),
+            envp_ptr: builtin.slice_ptr<USize>(slice: envp[0usize:2usize]),
+        );
+    }
+
+    _ = os.close(fd: out_pipe.write_fd);
+    _ = os.close(fd: err_pipe.write_fd);
+    defer _ = os.close(fd: out_pipe.read_fd);
+    defer _ = os.close(fd: err_pipe.read_fd);
+    return .Ok(drain_child_with_timeout(
+        alloc: alloc, child_pid: child_pid,
+        out_read_fd: out_pipe.read_fd, err_read_fd: err_pipe.read_fd, timeout_ms: timeout_ms,
+    ));
+}
+
+package function run_bin_with_timeout(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    bin_path: []const Byte,
+    arg: []const Byte,
+    use_arg: Bool,
+    timeout_ms: UInt64,
+): result.Result<TimedExecResult, os.OsError> {
+    if (use_arg) {
+        var one: [1usize][]const Byte = [1usize][]const Byte{arg};
+        return run_bin_args_with_timeout(ctx: ctx, alloc: alloc, bin_path: bin_path, extra_args: one[0usize:1usize], timeout_ms: timeout_ms);
+    }
+    var none: [0usize][]const Byte = [0usize][]const Byte{};
+    return run_bin_args_with_timeout(ctx: ctx, alloc: alloc, bin_path: bin_path, extra_args: none[0usize:0usize], timeout_ms: timeout_ms);
+}

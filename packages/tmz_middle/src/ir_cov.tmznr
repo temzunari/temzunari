@@ -1,0 +1,260 @@
+//! AFL++ / SanitizerCoverage-style 64 KiB NeverZero edge-coverage instrumentation
+//! on Braun SSA IR (`__tmz_cov_bitmap` + `__tmz_cov_prev_loc`) and runtime `.bss`
+//! global synthesis for coverage-guided fuzzing and MIR mutant schemata.
+
+import std.collections;
+import std.hash;
+import std.mem;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_core;
+import tmz_front;
+import tmz_middle.ir;
+
+public const COV_BITMAP_SIZE: UInt64 = 65536u64;
+public const COV_BITMAP_MASK: UInt64 = 65535u64;
+public const COV_BITMAP_SYM: []const Byte = "__tmz_cov_bitmap";
+public const COV_PREV_SYM: []const Byte = "__tmz_cov_prev_loc";
+public const ACTIVE_MUTANT_SYM: []const Byte = "__tmz_active_mutant_id";
+
+public function ensure_bss_global(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    name: []const Byte,
+    size: UInt64,
+    align: UInt64,
+): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < ir_mod.globals.len()) {
+        if (ir_mod.globals.as_slice()[i].sym_name.as_bytes() == name) {
+            return .Ok(());
+        }
+        i++;
+    }
+    var sname = collections.String.from_bytes(alloc: alloc, bytes: name)?;
+    errdefer sname.deinit(alloc: alloc);
+    _ = ir_mod.globals.push(alloc: alloc, value: ir.GlobalData(
+        sym_name: sname,
+        size: size,
+        align: align,
+        is_mut: true,
+        is_relro: false,
+        is_thread_local: false,
+        init_bytes: collections.vec_empty<Byte>(),
+        relocs: collections.vec_empty<ir.GlobalReloc>(),
+    ))?;
+    return .Ok(());
+}
+
+public function ensure_cov_globals(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+): result.Result<Void, mem.AllocError> {
+    ensure_bss_global(alloc: alloc, ir_mod: ir_mod, name: COV_BITMAP_SYM, size: COV_BITMAP_SIZE, align: 64u64)?;
+    ensure_bss_global(alloc: alloc, ir_mod: ir_mod, name: COV_PREV_SYM, size: 8u64, align: 8u64)?;
+    return .Ok(());
+}
+
+public function ensure_mutant_global(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+): result.Result<Void, mem.AllocError> {
+    return ensure_bss_global(alloc: alloc, ir_mod: ir_mod, name: ACTIVE_MUTANT_SYM, size: 4u64, align: 4u64);
+}
+
+function should_skip_cov_func(name: []const Byte): Bool {
+    if (name == "_start" || name == "main") { return true; }
+    if (slices.starts_with(haystack: name, prefix: "__tmznr_fuzz_")) { return true; }
+    if (slices.contains(haystack: name, needle: "__tmznr_fuzz_")) { return true; }
+    if (slices.starts_with(haystack: name, prefix: "__tmznr_trap_")) { return true; }
+    if (slices.starts_with(haystack: name, prefix: "std__start__")) { return true; }
+    return false;
+}
+
+function compute_reachable_blocks(
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+): result.Result<collections.Vec<Bool>, mem.AllocError> {
+    const nb = f.blocks.len();
+    var reach = collections.vec_empty<Bool>();
+    errdefer reach.deinit(alloc: alloc);
+    _ = reach.resize(alloc: alloc, new_len: nb, fill: false)?;
+    if (nb == 0usize) { return .Ok(reach); }
+
+    var queue = collections.vec_empty<UInt32>();
+    defer queue.deinit(alloc: alloc);
+    reach.as_mut_slice()[0usize] = true;
+    _ = queue.push(alloc: alloc, value: 0u32)?;
+
+    var qh = 0usize;
+    for (qh < queue.len()) {
+        const cur = USize(value: queue.as_slice()[qh]);
+        qh++;
+        switch (f.blocks.as_slice()[cur].term) {
+            case .Jmp(target: t, args: _): {
+                const ti = USize(value: t);
+                if (ti < nb && !reach.as_slice()[ti]) {
+                    reach.as_mut_slice()[ti] = true;
+                    _ = queue.push(alloc: alloc, value: t)?;
+                }
+            }
+            case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                const tbi = USize(value: tb);
+                if (tbi < nb && !reach.as_slice()[tbi]) {
+                    reach.as_mut_slice()[tbi] = true;
+                    _ = queue.push(alloc: alloc, value: tb)?;
+                }
+                const ebi = USize(value: eb);
+                if (ebi < nb && !reach.as_slice()[ebi]) {
+                    reach.as_mut_slice()[ebi] = true;
+                    _ = queue.push(alloc: alloc, value: eb)?;
+                }
+            }
+            default: {}
+        }
+    }
+    return .Ok(reach);
+}
+
+function block_cov_id(fn_name: []const Byte, bb_id: UInt32): UInt64 {
+    const mixed_bb = UInt64(value: bb_id).wrapping_mul(other: 0x9e3779b97f4a7c15u64);
+    const base = hash.wyhash(seed: 0x544d5a434f563031u64 ^ mixed_bb, data: fn_name);
+    const loc = base & COV_BITMAP_MASK;
+    return if (loc == 0u64) { 1u64 } else { loc };
+}
+
+function push_raw_inst(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    seq: *collections.Vec<UInt32>,
+    ty: ir.IrTy,
+    op: ir.IrOp,
+): result.Result<UInt32, mem.AllocError> {
+    const id = UInt32.truncate(value: f.insts.len());
+    _ = f.insts.push(alloc: alloc, value: ir.IrInst(id: id, ty: ty, op: op, dead: false))?;
+    _ = seq.push(alloc: alloc, value: id)?;
+    return .Ok(id);
+}
+
+function instrument_block_entry(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    bb_idx: USize,
+    cur_loc: UInt64,
+    bitmap_sym: UInt32,
+    prev_sym: UInt32,
+): result.Result<Void, mem.AllocError> {
+    var ins_pos = 0usize;
+    const old_len = f.blocks.as_slice()[bb_idx].insts.len();
+    for (ins_pos < old_len) {
+        const vid = f.blocks.as_slice()[bb_idx].insts.as_slice()[ins_pos];
+        if (!f.insts.as_slice()[USize(value: vid)].dead && (f.insts.as_slice()[USize(value: vid)].op is .FuncParam(_))) {
+            ins_pos++;
+        } else {
+            break;
+        }
+    }
+
+    var seq = collections.vec_empty<UInt32>();
+    defer seq.deinit(alloc: alloc);
+    const prev_ptr = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .Ptr, op: .ConstSym(sym_name: prev_sym))?;
+    const prev_val = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I64, op: .Load(addr: prev_ptr, is_volatile: false))?;
+    const cur_c = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I64, op: .ConstInt(val: cur_loc))?;
+    const idx_raw = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I64, op: .Xor(a: prev_val, b: cur_c))?;
+    const mask_c = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I64, op: .ConstInt(val: COV_BITMAP_MASK))?;
+    const idx = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I64, op: .And(a: idx_raw, b: mask_c))?;
+    const bmap_ptr = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .Ptr, op: .ConstSym(sym_name: bitmap_sym))?;
+    const slot_ptr = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .Ptr, op: .Add(a: bmap_ptr, b: idx))?;
+    const old_cnt = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I8, op: .Load(addr: slot_ptr, is_volatile: false))?;
+    const one_i8 = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I8, op: .ConstInt(val: 1u64))?;
+    const new_cnt = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I8, op: .Add(a: old_cnt, b: one_i8))?;
+    const zero_i8 = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I8, op: .ConstInt(val: 0u64))?;
+    const is_zero = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I8, op: .ICmp(pred: .Eq, a: new_cnt, b: zero_i8))?;
+    const nz_cnt = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I8, op: .Or(a: new_cnt, b: is_zero))?;
+    _ = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .Void, op: .Store(addr: slot_ptr, val: nz_cnt, val_ty: .I8, is_volatile: false))?;
+    const half_c = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .I64, op: .ConstInt(val: cur_loc >> 1u64))?;
+    _ = push_raw_inst(alloc: alloc, f: f, seq: &seq, ty: .Void, op: .Store(addr: prev_ptr, val: half_c, val_ty: .I64, is_volatile: false))?;
+
+    var merged = collections.vec_empty<UInt32>();
+    errdefer merged.deinit(alloc: alloc);
+    const orig = f.blocks.as_slice()[bb_idx].insts.as_slice();
+    if (ins_pos > 0usize) {
+        _ = merged.extend_from_slice(alloc: alloc, slice: orig[0usize:ins_pos])?;
+    }
+    _ = merged.extend_from_slice(alloc: alloc, slice: seq.as_slice())?;
+    if (ins_pos < old_len) {
+        _ = merged.extend_from_slice(alloc: alloc, slice: orig[ins_pos:old_len])?;
+    }
+    if let .Some(blk) = f.blocks.get_mut_ptr(index: bb_idx) {
+        blk.insts.deinit(alloc: alloc);
+        blk.insts = merged;
+    } else {
+        merged.deinit(alloc: alloc);
+    }
+    return .Ok(());
+}
+
+/// Inserts AFL++ NeverZero 8-bit edge hit-count updates (`edge = prev_loc ^ cur_loc`,
+/// `prev_loc = cur_loc >> 1`) at every reachable target basic block in `ir_mod`.
+public function instrument_module_coverage(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *tmz_core.intern.Interner,
+): result.Result<USize, mem.AllocError> {
+    ensure_cov_globals(alloc: alloc, ir_mod: ir_mod)?;
+    const bitmap_sym = interner.intern(alloc: alloc, s: COV_BITMAP_SYM)?;
+    const prev_sym = interner.intern(alloc: alloc, s: COV_PREV_SYM)?;
+
+    var instrumented_blocks = 0usize;
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        if let .Some(f) = ir_mod.funcs.get_mut_ptr(index: fi) {
+            if (!f.is_extern && !should_skip_cov_func(name: f.link_name.as_bytes()) && f.blocks.len() > 0usize) {
+                var reach = compute_reachable_blocks(alloc: alloc, f: f)?;
+                defer reach.deinit(alloc: alloc);
+                var bi = 0usize;
+                for (bi < f.blocks.len()) {
+                    if (reach.as_slice()[bi]) {
+                        const loc = block_cov_id(fn_name: f.link_name.as_bytes(), bb_id: UInt32.truncate(value: bi));
+                        instrument_block_entry(alloc: alloc, f: f, bb_idx: bi, cur_loc: loc, bitmap_sym: bitmap_sym, prev_sym: prev_sym)?;
+                        instrumented_blocks++;
+                    }
+                    bi++;
+                }
+            }
+        }
+        fi++;
+    }
+    return .Ok(instrumented_blocks);
+}
+
+@test
+function test_ir_cov_instrumentation_creates_globals_and_insts(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
+    defer interner.deinit(alloc: alloc);
+
+    var ir_mod = ir.IrModule.init();
+    defer ir_mod.deinit(alloc: alloc);
+    var f = ir.IrFunc.init(alloc: alloc, link_name: "pkg__parse_header", ret_ty: .I32).expect(message: "fn");
+    _ = f.param_tys.push(alloc: alloc, value: .I32).expect(message: "pt");
+    const b0 = f.add_block(alloc: alloc).expect(message: "b0");
+    const b1 = f.add_block(alloc: alloc).expect(message: "b1");
+    const p0 = f.emit(alloc: alloc, bb: b0, ty: .I32, op: .FuncParam(param_idx: 0u32)).expect(message: "fp");
+    f.blocks.as_mut_slice()[USize(value: b0)].term = .Jmp(target: b1, args: tmz_front.ast.IdxRange.empty());
+    f.blocks.as_mut_slice()[USize(value: b1)].term = .Ret(val: p0, val2: ir.NO_VAL);
+    _ = ir_mod.funcs.push(alloc: alloc, value: f).expect(message: "push fn");
+
+    var fuzz_helper = ir.IrFunc.init(alloc: alloc, link_name: "__tmznr_fuzz_mutate", ret_ty: .Void).expect(message: "fh");
+    const fh0 = fuzz_helper.add_block(alloc: alloc).expect(message: "fh0");
+    fuzz_helper.blocks.as_mut_slice()[USize(value: fh0)].term = .Ret(val: ir.NO_VAL, val2: ir.NO_VAL);
+    _ = ir_mod.funcs.push(alloc: alloc, value: fuzz_helper).expect(message: "push fh");
+
+    const count = instrument_module_coverage(alloc: alloc, ir_mod: &ir_mod, interner: &interner).expect(message: "inst");
+    testing.expect_eq_usize(actual: count, expected: 2usize, message: "2 target blocks instrumented, helper skipped");
+    testing.expect_eq_usize(actual: ir_mod.globals.len(), expected: 2usize, message: "bitmap and prev_loc globals emitted");
+    // FuncParam must remain at index 0 of entry block b0!
+    const first_vid = ir_mod.funcs.as_slice()[0usize].blocks.as_slice()[0usize].insts.as_slice()[0usize];
+    testing.expect_true(cond: ir_mod.funcs.as_slice()[0usize].insts.as_slice()[USize(value: first_vid)].op is .FuncParam(_), message: "FuncParam stays first");
+}

@@ -2,6 +2,7 @@
 .globl tmznr_add
 .type tmznr_add, @function
 tmznr_add:
+	endbr64
 	movl %edi, %eax
 	addl %esi, %eax
 	ret

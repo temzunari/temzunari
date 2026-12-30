@@ -8,7 +8,7 @@ A personal hobby programming language and **100% self-hosted**, zero-dependency 
 
 ```bash
 # Fetch the pinned stage0 seed (bootstrap.lock), run a 3-stage fixed-point bootstrap
-# (sha256(stage2) == sha256(stage3)), and install into target/{temzunari,temzunari-lsp}
+# (sha256(stage2) == sha256(stage3)), and install into target/{temzunari,temzunari-lsp,temzunari-verify}
 ./scripts/bootstrap.sh
 
 # Compile and run an example (Linux x86-64, zero libc / zero external linker)
@@ -20,8 +20,8 @@ A personal hobby programming language and **100% self-hosted**, zero-dependency 
 ./target/temzunari compile e2e/hello/hello.tmznr --emit=ir
 ./target/temzunari compile e2e/hello/hello.tmznr --emit=asm
 
-# Run the full self-hosted verification suite (3-stage fixed point, 13 packages, E2E, security/debug gates, examples/tmz-kvs)
-./scripts/verify-all.sh
+# Run the full Pure-Temzunari verification suite (AST guardrails, 14 packages, E2E x 3 modes, ELF64/DWARF5/SFrameV3/CET/RELRO gates, examples/tmz-kvs, fuzz)
+./target/temzunari-verify --prebuilt-bin ./target/temzunari --prebuilt-lsp ./target/temzunari-lsp
 
 # Run examples/tmz-kvs tests & benchmarks
 ./target/temzunari test examples/tmz-kvs --mode=release-safe
@@ -30,6 +30,7 @@ A personal hobby programming language and **100% self-hosted**, zero-dependency 
 
 ## Documentation & Security
 
+- [Language Specification (EN / JA)](./docs/spec/README.md) — Normative bilingual specification covering lexical/EBNF grammar, type & capability system, MIR/ABI/ELF64, core semantics & runtime traps, and diagnostics
 - [Artifact Verification Guide](./VERIFY.md) — SLSA Build provenance, offline Minisign signatures, stage0 bootstrap verification, and reproducible builds
 - [Security Policy](./SECURITY.md) — Supply-chain trust model, active signing key, and vulnerability reporting
 

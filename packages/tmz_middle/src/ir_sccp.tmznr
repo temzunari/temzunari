@@ -1,0 +1,613 @@
+//! Wegman & Zadeck (ACM TOPLAS 1991) Sparse Conditional Constant Propagation (SCCP).
+//! Uses a CSR Def-Use dual worklist (`cfg_wl` + `ssa_wl`) over the height-2 constant lattice
+//! (`TOP -> CONST -> BOT`) so propagation converges to the exact least fixed point in strict
+//! O(V + E) time without arbitrary iteration caps or function-size bailouts.
+
+import std.collections;
+import std.mem;
+import std.result;
+import std.testing;
+import tmz_front;
+import tmz_middle.ir;
+import tmz_middle.ir_opt;
+
+const SCCP_TOP: UInt8 = 0u8;
+const SCCP_CONST: UInt8 = 1u8;
+const SCCP_BOT: UInt8 = 2u8;
+const USER_TERM_BIT: UInt32 = 0x80000000u32;
+const NO_BB: UInt32 = 0xffffffffu32;
+
+type SccpVal struct {
+    st: UInt8
+    val: UInt64
+}
+
+type SccpCsr struct {
+    offsets: collections.Vec<USize>
+    users: collections.Vec<UInt32>
+}
+
+implement SccpCsr {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.offsets.deinit(alloc: alloc);
+        self.users.deinit(alloc: alloc);
+    }
+}
+
+function sccp_meet(st_a: UInt8, va: UInt64, st_b: UInt8, vb: UInt64): SccpVal {
+    if (st_a == SCCP_TOP) { return SccpVal(st: st_b, val: vb); }
+    if (st_b == SCCP_TOP) { return SccpVal(st: st_a, val: va); }
+    if (st_a == SCCP_CONST && st_b == SCCP_CONST && va == vb) {
+        return SccpVal(st: SCCP_CONST, val: va);
+    }
+    return SccpVal(st: SCCP_BOT, val: 0u64);
+}
+
+function sccp_eval_icmp(pred: ir.CmpPred, aty: ir.IrTy, va: UInt64, vb: UInt64): SccpVal {
+    const abw = aty.size_bytes() * 8u64;
+    if (abw != 8u64 && abw != 16u64 && abw != 32u64 && abw != 64u64) {
+        return SccpVal(st: SCCP_BOT, val: 0u64);
+    }
+    const amask = ir_opt.ir_ty_bit_mask(ty: aty);
+    const ua = va & amask;
+    const ub = vb & amask;
+    const shift_se: UInt64 = if (abw < 64u64) { 64u64 - abw } else { 0u64 };
+    const sa = Int64.bit_cast(value: ua << shift_se) >> shift_se;
+    const sb = Int64.bit_cast(value: ub << shift_se) >> shift_se;
+    const ok: Bool = switch (pred) {
+        case .Eq: ua == ub
+        case .Ne: ua != ub
+        case .ULt: ua < ub
+        case .ULe: ua <= ub
+        case .UGt: ua > ub
+        case .UGe: ua >= ub
+        case .SLt: sa < sb
+        case .SLe: sa <= sb
+        case .SGt: sa > sb
+        case .SGe: sa >= sb
+    };
+    return SccpVal(st: SCCP_CONST, val: if (ok) { 1u64 } else { 0u64 });
+}
+
+function sccp_eval_bin(op: ir.IrOp, ty: ir.IrTy, va_raw: UInt64, vb_raw: UInt64): SccpVal {
+    const va = ir_opt.mask_ir_int(val: va_raw, ty: ty);
+    const vb = ir_opt.mask_ir_int(val: vb_raw, ty: ty);
+    switch (op) {
+        case .Add(_, _): { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: va.wrapping_add(other: vb), ty: ty)); }
+        case .Sub(_, _): { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: va.wrapping_sub(other: vb), ty: ty)); }
+        case .Mul(_, _): { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: va.wrapping_mul(other: vb), ty: ty)); }
+        case .And(_, _): { return SccpVal(st: SCCP_CONST, val: va & vb); }
+        case .Or(_, _): { return SccpVal(st: SCCP_CONST, val: va | vb); }
+        case .Xor(_, _): { return SccpVal(st: SCCP_CONST, val: va ^ vb); }
+        case .Shl(_, _): {
+            const bw = ty.size_bytes() * 8u64;
+            if (bw > 0u64 && vb < bw) { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: va << vb, ty: ty)); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .LShr(_, _): {
+            const bw = ty.size_bytes() * 8u64;
+            if (bw > 0u64 && vb < bw) { return SccpVal(st: SCCP_CONST, val: va >> vb); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .AShr(_, _): {
+            const bw = ty.size_bytes() * 8u64;
+            if ((bw == 8u64 || bw == 16u64 || bw == 32u64 || bw == 64u64) && vb < bw) {
+                const sh = 64u64 - bw;
+                const sx = Int64.bit_cast(value: va << sh) >> sh;
+                return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: UInt64.bit_cast(value: sx >> vb), ty: ty));
+            }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .UDiv(_, _): {
+            if (vb != 0u64) { return SccpVal(st: SCCP_CONST, val: va / vb); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .URem(_, _): {
+            if (vb != 0u64) { return SccpVal(st: SCCP_CONST, val: va % vb); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        default: { return SccpVal(st: SCCP_BOT, val: 0u64); }
+    }
+}
+
+function sccp_eval_unary_or_cast(
+    inst: ir.IrInst,
+    insts: []const ir.IrInst,
+    lat_st: []const UInt8,
+    lat_val: []const UInt64,
+): SccpVal {
+    switch (inst.op) {
+        case .Neg(a: a): {
+            const sa = lat_st[USize(value: a)];
+            if (sa == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sa == SCCP_CONST) { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: (0u64).wrapping_sub(other: lat_val[USize(value: a)]), ty: inst.ty)); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .BitNot(a: a): {
+            const sa = lat_st[USize(value: a)];
+            if (sa == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sa == SCCP_CONST) { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: lat_val[USize(value: a)] ^ 0xffffffffffffffffu64, ty: inst.ty)); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .ZExt(a: a): {
+            const sa = lat_st[USize(value: a)];
+            if (sa == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sa == SCCP_CONST) { return SccpVal(st: SCCP_CONST, val: lat_val[USize(value: a)] & ir_opt.ir_ty_bit_mask(ty: insts[USize(value: a)].ty)); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .SExt(a: a): {
+            const sa = lat_st[USize(value: a)];
+            if (sa == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sa == SCCP_CONST) {
+                const aty = insts[USize(value: a)].ty;
+                const bw = aty.size_bytes() * 8u64;
+                if (bw == 8u64 || bw == 16u64 || bw == 32u64 || bw == 64u64) {
+                    const sh = 64u64 - bw;
+                    const sx = Int64.bit_cast(value: (lat_val[USize(value: a)] & ir_opt.ir_ty_bit_mask(ty: aty)) << sh) >> sh;
+                    return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: UInt64.bit_cast(value: sx), ty: inst.ty));
+                }
+            }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .Trunc(a: a): {
+            const sa = lat_st[USize(value: a)];
+            if (sa == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sa == SCCP_CONST) { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: lat_val[USize(value: a)], ty: inst.ty)); }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        default: { return SccpVal(st: SCCP_BOT, val: 0u64); }
+    }
+}
+
+function sccp_eval_inst(inst: ir.IrInst, insts: []const ir.IrInst, lat_st: []const UInt8, lat_val: []const UInt64): SccpVal {
+    switch (inst.op) {
+        case .ConstInt(val: v): { return SccpVal(st: SCCP_CONST, val: ir_opt.mask_ir_int(val: v, ty: inst.ty)); }
+        case .Copy(val: a): { return SccpVal(st: lat_st[USize(value: a)], val: lat_val[USize(value: a)]); }
+        case .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b),
+             .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b),
+             .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b),
+             .UDiv(a: a, b: b), .URem(a: a, b: b): {
+            const sa = lat_st[USize(value: a)];
+            const sb = lat_st[USize(value: b)];
+            if (sa == SCCP_TOP || sb == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sa == SCCP_CONST && sb == SCCP_CONST) {
+                return sccp_eval_bin(op: inst.op, ty: inst.ty, va_raw: lat_val[USize(value: a)], vb_raw: lat_val[USize(value: b)]);
+            }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .Neg(_), .BitNot(_), .ZExt(_), .SExt(_), .Trunc(_): {
+            return sccp_eval_unary_or_cast(inst: inst, insts: insts, lat_st: lat_st, lat_val: lat_val);
+        }
+        case .ICmp(pred: p, a: a, b: b): {
+            const sa = lat_st[USize(value: a)];
+            const sb = lat_st[USize(value: b)];
+            if (sa == SCCP_TOP || sb == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sa == SCCP_CONST && sb == SCCP_CONST) {
+                return sccp_eval_icmp(pred: p, aty: insts[USize(value: a)].ty, va: lat_val[USize(value: a)], vb: lat_val[USize(value: b)]);
+            }
+            return SccpVal(st: SCCP_BOT, val: 0u64);
+        }
+        case .Select(cond: c, tval: tv, fval: fv): {
+            const sc = lat_st[USize(value: c)];
+            if (sc == SCCP_TOP) { return SccpVal(st: SCCP_TOP, val: 0u64); }
+            if (sc == SCCP_CONST) {
+                const cm = lat_val[USize(value: c)] & ir_opt.ir_ty_bit_mask(ty: insts[USize(value: c)].ty);
+                const chosen = if (cm != 0u64) { tv } else { fv };
+                return SccpVal(st: lat_st[USize(value: chosen)], val: lat_val[USize(value: chosen)]);
+            }
+            return sccp_meet(st_a: lat_st[USize(value: tv)], va: lat_val[USize(value: tv)], st_b: lat_st[USize(value: fv)], vb: lat_val[USize(value: fv)]);
+        }
+        default: { return SccpVal(st: SCCP_BOT, val: 0u64); }
+    }
+}
+
+function count_val_use(counts: *collections.Vec<USize>, ni: USize, v: UInt32) {
+    const vu = USize(value: v);
+    if (v != ir.NO_VAL && vu < ni) {
+        _ = counts.set(index: vu, value: counts.as_slice()[vu] + 1usize);
+    }
+}
+
+function record_val_use(cur: *collections.Vec<USize>, users: *collections.Vec<UInt32>, ni: USize, v: UInt32, user_id: UInt32) {
+    const vu = USize(value: v);
+    if (v != ir.NO_VAL && vu < ni) {
+        const pos = cur.as_slice()[vu];
+        _ = cur.set(index: vu, value: pos + 1usize);
+        _ = users.set(index: pos, value: user_id);
+    }
+}
+
+function count_inst_and_term_uses(f: *const ir.IrFunc, def_bb: *collections.Vec<UInt32>, counts: *collections.Vec<USize>) {
+    const nb = f.blocks.len();
+    const ni = f.insts.len();
+    const ap = f.arg_pool.as_slice();
+    var bi = 0usize;
+    for (bi < nb) {
+        const blk = &f.blocks.as_slice()[bi];
+        const bbu = UInt32.truncate(value: bi);
+        for (const pv in blk.params.as_slice()) {
+            if (USize(value: pv) < ni) { _ = def_bb.set(index: USize(value: pv), value: bbu); }
+        }
+        for (const vi in blk.insts.as_slice()) {
+            const vu = USize(value: vi);
+            if (vu >= ni) { continue; }
+            _ = def_bb.set(index: vu, value: bbu);
+            const inst = f.insts.as_slice()[vu];
+            if (inst.dead) { continue; }
+            const u = ir.op_uses(op: inst.op);
+            var k = 0usize;
+            for (k < USize(value: u.count)) { count_val_use(counts: counts, ni: ni, v: u.vals[k]); k++; }
+            if (u.has_arg_range) {
+                var ai = 0usize;
+                for (ai < USize(value: u.arg_range.count)) {
+                    count_val_use(counts: counts, ni: ni, v: ap[USize(value: u.arg_range.start) + ai]);
+                    ai++;
+                }
+            }
+        }
+        switch (blk.term) {
+            case .Jmp(target: _, args: ar): {
+                var ai = 0usize;
+                for (ai < USize(value: ar.count)) { count_val_use(counts: counts, ni: ni, v: ap[USize(value: ar.start) + ai]); ai++; }
+            }
+            case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+                count_val_use(counts: counts, ni: ni, v: c);
+                var ai = 0usize;
+                for (ai < USize(value: ta.count)) { count_val_use(counts: counts, ni: ni, v: ap[USize(value: ta.start) + ai]); ai++; }
+                ai = 0usize;
+                for (ai < USize(value: ea.count)) { count_val_use(counts: counts, ni: ni, v: ap[USize(value: ea.start) + ai]); ai++; }
+            }
+            default: {}
+        }
+        bi++;
+    }
+}
+
+function fill_inst_and_term_uses(f: *const ir.IrFunc, cur: *collections.Vec<USize>, users: *collections.Vec<UInt32>) {
+    const nb = f.blocks.len();
+    const ni = f.insts.len();
+    const ap = f.arg_pool.as_slice();
+    var bi = 0usize;
+    for (bi < nb) {
+        const blk = &f.blocks.as_slice()[bi];
+        for (const vi in blk.insts.as_slice()) {
+            const vu = USize(value: vi);
+            if (vu >= ni || f.insts.as_slice()[vu].dead) { continue; }
+            const u = ir.op_uses(op: f.insts.as_slice()[vu].op);
+            var k = 0usize;
+            for (k < USize(value: u.count)) { record_val_use(cur: cur, users: users, ni: ni, v: u.vals[k], user_id: vi); k++; }
+            if (u.has_arg_range) {
+                var ai = 0usize;
+                for (ai < USize(value: u.arg_range.count)) {
+                    record_val_use(cur: cur, users: users, ni: ni, v: ap[USize(value: u.arg_range.start) + ai], user_id: vi);
+                    ai++;
+                }
+            }
+        }
+        const term_uid = USER_TERM_BIT | UInt32.truncate(value: bi);
+        switch (blk.term) {
+            case .Jmp(target: _, args: ar): {
+                var ai = 0usize;
+                for (ai < USize(value: ar.count)) { record_val_use(cur: cur, users: users, ni: ni, v: ap[USize(value: ar.start) + ai], user_id: term_uid); ai++; }
+            }
+            case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+                record_val_use(cur: cur, users: users, ni: ni, v: c, user_id: term_uid);
+                var ai = 0usize;
+                for (ai < USize(value: ta.count)) { record_val_use(cur: cur, users: users, ni: ni, v: ap[USize(value: ta.start) + ai], user_id: term_uid); ai++; }
+                ai = 0usize;
+                for (ai < USize(value: ea.count)) { record_val_use(cur: cur, users: users, ni: ni, v: ap[USize(value: ea.start) + ai], user_id: term_uid); ai++; }
+            }
+            default: {}
+        }
+        bi++;
+    }
+}
+
+function build_sccp_csr(
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+    def_bb: *collections.Vec<UInt32>,
+): result.Result<SccpCsr, mem.AllocError> {
+    const ni = f.insts.len();
+    var counts = collections.vec_empty<USize>();
+    defer counts.deinit(alloc: alloc);
+    _ = counts.resize(alloc: alloc, new_len: ni, fill: 0usize)?;
+    count_inst_and_term_uses(f: f, def_bb: def_bb, counts: &counts);
+
+    var offsets = collections.vec_empty<USize>();
+    errdefer offsets.deinit(alloc: alloc);
+    _ = offsets.resize(alloc: alloc, new_len: ni + 1usize, fill: 0usize)?;
+    var total = 0usize;
+    var i = 0usize;
+    for (i < ni) {
+        _ = offsets.set(index: i, value: total);
+        total += counts.as_slice()[i];
+        i++;
+    }
+    _ = offsets.set(index: ni, value: total);
+
+    var cur = collections.vec_empty<USize>();
+    defer cur.deinit(alloc: alloc);
+    _ = cur.extend_from_slice(alloc: alloc, slice: offsets.as_slice())?;
+
+    var users = collections.vec_empty<UInt32>();
+    errdefer users.deinit(alloc: alloc);
+    _ = users.resize(alloc: alloc, new_len: total, fill: 0u32)?;
+    fill_inst_and_term_uses(f: f, cur: &cur, users: &users);
+    return .Ok(SccpCsr(offsets: offsets, users: users));
+}
+
+function sccp_visit_inst(
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+    vi: USize,
+    lat_st: *collections.Vec<UInt8>,
+    lat_val: *collections.Vec<UInt64>,
+    ssa_wl: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const inst = f.insts.as_slice()[vi];
+    if (inst.dead) { return .Ok(()); }
+    const old_st = lat_st.as_slice()[vi];
+    if (old_st == SCCP_BOT) { return .Ok(()); }
+    const res = sccp_eval_inst(inst: inst, insts: f.insts.as_slice(), lat_st: lat_st.as_slice(), lat_val: lat_val.as_slice());
+    const met = sccp_meet(st_a: old_st, va: lat_val.as_slice()[vi], st_b: res.st, vb: res.val);
+    if (met.st != old_st || (met.st == SCCP_CONST && met.val != lat_val.as_slice()[vi])) {
+        _ = lat_st.set(index: vi, value: met.st);
+        _ = lat_val.set(index: vi, value: met.val);
+        _ = ssa_wl.push(alloc: alloc, value: UInt32.truncate(value: vi))?;
+    }
+    return .Ok(());
+}
+
+function sccp_propagate_edge(
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+    tgt: UInt32,
+    ar: tmz_front.ast.IdxRange,
+    exec_bb: *collections.Vec<Bool>,
+    lat_st: *collections.Vec<UInt8>,
+    lat_val: *collections.Vec<UInt64>,
+    cfg_wl: *collections.Vec<UInt32>,
+    ssa_wl: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const tu = USize(value: tgt);
+    if (tu >= f.blocks.len()) { return .Ok(()); }
+    if (!exec_bb.as_slice()[tu]) {
+        _ = exec_bb.set(index: tu, value: true);
+        _ = cfg_wl.push(alloc: alloc, value: tgt)?;
+    }
+    const tparams = f.blocks.as_slice()[tu].params.as_slice();
+    const ap = f.arg_pool.as_slice();
+    var k = 0usize;
+    for (k < USize(value: ar.count) && k < len(value: tparams)) {
+        const av = USize(value: ap[USize(value: ar.start) + k]);
+        const pv = USize(value: tparams[k]);
+        const old_st = lat_st.as_slice()[pv];
+        if (old_st != SCCP_BOT && av < f.insts.len()) {
+            const m = sccp_meet(st_a: old_st, va: lat_val.as_slice()[pv], st_b: lat_st.as_slice()[av], vb: lat_val.as_slice()[av]);
+            if (m.st != old_st || (m.st == SCCP_CONST && m.val != lat_val.as_slice()[pv])) {
+                _ = lat_st.set(index: pv, value: m.st);
+                _ = lat_val.set(index: pv, value: m.val);
+                _ = ssa_wl.push(alloc: alloc, value: UInt32.truncate(value: pv))?;
+            }
+        }
+        k++;
+    }
+    return .Ok(());
+}
+
+function sccp_visit_term(
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+    bi: USize,
+    exec_bb: *collections.Vec<Bool>,
+    lat_st: *collections.Vec<UInt8>,
+    lat_val: *collections.Vec<UInt64>,
+    cfg_wl: *collections.Vec<UInt32>,
+    ssa_wl: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    if (bi >= f.blocks.len() || !exec_bb.as_slice()[bi]) { return .Ok(()); }
+    switch (f.blocks.as_slice()[bi].term) {
+        case .Jmp(target: tgt, args: ar): {
+            sccp_propagate_edge(alloc: alloc, f: f, tgt: tgt, ar: ar, exec_bb: exec_bb, lat_st: lat_st, lat_val: lat_val, cfg_wl: cfg_wl, ssa_wl: ssa_wl)?;
+        }
+        case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+            const cu = USize(value: c);
+            if (cu >= f.insts.len()) { return .Ok(()); }
+            const sc = lat_st.as_slice()[cu];
+            if (sc == SCCP_TOP) { return .Ok(()); }
+            const cm = lat_val.as_slice()[cu] & ir_opt.ir_ty_bit_mask(ty: f.insts.as_slice()[cu].ty);
+            if (sc != SCCP_CONST || cm != 0u64) {
+                sccp_propagate_edge(alloc: alloc, f: f, tgt: tb, ar: ta, exec_bb: exec_bb, lat_st: lat_st, lat_val: lat_val, cfg_wl: cfg_wl, ssa_wl: ssa_wl)?;
+            }
+            if (sc != SCCP_CONST || cm == 0u64) {
+                sccp_propagate_edge(alloc: alloc, f: f, tgt: eb, ar: ea, exec_bb: exec_bb, lat_st: lat_st, lat_val: lat_val, cfg_wl: cfg_wl, ssa_wl: ssa_wl)?;
+            }
+        }
+        default: {}
+    }
+    return .Ok(());
+}
+
+function sccp_commit_folds(
+    f: *ir.IrFunc,
+    def_bb: []const UInt32,
+    exec_bb: []const Bool,
+    lat_st: []const UInt8,
+    lat_val: []const UInt64,
+): USize {
+    var folds = 0usize;
+    const ni = f.insts.len();
+    var i = 0usize;
+    for (i < ni) {
+        const bbid = def_bb[i];
+        if (bbid != NO_BB && exec_bb[USize(value: bbid)] && lat_st[i] == SCCP_CONST) {
+            const inst = f.insts.as_slice()[i];
+            const foldable_ty = (inst.ty is .I8) || (inst.ty is .I16) || (inst.ty is .I32) || (inst.ty is .I64);
+            if (!inst.dead && !(inst.op is .ConstInt(_)) && !(inst.op is .BlockParam(_, _)) && !(inst.op is .FuncParam(_)) && foldable_ty) {
+                if let .Some(ip) = f.insts.get_mut_ptr(index: i) {
+                    ip.op = .ConstInt(val: lat_val[i]);
+                    folds++;
+                }
+            }
+        }
+        i++;
+    }
+    const nb = f.blocks.len();
+    var bi = 0usize;
+    for (bi < nb) {
+        if (exec_bb[bi]) {
+            if let .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea) = f.blocks.as_slice()[bi].term {
+                const cu = USize(value: c);
+                if (cu < ni && lat_st[cu] == SCCP_CONST) {
+                    const cm = lat_val[cu] & ir_opt.ir_ty_bit_mask(ty: f.insts.as_slice()[cu].ty);
+                    if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+                        bp.term = if (cm != 0u64) { ir.IrTerm.Jmp(target: tb, args: ta) } else { ir.IrTerm.Jmp(target: eb, args: ea) };
+                        folds++;
+                    }
+                }
+            }
+        }
+        bi++;
+    }
+    return folds;
+}
+
+/// Runs full-convergence Wegman & Zadeck CSR-worklist SCCP on `f`.
+public function pass_sccp(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    const nb = f.blocks.len();
+    const ni = f.insts.len();
+    if (nb == 0usize || ni == 0usize) { return .Ok(0usize); }
+
+    var def_bb = collections.vec_empty<UInt32>();
+    defer def_bb.deinit(alloc: alloc);
+    _ = def_bb.resize(alloc: alloc, new_len: ni, fill: NO_BB)?;
+    var csr = build_sccp_csr(alloc: alloc, f: f, def_bb: &def_bb)?;
+    defer csr.deinit(alloc: alloc);
+
+    var lat_st = collections.vec_empty<UInt8>();
+    defer lat_st.deinit(alloc: alloc);
+    _ = lat_st.resize(alloc: alloc, new_len: ni, fill: SCCP_TOP)?;
+
+    var lat_val = collections.vec_empty<UInt64>();
+    defer lat_val.deinit(alloc: alloc);
+    _ = lat_val.resize(alloc: alloc, new_len: ni, fill: 0u64)?;
+
+    var exec_bb = collections.vec_empty<Bool>();
+    defer exec_bb.deinit(alloc: alloc);
+    _ = exec_bb.resize(alloc: alloc, new_len: nb, fill: false)?;
+
+    var cfg_wl = collections.vec_empty<UInt32>();
+    defer cfg_wl.deinit(alloc: alloc);
+    var ssa_wl = collections.vec_empty<UInt32>();
+    defer ssa_wl.deinit(alloc: alloc);
+
+    for (const pv in f.blocks.as_slice()[0usize].params.as_slice()) {
+        if (USize(value: pv) < ni) { _ = lat_st.set(index: USize(value: pv), value: SCCP_BOT); }
+    }
+    _ = exec_bb.set(index: 0usize, value: true);
+    _ = cfg_wl.push(alloc: alloc, value: 0u32)?;
+
+    var cfg_head = 0usize;
+    var ssa_head = 0usize;
+    for (cfg_head < cfg_wl.len() || ssa_head < ssa_wl.len()) {
+        for (cfg_head < cfg_wl.len()) {
+            const bi = USize(value: cfg_wl.as_slice()[cfg_head]);
+            cfg_head++;
+            const binsts = f.blocks.as_slice()[bi].insts.as_slice();
+            var ii = 0usize;
+            for (ii < len(value: binsts)) {
+                sccp_visit_inst(alloc: alloc, f: f, vi: USize(value: binsts[ii]), lat_st: &lat_st, lat_val: &lat_val, ssa_wl: &ssa_wl)?;
+                ii++;
+            }
+            sccp_visit_term(alloc: alloc, f: f, bi: bi, exec_bb: &exec_bb, lat_st: &lat_st, lat_val: &lat_val, cfg_wl: &cfg_wl, ssa_wl: &ssa_wl)?;
+        }
+        for (ssa_head < ssa_wl.len()) {
+            const vid = USize(value: ssa_wl.as_slice()[ssa_head]);
+            ssa_head++;
+            var ui = csr.offsets.as_slice()[vid];
+            const uend = csr.offsets.as_slice()[vid + 1usize];
+            for (ui < uend) {
+                const uid = csr.users.as_slice()[ui];
+                if ((uid & USER_TERM_BIT) != 0u32) {
+                    sccp_visit_term(alloc: alloc, f: f, bi: USize(value: uid & (~USER_TERM_BIT)), exec_bb: &exec_bb, lat_st: &lat_st, lat_val: &lat_val, cfg_wl: &cfg_wl, ssa_wl: &ssa_wl)?;
+                } else {
+                    const uvi = USize(value: uid);
+                    const ubb = def_bb.as_slice()[uvi];
+                    if (ubb != NO_BB && exec_bb.as_slice()[USize(value: ubb)]) {
+                        sccp_visit_inst(alloc: alloc, f: f, vi: uvi, lat_st: &lat_st, lat_val: &lat_val, ssa_wl: &ssa_wl)?;
+                    }
+                }
+                ui++;
+            }
+        }
+    }
+
+    return .Ok(sccp_commit_folds(f: f, def_bb: def_bb.as_slice(), exec_bb: exec_bb.as_slice(), lat_st: lat_st.as_slice(), lat_val: lat_val.as_slice()));
+}
+
+@test
+function test_sccp_deep_24_step_loop_chain_does_not_miscompile(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    // Construct a 24-register shift loop: s0..s23 start at 0, and on iteration 1 `s0` becomes `param(x)`,
+    // cascading `SCCP_BOT` down `s1..s23` over 24 back-edge hops (> old 16-round limit!).
+    var f = ir.IrFunc.init(alloc: alloc, link_name: "deep24", ret_ty: .I64).expect(message: "fn");
+    defer f.deinit(alloc: alloc);
+    _ = f.param_tys.push(alloc: alloc, value: .I64).expect(message: "pty");
+    const b_entry = f.add_block(alloc: alloc).expect(message: "b0");
+    const b_loop = f.add_block(alloc: alloc).expect(message: "b1");
+    const b_exit = f.add_block(alloc: alloc).expect(message: "b2");
+
+    const px = f.emit(alloc: alloc, bb: b_entry, ty: .I64, op: .FuncParam(param_idx: 0u32)).expect(message: "px");
+    const z0 = f.emit(alloc: alloc, bb: b_entry, ty: .I64, op: .ConstInt(val: 0u64)).expect(message: "z0");
+    const c_lim = f.emit(alloc: alloc, bb: b_entry, ty: .I64, op: .ConstInt(val: 30u64)).expect(message: "lim");
+    const c_one = f.emit(alloc: alloc, bb: b_entry, ty: .I64, op: .ConstInt(val: 1u64)).expect(message: "one");
+
+    // 25 BlockParams on b_loop: [iter, s0..s23]
+    var init_args: [25usize]UInt32;
+    init_args[0usize] = z0;
+    var p_vals: [25usize]UInt32;
+    var k = 0usize;
+    for (k < 25usize) {
+        if (k > 0usize) { init_args[k] = z0; }
+        const bp = f.emit(alloc: alloc, bb: b_loop, ty: .I64, op: .BlockParam(block_id: b_loop, param_idx: UInt32.truncate(value: k))).expect(message: "bp");
+        p_vals[k] = bp;
+        if let .Some(lb) = f.blocks.get_mut_ptr(index: USize(value: b_loop)) {
+            _ = lb.params.push(alloc: alloc, value: bp).expect(message: "push_bp");
+        }
+        k++;
+    }
+    const r_init = f.push_args(alloc: alloc, vals: init_args[0usize:25usize]).expect(message: "r_init");
+    if let .Some(eb) = f.blocks.get_mut_ptr(index: USize(value: b_entry)) {
+        eb.term = .Jmp(target: b_loop, args: r_init);
+    }
+
+    const next_iter = f.emit(alloc: alloc, bb: b_loop, ty: .I64, op: .Add(a: p_vals[0usize], b: c_one)).expect(message: "ni");
+    const cond = f.emit(alloc: alloc, bb: b_loop, ty: .I8, op: .ICmp(pred: .ULt, a: next_iter, b: c_lim)).expect(message: "cmp");
+    var back_args: [25usize]UInt32;
+    back_args[0usize] = next_iter;
+    back_args[1usize] = px; // dynamic FuncParam enters s0 and shifts through s1..s23 over 24 iterations
+    k = 2usize;
+    for (k < 25usize) {
+        back_args[k] = p_vals[k - 1usize];
+        k++;
+    }
+    const r_back = f.push_args(alloc: alloc, vals: back_args[0usize:25usize]).expect(message: "r_back");
+    var empty_a: [0usize]UInt32 = [0usize]UInt32{};
+    const r_none = f.push_args(alloc: alloc, vals: empty_a[0usize:0usize]).expect(message: "r_none");
+    if let .Some(lb) = f.blocks.get_mut_ptr(index: USize(value: b_loop)) {
+        lb.term = .Br(cond: cond, then_bb: b_loop, then_args: r_back, else_bb: b_exit, else_args: r_none);
+    }
+    const res_add = f.emit(alloc: alloc, bb: b_exit, ty: .I64, op: .Add(a: p_vals[24usize], b: c_one)).expect(message: "add24");
+    if let .Some(xb) = f.blocks.get_mut_ptr(index: USize(value: b_exit)) {
+        xb.term = .Ret(val: res_add, val2: ir.NO_VAL);
+    }
+
+    _ = pass_sccp(alloc: alloc, f: &f).expect(message: "sccp");
+    // `res_add` uses `s23` (`p_vals[24]`), which depends on runtime `px` after 24 iterations;
+    // it MUST NOT be folded to `ConstInt(1)`!
+    testing.expect_true(
+        cond: !(f.insts.as_slice()[USize(value: res_add)].op is .ConstInt(_)),
+        message: "24-step loop-carried chain must converge to BOT, not miscompile to ConstInt",
+    );
+}

@@ -1,0 +1,753 @@
+//! Typed MIR Mutant Schemata execution engine (`temzunari mutate`).
+//! Compiles a single Meta-Mutant test harness (`opts.inject_mutants = true`), verifies
+//! baseline pass + timing (`mutant_id == 0`), evaluates all `1..=M` mutants in parallel
+//! with short-circuit first-failure termination and timeout enforcement, and computes
+//! the Mutation Score against `--min-score`.
+
+import builtin;
+import std.collections;
+import std.fs;
+import std.heap;
+import std.io;
+import std.mem;
+import std.path;
+import std.result;
+import std.slices;
+import std.testing;
+import std.thread;
+import std.time;
+import tmz_driver;
+import tmz_middle;
+import tmz_testrunner.discover;
+import tmz_testrunner.runner_util;
+
+public type MutateOptions struct {
+    public filter: collections.String
+    public min_score_tenths: UInt64
+    public max_mutants: USize
+    public allow_legacy_tests: Bool
+    public json_output: Bool
+    public quiet: Bool
+    public verbose: Bool
+    public std_dir: collections.String
+    public timeout_ms: UInt64
+    public jobs: USize
+}
+
+implement MutateOptions {
+    public function init(): MutateOptions {
+        return MutateOptions(
+            filter: collections.String.init(),
+            min_score_tenths: 0u64,
+            max_mutants: 0usize,
+            allow_legacy_tests: false,
+            json_output: false,
+            quiet: false,
+            verbose: false,
+            std_dir: collections.String.init(),
+            timeout_ms: 0u64,
+            jobs: 0usize,
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.filter.deinit(alloc: alloc);
+        self.std_dir.deinit(alloc: alloc);
+    }
+}
+
+public type MutateSummary struct {
+    public total: USize
+    public killed: USize
+    public timed_out: USize
+    public survived: USize
+    public score_tenths: UInt64
+    public threshold_ok: Bool
+    public baseline_ok: Bool
+    public report: collections.String
+}
+
+implement MutateSummary {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.report.deinit(alloc: alloc);
+    }
+}
+
+type MutTestEntry struct {
+    item_idx: USize
+    param_name: collections.String
+    mod_import: collections.String
+}
+
+implement MutTestEntry {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.param_name.deinit(alloc: alloc);
+        self.mod_import.deinit(alloc: alloc);
+    }
+}
+
+type MutantExecSlot struct {
+    bin_path: []const Byte
+    id_str: [24usize]Byte
+    id_len: USize
+    timeout_ms: UInt64
+    outcome: UInt8 // 0=survived, 1=killed, 2=timeout
+}
+
+type MutantPoolCtx struct {
+    slots_addr: USize
+    count: USize
+    next_idx: UInt64
+}
+
+function mutant_exec_one(slot: *MutantExecSlot) {
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+    var pa = heap.PageAllocator.init();
+    const w_alloc = pa.allocator();
+    var args: [1usize][]const Byte = [1usize][]const Byte{slot.id_str[0usize:slot.id_len]};
+    switch (runner_util.run_bin_args_with_timeout(
+        ctx: real_io,
+        alloc: w_alloc,
+        bin_path: slot.bin_path,
+        extra_args: args[0usize:1usize],
+        timeout_ms: slot.timeout_ms,
+    )) {
+        case .Ok(value: o): {
+            var ov = o;
+            defer ov.stdout.deinit(alloc: w_alloc);
+            defer ov.stderr.deinit(alloc: w_alloc);
+            if (ov.timed_out) {
+                slot.outcome = 2u8;
+            } else if (!ov.status.success()) {
+                slot.outcome = 1u8;
+            } else {
+                slot.outcome = 0u8;
+            }
+        }
+        case .Err(error: _): {
+            slot.outcome = 1u8;
+        }
+    }
+}
+
+function mutant_pool_worker(arg: USize) {
+    const p_mp = builtin.ptr_from_addr<MutantPoolCtx>(addr: arg);
+    var pool: *MutantPoolCtx = &p_mp[0usize];
+    const slots_mp = builtin.ptr_from_addr<MutantExecSlot>(addr: pool.slots_addr);
+    for (true) {
+        const idx_u64 = builtin.atomic_rmw_add<UInt64>(ptr: &pool.next_idx, value: 1u64, order: builtin.AtomicOrder.AcqRel);
+        const idx = USize.truncate(value: idx_u64);
+        if (idx >= pool.count) {
+            return;
+        }
+        var slot: *MutantExecSlot = &slots_mp[idx];
+        mutant_exec_one(slot: slot);
+    }
+}
+
+function append_score_tenths(
+    out: *collections.String,
+    alloc: mem.Allocator,
+    tenths: UInt64,
+): result.Result<Void, mem.AllocError> {
+    runner_util.append_u64(out: out, alloc: alloc, val: tenths / 10u64)?;
+    _ = out.push_byte(alloc: alloc, b: '.')?;
+    runner_util.append_u64(out: out, alloc: alloc, val: tenths % 10u64)?;
+    return .Ok(());
+}
+
+function append_mut_harness_preamble(
+    out: *collections.String,
+    alloc: mem.Allocator,
+): result.Result<Void, mem.AllocError> {
+    _ = out.push_str(alloc: alloc, text: "import builtin as __tmznr_mut_builtin;\nimport std.heap as __tmznr_mut_heap;\nimport std.os as __tmznr_mut_os;\nimport std.start as __tmznr_mut_start;\nimport std.testing as __tmznr_mut_testing;\n")?;
+    return .Ok(());
+}
+
+function append_mut_parse_helper(
+    out: *collections.String,
+    alloc: mem.Allocator,
+): result.Result<Void, mem.AllocError> {
+    _ = out.push_str(alloc: alloc, text: "\nfunction __tmznr_mut_parse_u32(s: []const Byte): UInt32 {\n    var v = 0u32;\n    var i = 0usize;\n    for (i < len(value: s)) {\n        const b = s[i];\n        if (b < 48u8 || b > 57u8) { break; }\n        v = v * 10u32 + UInt32(value: b - 48u8);\n        i++;\n    }\n    return v;\n}\n\n")?;
+    _ = out.push_str(alloc: alloc, text: "function __tmznr_mut_wait_trap(child_pid: USize) {\n    var st = 0i32;\n    const st_ptr = __tmznr_mut_builtin.ptr_to_addr<Int32>(ptr: __tmznr_mut_builtin.multi_from_single<Int32>(ptr: &st));\n    _ = __tmznr_mut_os.syscall4(num: 61usize, a1: child_pid, a2: st_ptr, a3: 0usize, a4: 0usize);\n    const sig = st & 0x7fi32;\n    const is_trap = sig == 4i32 || sig == 5i32 || sig == 6i32 || sig == 7i32 || sig == 8i32 || sig == 11i32;\n    if (!is_trap) { _ = __tmznr_mut_os.syscall1(num: 231usize, a1: 1usize); }\n}\n\n")?;
+    return .Ok(());
+}
+
+function append_mut_test_call(
+    out: *collections.String,
+    alloc: mem.Allocator,
+    callee_prefix: []const Byte,
+    it: *const discover.DiscoveredItem,
+    param_name: []const Byte,
+    allow_legacy: Bool,
+): result.Result<Void, mem.AllocError> {
+    const pname = if (len(value: param_name) > 0usize) { param_name } else { "tc" };
+    if (it.kind is .ExpectTrap) {
+        _ = out.push_str(alloc: alloc, text: "    {\n        const __f = __tmznr_mut_os.syscall0(num: 57usize);\n        if (__f < 0isize) { _ = __tmznr_mut_os.syscall1(num: 231usize, a1: 2usize); }\n        if (__f == 0isize) {\n            _ = __tmznr_mut_os.syscall1(num: 3usize, a1: 2usize);\n")?;
+        if (it.takes_context) {
+            _ = out.push_str(alloc: alloc, text: "            var __pa = __tmznr_mut_heap.PageAllocator.init();\n            var __tc = __tmznr_mut_testing.TestContext.init(backing: __pa.allocator());\n            ")?;
+            _ = out.push_str(alloc: alloc, text: callee_prefix)?;
+            _ = out.push_str(alloc: alloc, text: it.name.as_bytes())?;
+            _ = out.push_byte(alloc: alloc, b: '(')?;
+            _ = out.push_str(alloc: alloc, text: pname)?;
+            _ = out.push_str(alloc: alloc, text: ": &__tc);\n            __tc.finish();\n")?;
+        } else {
+            _ = out.push_str(alloc: alloc, text: "            ")?;
+            _ = out.push_str(alloc: alloc, text: callee_prefix)?;
+            _ = out.push_str(alloc: alloc, text: it.name.as_bytes())?;
+            _ = out.push_str(alloc: alloc, text: "();\n")?;
+        }
+        _ = out.push_str(alloc: alloc, text: "            _ = __tmznr_mut_os.syscall1(num: 231usize, a1: 0usize);\n        } else {\n            __tmznr_mut_wait_trap(child_pid: USize.bit_cast(value: __f));\n        }\n    }\n")?;
+        return .Ok(());
+    }
+
+    _ = out.push_str(alloc: alloc, text: "    {\n")?;
+    if (it.takes_context) {
+        _ = out.push_str(alloc: alloc, text: "        var __pa = __tmznr_mut_heap.PageAllocator.init();\n        var __tc = __tmznr_mut_testing.TestContext.init(backing: __pa.allocator());\n        ")?;
+        _ = out.push_str(alloc: alloc, text: callee_prefix)?;
+        _ = out.push_str(alloc: alloc, text: it.name.as_bytes())?;
+        _ = out.push_byte(alloc: alloc, b: '(')?;
+        _ = out.push_str(alloc: alloc, text: pname)?;
+        _ = out.push_str(alloc: alloc, text: ": &__tc);\n        __tc.finish();\n")?;
+    } else if (allow_legacy) {
+        _ = out.push_str(alloc: alloc, text: "        ")?;
+        _ = out.push_str(alloc: alloc, text: callee_prefix)?;
+        _ = out.push_str(alloc: alloc, text: it.name.as_bytes())?;
+        _ = out.push_str(alloc: alloc, text: "();\n")?;
+    } else {
+        _ = out.push_str(alloc: alloc, text: "        __tmznr_mut_builtin.trap(message: \"ADR-11: @test requires *testing.TestContext\");\n")?;
+    }
+    _ = out.push_str(alloc: alloc, text: "    }\n")?;
+    return .Ok(());
+}
+
+function synthesize_meta_mutant_source(
+    alloc: mem.Allocator,
+    is_pkg: Bool,
+    raw_single_src: []const Byte,
+    all_items: []const discover.DiscoveredItem,
+    entries: []const MutTestEntry,
+    allow_legacy: Bool,
+): result.Result<collections.String, mem.AllocError> {
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+
+    var unique_mods = collections.vec_empty<[]const Byte>();
+    defer unique_mods.deinit(alloc: alloc);
+    var entry_aliases = collections.vec_empty<USize>();
+    defer entry_aliases.deinit(alloc: alloc);
+
+    if (is_pkg) {
+        append_mut_harness_preamble(out: &out, alloc: alloc)?;
+        var ei = 0usize;
+        for (ei < len(value: entries)) {
+            const mb = entries[ei].mod_import.as_bytes();
+            var midx = unique_mods.len();
+            var ui = 0usize;
+            for (ui < unique_mods.len()) {
+                if (unique_mods.as_slice()[ui] == mb) { midx = ui; break; }
+                ui++;
+            }
+            if (midx == unique_mods.len()) { _ = unique_mods.push(alloc: alloc, value: mb)?; }
+            _ = entry_aliases.push(alloc: alloc, value: midx)?;
+            ei++;
+        }
+        var ui = 0usize;
+        for (ui < unique_mods.len()) {
+            _ = out.push_str(alloc: alloc, text: "import ")?;
+            _ = out.push_str(alloc: alloc, text: unique_mods.as_slice()[ui])?;
+            _ = out.push_str(alloc: alloc, text: " as __tmznr_mm")?;
+            runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: ui))?;
+            _ = out.push_str(alloc: alloc, text: ";\n")?;
+            ui++;
+        }
+    } else {
+        const sb_end = discover.split_shebang(src: raw_single_src);
+        _ = out.push_str(alloc: alloc, text: raw_single_src[0usize:sb_end])?;
+        append_mut_harness_preamble(out: &out, alloc: alloc)?;
+        var stripped = discover.strip_main_function(alloc: alloc, src: raw_single_src[sb_end:len(value: raw_single_src)])?;
+        defer stripped.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: stripped.as_bytes())?;
+        _ = out.push_byte(alloc: alloc, b: '\n')?;
+    }
+
+    append_mut_parse_helper(out: &out, alloc: alloc)?;
+    _ = out.push_str(alloc: alloc, text: "function main() {\n    const __init = __tmznr_mut_start.get_init();\n    var __mid = 0u32;\n    if let .Some(a1) = __init.arg(index: 1usize) { __mid = __tmznr_mut_parse_u32(s: a1); }\n    __tmznr_mut_builtin.set_active_mutant_id(id: __mid);\n")?;
+
+    var ei = 0usize;
+    for (ei < len(value: entries)) {
+        const it = &all_items[entries[ei].item_idx];
+        var pref = collections.String.init();
+        defer pref.deinit(alloc: alloc);
+        if (is_pkg) {
+            _ = pref.push_str(alloc: alloc, text: "__tmznr_mm")?;
+            runner_util.append_u64(out: &pref, alloc: alloc, val: UInt64(value: entry_aliases.as_slice()[ei]))?;
+            _ = pref.push_byte(alloc: alloc, b: '.')?;
+        }
+        append_mut_test_call(
+            out: &out, alloc: alloc, callee_prefix: pref.as_bytes(),
+            it: it, param_name: entries[ei].param_name.as_bytes(), allow_legacy: allow_legacy,
+        )?;
+        ei++;
+    }
+    _ = out.push_str(alloc: alloc, text: "}\n")?;
+    return .Ok(out);
+}
+
+function format_mutate_report(
+    alloc: mem.Allocator,
+    opts: *const MutateOptions,
+    sites: []const tmz_middle.mir_mutate.MutantSite,
+    slots: []const MutantExecSlot,
+    killed: USize,
+    timed_out: USize,
+    survived: USize,
+    score_tenths: UInt64,
+    threshold_ok: Bool,
+): result.Result<collections.String, mem.AllocError> {
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    const total = len(value: sites);
+
+    if (opts.json_output) {
+        _ = out.push_str(alloc: alloc, text: "{\n  \"schema_version\": 1,\n  \"total\": ")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: total))?;
+        _ = out.push_str(alloc: alloc, text: ",\n  \"killed\": ")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: killed))?;
+        _ = out.push_str(alloc: alloc, text: ",\n  \"timed_out\": ")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: timed_out))?;
+        _ = out.push_str(alloc: alloc, text: ",\n  \"survived\": ")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: survived))?;
+        _ = out.push_str(alloc: alloc, text: ",\n  \"score_pct\": ")?;
+        append_score_tenths(out: &out, alloc: alloc, tenths: score_tenths)?;
+        _ = out.push_str(alloc: alloc, text: ",\n  \"threshold_ok\": ")?;
+        _ = out.push_str(alloc: alloc, text: if (threshold_ok) { "true" } else { "false" })?;
+        _ = out.push_str(alloc: alloc, text: ",\n  \"survived_mutants\": [")?;
+        var wrote = 0usize;
+        var i = 0usize;
+        for (i < total) {
+            if (slots[i].outcome == 0u8) {
+                const s = &sites[i];
+                if (wrote > 0usize) { _ = out.push_byte(alloc: alloc, b: ',')?; }
+                _ = out.push_str(alloc: alloc, text: "\n    {\"id\": ")?;
+                runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: s.id))?;
+                _ = out.push_str(alloc: alloc, text: ", \"file\": ")?;
+                runner_util.append_json_escaped(out: &out, alloc: alloc, s: s.file_path.as_bytes())?;
+                _ = out.push_str(alloc: alloc, text: ", \"line\": ")?;
+                runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: s.line))?;
+                _ = out.push_str(alloc: alloc, text: ", \"col\": ")?;
+                runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: s.col))?;
+                _ = out.push_str(alloc: alloc, text: ", \"func\": ")?;
+                runner_util.append_json_escaped(out: &out, alloc: alloc, s: s.func_name.as_bytes())?;
+                _ = out.push_str(alloc: alloc, text: ", \"mutation\": ")?;
+                runner_util.append_json_escaped(out: &out, alloc: alloc, s: s.desc.as_bytes())?;
+                _ = out.push_byte(alloc: alloc, b: '}')?;
+                wrote++;
+            }
+            i++;
+        }
+        if (wrote > 0usize) { _ = out.push_str(alloc: alloc, text: "\n  ")?; }
+        _ = out.push_str(alloc: alloc, text: "]\n}\n")?;
+        return .Ok(out);
+    }
+
+    var i = 0usize;
+    for (i < total) {
+        const s = &sites[i];
+        const oc = slots[i].outcome;
+        if (oc == 0u8 || (opts.verbose && !opts.quiet)) {
+            _ = out.push_str(alloc: alloc, text: if (oc == 0u8) { "  [SURVIVED] #" } else if (oc == 2u8) { "  [TIMEOUT]  #" } else { "  [KILLED]   #" })?;
+            runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: s.id))?;
+            _ = out.push_byte(alloc: alloc, b: ' ')?;
+            _ = out.push_str(alloc: alloc, text: s.file_path.as_bytes())?;
+            _ = out.push_byte(alloc: alloc, b: ':')?;
+            runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: s.line))?;
+            _ = out.push_byte(alloc: alloc, b: ':')?;
+            runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: s.col))?;
+            _ = out.push_str(alloc: alloc, text: " in `")?;
+            _ = out.push_str(alloc: alloc, text: s.func_name.as_bytes())?;
+            _ = out.push_str(alloc: alloc, text: "` (")?;
+            _ = out.push_str(alloc: alloc, text: s.desc.as_bytes())?;
+            _ = out.push_str(alloc: alloc, text: ")\n")?;
+        }
+        i++;
+    }
+
+    if (!opts.quiet || !threshold_ok) {
+        _ = out.push_str(alloc: alloc, text: "Mutation score: ")?;
+        append_score_tenths(out: &out, alloc: alloc, tenths: score_tenths)?;
+        _ = out.push_str(alloc: alloc, text: "% (")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: killed))?;
+        _ = out.push_str(alloc: alloc, text: " killed, ")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: timed_out))?;
+        _ = out.push_str(alloc: alloc, text: " timed out, ")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: survived))?;
+        _ = out.push_str(alloc: alloc, text: " survived / ")?;
+        runner_util.append_u64(out: &out, alloc: alloc, val: UInt64(value: total))?;
+        _ = out.push_str(alloc: alloc, text: " total)")?;
+        if (opts.min_score_tenths > 0u64) {
+            _ = out.push_str(alloc: alloc, text: if (threshold_ok) { " [PASS >= " } else { " [FAIL < " })?;
+            append_score_tenths(out: &out, alloc: alloc, tenths: opts.min_score_tenths)?;
+            _ = out.push_str(alloc: alloc, text: "%]")?;
+        }
+        _ = out.push_byte(alloc: alloc, b: '\n')?;
+    }
+    return .Ok(out);
+}
+
+function collect_mut_test_entries(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    filter: []const Byte,
+    all_items: []const discover.DiscoveredItem,
+    entries: *collections.Vec<MutTestEntry>,
+    pkg_root: *collections.String,
+    is_pkg_ptr: *Bool,
+): result.Result<Void, tmz_driver.DriverError> {
+    const empty_deps: [0usize]tmz_driver.PackageDep = [0usize]tmz_driver.PackageDep{};
+    var i = 0usize;
+    for (i < len(value: all_items)) {
+        const it = &all_items[i];
+        if ((it.kind is .Test || it.kind is .ExpectTrap) && !it.is_skipped) {
+            var disp = it.display_name(alloc: alloc)?;
+            const keep = runner_util.matches_filter(item: it, display: disp.as_bytes(), filter: filter);
+            disp.deinit(alloc: alloc);
+            if (keep) {
+                var raw_b = switch (fs.read_file(ctx: ctx, alloc: alloc, path: it.file_path.as_bytes())) {
+                    case .Ok(value: b): b
+                    case .Err(error: _): { return .Err(.IoError); }
+                };
+                defer raw_b.deinit(alloc: alloc);
+                var sig = discover.inspect_func_sig(alloc: alloc, src: raw_b.as_slice(), func_name: it.name.as_bytes())?;
+                defer sig.deinit(alloc: alloc);
+
+                var probe = tmz_driver.CompileOptions.init();
+                defer probe.deinit(alloc: alloc);
+                runner_util.populate_compile_package_opts(
+                    ctx: ctx, alloc: alloc, comp: &probe, target_path: target_path,
+                    file_path: it.file_path.as_bytes(), package_name: "",
+                    package_root_dir: "", package_deps: empty_deps[0usize:0usize],
+                )?;
+                const has_man = runner_util.register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: &probe)?;
+                var mod_imp = collections.String.init();
+                if (has_man) {
+                    if let .Some(mi) = runner_util.derive_package_import_path(
+                        ctx: ctx, alloc: alloc, pkg_name: probe.package_name.as_bytes(),
+                        pkg_root: probe.package_root_dir.as_bytes(), file_path: it.file_path.as_bytes(),
+                    ) {
+                        mod_imp = mi;
+                        if (pkg_root.is_empty()) {
+                            pkg_root.* = collections.String.from_bytes(alloc: alloc, bytes: probe.package_root_dir.as_bytes())?;
+                        }
+                        is_pkg_ptr.* = true;
+                    }
+                }
+                const pname = collections.String.from_bytes(alloc: alloc, bytes: sig.param_name.as_bytes())?;
+                _ = entries.push(alloc: alloc, value: MutTestEntry(item_idx: i, param_name: pname, mod_import: mod_imp))?;
+            }
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function eval_mutants_parallel(
+    alloc: mem.Allocator,
+    bin_path: []const Byte,
+    mutants: []const tmz_middle.mir_mutate.MutantSite,
+    mut_to: UInt64,
+    jobs: USize,
+    mslots: *collections.Vec<MutantExecSlot>,
+): result.Result<Void, tmz_driver.DriverError> {
+    const total = len(value: mutants);
+    var mi = 0usize;
+    for (mi < total) {
+        const mid = USize(value: mutants[mi].id);
+        var id_buf: [24usize]Byte;
+        const id_len = runner_util.format_usize_buf(val: mid, buf: id_buf[0usize:24usize]);
+        _ = mslots.push(alloc: alloc, value: MutantExecSlot(
+            bin_path: bin_path,
+            id_str: id_buf,
+            id_len: id_len,
+            timeout_ms: mut_to,
+            outcome: 0u8,
+        ))?;
+        mi++;
+    }
+    const max_w = tmz_driver.resolve_worker_count(configured: jobs);
+    if (max_w > 1usize && total > 1usize) {
+        const nw = if (total < max_w) { total } else { max_w };
+        const s0_ptr = &mslots.as_mut_slice()[0usize];
+        var mpool = MutantPoolCtx(
+            slots_addr: builtin.ptr_to_addr<MutantExecSlot>(ptr: builtin.multi_from_single<MutantExecSlot>(ptr: s0_ptr)),
+            count: total,
+            next_idx: 0u64,
+        );
+        const mpool_addr = builtin.ptr_to_addr<MutantPoolCtx>(ptr: builtin.multi_from_single<MutantPoolCtx>(ptr: &mpool));
+        var handles = collections.vec_empty<thread.JoinHandle>();
+        defer handles.deinit(alloc: alloc);
+        var wi = 1usize;
+        for (wi < nw) {
+            if let .Ok(h) = thread.spawn(entry: mutant_pool_worker, arg: mpool_addr) {
+                var hv = h;
+                if (handles.push(alloc: alloc, value: hv).is_err()) {
+                    mutant_pool_worker(arg: mpool_addr);
+                    hv.join();
+                }
+            }
+            wi++;
+        }
+        mutant_pool_worker(arg: mpool_addr);
+        var hi = 0usize;
+        for (hi < handles.len()) {
+            if let .Some(hp) = handles.get_mut_ptr(index: hi) { hp.join(); }
+            hi++;
+        }
+    } else {
+        mi = 0usize;
+        for (mi < total) {
+            mutant_exec_one(slot: &mslots.as_mut_slice()[mi]);
+            mi++;
+        }
+    }
+    return .Ok(());
+}
+
+function configure_meta_mutant_opts(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    comp_opts: *tmz_driver.CompileOptions,
+    target_path: []const Byte,
+    opts: *const MutateOptions,
+    is_pkg: Bool,
+    pkg_root: []const Byte,
+    first_file: []const Byte,
+    bin_path: []const Byte,
+): result.Result<Void, tmz_driver.DriverError> {
+    const empty_deps: [0usize]tmz_driver.PackageDep = [0usize]tmz_driver.PackageDep{};
+    comp_opts.output_path = collections.String.from_bytes(alloc: alloc, bytes: bin_path)?;
+    comp_opts.mode = .ReleaseSafe;
+    comp_opts.test_mode = true;
+    comp_opts.inject_mutants = true;
+    comp_opts.max_mutants = opts.max_mutants;
+    comp_opts.jobs = opts.jobs;
+    if (!opts.std_dir.is_empty()) {
+        comp_opts.std_dir = collections.String.from_bytes(alloc: alloc, bytes: opts.std_dir.as_bytes())?;
+    }
+    runner_util.populate_compile_package_opts(
+        ctx: ctx, alloc: alloc, comp: comp_opts, target_path: target_path,
+        file_path: first_file, package_name: "",
+        package_root_dir: "", package_deps: empty_deps[0usize:0usize],
+    )?;
+    if (is_pkg) {
+        _ = runner_util.register_self_package_root_if_manifest(ctx: ctx, alloc: alloc, comp: comp_opts)?;
+    }
+    const scope_str = if (slices.ends_with(haystack: target_path, suffix: ".tmznr")) {
+        first_file
+    } else if (len(value: pkg_root) > 0usize) {
+        pkg_root
+    } else {
+        target_path
+    };
+    comp_opts.mutant_scope_dir = collections.String.from_bytes(alloc: alloc, bytes: scope_str)?;
+    return .Ok(());
+}
+
+public function run_mutation_tests(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    opts: *const MutateOptions,
+): result.Result<MutateSummary, tmz_driver.DriverError> {
+    if (fs.stat(ctx: ctx, path: target_path).is_err()) { return .Err(.IoError); }
+    var all_items = discover.discover_in_dir(ctx: ctx, alloc: alloc, dir_path: target_path)?;
+    defer discover.deinit_items(items: &all_items, alloc: alloc);
+
+    var entries = collections.vec_empty<MutTestEntry>();
+    defer {
+        var ei = 0usize;
+        for (ei < entries.len()) {
+            if let .Some(e) = entries.get_mut_ptr(index: ei) { e.deinit(alloc: alloc); }
+            ei++;
+        }
+        entries.deinit(alloc: alloc);
+    }
+    var pkg_root = collections.String.init();
+    defer pkg_root.deinit(alloc: alloc);
+    var is_pkg = false;
+    collect_mut_test_entries(
+        ctx: ctx, alloc: alloc, target_path: target_path, filter: opts.filter.as_bytes(),
+        all_items: all_items.as_slice(), entries: &entries, pkg_root: &pkg_root, is_pkg_ptr: &is_pkg,
+    )?;
+
+    if (entries.is_empty()) {
+        const rep = collections.String.from_bytes(alloc: alloc, bytes: "error: no @test functions discovered for mutation testing\n")?;
+        return .Ok(MutateSummary(
+            total: 0usize, killed: 0usize, timed_out: 0usize, survived: 0usize,
+            score_tenths: 0u64, threshold_ok: false, baseline_ok: false, report: rep,
+        ));
+    }
+    if (!is_pkg && !slices.ends_with(haystack: target_path, suffix: ".tmznr") && entries.len() > 1usize) {
+        const f0 = all_items.as_slice()[entries.as_slice()[0usize].item_idx].file_path.as_bytes();
+        var k = 1usize;
+        for (k < entries.len()) {
+            if (all_items.as_slice()[entries.as_slice()[k].item_idx].file_path.as_bytes() != f0) {
+                return .Err(.InvalidOption);
+            }
+            k++;
+        }
+    }
+
+    var work_dir = runner_util.make_temp_work_dir(ctx: ctx, alloc: alloc, tag: "mutate")?;
+    defer {
+        _ = fs.remove_dir_all(ctx: ctx, alloc: alloc, path: work_dir.as_bytes());
+        work_dir.deinit(alloc: alloc);
+    }
+    const first_it = &all_items.as_slice()[entries.as_slice()[0usize].item_idx];
+    var single_raw = collections.vec_empty<Byte>();
+    defer single_raw.deinit(alloc: alloc);
+    if (!is_pkg) {
+        single_raw = switch (fs.read_file(ctx: ctx, alloc: alloc, path: first_it.file_path.as_bytes())) {
+            case .Ok(value: b): b
+            case .Err(error: _): { return .Err(.IoError); }
+        };
+    }
+
+    var meta_src = synthesize_meta_mutant_source(
+        alloc: alloc, is_pkg: is_pkg, raw_single_src: single_raw.as_slice(),
+        all_items: all_items.as_slice(), entries: entries.as_slice(), allow_legacy: opts.allow_legacy_tests,
+    )?;
+    defer meta_src.deinit(alloc: alloc);
+    var bin_path = runner_util.build_bin_path(alloc: alloc, work_dir: work_dir.as_bytes(), prefix: "meta_mutant_", idx: 0usize)?;
+    defer bin_path.deinit(alloc: alloc);
+
+    var comp_opts = tmz_driver.CompileOptions.init();
+    defer comp_opts.deinit(alloc: alloc);
+    configure_meta_mutant_opts(
+        ctx: ctx, alloc: alloc, comp_opts: &comp_opts, target_path: target_path, opts: opts,
+        is_pkg: is_pkg, pkg_root: pkg_root.as_bytes(), first_file: first_it.file_path.as_bytes(),
+        bin_path: bin_path.as_bytes(),
+    )?;
+    var vpath_str = collections.String.init();
+    defer vpath_str.deinit(alloc: alloc);
+    var compile_vpath = first_it.file_path.as_bytes();
+    if (is_pkg) {
+        const joined = path.join(alloc: alloc, a: pkg_root.as_bytes(), b: "__tmznr_pkg_harness.tmznr")?;
+        defer alloc.free<Byte>(slice: joined);
+        vpath_str = collections.String.from_bytes(alloc: alloc, bytes: joined)?;
+        compile_vpath = vpath_str.as_bytes();
+    }
+    var comp_res = tmz_driver.compile_source(
+        ctx: ctx, alloc: alloc, file_path: compile_vpath,
+        source_bytes: meta_src.as_bytes(), opts: &comp_opts,
+    )?;
+    defer comp_res.deinit(alloc: alloc);
+
+    if (!comp_res.ok) {
+        var rep = collections.String.from_bytes(alloc: alloc, bytes: "error: meta-mutant compilation failed:\n")?;
+        errdefer rep.deinit(alloc: alloc);
+        _ = rep.push_str(alloc: alloc, text: comp_res.diagnostics.as_bytes())?;
+        return .Ok(MutateSummary(
+            total: 0usize, killed: 0usize, timed_out: 0usize, survived: 0usize,
+            score_tenths: 0u64, threshold_ok: false, baseline_ok: false, report: rep,
+        ));
+    }
+
+    const base_to = if (opts.timeout_ms > 0u64) { opts.timeout_ms } else { 30000u64 };
+    const t0 = time.Instant.now();
+    var base_args: [1usize][]const Byte = [1usize][]const Byte{"0"};
+    const base_res = runner_util.run_bin_args_with_timeout(
+        ctx: ctx, alloc: alloc, bin_path: bin_path.as_bytes(),
+        extra_args: base_args[0usize:1usize], timeout_ms: base_to,
+    );
+    const baseline_ms = t0.elapsed().as_millis();
+    switch (base_res) {
+        case .Ok(value: bo): {
+            var bov = bo;
+            defer bov.stdout.deinit(alloc: alloc);
+            defer bov.stderr.deinit(alloc: alloc);
+            if (bov.timed_out || !bov.status.success()) {
+                var rep = collections.String.from_bytes(alloc: alloc, bytes: "error: baseline test suite failed before mutation analysis\n")?;
+                errdefer rep.deinit(alloc: alloc);
+                if (bov.stderr.len() > 0usize) { _ = rep.push_str(alloc: alloc, text: bov.stderr.as_slice())?; }
+                return .Ok(MutateSummary(
+                    total: comp_res.mutants.len(), killed: 0usize, timed_out: 0usize, survived: 0usize,
+                    score_tenths: 0u64, threshold_ok: false, baseline_ok: false, report: rep,
+                ));
+            }
+        }
+        case .Err(error: _): { return .Err(.IoError); }
+    }
+
+    const total = comp_res.mutants.len();
+    const scaled_to = baseline_ms * 5u64 + 150u64;
+    const mut_to = if (opts.timeout_ms > 0u64) { opts.timeout_ms } else if (scaled_to < 300u64) { 300u64 } else { scaled_to };
+    var mslots = collections.vec_empty<MutantExecSlot>();
+    defer mslots.deinit(alloc: alloc);
+    eval_mutants_parallel(alloc: alloc, bin_path: bin_path.as_bytes(), mutants: comp_res.mutants.as_slice(), mut_to: mut_to, jobs: opts.jobs, mslots: &mslots)?;
+    _ = fs.remove_file(ctx: ctx, path: bin_path.as_bytes());
+
+    var killed = 0usize;
+    var timed_out = 0usize;
+    var survived = 0usize;
+    var mi = 0usize;
+    for (mi < total) {
+        const oc = mslots.as_slice()[mi].outcome;
+        if (oc == 1u8) { killed++; } else if (oc == 2u8) { timed_out++; } else { survived++; }
+        mi++;
+    }
+    const score_tenths = if (total == 0usize) { 1000u64 } else { UInt64(value: (killed + timed_out) * 1000usize / total) };
+    const threshold_ok = score_tenths >= opts.min_score_tenths;
+    const rep = format_mutate_report(
+        alloc: alloc, opts: opts, sites: comp_res.mutants.as_slice(), slots: mslots.as_slice(),
+        killed: killed, timed_out: timed_out, survived: survived, score_tenths: score_tenths, threshold_ok: threshold_ok,
+    )?;
+    return .Ok(MutateSummary(
+        total: total, killed: killed, timed_out: timed_out, survived: survived,
+        score_tenths: score_tenths, threshold_ok: threshold_ok, baseline_ok: true, report: rep,
+    ));
+}
+
+@test
+function test_mutation_runner_distinguishes_weak_and_strong_tests(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var sys_io = io.SystemIo.init();
+    const real_io = sys_io.io();
+
+    var dir = runner_util.make_temp_work_dir(ctx: real_io, alloc: alloc, tag: "mut_e2e").expect(message: "tmpdir");
+    defer {
+        _ = fs.remove_dir_all(ctx: real_io, alloc: alloc, path: dir.as_bytes());
+        dir.deinit(alloc: alloc);
+    }
+
+    const src_p = path.join(alloc: alloc, a: dir.as_bytes(), b: "clamp_test.tmznr").expect(message: "sp");
+    defer alloc.free<Byte>(slice: src_p);
+
+    // 1. Weak AI-slop test calls clamp_upper without asserting boundaries -> mutants survive!
+    const weak_src = "import std.testing;\nfunction clamp_upper(x: Int32, hi: Int32): Int32 {\n    if (x > hi) { return hi; }\n    return x + 1i32;\n}\n@test\nfunction test_weak(tc: *testing.TestContext) {\n    _ = tc;\n    _ = clamp_upper(x: 3i32, hi: 10i32);\n}\n";
+    _ = fs.write_file(ctx: real_io, path: src_p, data: weak_src).expect(message: "write weak");
+
+    var mopts = MutateOptions.init();
+    defer mopts.deinit(alloc: alloc);
+    mopts.min_score_tenths = 900u64;
+    var weak_sum = run_mutation_tests(ctx: real_io, alloc: alloc, target_path: src_p, opts: &mopts).expect(message: "run weak");
+    defer weak_sum.deinit(alloc: alloc);
+    testing.expect_true(cond: weak_sum.baseline_ok, message: "weak baseline passes");
+    testing.expect_true(cond: weak_sum.total >= 2usize, message: "mutants discovered");
+    testing.expect_true(cond: weak_sum.survived > 0usize, message: "weak test leaves surviving mutants");
+    testing.expect_true(cond: !weak_sum.threshold_ok, message: "weak test fails --min-score=90");
+    testing.expect_true(cond: slices.contains(haystack: weak_sum.report.as_bytes(), needle: "[SURVIVED]"), message: "survived mutant reported");
+
+    // 2. Strong boundary-asserting test kills 100% of mutants!
+    const strong_src = "import std.testing;\nfunction clamp_upper(x: Int32, hi: Int32): Int32 {\n    if (x > hi) { return hi; }\n    return x + 1i32;\n}\n@test\nfunction test_strong(tc: *testing.TestContext) {\n    _ = tc;\n    testing.expect_eq_i64(actual: Int64(value: clamp_upper(x: 5i32, hi: 10i32)), expected: 6i64, message: \"below\");\n    testing.expect_eq_i64(actual: Int64(value: clamp_upper(x: 10i32, hi: 10i32)), expected: 11i64, message: \"at boundary\");\n    testing.expect_eq_i64(actual: Int64(value: clamp_upper(x: 11i32, hi: 10i32)), expected: 10i64, message: \"above\");\n}\n";
+    _ = fs.write_file(ctx: real_io, path: src_p, data: strong_src).expect(message: "write strong");
+
+    var strong_sum = run_mutation_tests(ctx: real_io, alloc: alloc, target_path: src_p, opts: &mopts).expect(message: "run strong");
+    defer strong_sum.deinit(alloc: alloc);
+    testing.expect_true(cond: strong_sum.baseline_ok, message: "strong baseline passes");
+    testing.expect_eq_usize(actual: strong_sum.survived, expected: 0usize, message: "0 survived");
+    testing.expect_eq_u64(actual: strong_sum.score_tenths, expected: 1000u64, message: "100.0% score");
+    testing.expect_true(cond: strong_sum.threshold_ok, message: "passes --min-score=90");
+}

@@ -86,7 +86,7 @@
   "," ";" ":" "."
 ] @punctuation.delimiter
 
-(attribute ["@" "!"] @attribute)
+(attribute "@" @attribute)
 (meta_var "$" @punctuation.special)
 
 ; --- Comments ---
