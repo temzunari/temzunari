@@ -42,7 +42,7 @@ LineComment     ::= '//' [^\n]* ;                     (* '///' and '//!' carry d
 BlockComment    ::= '/*' ( [^*] | '*' [^/] | BlockComment )* '*/' ;  (* nested block comments supported *)
 ```
 
-Unterminated `BlockComment` is a lexical error (`E0002`).
+Unterminated `BlockComment` is a lexical error (`E0003`).
 
 ### 3.2 Keywords & Identifiers
 

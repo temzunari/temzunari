@@ -1,6 +1,7 @@
 //! Iterative `MachineApplicable` Fix-It applier applying non-overlapping byte-span
-//! replacements in reverse offset order, with syntax-error rollback verification,
-//! modernizer rules (redundant double parentheses), and file permission preservation.
+//! replacements in reverse offset order, combining frontend `Bag` Fix-Its (BOM, unclosed
+//! delimiters/literals/comments, missing `;`/`,`/`:`, keyword typos, unsuffixed integers)
+//! with ZIR modernizer rules (`((expr))` -> `(expr)`) and syntax-error rollback (`T10`/`T11`).
 
 import std.collections;
 import std.fs;
@@ -44,7 +45,9 @@ type SpanEdit struct {
 }
 
 function span_edit_gt(a: SpanEdit, b: SpanEdit): Bool {
-    return (a.start > b.start) || (a.start == b.start && a.end > b.end);
+    if (a.start != b.start) { return a.start > b.start; }
+    if (a.end != b.end) { return a.end > b.end; }
+    return a.fixit_idx > b.fixit_idx;
 }
 
 function sift_down_span_edits(edits: []SpanEdit, start: USize, end: USize) {
@@ -84,7 +87,6 @@ function sort_span_edits_asc(edits: []SpanEdit) {
 }
 
 /// Applies `MachineApplicable` non-overlapping byte-span replacements in reverse offset order.
-/// Non-machine-applicable, out-of-bounds, or overlapping fix-its are skipped and counted in `skipped_count`.
 public function apply_fixits(
     alloc: mem.Allocator,
     src: []const Byte,
@@ -121,16 +123,19 @@ public function apply_fixits(
 
     const cand_s = candidates.as_slice();
     var has_last = false;
+    var last_start = 0usize;
     var last_end = 0usize;
     var ci = 0usize;
     for (ci < len(value: cand_s)) {
         const ed = cand_s[ci];
-        if (has_last && ed.start < last_end) {
+        const overlap = has_last && ((ed.start < last_end) || (ed.start == last_start && ed.end == last_end));
+        if (overlap) {
             skipped++;
             ci++;
             continue;
         }
         _ = accepted.push(alloc: alloc, value: ed)?;
+        last_start = ed.start;
         last_end = ed.end;
         has_last = true;
         ci++;
@@ -150,7 +155,6 @@ public function apply_fixits(
         ));
     }
 
-    // Compute exact resulting byte length and apply edits in reverse offset order (O(N), single buffer).
     var removed_bytes = 0usize;
     var added_bytes = 0usize;
     var ai = 0usize;
@@ -203,11 +207,11 @@ public function apply_fixits(
     ));
 }
 
-function count_parse_errors(
+function count_frontend_errors(
     alloc: mem.Allocator,
     path: []const Byte,
     src: []const Byte,
-): result.Result<USize, mem.AllocError> {
+): result.Result<(USize, USize), mem.AllocError> {
     var sm = tmz_core.source.SourceMap.init();
     defer sm.deinit(alloc: alloc);
     const fid = sm.add_file(alloc: alloc, path: path, content: src)?;
@@ -215,25 +219,30 @@ function count_parse_errors(
     defer bag.deinit(alloc: alloc);
     var tree = tmz_front.parser.parse(alloc: alloc, file_id: fid, src: src, bag: &bag)?;
     defer tree.deinit(alloc: alloc);
-    return .Ok(bag.error_count);
+    const parse_errs = bag.error_count;
+    var interner = tmz_core.intern.Interner.init(alloc: alloc)?;
+    defer interner.deinit(alloc: alloc);
+    var zmod = tmz_front.zir_lower.lower_cst_to_zir(alloc: alloc, tree: &tree, src: src, interner: &interner, bag: &bag)?;
+    defer zmod.deinit(alloc: alloc);
+    return .Ok((parse_errs, bag.error_count));
 }
 
 /// Applies fix-its and re-parses the resulting source; rolls back to `src` if applying
-/// the edits increases syntax error count.
+/// the edits increases syntax error count (or total frontend error count when syntax errors tie).
 public function apply_fixits_with_rollback(
     alloc: mem.Allocator,
     path: []const Byte,
     src: []const Byte,
     fixits: []const tmz_core.diag.FixIt,
 ): result.Result<FixResult, mem.AllocError> {
-    const before_errs = count_parse_errors(alloc: alloc, path: path, src: src)?;
+    const (before_parse, before_total) = count_frontend_errors(alloc: alloc, path: path, src: src)?;
     var applied = apply_fixits(alloc: alloc, src: src, fixits: fixits)?;
     if (applied.applied_count == 0usize || applied.text.as_bytes() == src) {
         return .Ok(applied);
     }
 
-    const after_errs = count_parse_errors(alloc: alloc, path: path, src: applied.text.as_bytes())?;
-    if (after_errs > before_errs) {
+    const (after_parse, after_total) = count_frontend_errors(alloc: alloc, path: path, src: applied.text.as_bytes())?;
+    if ((after_parse > before_parse) || (after_parse == before_parse && after_total > before_total)) {
         const skipped = applied.skipped_count;
         applied.deinit(alloc: alloc);
         var orig = collections.String.from_bytes(alloc: alloc, bytes: src)?;
@@ -252,7 +261,39 @@ public function apply_fixits_with_rollback(
     return .Ok(applied);
 }
 
-/// Collects safe `MachineApplicable` modernizer fix-its (e.g., unwrapping redundant `((expr))` -> `(expr)`).
+function clone_bag_machine_fixits(
+    alloc: mem.Allocator,
+    bag: *const tmz_core.diag.Bag,
+    out: *collections.Vec<tmz_core.diag.FixIt>,
+): result.Result<Void, mem.AllocError> {
+    const diags = bag.items.as_slice();
+    var di = 0usize;
+    for (di < len(value: diags)) {
+        const fxs = diags[di].fixits.as_slice();
+        var fi = 0usize;
+        for (fi < len(value: fxs)) {
+            const fx = &fxs[fi];
+            if (fx.machine_applicable && fx.span.is_valid()) {
+                var rep = collections.String.from_bytes(alloc: alloc, bytes: fx.replacement.as_bytes())?;
+                errdefer rep.deinit(alloc: alloc);
+                var msg = collections.String.from_bytes(alloc: alloc, bytes: fx.message.as_bytes())?;
+                errdefer msg.deinit(alloc: alloc);
+                _ = out.push(alloc: alloc, value: tmz_core.diag.FixIt(
+                    span: fx.span,
+                    replacement: rep,
+                    message: msg,
+                    machine_applicable: true,
+                ))?;
+            }
+            fi++;
+        }
+        di++;
+    }
+    return .Ok(());
+}
+
+/// Collects all `MachineApplicable` Fix-Its from frontend diagnostics (`Bag`) plus
+/// ZIR modernizer rules (unwrapping redundant `((expr))` -> `(expr)` directly on `ZirModule`).
 public function collect_modernizer_fixits(
     alloc: mem.Allocator,
     file_id: UInt32,
@@ -275,32 +316,33 @@ public function collect_modernizer_fixits(
 
     var interner = tmz_core.intern.Interner.init(alloc: alloc)?;
     defer interner.deinit(alloc: alloc);
-    var fa = tmz_front.ast.lower_cst(alloc: alloc, tree: &tree, src: src, interner: &interner, bag: &bag)?;
-    defer fa.deinit(alloc: alloc);
+    var zmod = tmz_front.zir_lower.lower_cst_to_zir(alloc: alloc, tree: &tree, src: src, interner: &interner, bag: &bag)?;
+    defer zmod.deinit(alloc: alloc);
 
-    const exprs = fa.exprs.as_slice();
+    clone_bag_machine_fixits(alloc: alloc, bag: &bag, out: &out)?;
+
     const n = len(value: src);
     var i = 0usize;
-    for (i < len(value: exprs)) {
-        if let .Paren(inner: inner_idx) = exprs[i].kind {
-            if (inner_idx != tmz_front.ast.NO_IDX && USize(value: inner_idx) < len(value: exprs)) {
-                if let .Paren(inner: _) = exprs[USize(value: inner_idx)].kind {
-                    const ospan = exprs[i].span;
-                    const ispan = exprs[USize(value: inner_idx)].span;
-                    const is_s = USize(value: ispan.start());
-                    const is_e = USize(value: ispan.end());
-                    if (ospan.is_valid() && ispan.is_valid() && is_s <= is_e && is_e <= n) {
-                        var rep = collections.String.from_bytes(alloc: alloc, bytes: src[is_s:is_e])?;
-                        errdefer rep.deinit(alloc: alloc);
-                        var msg = collections.String.from_bytes(alloc: alloc, bytes: "remove redundant double parentheses")?;
-                        errdefer msg.deinit(alloc: alloc);
-                        _ = out.push(alloc: alloc, value: tmz_core.diag.FixIt(
-                            span: ospan,
-                            replacement: rep,
-                            message: msg,
-                            machine_applicable: true,
-                        ))?;
-                    }
+    for (i < zmod.len()) {
+        const inst = zmod.get(idx: UInt32.truncate(value: i));
+        if ((inst.tag is .ExprParen) && inst.a != tmz_front.zir.NO_ZIR && USize(value: inst.a) < zmod.len()) {
+            const inner_inst = zmod.get(idx: inst.a);
+            if (inner_inst.tag is .ExprParen) {
+                const ospan = zmod.span_of(idx: UInt32.truncate(value: i));
+                const ispan = zmod.span_of(idx: inst.a);
+                const is_s = USize(value: ispan.start());
+                const is_e = USize(value: ispan.end());
+                if (ospan.is_valid() && ispan.is_valid() && is_s <= is_e && is_e <= n) {
+                    var rep = collections.String.from_bytes(alloc: alloc, bytes: src[is_s:is_e])?;
+                    errdefer rep.deinit(alloc: alloc);
+                    var msg = collections.String.from_bytes(alloc: alloc, bytes: "remove redundant double parentheses")?;
+                    errdefer msg.deinit(alloc: alloc);
+                    _ = out.push(alloc: alloc, value: tmz_core.diag.FixIt(
+                        span: ospan,
+                        replacement: rep,
+                        message: msg,
+                        machine_applicable: true,
+                    ))?;
                 }
             }
         }
@@ -309,7 +351,7 @@ public function collect_modernizer_fixits(
     return .Ok(out);
 }
 
-/// Runs iterative fixed-point modernizer fixes (up to 8 passes) with rollback verification.
+/// Runs iterative fixed-point frontend & modernizer fixes (up to 8 passes) with rollback verification.
 public function fix_source_iterative(
     alloc: mem.Allocator,
     path: []const Byte,
@@ -386,9 +428,7 @@ public function fix_file_preserve_mode(
 
     var perm = DEFAULT_FILE_MODE;
     switch (fs.stat(ctx: io_ctx, path: path)) {
-        case .Ok(value: meta): {
-            perm = meta.permissions();
-        }
+        case .Ok(value: meta): { perm = meta.permissions(); }
         case .Err(error: _): {}
     }
 
@@ -399,18 +439,13 @@ public function fix_file_preserve_mode(
     errdefer res.deinit(alloc: alloc);
 
     if (!dry_run && !res.rolled_back && res.text.as_bytes() != orig_bytes.as_slice()) {
-        // `write_file_with_mode` applies `fchmod` via `set_permissions` on the open fd,
-        // preserving original permissions regardless of process umask.
         switch (fs.write_file_with_mode(ctx: io_ctx, path: path, data: res.text.as_bytes(), mode: USize(value: perm))) {
             case .Ok(value: _): {}
             case .Err(error: e): { return .Err(.Io(err: e)); }
         }
     }
-
     return .Ok(res);
 }
-
-// --- Unit Tests ---
 
 function make_test_fixit(
     alloc: mem.Allocator,
@@ -431,7 +466,6 @@ function make_test_fixit(
 function test_apply_fixits_reverse_order_overlap_and_machine_filter(tc: *testing.TestContext) {
     const alloc = tc.allocator();
     const src = "const x = foo + bar;\n";
-    // "foo" = [10..13], "bar" = [16..19]
 
     var fixits = collections.vec_empty<tmz_core.diag.FixIt>();
     defer {
@@ -443,7 +477,6 @@ function test_apply_fixits_reverse_order_overlap_and_machine_filter(tc: *testing
         fixits.deinit(alloc: alloc);
     }
 
-    // Push out of order + overlapping + non-machine-applicable
     _ = fixits.push(alloc: alloc, value: make_test_fixit(alloc: alloc, start: 16u32, end: 19u32, rep: "bar_long", machine: true)).expect(message: "f1");
     _ = fixits.push(alloc: alloc, value: make_test_fixit(alloc: alloc, start: 10u32, end: 13u32, rep: "a", machine: true)).expect(message: "f2");
     _ = fixits.push(alloc: alloc, value: make_test_fixit(alloc: alloc, start: 11u32, end: 15u32, rep: "OVERLAP", machine: true)).expect(message: "f3");
@@ -464,7 +497,6 @@ function test_fix_rollback_on_syntax_regression_and_iterative_modernizer(tc: *te
     const alloc = tc.allocator();
     const valid_src = "function compute(): Int32 { return (((42i32))); }\n";
 
-    // Iterative modernizer unwraps (((42i32))) -> (42i32) across multiple passes.
     var mod_res = fix_source_iterative(alloc: alloc, path: "mod.tmznr", src: valid_src).expect(message: "iterative");
     defer mod_res.deinit(alloc: alloc);
     testing.expect_true(cond: !mod_res.rolled_back, message: "modernizer no rollback");
@@ -475,7 +507,6 @@ function test_fix_rollback_on_syntax_regression_and_iterative_modernizer(tc: *te
         message: "triple parens unwrapped to single",
     );
 
-    // Syntax regression triggers rollback.
     var bad_fixits = collections.vec_empty<tmz_core.diag.FixIt>();
     defer {
         var i = 0usize;
@@ -495,10 +526,23 @@ function test_fix_rollback_on_syntax_regression_and_iterative_modernizer(tc: *te
 }
 
 @test
+function test_fix_repairs_frontend_syntax_typos_semicolons_delimiters_and_suffixes(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    // Broken source with UTF-8 BOM, `pub fn`, `let`, missing `;`, unsuffixed `42`, `ret`, unclosed `(`, and unclosed `{`!
+    const broken = "\xef\xbb\xbfpub fn compute(a: Int32: Int32 {\n    let sum = a + 42\n    ;;\n    ret sum\n";
+    var fixed = fix_source_iterative(alloc: alloc, path: "broken.tmznr", src: broken).expect(message: "fix broken");
+    defer fixed.deinit(alloc: alloc);
+
+    testing.expect_true(cond: !fixed.rolled_back, message: "no rollback on broken source repair");
+    testing.expect_true(cond: fixed.applied_count >= 7usize, message: "applied all frontend FixIts");
+    const (_, after_errs) = count_frontend_errors(alloc: alloc, path: "broken.tmznr", src: fixed.text.as_bytes()).expect(message: "reparse");
+    testing.expect_eq_usize(actual: after_errs, expected: 0usize, message: "repaired source parses & lowers to ZIR with 0 errors!");
+}
+
+@test
 function test_apply_fixits_insert_delete_boundaries_and_oob(tc: *testing.TestContext) {
     const alloc = tc.allocator();
     const src = "foo();\n";
-    // len = 7: insert "_ = " at [0..0], delete "()" at [3..5], insert "// end" at [7..7], plus invalid OOB [10..12]
 
     var fixits = collections.vec_empty<tmz_core.diag.FixIt>();
     defer {
@@ -522,7 +566,6 @@ function test_apply_fixits_insert_delete_boundaries_and_oob(tc: *testing.TestCon
     testing.expect_eq_usize(actual: res.applied_count, expected: 3usize, message: "3 applied");
     testing.expect_eq_usize(actual: res.skipped_count, expected: 1usize, message: "1 oob skipped");
 
-    // Verify mock IO cleanly propagates Io error without leaking.
     const file_res = fix_file_preserve_mode(alloc: alloc, io_ctx: tc.io(), path: "nonexistent.tmznr", fixits: fixits.as_slice(), dry_run: true);
     switch (file_res) {
         case .Ok(value: r): {

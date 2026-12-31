@@ -1,7 +1,10 @@
-//! O(N) lossless UTF-8 lexer for Temzunari v1.
-//! Reconstructing the concatenated spans of all emitted tokens reproduces the original
-//! source file byte-for-byte, even on invalid UTF-8 or unterminated literals.
+//! O(N) 64-bit SWAR lossless UTF-8 lexer for Temzunari v3 (`T09`).
+//! Uses word-at-a-time SWAR scanning (Langdale & Lemire 2019 / Mycroft zero-byte masks)
+//! for indentation whitespace, ASCII identifiers, line comments, and string literals,
+//! while guaranteeing byte-for-byte lossless reconstruction even on BOM, invalid UTF-8,
+//! or unterminated comments/literals.
 
+import builtin;
 import std.collections;
 import std.mem;
 import std.result;
@@ -9,6 +12,22 @@ import std.testing;
 import std.utf8;
 import tmz_core;
 import tmz_front.token;
+
+const SWAR_LO_ONES: UInt64 = 0x0101010101010101u64;
+const SWAR_HI_BITS: UInt64 = 0x8080808080808080u64;
+const SWAR_SPACES: UInt64 = 0x2020202020202020u64;
+const SWAR_LF: UInt64 = 0x0a0a0a0a0a0a0a0au64;
+const SWAR_CR: UInt64 = 0x0d0d0d0d0d0d0d0du64;
+const SWAR_BSLASH: UInt64 = 0x5c5c5c5c5c5c5c5cu64;
+const SWAR_DQUOTE: UInt64 = 0x2222222222222222u64;
+
+function swar_has_zero_byte(w: UInt64): Bool {
+    return ((w.wrapping_sub(other: SWAR_LO_ONES)) & (~w) & SWAR_HI_BITS) != 0u64;
+}
+
+function swar_has_byte(w: UInt64, broadcast: UInt64): Bool {
+    return swar_has_zero_byte(w: w ^ broadcast);
+}
 
 function is_horiz_space(b: Byte): Bool {
     return b == ' ' || b == '\t';
@@ -30,12 +49,6 @@ function is_ident_part(b: Byte): Bool {
     return is_ident_start(b: b) || is_digit(b: b);
 }
 
-public type Lexer struct {
-    file_id: UInt32
-    src: []const Byte
-    offset: USize
-}
-
 function is_valid_int_suffix(suf: []const Byte): Bool {
     return suf == "i8" || suf == "i16" || suf == "i32" || suf == "i64" || suf == "isize"
         || suf == "u8" || suf == "u16" || suf == "u32" || suf == "u64" || suf == "usize";
@@ -45,9 +58,43 @@ function is_valid_float_suffix(suf: []const Byte): Bool {
     return suf == "f32" || suf == "f64";
 }
 
+function is_radix_digit_valid(ch: Byte, base: UInt32): Bool {
+    if (base == 16u32) { return is_hex_digit(b: ch); }
+    if (base == 8u32) { return ch >= '0' && ch <= '7'; }
+    return ch == '0' || ch == '1';
+}
+
+function word8_all_ident_parts(src: []const Byte, pos: USize): Bool {
+    return is_ident_part(b: src[pos])
+        && is_ident_part(b: src[pos + 1usize])
+        && is_ident_part(b: src[pos + 2usize])
+        && is_ident_part(b: src[pos + 3usize])
+        && is_ident_part(b: src[pos + 4usize])
+        && is_ident_part(b: src[pos + 5usize])
+        && is_ident_part(b: src[pos + 6usize])
+        && is_ident_part(b: src[pos + 7usize]);
+}
+
+public type Lexer struct {
+    file_id: UInt32
+    src: []const Byte
+    base_addr: USize
+    offset: USize
+}
+
 implement Lexer {
     public function new(file_id: UInt32, src: []const Byte): Lexer {
-        return Lexer(file_id: file_id, src: src, offset: 0usize);
+        return Lexer(
+            file_id: file_id,
+            src: src,
+            base_addr: builtin.slice_ptr<Byte>(slice: src),
+            offset: 0usize,
+        );
+    }
+
+    function load_u64_at(self: *const Self, pos: USize): UInt64 {
+        const p = builtin.ptr_from_addr<UInt64>(addr: self.base_addr + pos);
+        return p[0usize];
     }
 
     function peek_at(self: *const Self, delta: USize): Byte {
@@ -56,14 +103,6 @@ implement Lexer {
             return 0u8;
         }
         return self.src[idx];
-    }
-
-    function is_bin_digit(b: Byte): Bool {
-        return b == '0' || b == '1';
-    }
-
-    function is_oct_digit(b: Byte): Bool {
-        return b >= '0' && b <= '7';
     }
 
     function validate_utf8_range(
@@ -75,8 +114,15 @@ implement Lexer {
     ): result.Result<Void, mem.AllocError> {
         var pos = start;
         for (pos < end) {
-            const b = self.src[pos];
-            if (b < 0x80u8) {
+            // 8-byte SWAR pure-ASCII skip
+            for (pos + 8usize <= end) {
+                if ((self.load_u64_at(pos: pos) & SWAR_HI_BITS) != 0u64) {
+                    break;
+                }
+                pos += 8usize;
+            }
+            if (pos >= end) { break; }
+            if (self.src[pos] < 0x80u8) {
                 pos++;
                 continue;
             }
@@ -107,6 +153,169 @@ implement Lexer {
         );
     }
 
+    function lex_leading_bom(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+    ): result.Result<token.Token, mem.AllocError> {
+        self.offset = 3usize;
+        const tok = self.make_tok(kind: .Invalid, start: 0usize, end: 3usize);
+        const didx = bag.error(
+            alloc: alloc,
+            code: "E0001",
+            span: tok.span,
+            message: "UTF-8 BOM is not allowed at start of source file",
+        )?;
+        bag.add_fixit(
+            alloc: alloc,
+            diag_idx: didx,
+            span: tok.span,
+            replacement: "",
+            message: "remove leading UTF-8 BOM",
+            machine_applicable: true,
+        )?;
+        return .Ok(tok);
+    }
+
+    function lex_line_comment(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+    ): result.Result<token.Token, mem.AllocError> {
+        const n = len(value: self.src);
+        const start = self.offset;
+        self.offset += 2usize;
+        var ascii_clean_end = self.offset;
+        // 64-bit SWAR fast scan: advance 8 bytes at a time while ASCII and free of '\n' / '\r'!
+        for (self.offset + 8usize <= n) {
+            const w = self.load_u64_at(pos: self.offset);
+            if ((w & SWAR_HI_BITS) != 0u64 || swar_has_byte(w: w, broadcast: SWAR_LF) || swar_has_byte(w: w, broadcast: SWAR_CR)) {
+                break;
+            }
+            self.offset += 8usize;
+            ascii_clean_end = self.offset;
+        }
+        for (self.offset < n && self.src[self.offset] != '\n' && self.src[self.offset] != '\r') {
+            self.offset++;
+        }
+        if (ascii_clean_end < self.offset) {
+            self.validate_utf8_range(alloc: alloc, bag: bag, start: ascii_clean_end, end: self.offset)?;
+        }
+        return .Ok(self.make_tok(kind: .LineComment, start: start, end: self.offset));
+    }
+
+    function lex_block_comment(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+    ): result.Result<token.Token, mem.AllocError> {
+        const n = len(value: self.src);
+        const start = self.offset;
+        self.offset += 2usize;
+        var depth = 1usize;
+        var last_open = start;
+        for (self.offset < n && depth > 0usize) {
+            if (self.src[self.offset] == '/' && self.peek_at(delta: 1usize) == '*') {
+                last_open = self.offset;
+                depth++;
+                self.offset += 2usize;
+            } else if (self.src[self.offset] == '*' && self.peek_at(delta: 1usize) == '/') {
+                depth--;
+                self.offset += 2usize;
+            } else {
+                self.offset++;
+            }
+        }
+        const tok = self.make_tok(kind: .BlockComment, start: start, end: self.offset);
+        self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
+        if (depth > 0usize) {
+            const didx = bag.error(alloc: alloc, code: "E0003", span: tok.span, message: "unterminated block comment")?;
+            const open_sp = tmz_core.source.Span.new(
+                file: self.file_id,
+                start: UInt32.truncate(value: last_open),
+                end: UInt32.truncate(value: last_open + 2usize),
+            );
+            bag.add_label(alloc: alloc, diag_idx: didx, span: open_sp, message: "unclosed `/*` opened here", is_primary: false)?;
+            var close_rep = collections.String.init();
+            defer close_rep.deinit(alloc: alloc);
+            var d = 0usize;
+            for (d < depth) {
+                _ = close_rep.push_str(alloc: alloc, text: "*/")?;
+                d++;
+            }
+            const end_u32 = UInt32.truncate(value: self.offset);
+            bag.add_fixit(
+                alloc: alloc,
+                diag_idx: didx,
+                span: tmz_core.source.Span.new(file: self.file_id, start: end_u32, end: end_u32),
+                replacement: close_rep.as_bytes(),
+                message: "close block comment",
+                machine_applicable: true,
+            )?;
+        }
+        return .Ok(tok);
+    }
+
+    function lex_raw_string(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+        hashes: USize,
+        quote_pos: USize,
+    ): result.Result<token.Token, mem.AllocError> {
+        const n = len(value: self.src);
+        const start = self.offset;
+        self.offset = quote_pos + 1usize;
+        var closed = false;
+        for (self.offset < n) {
+            for (self.offset + 8usize <= n) {
+                const w = self.load_u64_at(pos: self.offset);
+                if (swar_has_byte(w: w, broadcast: SWAR_DQUOTE)) { break; }
+                self.offset += 8usize;
+            }
+            if (self.offset >= n) { break; }
+            if (self.src[self.offset] != '"') {
+                self.offset++;
+                continue;
+            }
+            self.offset++;
+            var matched = 0usize;
+            for (matched < hashes && self.offset < n && self.src[self.offset] == '#') {
+                matched++;
+                self.offset++;
+            }
+            if (matched == hashes) {
+                closed = true;
+                break;
+            }
+        }
+        const tok = self.make_tok(kind: .String, start: start, end: self.offset);
+        self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
+        if (!closed) {
+            const didx = bag.error(alloc: alloc, code: "E0002", span: tok.span, message: "unterminated raw string literal")?;
+            const open_sp = tmz_core.source.Span.new(
+                file: self.file_id,
+                start: UInt32.truncate(value: start),
+                end: UInt32.truncate(value: quote_pos + 1usize),
+            );
+            bag.add_label(alloc: alloc, diag_idx: didx, span: open_sp, message: "raw string started here", is_primary: false)?;
+            var close_s = collections.String.from_bytes(alloc: alloc, bytes: "\"")?;
+            defer close_s.deinit(alloc: alloc);
+            var hi = 0usize;
+            for (hi < hashes) { _ = close_s.push_byte(alloc: alloc, b: '#')?; hi++; }
+            const end_u32 = UInt32.truncate(value: self.offset);
+            bag.add_fixit(
+                alloc: alloc,
+                diag_idx: didx,
+                span: tmz_core.source.Span.new(file: self.file_id, start: end_u32, end: end_u32),
+                replacement: close_s.as_bytes(),
+                message: "add closing raw string delimiter",
+                machine_applicable: true,
+            )?;
+        }
+        return .Ok(tok);
+    }
+
     public function next(
         self: *Self,
         alloc: mem.Allocator,
@@ -119,6 +328,11 @@ implement Lexer {
 
         const c = self.src[self.offset];
 
+        // Leading UTF-8 BOM (EF BB BF at byte 0) -> E0001 + removal FixIt (lossless 3-byte token)
+        if (self.offset == 0usize && c == 0xefu8 && self.peek_at(delta: 1usize) == 0xbbu8 && self.peek_at(delta: 2usize) == 0xbfu8) {
+            return self.lex_leading_bom(alloc: alloc, bag: bag);
+        }
+
         // Shebang at byte 0: "#!..."
         if (self.offset == 0usize && c == '#' && self.peek_at(delta: 1usize) == '!') {
             const start = self.offset;
@@ -130,9 +344,12 @@ implement Lexer {
             return .Ok(self.make_tok(kind: .Shebang, start: start, end: self.offset));
         }
 
-        // Horizontal whitespace
+        // Horizontal whitespace (64-bit SWAR 8-space fast path + scalar tail)
         if (is_horiz_space(b: c)) {
             const start = self.offset;
+            for (self.offset + 8usize <= n && self.load_u64_at(pos: self.offset) == SWAR_SPACES) {
+                self.offset += 8usize;
+            }
             for (self.offset < n && is_horiz_space(b: self.src[self.offset])) {
                 self.offset++;
             }
@@ -149,39 +366,11 @@ implement Lexer {
             return .Ok(self.make_tok(kind: .Newline, start: start, end: self.offset));
         }
 
-        // Line comment
         if (c == '/' && self.peek_at(delta: 1usize) == '/') {
-            const start = self.offset;
-            self.offset += 2usize;
-            for (self.offset < n && self.src[self.offset] != '\n' && self.src[self.offset] != '\r') {
-                self.offset++;
-            }
-            self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
-            return .Ok(self.make_tok(kind: .LineComment, start: start, end: self.offset));
+            return self.lex_line_comment(alloc: alloc, bag: bag);
         }
-
-        // Nestable block comment
         if (c == '/' && self.peek_at(delta: 1usize) == '*') {
-            const start = self.offset;
-            self.offset += 2usize;
-            var depth = 1usize;
-            for (self.offset < n && depth > 0usize) {
-                if (self.src[self.offset] == '/' && self.peek_at(delta: 1usize) == '*') {
-                    depth++;
-                    self.offset += 2usize;
-                } else if (self.src[self.offset] == '*' && self.peek_at(delta: 1usize) == '/') {
-                    depth--;
-                    self.offset += 2usize;
-                } else {
-                    self.offset++;
-                }
-            }
-            const tok = self.make_tok(kind: .BlockComment, start: start, end: self.offset);
-            self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
-            if (depth > 0usize) {
-                _ = bag.error(alloc: alloc, code: "E0003", span: tok.span, message: "unterminated block comment")?;
-            }
-            return .Ok(tok);
+            return self.lex_block_comment(alloc: alloc, bag: bag);
         }
 
         // Raw string literal: r"...", r#"..."#
@@ -191,39 +380,17 @@ implement Lexer {
                 pos++;
             }
             if (pos < n && self.src[pos] == '"') {
-                const start = self.offset;
-                const hashes = pos - (start + 1usize);
-                self.offset = pos + 1usize;
-                var closed = false;
-                for (self.offset < n) {
-                    if (self.src[self.offset] != '"') {
-                        self.offset++;
-                        continue;
-                    }
-                    self.offset++;
-                    var matched = 0usize;
-                    for (matched < hashes && self.offset < n && self.src[self.offset] == '#') {
-                        matched++;
-                        self.offset++;
-                    }
-                    if (matched == hashes) {
-                        closed = true;
-                        break;
-                    }
-                }
-                const tok = self.make_tok(kind: .String, start: start, end: self.offset);
-                self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
-                if (!closed) {
-                    _ = bag.error(alloc: alloc, code: "E0002", span: tok.span, message: "unterminated raw string literal")?;
-                }
-                return .Ok(tok);
+                return self.lex_raw_string(alloc: alloc, bag: bag, hashes: pos - (self.offset + 1usize), quote_pos: pos);
             }
         }
 
-        // Identifier or keyword
+        // Identifier or keyword (8-byte unrolled fast path)
         if (is_ident_start(b: c)) {
             const start = self.offset;
             self.offset++;
+            for (self.offset + 8usize <= n && word8_all_ident_parts(src: self.src, pos: self.offset)) {
+                self.offset += 8usize;
+            }
             for (self.offset < n && is_ident_part(b: self.src[self.offset])) {
                 self.offset++;
             }
@@ -231,38 +398,101 @@ implement Lexer {
             return .Ok(self.make_tok(kind: kind, start: start, end: self.offset));
         }
 
-        // Number (int or float)
         if (is_digit(b: c)) {
             return self.scan_number(alloc: alloc, bag: bag);
         }
 
         // Multiline string """..."""
         if (c == '"' && self.peek_at(delta: 1usize) == '"' && self.peek_at(delta: 2usize) == '"') {
-            const start = self.offset;
-            self.offset += 3usize;
-            var closed = false;
-            for (self.offset < n) {
-                if (self.src[self.offset] == '"' && self.peek_at(delta: 1usize) == '"' && self.peek_at(delta: 2usize) == '"') {
-                    self.offset += 3usize;
-                    closed = true;
-                    break;
-                }
-                self.offset++;
-            }
-            const tok = self.make_tok(kind: .String, start: start, end: self.offset);
-            self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
-            if (!closed) {
-                _ = bag.error(alloc: alloc, code: "E0002", span: tok.span, message: "unterminated multiline string literal")?;
-            }
-            return .Ok(tok);
+            return self.lex_multiline_string(alloc: alloc, bag: bag);
         }
 
-        // Quoted string or byte literal
         if (c == '"' || c == '\'') {
             return self.scan_quoted(alloc: alloc, bag: bag, delim: c);
         }
 
         return self.scan_punct_or_op(alloc: alloc, bag: bag);
+    }
+
+    function lex_multiline_string(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+    ): result.Result<token.Token, mem.AllocError> {
+        const n = len(value: self.src);
+        const start = self.offset;
+        self.offset += 3usize;
+        var closed = false;
+        for (self.offset < n) {
+            for (self.offset + 8usize <= n) {
+                const w = self.load_u64_at(pos: self.offset);
+                if (swar_has_byte(w: w, broadcast: SWAR_DQUOTE)) { break; }
+                self.offset += 8usize;
+            }
+            if (self.offset >= n) { break; }
+            if (self.src[self.offset] == '"' && self.peek_at(delta: 1usize) == '"' && self.peek_at(delta: 2usize) == '"') {
+                self.offset += 3usize;
+                closed = true;
+                break;
+            }
+            self.offset++;
+        }
+        const tok = self.make_tok(kind: .String, start: start, end: self.offset);
+        self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
+        if (!closed) {
+            const didx = bag.error(alloc: alloc, code: "E0002", span: tok.span, message: "unterminated multiline string literal")?;
+            const open_sp = tmz_core.source.Span.new(file: self.file_id, start: UInt32.truncate(value: start), end: UInt32.truncate(value: start + 3usize));
+            bag.add_label(alloc: alloc, diag_idx: didx, span: open_sp, message: "multiline `\"\"\"` opened here", is_primary: false)?;
+            const end_u32 = UInt32.truncate(value: self.offset);
+            bag.add_fixit(alloc: alloc, diag_idx: didx, span: tmz_core.source.Span.new(file: self.file_id, start: end_u32, end: end_u32), replacement: "\"\"\"", message: "close multiline string literal", machine_applicable: true)?;
+        }
+        return .Ok(tok);
+    }
+
+    function scan_radix_int(
+        self: *Self,
+        alloc: mem.Allocator,
+        bag: *tmz_core.diag.Bag,
+        start: USize,
+        base: UInt32,
+        empty_msg: []const Byte,
+        bad_msg: []const Byte,
+    ): result.Result<token.Token, mem.AllocError> {
+        const n = len(value: self.src);
+        self.offset += 2usize;
+        var digits = 0usize;
+        var bad_digit = false;
+        for (self.offset < n) {
+            const ch = self.src[self.offset];
+            if (ch == '_') {
+                self.offset++;
+                continue;
+            }
+            const consume = if (base == 16u32) { is_hex_digit(b: ch) } else { is_digit(b: ch) };
+            if (!consume) { break; }
+            if (is_radix_digit_valid(ch: ch, base: base)) {
+                digits++;
+            } else {
+                bad_digit = true;
+            }
+            self.offset++;
+        }
+        var bad_suffix = false;
+        if (self.offset < n && is_ident_part(b: self.src[self.offset])) {
+            const suf_start = self.offset;
+            for (self.offset < n && is_ident_part(b: self.src[self.offset])) {
+                self.offset++;
+            }
+            bad_suffix = !is_valid_int_suffix(suf: self.src[suf_start:self.offset]);
+        }
+        const invalid = digits == 0usize || bad_digit || bad_suffix;
+        const tok = self.make_tok(kind: if (invalid) { token.TokenKind.Invalid } else { token.TokenKind.Int }, start: start, end: self.offset);
+        if (digits == 0usize) {
+            _ = bag.error(alloc: alloc, code: "E0001", span: tok.span, message: empty_msg)?;
+        } else if (invalid) {
+            _ = bag.error(alloc: alloc, code: "E0001", span: tok.span, message: bad_msg)?;
+        }
+        return .Ok(tok);
     }
 
     function scan_number(self: *Self, alloc: mem.Allocator, bag: *tmz_core.diag.Bag): result.Result<token.Token, mem.AllocError> {
@@ -273,78 +503,13 @@ implement Lexer {
         if (self.src[self.offset] == '0' && self.offset + 1usize < n) {
             const p = self.src[self.offset + 1usize];
             if (p == 'x' || p == 'X') {
-                self.offset += 2usize;
-                var digits = 0usize;
-                for (self.offset < n && (is_hex_digit(b: self.src[self.offset]) || self.src[self.offset] == '_')) {
-                    if (is_hex_digit(b: self.src[self.offset])) { digits++; }
-                    self.offset++;
-                }
-                var bad_suffix = false;
-                if (self.offset < n && is_ident_part(b: self.src[self.offset])) {
-                    const suf_start = self.offset;
-                    for (self.offset < n && is_ident_part(b: self.src[self.offset])) {
-                        self.offset++;
-                    }
-                    bad_suffix = !is_valid_int_suffix(suf: self.src[suf_start:self.offset]);
-                }
-                const invalid = digits == 0usize || bad_suffix;
-                const tok = self.make_tok(kind: if (invalid) { token.TokenKind.Invalid } else { token.TokenKind.Int }, start: start, end: self.offset);
-                if (digits == 0usize) {
-                    _ = bag.error(alloc: alloc, code: "E0001", span: tok.span, message: "hexadecimal literal requires at least one digit")?;
-                } else if (bad_suffix) {
-                    _ = bag.error(alloc: alloc, code: "E0001", span: tok.span, message: "invalid digit or suffix in hexadecimal literal")?;
-                }
-                return .Ok(tok);
+                return self.scan_radix_int(alloc: alloc, bag: bag, start: start, base: 16u32, empty_msg: "hexadecimal literal requires at least one digit", bad_msg: "invalid digit or suffix in hexadecimal literal");
             }
             if (p == 'b' || p == 'B') {
-                self.offset += 2usize;
-                var digits = 0usize;
-                var bad_digit = false;
-                for (self.offset < n && (is_digit(b: self.src[self.offset]) || self.src[self.offset] == '_')) {
-                    const ch = self.src[self.offset];
-                    if (ch == '0' || ch == '1') { digits++; }
-                    else if (ch != '_') { bad_digit = true; }
-                    self.offset++;
-                }
-                var bad_suffix = false;
-                if (self.offset < n && is_ident_part(b: self.src[self.offset])) {
-                    const suf_start = self.offset;
-                    for (self.offset < n && is_ident_part(b: self.src[self.offset])) {
-                        self.offset++;
-                    }
-                    bad_suffix = !is_valid_int_suffix(suf: self.src[suf_start:self.offset]);
-                }
-                const invalid = digits == 0usize || bad_digit || bad_suffix;
-                const tok = self.make_tok(kind: if (invalid) { token.TokenKind.Invalid } else { token.TokenKind.Int }, start: start, end: self.offset);
-                if (invalid) {
-                    _ = bag.error(alloc: alloc, code: "E0001", span: tok.span, message: "invalid binary integer literal")?;
-                }
-                return .Ok(tok);
+                return self.scan_radix_int(alloc: alloc, bag: bag, start: start, base: 2u32, empty_msg: "invalid binary integer literal", bad_msg: "invalid binary integer literal");
             }
             if (p == 'o' || p == 'O') {
-                self.offset += 2usize;
-                var digits = 0usize;
-                var bad_digit = false;
-                for (self.offset < n && (is_digit(b: self.src[self.offset]) || self.src[self.offset] == '_')) {
-                    const ch = self.src[self.offset];
-                    if (ch >= '0' && ch <= '7') { digits++; }
-                    else if (ch != '_') { bad_digit = true; }
-                    self.offset++;
-                }
-                var bad_suffix = false;
-                if (self.offset < n && is_ident_part(b: self.src[self.offset])) {
-                    const suf_start = self.offset;
-                    for (self.offset < n && is_ident_part(b: self.src[self.offset])) {
-                        self.offset++;
-                    }
-                    bad_suffix = !is_valid_int_suffix(suf: self.src[suf_start:self.offset]);
-                }
-                const invalid = digits == 0usize || bad_digit || bad_suffix;
-                const tok = self.make_tok(kind: if (invalid) { token.TokenKind.Invalid } else { token.TokenKind.Int }, start: start, end: self.offset);
-                if (invalid) {
-                    _ = bag.error(alloc: alloc, code: "E0001", span: tok.span, message: "invalid octal integer literal")?;
-                }
-                return .Ok(tok);
+                return self.scan_radix_int(alloc: alloc, bag: bag, start: start, base: 8u32, empty_msg: "invalid octal integer literal", bad_msg: "invalid octal integer literal");
             }
         }
 
@@ -377,7 +542,6 @@ implement Lexer {
             }
         }
 
-        // Type suffix (e.g., i32, usize, f64)
         var bad_suffix = false;
         if (self.offset < n && is_ident_start(b: self.src[self.offset])) {
             const suf_start = self.offset;
@@ -413,6 +577,20 @@ implement Lexer {
         self.offset++;
         var closed = false;
         for (self.offset < n) {
+            if (delim == '"') {
+                for (self.offset + 8usize <= n) {
+                    const w = self.load_u64_at(pos: self.offset);
+                    if (swar_has_byte(w: w, broadcast: SWAR_DQUOTE)
+                        || swar_has_byte(w: w, broadcast: SWAR_BSLASH)
+                        || swar_has_byte(w: w, broadcast: SWAR_LF)
+                        || swar_has_byte(w: w, broadcast: SWAR_CR))
+                    {
+                        break;
+                    }
+                    self.offset += 8usize;
+                }
+                if (self.offset >= n) { break; }
+            }
             const b = self.src[self.offset];
             if (b == '\n' || b == '\r') {
                 break;
@@ -435,7 +613,19 @@ implement Lexer {
         self.validate_utf8_range(alloc: alloc, bag: bag, start: start, end: self.offset)?;
         if (!closed) {
             const msg = if (delim == '"') { "unterminated string literal" } else { "unterminated byte literal" };
-            _ = bag.error(alloc: alloc, code: "E0002", span: tok.span, message: msg)?;
+            const didx = bag.error(alloc: alloc, code: "E0002", span: tok.span, message: msg)?;
+            const open_sp = tmz_core.source.Span.new(file: self.file_id, start: UInt32.truncate(value: start), end: UInt32.truncate(value: start + 1usize));
+            bag.add_label(alloc: alloc, diag_idx: didx, span: open_sp, message: "opening quote here", is_primary: false)?;
+            const rep = if (delim == '"') { "\"" } else { "'" };
+            const end_u32 = UInt32.truncate(value: self.offset);
+            bag.add_fixit(
+                alloc: alloc,
+                diag_idx: didx,
+                span: tmz_core.source.Span.new(file: self.file_id, start: end_u32, end: end_u32),
+                replacement: rep,
+                message: if (delim == '"') { "add closing `\"`" } else { "add closing `'`" },
+                machine_applicable: true,
+            )?;
         }
         return .Ok(tok);
     }
@@ -541,7 +731,16 @@ implement Lexer {
         }
 
         // Invalid character / UTF-8 sequence outside string/comment
-        self.offset++;
+        const n = len(value: self.src);
+        if (c >= 0x80u8) {
+            if let .Ok(r) = utf8.decode_first(bytes: self.src[self.offset:n]) {
+                self.offset += r.width;
+            } else {
+                self.offset++;
+            }
+        } else {
+            self.offset++;
+        }
         const tok = self.make_tok(kind: .Invalid, start: start, end: self.offset);
         _ = bag.error(alloc: alloc, code: "E0001", span: tok.span, message: "unexpected character")?;
         return .Ok(tok);
@@ -570,9 +769,9 @@ public function tokenize(
 }
 
 @test
-function test_lexer_lossless_roundtrip(tc: *testing.TestContext) {
+function test_lexer_swar_lossless_roundtrip_and_bom(tc: *testing.TestContext) {
     const alloc = tc.allocator();
-    const src = "#!/usr/bin/env temzunari\n/* outer /* nested */ */\nconst x = 0xff_u8 + 3.14f64;\nconst s = r#\"raw \"quote\"\"#;\nconst m = \"\"\"multi\nline\"\"\";\n";
+    const src = "#!/usr/bin/env temzunari\n/* outer /* nested */ */\n                const very_long_identifier_name_for_swar = 0xff_u8 + 3.14f64;\n// This is a very long ASCII line comment testing 8-byte SWAR scan across multiple words!\nconst s = r#\"raw \"quote\" with long ASCII interior for SWAR\"#;\nconst m = \"\"\"multi\nline with long ASCII interior for SWAR\"\"\";\nunsafe function f() {}\n";
     var bag = tmz_core.diag.Bag.init();
     defer bag.deinit(alloc: alloc);
 
@@ -582,20 +781,36 @@ function test_lexer_lossless_roundtrip(tc: *testing.TestContext) {
 
     var rebuilt = collections.String.init();
     defer rebuilt.deinit(alloc: alloc);
+    var saw_unsafe = false;
     var i = 0usize;
     for (i < toks.len()) {
+        if (toks.kind(idx: i) is .KwUnsafe) { saw_unsafe = true; }
         const s = USize(value: toks.start(idx: i));
         const e = USize(value: toks.end(idx: i));
         _ = rebuilt.push_str(alloc: alloc, text: src[s:e]).expect(message: "append");
         i++;
     }
+    testing.expect_true(cond: saw_unsafe, message: "lexed KwUnsafe");
     testing.expect_bytes_eq(actual: rebuilt.as_bytes(), expected: src, message: "lossless roundtrip");
+
+    // Leading UTF-8 BOM rejected with E0001 + machine_applicable FixIt while staying lossless!
+    const bom_src = "\xef\xbb\xbfconst x = 1i32;\n";
+    var bag_bom = tmz_core.diag.Bag.init();
+    defer bag_bom.deinit(alloc: alloc);
+    var btoks = tokenize(alloc: alloc, file_id: 1u32, src: bom_src, bag: &bag_bom).expect(message: "lex bom");
+    defer btoks.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: bag_bom.error_count, expected: 1usize, message: "BOM E0001");
+    testing.expect_eq_usize(actual: bag_bom.items.as_slice()[0usize].fixits.len(), expected: 1usize, message: "BOM removal FixIt");
+    rebuilt.clear();
+    for (i = 0usize; i < btoks.len(); i++) {
+        _ = rebuilt.push_str(alloc: alloc, text: bom_src[USize(value: btoks.start(idx: i)):USize(value: btoks.end(idx: i))]).expect(message: "append bom");
+    }
+    testing.expect_bytes_eq(actual: rebuilt.as_bytes(), expected: bom_src, message: "lossless even with BOM");
 }
 
 @test
 function test_lexer_rejects_bad_utf8_and_radix(tc: *testing.TestContext) {
     const alloc = tc.allocator();
-    // Invalid binary digit `0b2` and bare hex `0x` and invalid UTF-8 byte 0xff in comment
     const src = "const a = 0b2; const b = 0o9; const c = 0x; // \xff\n";
     var bag = tmz_core.diag.Bag.init();
     defer bag.deinit(alloc: alloc);
@@ -603,7 +818,6 @@ function test_lexer_rejects_bad_utf8_and_radix(tc: *testing.TestContext) {
     defer toks.deinit(alloc: alloc);
     testing.expect_true(cond: bag.error_count >= 4usize, message: "all bad literals and utf8 reported");
 
-    // Lossless invariant MUST still hold even on lex errors!
     var rebuilt = collections.String.init();
     defer rebuilt.deinit(alloc: alloc);
     var i = 0usize;

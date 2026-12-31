@@ -1,0 +1,333 @@
+//! Incremental Red-Green CST reparsing over arbitrary `TextEdit`s (`T09` AC2).
+//!
+//! Combines Wagner–Graham localized `Block` container isolation (re-lexing and re-parsing
+//! only the smallest balanced enclosing block and updating O(depth) spine ancestors) with
+//! bottom-up `GreenArena` hash-consing structural sharing across fallback edits.
+
+import std.collections;
+import std.mem;
+import std.result;
+import std.testing;
+import tmz_core;
+import tmz_front.cst;
+import tmz_front.green;
+import tmz_front.lexer;
+import tmz_front.parser;
+import tmz_front.token;
+
+public type TextEdit struct {
+    public start: UInt32
+    public delete_len: UInt32
+    public insert_text: []const Byte
+}
+
+public type ReparseStats struct {
+    public reused_nodes: USize
+    public rebuilt_nodes: USize
+    public localized_block: Bool
+}
+
+/// Applies `edit` to `old_src` (clamping out-of-bounds ranges safely) and returns the new source string.
+public function apply_text_edit(
+    alloc: mem.Allocator,
+    old_src: []const Byte,
+    edit: TextEdit,
+): result.Result<collections.String, mem.AllocError> {
+    const n = len(value: old_src);
+    const s = if (USize(value: edit.start) > n) { n } else { USize(value: edit.start) };
+    const max_del = n - s;
+    const del = if (USize(value: edit.delete_len) > max_del) { max_del } else { USize(value: edit.delete_len) };
+    const e = s + del;
+
+    var out = collections.String.with_capacity(alloc: alloc, capacity: (n - del) + len(value: edit.insert_text))?;
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: old_src[0usize:s])?;
+    _ = out.push_str(alloc: alloc, text: edit.insert_text)?;
+    _ = out.push_str(alloc: alloc, text: old_src[e:n])?;
+    return .Ok(out);
+}
+
+/// Counts interior `GreenNode` occurrences in the subtree rooted at `root_id`.
+public function count_subtree_nodes(arena: *const green.GreenArena, root_id: UInt32): USize {
+    if (root_id == cst.NO_NODE || USize(value: root_id) >= arena.nodes.len()) {
+        return 0usize;
+    }
+    var count = 1usize;
+    const sl = arena.node_slots(id: root_id);
+    var i = 0usize;
+    for (i < len(value: sl)) {
+        if (sl[i].elem.is_node()) {
+            count += count_subtree_nodes(arena: arena, root_id: sl[i].elem.id());
+        }
+        i++;
+    }
+    return count;
+}
+
+/// Checks whether `slice` lexes without errors into a single self-contained `{ ... }` block
+/// with zero leading/trailing tokens outside its outer braces.
+function is_isolated_balanced_block_slice(
+    alloc: mem.Allocator,
+    file_id: UInt32,
+    slice: []const Byte,
+): result.Result<Bool, mem.AllocError> {
+    if (len(value: slice) < 2usize || slice[0usize] != '{' || slice[len(value: slice) - 1usize] != '}') {
+        return .Ok(false);
+    }
+    var probe_bag = tmz_core.diag.Bag.init();
+    defer probe_bag.deinit(alloc: alloc);
+    var toks = lexer.tokenize(alloc: alloc, file_id: file_id, src: slice, bag: &probe_bag)?;
+    defer toks.deinit(alloc: alloc);
+    if (probe_bag.has_errors()) {
+        return .Ok(false);
+    }
+
+    const ks = toks.kinds.as_slice();
+    const n = len(value: ks);
+    if (n < 3usize || !(ks[0usize] is .LBrace)) {
+        return .Ok(false);
+    }
+    var depth: Int32 = 0i32;
+    var i = 0usize;
+    for (i < n) {
+        const k = ks[i];
+        if (k is .EOF) {
+            break;
+        }
+        if (k is .LBrace) {
+            depth += 1i32;
+        } else if (k is .RBrace) {
+            depth -= 1i32;
+            if (depth == 0i32) {
+                // Must be the final non-EOF token so nothing trails outside the block!
+                return .Ok(i + 1usize < n && (ks[i + 1usize] is .EOF));
+            }
+            if (depth < 0i32) {
+                return .Ok(false);
+            }
+        }
+        i++;
+    }
+    return .Ok(false);
+}
+
+function splice_green_spine(
+    alloc: mem.Allocator,
+    arena: *green.GreenArena,
+    spine: []const cst.RedNode,
+    target_depth: USize,
+    new_child_green: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    var cur_green = new_child_green;
+    var d = target_depth;
+    for (d > 0usize) {
+        const child_rn = spine[d];
+        const parent_rn = spine[d - 1usize];
+        const old_slots = arena.node_slots(id: parent_rn.green_id);
+        var elems = collections.vec_with_capacity<green.GreenElem>(alloc: alloc, capacity: len(value: old_slots))?;
+        var k = 0usize;
+        for (k < len(value: old_slots)) {
+            if (k == USize(value: child_rn.slot_in_parent)) {
+                _ = elems.push(alloc: alloc, value: green.GreenElem.node(id: cur_green))?;
+            } else {
+                _ = elems.push(alloc: alloc, value: old_slots[k].elem)?;
+            }
+            k++;
+        }
+        const pkind = parent_rn.kind(arena: arena);
+        const rebuilt_parent = arena.intern_node(
+            alloc: alloc,
+            kind_tag: pkind.to_tag(),
+            is_error_kind: (pkind is .Error) || (pkind is .Invalid),
+            elems: elems.as_slice(),
+        );
+        elems.deinit(alloc: alloc);
+        cur_green = rebuilt_parent?;
+        d--;
+    }
+    return .Ok(cur_green);
+}
+
+/// Incrementally updates `tree` for `edit` applied to `old_src`, returning `(new_src, stats)`.
+/// Reuses existing `GreenToken`s and `GreenNode`s in `tree.arena`, isolating reparsing to the
+/// innermost balanced `Block` whenever possible and preserving byte-for-byte lossless identity.
+public function reparse_incremental(
+    alloc: mem.Allocator,
+    tree: *cst.CstTree,
+    old_src: []const Byte,
+    edit: TextEdit,
+    bag: *tmz_core.diag.Bag,
+): result.Result<(collections.String, ReparseStats), mem.AllocError> {
+    const old_len = len(value: old_src);
+    const edit_s = if (USize(value: edit.start) > old_len) { UInt32.truncate(value: old_len) } else { edit.start };
+    const max_del = UInt32.truncate(value: old_len) - edit_s;
+    const edit_del = if (edit.delete_len > max_del) { max_del } else { edit.delete_len };
+    const edit_old_end = edit_s + edit_del;
+
+    var new_src = apply_text_edit(alloc: alloc, old_src: old_src, edit: edit)?;
+    errdefer new_src.deinit(alloc: alloc);
+
+    const created_before = tree.arena.created_node_count;
+
+    // Attempt localized `Block` container reparse when `tree` already has a valid root.
+    if (tree.root != cst.NO_NODE && !tree.has_errors()) {
+        var spine = collections.vec_empty<cst.RedNode>();
+        defer spine.deinit(alloc: alloc);
+        tree.ancestors_covering(alloc: alloc, start_off: edit_s, end_off: edit_old_end, out_spine: &spine)?;
+
+        var cand_idx = spine.len();
+        for (cand_idx > 1usize) {
+            cand_idx--;
+            const rn = spine.as_slice()[cand_idx];
+            if (!(rn.kind(arena: &tree.arena) is .Block)) {
+                continue;
+            }
+            const blk_start = rn.abs_offset;
+            const blk_old_end = rn.end_offset(arena: &tree.arena);
+            // Require strict interior edit so outer `{` and `}` belong unambiguously to this block.
+            if (edit_s < blk_start + 1u32 || edit_old_end + 1u32 > blk_old_end) {
+                continue;
+            }
+            const blk_new_end = (USize(value: blk_old_end) - USize(value: edit_del)) + len(value: edit.insert_text);
+            if (blk_new_end <= USize(value: blk_start) || blk_new_end > new_src.len()) {
+                continue;
+            }
+            const blk_slice = new_src.as_bytes()[USize(value: blk_start):blk_new_end];
+            if (!is_isolated_balanced_block_slice(alloc: alloc, file_id: tree.file_id, slice: blk_slice)?) {
+                continue;
+            }
+
+            var sub_bag = tmz_core.diag.Bag.init();
+            defer sub_bag.deinit(alloc: alloc);
+            const moved_arena = tree.arena;
+            tree.arena = green.GreenArena.init();
+            var sub_tree = parser.parse_with_arena(
+                alloc: alloc,
+                file_id: tree.file_id,
+                src: blk_slice,
+                arena: moved_arena,
+                as_block_only: true,
+                bag: &sub_bag,
+            )?;
+            const new_blk_green = sub_tree.root;
+            tree.arena = sub_tree.arena;
+            sub_tree.arena = green.GreenArena.init();
+            sub_tree.deinit(alloc: alloc);
+
+            bag.append_shifted_from(alloc: alloc, other: &sub_bag, base_off: blk_start)?;
+            tree.root = splice_green_spine(
+                alloc: alloc,
+                arena: &tree.arena,
+                spine: spine.as_slice(),
+                target_depth: cand_idx,
+                new_child_green: new_blk_green,
+            )?;
+            const total_n = count_subtree_nodes(arena: &tree.arena, root_id: tree.root);
+            const rebuilt_n = tree.arena.created_node_count - created_before;
+            const reused_n = if (total_n > rebuilt_n) { total_n - rebuilt_n } else { 0usize };
+            return .Ok((new_src, ReparseStats(
+                reused_nodes: reused_n,
+                rebuilt_nodes: rebuilt_n,
+                localized_block: true,
+            )));
+        }
+    }
+
+    // Fallback: reparse full `new_src` into the SAME hash-consed `tree.arena`, sharing all unchanged subtrees!
+    const moved_arena = tree.arena;
+    tree.arena = green.GreenArena.init();
+    var full_tree = parser.parse_with_arena(
+        alloc: alloc,
+        file_id: tree.file_id,
+        src: new_src.as_bytes(),
+        arena: moved_arena,
+        as_block_only: false,
+        bag: bag,
+    )?;
+    tree.root = full_tree.root;
+    tree.arena = full_tree.arena;
+    full_tree.arena = green.GreenArena.init();
+    full_tree.deinit(alloc: alloc);
+
+    const total_n = count_subtree_nodes(arena: &tree.arena, root_id: tree.root);
+    const rebuilt_n = tree.arena.created_node_count - created_before;
+    const reused_n = if (total_n > rebuilt_n) { total_n - rebuilt_n } else { 0usize };
+    return .Ok((new_src, ReparseStats(
+        reused_nodes: reused_n,
+        rebuilt_nodes: rebuilt_n,
+        localized_block: false,
+    )));
+}
+
+@test
+function test_incremental_reparse_block_isolation_and_green_sharing(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    // Build a 15-function file and edit inside function f7's body.
+    var src = collections.String.init();
+    defer src.deinit(alloc: alloc);
+    var fi = 0usize;
+    var edit_target_off = 0u32;
+    for (fi < 15usize) {
+        _ = src.push_str(alloc: alloc, text: "function f").expect(message: "fn");
+        tmz_core.diag.append_u64_dec(out: &src, alloc: alloc, val: UInt64(value: fi)).expect(message: "num");
+        _ = src.push_str(alloc: alloc, text: "(x: Int32): Int32 {\n    const a = x + 1i32;\n    ").expect(message: "hdr");
+        if (fi == 7usize) {
+            edit_target_off = UInt32.truncate(value: src.len());
+        }
+        _ = src.push_str(alloc: alloc, text: "return a * 2i32;\n}\n\n").expect(message: "tail");
+        fi++;
+    }
+
+    var bag0 = tmz_core.diag.Bag.init();
+    defer bag0.deinit(alloc: alloc);
+    var tree = parser.parse(alloc: alloc, file_id: 1u32, src: src.as_bytes(), bag: &bag0).expect(message: "parse0");
+    defer tree.deinit(alloc: alloc);
+    testing.expect_true(cond: !bag0.has_errors(), message: "initial parse clean");
+
+    // Record f0 and f14 GreenNodeIds before editing f7!
+    const slots_before = tree.arena.node_slots(id: tree.root);
+    const f0_green_before = slots_before[0usize].elem.id();
+    const f14_green_before = slots_before[len(value: slots_before) - 1usize].elem.id();
+
+    var bag1 = tmz_core.diag.Bag.init();
+    defer bag1.deinit(alloc: alloc);
+    const edit = TextEdit(
+        start: edit_target_off,
+        delete_len: UInt32.truncate(value: len(value: "return a * 2i32;")),
+        insert_text: "const b = a + 42i32; return b;",
+    );
+    const (new_src0, stats) = reparse_incremental(alloc: alloc, tree: &tree, old_src: src.as_bytes(), edit: edit, bag: &bag1).expect(message: "reparse");
+    var new_src = new_src0;
+    defer new_src.deinit(alloc: alloc);
+
+    testing.expect_true(cond: !bag1.has_errors(), message: "reparse clean");
+    testing.expect_true(cond: stats.localized_block, message: "used localized Block reparse");
+    testing.expect_true(cond: stats.reused_nodes > stats.rebuilt_nodes * 5usize, message: ">83% green node reuse ratio");
+
+    // Unedited functions f0 and f14 MUST retain their exact GreenNodeIds!
+    const slots_after = tree.arena.node_slots(id: tree.root);
+    testing.expect_eq_u64(actual: UInt64(value: slots_after[0usize].elem.id()), expected: UInt64(value: f0_green_before), message: "f0 GreenNodeId preserved");
+    testing.expect_eq_u64(actual: UInt64(value: slots_after[len(value: slots_after) - 1usize].elem.id()), expected: UInt64(value: f14_green_before), message: "f14 GreenNodeId preserved");
+
+    // Byte-for-byte lossless reconstruction matches new_src!
+    var rebuilt = tree.reconstruct_green(alloc: alloc).expect(message: "reconstruct");
+    defer rebuilt.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: rebuilt.as_bytes(), expected: new_src.as_bytes(), message: "lossless incremental roundtrip");
+
+    // Top-level adversarial edit opening an unclosed block comment still preserves lossless invariant!
+    var bag2 = tmz_core.diag.Bag.init();
+    defer bag2.deinit(alloc: alloc);
+    const (adv_src0, stats2) = reparse_incremental(
+        alloc: alloc,
+        tree: &tree,
+        old_src: new_src.as_bytes(),
+        edit: TextEdit(start: edit_target_off, delete_len: 2u32, insert_text: "/* unclosed "),
+        bag: &bag2,
+    ).expect(message: "adv reparse");
+    var adv_src = adv_src0;
+    defer adv_src.deinit(alloc: alloc);
+    testing.expect_true(cond: !stats2.localized_block && bag2.has_errors(), message: "unclosed comment fell back & reported E0003");
+    var adv_rebuilt = tree.reconstruct_green(alloc: alloc).expect(message: "adv reconstruct");
+    defer adv_rebuilt.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: adv_rebuilt.as_bytes(), expected: adv_src.as_bytes(), message: "lossless on adversarial edit");
+}

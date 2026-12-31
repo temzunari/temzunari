@@ -1,4 +1,6 @@
-//! Lossless source file representation, 8-byte bit-packed byte spans, and O(log L) line/column mapping.
+//! Lossless source file representation, macro-expansion-aware 8-byte `Span`s,
+//! `ExpansionId` side-table backtraces, and unified O(log N) UTF-8 / UTF-16 / UAX #29 display
+//! coordinate mapping shared across CLI diagnostics, JSON output, and LSP 3.17.
 
 import builtin;
 import std.collections;
@@ -6,19 +8,43 @@ import std.mem;
 import std.option;
 import std.result;
 import std.testing;
+import tmz_core.unicode;
 
 public const NO_FILE_ID: UInt32 = 0u32;
+public const NO_EXPANSION: UInt32 = 0u32;
 
-/// 25-bit byte offset per source file (up to 33,554,431 bytes ~= 32 MiB per file)
-/// + 14-bit file ID split across `(lo_raw >> 25)` and `(hi_raw >> 25)` (up to 16,383 files).
-public const SPAN_OFFSET_BITS: UInt32 = 25u32;
-public const SPAN_OFFSET_MASK: UInt32 = 0x01ffffffu32;
-public const SPAN_MAX_FILE_ID: UInt32 = 0x00003fffu32;
+/// 24-bit byte offset per source file (up to 16,777,215 bytes ~= 16 MiB per file)
+/// + 16-bit context tag split across `(lo_raw >> 24)` and `(hi_raw >> 24)`:
+///   - `bit 15 == 0`: unexpanded `file_id` (`1..32,767`, `0 = NO_FILE_ID`)
+///   - `bit 15 == 1`: macro `ExpansionId` (`1..32,767`) indexing `SourceMap.expansions`
+public const SPAN_OFFSET_BITS: UInt32 = 24u32;
+public const SPAN_OFFSET_MASK: UInt32 = 0x00ffffffu32;
+public const SPAN_EXPN_TAG: UInt32 = 0x00008000u32;
+public const SPAN_MAX_FILE_ID: UInt32 = 0x00007fffu32;
+public const SPAN_MAX_EXPN_ID: UInt32 = 0x00007fffu32;
 
-/// Compact 8-byte source span (down from 12 bytes, saving 33.3% across all AST/CST/Symbol/MIR nodes).
+const LINE_CHECKPOINT_STRIDE: USize = 256usize;
+const MAX_EXPANSION_TRACE_DEPTH: USize = 64usize;
+
+public type SourceError enum {
+    OutOfMemory,
+    FileTooLarge,
+    TooManyFiles,
+    TooManyExpansions,
+}
+
+/// Compact 8-byte source span preserving both unexpanded file offsets and macro expansion IDs.
 public type Span struct {
     lo_raw: UInt32
     hi_raw: UInt32
+}
+
+function pack_span_raw(ctx16: UInt32, start: UInt32, end: UInt32): Span {
+    const s = if (start > SPAN_OFFSET_MASK) { SPAN_OFFSET_MASK } else { start };
+    const e = if (end > SPAN_OFFSET_MASK) { SPAN_OFFSET_MASK } else { end };
+    const c_lo = (ctx16 & 0xffu32) << SPAN_OFFSET_BITS;
+    const c_hi = ((ctx16 >> 8u32) & 0xffu32) << SPAN_OFFSET_BITS;
+    return Span(lo_raw: c_lo | s, hi_raw: c_hi | e);
 }
 
 implement Span {
@@ -28,15 +54,45 @@ implement Span {
 
     public function new(file: UInt32, start: UInt32, end: UInt32): Span {
         const fid = if (file > SPAN_MAX_FILE_ID) { SPAN_MAX_FILE_ID } else { file };
-        const s = if (start > SPAN_OFFSET_MASK) { SPAN_OFFSET_MASK } else { start };
-        const e = if (end > SPAN_OFFSET_MASK) { SPAN_OFFSET_MASK } else { end };
-        const f_lo = (fid & 0x7fu32) << SPAN_OFFSET_BITS;
-        const f_hi = ((fid >> 7u32) & 0x7fu32) << SPAN_OFFSET_BITS;
-        return Span(lo_raw: f_lo | s, hi_raw: f_hi | e);
+        return pack_span_raw(ctx16: fid, start: start, end: end);
     }
 
+    public function expanded(expn_id: UInt32, start: UInt32, end: UInt32): Span {
+        if (expn_id == NO_EXPANSION) {
+            return Span.empty();
+        }
+        const eid = if (expn_id > SPAN_MAX_EXPN_ID) { SPAN_MAX_EXPN_ID } else { expn_id };
+        return pack_span_raw(ctx16: SPAN_EXPN_TAG | eid, start: start, end: end);
+    }
+
+    public function with_offsets(self: Self, start: UInt32, end: UInt32): Span {
+        return pack_span_raw(ctx16: self.ctx_raw(), start: start, end: end);
+    }
+
+    public function ctx_raw(self: Self): UInt32 {
+        return (self.lo_raw >> SPAN_OFFSET_BITS) | ((self.hi_raw >> SPAN_OFFSET_BITS) << 8u32);
+    }
+
+    public function is_expanded(self: Self): Bool {
+        return (self.ctx_raw() & SPAN_EXPN_TAG) != 0u32;
+    }
+
+    public function expansion_id(self: Self): UInt32 {
+        const c = self.ctx_raw();
+        if ((c & SPAN_EXPN_TAG) == 0u32) {
+            return NO_EXPANSION;
+        }
+        return c & SPAN_MAX_EXPN_ID;
+    }
+
+    /// Returns the 1-based file ID for unexpanded spans, or `NO_FILE_ID` for macro-expanded spans
+    /// (use `SourceMap.span_file_id` / `SourceMap.root_call_span` to resolve expanded spans).
     public function file(self: Self): UInt32 {
-        return (self.lo_raw >> SPAN_OFFSET_BITS) | ((self.hi_raw >> SPAN_OFFSET_BITS) << 7u32);
+        const c = self.ctx_raw();
+        if ((c & SPAN_EXPN_TAG) != 0u32) {
+            return NO_FILE_ID;
+        }
+        return c;
     }
 
     public function start(self: Self): UInt32 {
@@ -48,7 +104,11 @@ implement Span {
     }
 
     public function is_valid(self: Self): Bool {
-        return self.file() != NO_FILE_ID && self.end() >= self.start();
+        return self.ctx_raw() != 0u32 && self.end() >= self.start();
+    }
+
+    public function eq_raw(self: Self, other: Span): Bool {
+        return self.lo_raw == other.lo_raw && self.hi_raw == other.hi_raw;
     }
 
     public function len(self: Self): UInt32 {
@@ -67,17 +127,13 @@ implement Span {
         if (!other.is_valid()) {
             return self;
         }
-        const sf = self.file();
-        if (sf != other.file()) {
+        const sc = self.ctx_raw();
+        if (sc != other.ctx_raw()) {
             return self;
         }
-        const s1 = self.start();
-        const s2 = other.start();
-        const e1 = self.end();
-        const e2 = other.end();
-        const s = if (s1 < s2) { s1 } else { s2 };
-        const e = if (e1 > e2) { e1 } else { e2 };
-        return Span.new(file: sf, start: s, end: e);
+        const s = if (self.start() < other.start()) { self.start() } else { other.start() };
+        const e = if (self.end() > other.end()) { self.end() } else { other.end() };
+        return pack_span_raw(ctx16: sc, start: s, end: e);
     }
 }
 
@@ -86,59 +142,185 @@ public type Pos struct {
     public col: UInt32
 }
 
+/// Unified coordinate record bridging UTF-8 bytes, LSP UTF-16 code units, and UAX #29 display columns.
+public type ResolvedPos struct {
+    public line: UInt32         // 1-based line number
+    public col: UInt32          // 1-based UTF-8 byte column
+    public utf16_col: UInt32    // 0-based UTF-16 code units (LSP `Position.character`)
+    public grapheme_col: UInt32 // 1-based UAX #29 extended grapheme cluster column
+    public display_col: UInt32  // 0-based visual display width column (with default tab stops)
+}
+
+type LineCheckpoint struct {
+    line_idx: UInt32
+    byte_off: UInt32
+    utf16_col: UInt32
+    grapheme_col: UInt32
+    display_col: UInt32
+}
+
 public type SourceFile struct {
     public id: UInt32
+    public is_virtual: Bool
     public path: collections.String
     public content: collections.String
     line_starts: collections.Vec<UInt32>
+    pure_ascii_lines: collections.Vec<UInt64>
+    checkpoints: collections.Vec<LineCheckpoint>
+}
+
+function set_ascii_bit(words: *collections.Vec<UInt64>, alloc: mem.Allocator, line_idx: USize, is_pure: Bool): result.Result<Void, mem.AllocError> {
+    const widx = line_idx / 64usize;
+    for (words.len() <= widx) {
+        _ = words.push(alloc: alloc, value: 0u64)?;
+    }
+    if (is_pure) {
+        const bit = 1u64 << UInt64.truncate(value: line_idx % 64usize);
+        words.as_mut_slice()[widx] = words.as_slice()[widx] | bit;
+    }
+    return .Ok(());
+}
+
+function index_non_ascii_line_checkpoints(
+    content: []const Byte,
+    line_idx: USize,
+    lstart: USize,
+    lend: USize,
+    alloc: mem.Allocator,
+    out: *collections.Vec<LineCheckpoint>,
+): result.Result<Void, mem.AllocError> {
+    if (lend <= lstart + LINE_CHECKPOINT_STRIDE) {
+        return .Ok(());
+    }
+    var pos = lstart;
+    var u16 = 0u32;
+    var gcol = 1u32;
+    var dcol = 0usize;
+    var next_cp = lstart + LINE_CHECKPOINT_STRIDE;
+    for (pos < lend) {
+        if (pos >= next_cp) {
+            _ = out.push(alloc: alloc, value: LineCheckpoint(
+                line_idx: UInt32.truncate(value: line_idx),
+                byte_off: UInt32.truncate(value: pos),
+                utf16_col: u16,
+                grapheme_col: gcol,
+                display_col: UInt32.truncate(value: dcol),
+            ))?;
+            next_cp = pos + LINE_CHECKPOINT_STRIDE;
+        }
+        const step = unicode.next_grapheme(bytes: content[pos:lend], col: dcol, tab_width: unicode.DEFAULT_TAB_WIDTH);
+        if (step.byte_len == 0usize) { break; }
+        pos += step.byte_len;
+        u16 += step.utf16_units;
+        gcol += 1u32;
+        dcol += step.display_width;
+    }
+    return .Ok(());
 }
 
 implement SourceFile {
+    public function create_checked(
+        alloc: mem.Allocator,
+        id: UInt32,
+        path: []const Byte,
+        content: []const Byte,
+        is_virtual: Bool,
+    ): result.Result<SourceFile, SourceError> {
+        if (len(value: content) > USize(value: SPAN_OFFSET_MASK)) {
+            return .Err(.FileTooLarge);
+        }
+        var path_str = switch (collections.String.from_bytes(alloc: alloc, bytes: path)) {
+            case .Ok(v): v
+            case .Err(_): { return .Err(.OutOfMemory); }
+        };
+        errdefer path_str.deinit(alloc: alloc);
+
+        var content_str = switch (collections.String.from_bytes(alloc: alloc, bytes: content)) {
+            case .Ok(v): v
+            case .Err(_): { return .Err(.OutOfMemory); }
+        };
+        errdefer content_str.deinit(alloc: alloc);
+
+        var starts = collections.vec_empty<UInt32>();
+        errdefer starts.deinit(alloc: alloc);
+        var ascii_bits = collections.vec_empty<UInt64>();
+        errdefer ascii_bits.deinit(alloc: alloc);
+        var cps = collections.vec_empty<LineCheckpoint>();
+        errdefer cps.deinit(alloc: alloc);
+
+        if (starts.push(alloc: alloc, value: 0u32).is_err()) {
+            return .Err(.OutOfMemory);
+        }
+
+        const n = len(value: content);
+        var line_start = 0usize;
+        var line_pure_ascii = true;
+        var line_idx = 0usize;
+        var i = 0usize;
+        for (i < n) {
+            const b = content[i];
+            if (b == '\r' || b == '\n') {
+                const lend = i;
+                if (set_ascii_bit(words: &ascii_bits, alloc: alloc, line_idx: line_idx, is_pure: line_pure_ascii).is_err()) {
+                    return .Err(.OutOfMemory);
+                }
+                if (!line_pure_ascii) {
+                    if (index_non_ascii_line_checkpoints(content: content, line_idx: line_idx, lstart: line_start, lend: lend, alloc: alloc, out: &cps).is_err()) {
+                        return .Err(.OutOfMemory);
+                    }
+                }
+                if (b == '\r' && i + 1usize < n && content[i + 1usize] == '\n') {
+                    i++;
+                }
+                line_start = i + 1usize;
+                line_pure_ascii = true;
+                line_idx++;
+                if (starts.push(alloc: alloc, value: UInt32.truncate(value: line_start)).is_err()) {
+                    return .Err(.OutOfMemory);
+                }
+            } else if (b >= 0x80u8 || b == '\t' || b < 0x20u8 || b == 0x7fu8) {
+                line_pure_ascii = false;
+            }
+            i++;
+        }
+        if (set_ascii_bit(words: &ascii_bits, alloc: alloc, line_idx: line_idx, is_pure: line_pure_ascii).is_err()) {
+            return .Err(.OutOfMemory);
+        }
+        if (!line_pure_ascii) {
+            if (index_non_ascii_line_checkpoints(content: content, line_idx: line_idx, lstart: line_start, lend: n, alloc: alloc, out: &cps).is_err()) {
+                return .Err(.OutOfMemory);
+            }
+        }
+
+        return .Ok(SourceFile(
+            id: id,
+            is_virtual: is_virtual,
+            path: path_str,
+            content: content_str,
+            line_starts: starts,
+            pure_ascii_lines: ascii_bits,
+            checkpoints: cps,
+        ));
+    }
+
     public function create(
         alloc: mem.Allocator,
         id: UInt32,
         path: []const Byte,
         content: []const Byte,
     ): result.Result<SourceFile, mem.AllocError> {
-        if (len(value: content) > USize(value: SPAN_OFFSET_MASK)) {
-            return .Err(.OutOfMemory);
-        }
-        var path_str = collections.String.from_bytes(alloc: alloc, bytes: path)?;
-        errdefer path_str.deinit(alloc: alloc);
-
-        var content_str = collections.String.from_bytes(alloc: alloc, bytes: content)?;
-        errdefer content_str.deinit(alloc: alloc);
-
-        var starts = collections.vec_empty<UInt32>();
-        errdefer starts.deinit(alloc: alloc);
-        _ = starts.push(alloc: alloc, value: 0u32)?;
-
-        const n = len(value: content);
-        var i = 0usize;
-        for (i < n) {
-            if (content[i] == '\r') {
-                if (i + 1usize < n && content[i + 1usize] == '\n') {
-                    i++;
-                }
-                _ = starts.push(alloc: alloc, value: UInt32.truncate(value: i + 1usize))?;
-            } else if (content[i] == '\n') {
-                _ = starts.push(alloc: alloc, value: UInt32.truncate(value: i + 1usize))?;
-            }
-            i++;
-        }
-
-        return .Ok(SourceFile(
-            id: id,
-            path: path_str,
-            content: content_str,
-            line_starts: starts,
-        ));
+        return switch (SourceFile.create_checked(alloc: alloc, id: id, path: path, content: content, is_virtual: false)) {
+            case .Ok(sf): .Ok(sf)
+            case .Err(_): .Err(.OutOfMemory)
+        };
     }
 
     public function deinit(self: *Self, alloc: mem.Allocator) {
         self.path.deinit(alloc: alloc);
         self.content.deinit(alloc: alloc);
         self.line_starts.deinit(alloc: alloc);
+        self.pure_ascii_lines.deinit(alloc: alloc);
+        self.checkpoints.deinit(alloc: alloc);
     }
 
     public function size(self: *const Self): UInt32 {
@@ -157,14 +339,19 @@ implement SourceFile {
         return UInt32.truncate(value: self.line_starts.len());
     }
 
-    /// Computes 1-based (line, col) for byte offset in O(log L) time.
-    public function pos_of(self: *const Self, offset: UInt32): Pos {
+    function is_line_pure_ascii(self: *const Self, line_idx: USize): Bool {
+        const widx = line_idx / 64usize;
+        const words = self.pure_ascii_lines.as_slice();
+        if (widx >= len(value: words)) { return false; }
+        const mask = 1u64 << UInt64.truncate(value: line_idx % 64usize);
+        return (words[widx] & mask) != 0u64;
+    }
+
+    /// 0-based line index via O(log L) binary search.
+    public function line_index_of(self: *const Self, offset: UInt32): USize {
         const starts = self.line_starts.as_slice();
         const n = len(value: starts);
-        if (n == 0usize) {
-            return Pos(line: 1u32, col: 1u32);
-        }
-
+        if (n == 0usize) { return 0usize; }
         const clamped = if (offset > self.size()) { self.size() } else { offset };
         var lo = 0usize;
         var hi = n;
@@ -176,34 +363,235 @@ implement SourceFile {
                 hi = mid;
             }
         }
-        const line_start = starts[lo];
+        return lo;
+    }
+
+    /// Returns `(start_byte, end_byte_without_crlf)` for 0-based `line_idx`.
+    public function line_byte_bounds(self: *const Self, line_idx: USize): (USize, USize) {
+        const starts = self.line_starts.as_slice();
+        const n = len(value: starts);
+        if (line_idx >= n) {
+            const sz = self.content.len();
+            return (sz, sz);
+        }
+        const start = USize(value: starts[line_idx]);
+        const raw = self.content.as_bytes();
+        var end = len(value: raw);
+        if (line_idx + 1usize < n) {
+            end = USize(value: starts[line_idx + 1usize]);
+        }
+        if (end > start && raw[end - 1usize] == '\n') { end--; }
+        if (end > start && raw[end - 1usize] == '\r') { end--; }
+        return (start, end);
+    }
+
+    /// Computes 1-based `(line, byte_col)` for byte offset in O(log L) time.
+    public function pos_of(self: *const Self, offset: UInt32): Pos {
+        const starts = self.line_starts.as_slice();
+        if (len(value: starts) == 0usize) {
+            return Pos(line: 1u32, col: 1u32);
+        }
+        const clamped = if (offset > self.size()) { self.size() } else { offset };
+        const li = self.line_index_of(offset: clamped);
         return Pos(
-            line: UInt32.truncate(value: lo + 1usize),
-            col: (clamped - line_start) + 1u32,
+            line: UInt32.truncate(value: li + 1usize),
+            col: (clamped - starts[li]) + 1u32,
         );
+    }
+
+    function find_checkpoint_before(self: *const Self, line_idx: UInt32, target_off: UInt32): option.Option<LineCheckpoint> {
+        const cps = self.checkpoints.as_slice();
+        if (len(value: cps) == 0usize) { return .None; }
+        var lo = 0usize;
+        var hi = len(value: cps);
+        var best: USize = len(value: cps);
+        for (lo < hi) {
+            const mid = lo + (hi - lo) / 2usize;
+            const c = cps[mid];
+            if (c.line_idx < line_idx || (c.line_idx == line_idx && c.byte_off <= target_off)) {
+                if (c.line_idx == line_idx) { best = mid; }
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        if (best < len(value: cps)) {
+            return .Some(cps[best]);
+        }
+        return .None;
+    }
+
+    /// Resolves UTF-8 byte offset to unified `(line, byte_col, utf16_col, grapheme_col, display_col)`
+    /// in O(log L) on pure-ASCII lines and strict O(log N) via checkpoints on non-ASCII/tabbed lines.
+    public function resolve_pos(self: *const Self, offset: UInt32, tab_width: USize): ResolvedPos {
+        const starts = self.line_starts.as_slice();
+        if (len(value: starts) == 0usize) {
+            return ResolvedPos(line: 1u32, col: 1u32, utf16_col: 0u32, grapheme_col: 1u32, display_col: 0u32);
+        }
+        const clamped = if (offset > self.size()) { self.size() } else { offset };
+        const li = self.line_index_of(offset: clamped);
+        const (lstart, lend) = self.line_byte_bounds(line_idx: li);
+        const line1 = UInt32.truncate(value: li + 1usize);
+        const byte_col = (clamped - UInt32.truncate(value: lstart)) + 1u32;
+        const target = if (USize(value: clamped) > lend) { lend } else { USize(value: clamped) };
+
+        if (self.is_line_pure_ascii(line_idx: li)) {
+            const delta = UInt32.truncate(value: target - lstart);
+            return ResolvedPos(
+                line: line1,
+                col: byte_col,
+                utf16_col: delta,
+                grapheme_col: delta + 1u32,
+                display_col: delta,
+            );
+        }
+
+        const tw = if (tab_width == 0usize) { unicode.DEFAULT_TAB_WIDTH } else { tab_width };
+        var pos = lstart;
+        var u16 = 0u32;
+        var gcol = 1u32;
+        var dcol = 0usize;
+        if (tw == unicode.DEFAULT_TAB_WIDTH) {
+            if let .Some(cp) = self.find_checkpoint_before(line_idx: UInt32.truncate(value: li), target_off: UInt32.truncate(value: target)) {
+                pos = USize(value: cp.byte_off);
+                u16 = cp.utf16_col;
+                gcol = cp.grapheme_col;
+                dcol = USize(value: cp.display_col);
+            }
+        }
+
+        const raw = self.content.as_bytes();
+        for (pos < target) {
+            const step = unicode.next_grapheme(bytes: raw[pos:lend], col: dcol, tab_width: tw);
+            if (step.byte_len == 0usize || pos + step.byte_len > target) {
+                // Target offset falls mid-grapheme (e.g. mid-ZWJ sequence): advance codepoint-wise up to target.
+                var sub = pos;
+                for (sub < target) {
+                    const b = raw[sub];
+                    if (b < 0x80u8) {
+                        u16 += 1u32;
+                        sub++;
+                    } else {
+                        const rem = raw[sub:lend];
+                        const nb = len(value: rem);
+                        if ((b & 0xf8u8) == 0xf0u8 && nb >= 4usize) { u16 += 2u32; sub += 4usize; }
+                        else if ((b & 0xf0u8) == 0xe0u8 && nb >= 3usize) { u16 += 1u32; sub += 3usize; }
+                        else if ((b & 0xe0u8) == 0xc0u8 && nb >= 2usize) { u16 += 1u32; sub += 2usize; }
+                        else { u16 += 1u32; sub++; }
+                    }
+                }
+                break;
+            }
+            pos += step.byte_len;
+            u16 += step.utf16_units;
+            gcol += 1u32;
+            dcol += step.display_width;
+        }
+        return ResolvedPos(
+            line: line1,
+            col: byte_col,
+            utf16_col: u16,
+            grapheme_col: gcol,
+            display_col: UInt32.truncate(value: dcol),
+        );
+    }
+
+    /// Converts UTF-8 byte `offset` to 0-based LSP `(line, utf16_character)` in O(log N) time.
+    public function offset_to_utf16(self: *const Self, offset: UInt32): (UInt32, UInt32) {
+        const rp = self.resolve_pos(offset: offset, tab_width: unicode.DEFAULT_TAB_WIDTH);
+        const l0 = if (rp.line > 0u32) { rp.line - 1u32 } else { 0u32 };
+        return (l0, rp.utf16_col);
+    }
+
+    function find_checkpoint_before_u16(self: *const Self, line_idx: UInt32, target_u16: UInt32): option.Option<LineCheckpoint> {
+        const cps = self.checkpoints.as_slice();
+        if (len(value: cps) == 0usize) { return .None; }
+        var lo = 0usize;
+        var hi = len(value: cps);
+        var best: USize = len(value: cps);
+        for (lo < hi) {
+            const mid = lo + (hi - lo) / 2usize;
+            const c = cps[mid];
+            if (c.line_idx < line_idx || (c.line_idx == line_idx && c.utf16_col <= target_u16)) {
+                if (c.line_idx == line_idx) { best = mid; }
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        if (best < len(value: cps)) {
+            return .Some(cps[best]);
+        }
+        return .None;
+    }
+
+    /// Converts 0-based LSP `(line_0, utf16_col)` to UTF-8 byte offset in O(1) on ASCII lines
+    /// and strict O(log N) via intra-line checkpoints on non-ASCII lines.
+    public function utf16_to_offset(self: *const Self, line_0: UInt32, utf16_col: UInt32): UInt32 {
+        const nlines = self.line_starts.len();
+        if (USize(value: line_0) >= nlines) {
+            return self.size();
+        }
+        const li = USize(value: line_0);
+        const (lstart, lend) = self.line_byte_bounds(line_idx: li);
+        if (self.is_line_pure_ascii(line_idx: li)) {
+            const cand = lstart + USize(value: utf16_col);
+            const clamped = if (cand > lend) { lend } else { cand };
+            return UInt32.truncate(value: clamped);
+        }
+
+        var pos = lstart;
+        var units = 0u32;
+        if let .Some(cp) = self.find_checkpoint_before_u16(line_idx: line_0, target_u16: utf16_col) {
+            pos = USize(value: cp.byte_off);
+            units = cp.utf16_col;
+        }
+        const raw = self.content.as_bytes();
+        for (pos < lend && units < utf16_col) {
+            const step = unicode.next_grapheme(bytes: raw[pos:lend], col: 0usize, tab_width: unicode.DEFAULT_TAB_WIDTH);
+            if (step.byte_len == 0usize) { break; }
+            if (units + step.utf16_units <= utf16_col) {
+                units += step.utf16_units;
+                pos += step.byte_len;
+                continue;
+            }
+            // Sub-cluster UTF-16 offset (e.g. LSP cursor inside a ZWJ sequence): step codepoint-by-codepoint.
+            for (pos < lend && units < utf16_col) {
+                const b = raw[pos];
+                if (b < 0x80u8) {
+                    units += 1u32;
+                    pos++;
+                } else {
+                    const nb = lend - pos;
+                    if ((b & 0xf8u8) == 0xf0u8 && nb >= 4usize) {
+                        if (units + 2u32 > utf16_col) { break; }
+                        units += 2u32;
+                        pos += 4usize;
+                    } else if ((b & 0xf0u8) == 0xe0u8 && nb >= 3usize) {
+                        units += 1u32;
+                        pos += 3usize;
+                    } else if ((b & 0xe0u8) == 0xc0u8 && nb >= 2usize) {
+                        units += 1u32;
+                        pos += 2usize;
+                    } else {
+                        units += 1u32;
+                        pos++;
+                    }
+                }
+            }
+            break;
+        }
+        return UInt32.truncate(value: pos);
     }
 
     /// Returns the text of 1-based `line` without trailing `\r` or `\n`.
     public function line_text(self: *const Self, line: UInt32): []const Byte {
-        const starts = self.line_starts.as_slice();
-        const n = len(value: starts);
+        const n = self.line_starts.len();
         if (line == 0u32 || USize(value: line) > n) {
             return "";
         }
-        const idx = USize(value: line - 1u32);
-        const start = USize(value: starts[idx]);
-        const bytes = self.content.as_bytes();
-        var end = len(value: bytes);
-        if (idx + 1usize < n) {
-            end = USize(value: starts[idx + 1usize]);
-        }
-        if (end > start && bytes[end - 1usize] == '\n') {
-            end--;
-        }
-        if (end > start && bytes[end - 1usize] == '\r') {
-            end--;
-        }
-        return bytes[start:end];
+        const (s, e) = self.line_byte_bounds(line_idx: USize(value: line - 1u32));
+        return self.content.as_bytes()[s:e];
     }
 
     public function slice_span(self: *const Self, sp: Span): []const Byte {
@@ -218,13 +606,46 @@ implement SourceFile {
     }
 }
 
+public type ExpansionKind enum {
+    Macro,
+    Quote,
+    Builtin,
+}
+
+public type ExpansionInfo struct {
+    public id: UInt32
+    public exp_file: UInt32
+    public def_span: Span
+    public call_span: Span
+    public macro_name: collections.String
+    public kind: ExpansionKind
+}
+
+implement ExpansionInfo {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.macro_name.deinit(alloc: alloc);
+    }
+}
+
+public type ExpansionTraceFrame struct {
+    public expn_id: UInt32
+    public exp_file: UInt32
+    public def_span: Span
+    public call_span: Span
+    public kind: ExpansionKind
+}
+
 public type SourceMap struct {
     files: collections.Vec<SourceFile>
+    expansions: collections.Vec<ExpansionInfo>
 }
 
 implement SourceMap {
     public function init(): SourceMap {
-        return SourceMap(files: collections.vec_empty<SourceFile>());
+        return SourceMap(
+            files: collections.vec_empty<SourceFile>(),
+            expansions: collections.vec_empty<ExpansionInfo>(),
+        );
     }
 
     public function deinit(self: *Self, alloc: mem.Allocator) {
@@ -236,26 +657,116 @@ implement SourceMap {
             i++;
         }
         self.files.deinit(alloc: alloc);
+
+        var j = 0usize;
+        for (j < self.expansions.len()) {
+            if let .Some(e) = self.expansions.get_mut_ptr(index: j) {
+                e.deinit(alloc: alloc);
+            }
+            j++;
+        }
+        self.expansions.deinit(alloc: alloc);
     }
 
-    /// Adds a file and returns its **1-based** file ID (`NO_FILE_ID = 0` is reserved).
+    public function add_file_checked(
+        self: *Self,
+        alloc: mem.Allocator,
+        path: []const Byte,
+        content: []const Byte,
+        is_virtual: Bool,
+    ): result.Result<UInt32, SourceError> {
+        if (self.files.len() >= USize(value: SPAN_MAX_FILE_ID)) {
+            return .Err(.TooManyFiles);
+        }
+        const id = UInt32.truncate(value: self.files.len() + 1usize);
+        var f = SourceFile.create_checked(alloc: alloc, id: id, path: path, content: content, is_virtual: is_virtual)?;
+        errdefer f.deinit(alloc: alloc);
+        if (self.files.push(alloc: alloc, value: f).is_err()) {
+            return .Err(.OutOfMemory);
+        }
+        return .Ok(id);
+    }
+
+    /// Adds a physical source file and returns its **1-based** file ID (`NO_FILE_ID = 0` is reserved).
     public function add_file(
         self: *Self,
         alloc: mem.Allocator,
         path: []const Byte,
         content: []const Byte,
     ): result.Result<UInt32, mem.AllocError> {
-        if (self.files.len() >= USize(value: SPAN_MAX_FILE_ID)) {
+        return switch (self.add_file_checked(alloc: alloc, path: path, content: content, is_virtual: false)) {
+            case .Ok(id): .Ok(id)
+            case .Err(_): .Err(.OutOfMemory)
+        };
+    }
+
+    /// Adds a virtual buffer (e.g. expanded macro body) for accurate intra-expansion span rendering.
+    public function add_virtual_file(
+        self: *Self,
+        alloc: mem.Allocator,
+        label: []const Byte,
+        content: []const Byte,
+    ): result.Result<UInt32, mem.AllocError> {
+        return switch (self.add_file_checked(alloc: alloc, path: label, content: content, is_virtual: true)) {
+            case .Ok(id): .Ok(id)
+            case .Err(_): .Err(.OutOfMemory)
+        };
+    }
+
+    /// Registers a macro expansion site and returns its **1-based** `ExpansionId`.
+    public function add_expansion_checked(
+        self: *Self,
+        alloc: mem.Allocator,
+        exp_file: UInt32,
+        def_span: Span,
+        call_span: Span,
+        macro_name: []const Byte,
+        kind: ExpansionKind,
+    ): result.Result<UInt32, SourceError> {
+        if (self.expansions.len() >= USize(value: SPAN_MAX_EXPN_ID)) {
+            return .Err(.TooManyExpansions);
+        }
+        const id = UInt32.truncate(value: self.expansions.len() + 1usize);
+        var nm = switch (collections.String.from_bytes(alloc: alloc, bytes: macro_name)) {
+            case .Ok(v): v
+            case .Err(_): { return .Err(.OutOfMemory); }
+        };
+        errdefer nm.deinit(alloc: alloc);
+        if (self.expansions.push(alloc: alloc, value: ExpansionInfo(
+            id: id,
+            exp_file: exp_file,
+            def_span: def_span,
+            call_span: call_span,
+            macro_name: nm,
+            kind: kind,
+        )).is_err()) {
             return .Err(.OutOfMemory);
         }
-        const id = UInt32.truncate(value: self.files.len() + 1usize);
-        var f = SourceFile.create(alloc: alloc, id: id, path: path, content: content)?;
-        errdefer f.deinit(alloc: alloc);
-        _ = self.files.push(alloc: alloc, value: f)?;
         return .Ok(id);
     }
 
-    /// Looks up a file by its **1-based** file ID returned by `add_file`.
+    public function add_expansion(
+        self: *Self,
+        alloc: mem.Allocator,
+        exp_file: UInt32,
+        def_span: Span,
+        call_span: Span,
+        macro_name: []const Byte,
+        kind: ExpansionKind,
+    ): result.Result<UInt32, mem.AllocError> {
+        return switch (self.add_expansion_checked(
+            alloc: alloc,
+            exp_file: exp_file,
+            def_span: def_span,
+            call_span: call_span,
+            macro_name: macro_name,
+            kind: kind,
+        )) {
+            case .Ok(id): .Ok(id)
+            case .Err(_): .Err(.OutOfMemory)
+        };
+    }
+
     public function get(self: *const Self, id: UInt32): option.Option<*const SourceFile^{self}> {
         if (id == NO_FILE_ID) {
             return .None;
@@ -268,8 +779,82 @@ implement SourceMap {
         return .Some(&s[idx]);
     }
 
+    public function get_expansion(self: *const Self, id: UInt32): option.Option<*const ExpansionInfo^{self}> {
+        if (id == NO_EXPANSION) {
+            return .None;
+        }
+        const idx = USize(value: id - 1u32);
+        const s = self.expansions.as_slice();
+        if (idx >= len(value: s)) {
+            return .None;
+        }
+        return .Some(&s[idx]);
+    }
+
+    /// Resolves the immediate `SourceFile` ID holding `sp.start()..sp.end()` (physical or virtual expansion buffer).
+    public function span_file_id(self: *const Self, sp: Span): UInt32 {
+        if (!sp.is_expanded()) {
+            return sp.file();
+        }
+        if let .Some(exp) = self.get_expansion(id: sp.expansion_id()) {
+            return exp.exp_file;
+        }
+        return NO_FILE_ID;
+    }
+
+    public function get_for_span(self: *const Self, sp: Span): option.Option<*const SourceFile^{self}> {
+        return self.get(id: self.span_file_id(sp: sp));
+    }
+
+    /// Walks nested macro expansion call-sites outward to the root unexpanded user `Span`.
+    public function root_call_span(self: *const Self, sp: Span): Span {
+        var cur = sp;
+        var depth = 0usize;
+        for (cur.is_expanded() && depth < MAX_EXPANSION_TRACE_DEPTH) {
+            if let .Some(exp) = self.get_expansion(id: cur.expansion_id()) {
+                cur = exp.call_span;
+            } else {
+                break;
+            }
+            depth++;
+        }
+        return cur;
+    }
+
+    /// Collects the chain of `ExpansionTraceFrame`s from innermost expansion outward to the root call site.
+    public function collect_expansion_trace(
+        self: *const Self,
+        alloc: mem.Allocator,
+        sp: Span,
+        out: *collections.Vec<ExpansionTraceFrame>,
+    ): result.Result<Void, mem.AllocError> {
+        var cur = sp;
+        var depth = 0usize;
+        for (cur.is_expanded() && depth < MAX_EXPANSION_TRACE_DEPTH) {
+            const eid = cur.expansion_id();
+            if let .Some(exp) = self.get_expansion(id: eid) {
+                _ = out.push(alloc: alloc, value: ExpansionTraceFrame(
+                    expn_id: eid,
+                    exp_file: exp.exp_file,
+                    def_span: exp.def_span,
+                    call_span: exp.call_span,
+                    kind: exp.kind,
+                ))?;
+                cur = exp.call_span;
+            } else {
+                break;
+            }
+            depth++;
+        }
+        return .Ok(());
+    }
+
     public function count(self: *const Self): USize {
         return self.files.len();
+    }
+
+    public function expansion_count(self: *const Self): USize {
+        return self.expansions.len();
     }
 }
 
@@ -300,8 +885,8 @@ function test_source_map_pos_and_line_text(tc: *testing.TestContext) {
 }
 
 @test
-function test_span_merge_and_8byte_boundaries(tc: *testing.TestContext) {
-    _ = tc;
+function test_span_expansion_chain_and_16mib_boundaries(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
     const s1 = Span.new(file: 1u32, start: 10u32, end: 20u32);
     const s2 = Span.new(file: 2u32, start: 0u32, end: 100u32);
     const m = s1.merge(other: s2);
@@ -309,9 +894,85 @@ function test_span_merge_and_8byte_boundaries(tc: *testing.TestContext) {
     testing.expect_eq_u64(actual: UInt64(value: m.start()), expected: 10u64, message: "keeps start");
     testing.expect_eq_u64(actual: UInt64(value: m.end()), expected: 20u64, message: "keeps end");
 
-    // High 14-bit file_id + 25-bit 32 MiB offsets roundtrip cleanly
-    const hi = Span.new(file: 16383u32, start: 33554400u32, end: 33554431u32);
-    testing.expect_eq_u64(actual: UInt64(value: hi.file()), expected: 16383u64, message: "max file_id roundtrip");
-    testing.expect_eq_u64(actual: UInt64(value: hi.start()), expected: 33554400u64, message: "32MiB start roundtrip");
-    testing.expect_eq_u64(actual: UInt64(value: hi.end()), expected: 33554431u64, message: "32MiB end roundtrip");
+    // High 15-bit file_id (32,767) + 24-bit 16 MiB offsets roundtrip cleanly
+    const hi = Span.new(file: 32767u32, start: 16777200u32, end: 16777215u32);
+    testing.expect_eq_u64(actual: UInt64(value: hi.file()), expected: 32767u64, message: "max file_id roundtrip");
+    testing.expect_eq_u64(actual: UInt64(value: hi.start()), expected: 16777200u64, message: "16MiB start roundtrip");
+    testing.expect_eq_u64(actual: UInt64(value: hi.end()), expected: 16777215u64, message: "16MiB end roundtrip");
+    testing.expect_true(cond: !hi.is_expanded(), message: "unexpanded flag false");
+
+    // Nested macro expansion backtrace: user.tmznr -> outer! -> inner!
+    var sm = SourceMap.init();
+    defer sm.deinit(alloc: alloc);
+    const user_f = sm.add_file(alloc: alloc, path: "user.tmznr", content: "outer!(1i32);\n").expect(message: "user");
+    const lib_f = sm.add_file(alloc: alloc, path: "lib.tmznr", content: "macro outer() {}\nmacro inner() {}\n").expect(message: "lib");
+    const exp1_f = sm.add_virtual_file(alloc: alloc, label: "<macro:outer!>", content: "inner!(1i32)").expect(message: "v1");
+    const exp2_f = sm.add_virtual_file(alloc: alloc, label: "<macro:inner!>", content: "bad_sym + 1i32").expect(message: "v2");
+
+    const user_call = Span.new(file: user_f, start: 0u32, end: 12u32);
+    const outer_def = Span.new(file: lib_f, start: 0u32, end: 16u32);
+    const inner_def = Span.new(file: lib_f, start: 17u32, end: 33u32);
+
+    const eid1 = sm.add_expansion(alloc: alloc, exp_file: exp1_f, def_span: outer_def, call_span: user_call, macro_name: "outer", kind: .Macro).expect(message: "e1");
+    const outer_inner_call = Span.expanded(expn_id: eid1, start: 0u32, end: 12u32);
+    const eid2 = sm.add_expansion(alloc: alloc, exp_file: exp2_f, def_span: inner_def, call_span: outer_inner_call, macro_name: "inner", kind: .Macro).expect(message: "e2");
+
+    const leaf = Span.expanded(expn_id: eid2, start: 0u32, end: 7u32);
+    testing.expect_true(cond: leaf.is_valid() && leaf.is_expanded(), message: "expanded leaf valid");
+    testing.expect_eq_u64(actual: UInt64(value: leaf.file()), expected: 0u64, message: "expanded file() is NO_FILE_ID");
+    testing.expect_eq_u64(actual: UInt64(value: sm.span_file_id(sp: leaf)), expected: UInt64(value: exp2_f), message: "resolves virtual buffer");
+    testing.expect_bytes_eq(actual: sm.get_for_span(sp: leaf).expect(message: "sf").slice_span(sp: leaf), expected: "bad_sym", message: "template slice preserved");
+
+    const root = sm.root_call_span(sp: leaf);
+    testing.expect_true(cond: root.eq_raw(other: user_call), message: "root_call_span reaches user.tmznr");
+
+    var trace = collections.vec_empty<ExpansionTraceFrame>();
+    defer trace.deinit(alloc: alloc);
+    sm.collect_expansion_trace(alloc: alloc, sp: leaf, out: &trace).expect(message: "trace");
+    testing.expect_eq_usize(actual: trace.len(), expected: 2usize, message: "2-level trace");
+    testing.expect_bytes_eq(actual: sm.get_expansion(id: trace.as_slice()[0usize].expn_id).expect(message: "i0").macro_name.as_bytes(), expected: "inner", message: "innermost first");
+    testing.expect_bytes_eq(actual: sm.get_expansion(id: trace.as_slice()[1usize].expn_id).expect(message: "i1").macro_name.as_bytes(), expected: "outer", message: "outermost second");
+}
+
+@test
+function test_unified_utf8_utf16_display_coordinates_and_checkpoints(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    // Build a multi-line file containing pure ASCII, ZWJ emoji, CJK, tabs, and a >600B non-ASCII checkpointed line.
+    var text = collections.String.from_bytes(alloc: alloc, bytes: "const ascii = 1i32;\n\t// 日本語 👨‍👩‍👧‍👦 ok\n").expect(message: "init");
+    defer text.deinit(alloc: alloc);
+    var k = 0usize;
+    for (k < 120usize) {
+        _ = text.push_str(alloc: alloc, text: "あa🚀").expect(message: "chunk"); // 8 UTF-8 bytes, 4 UTF-16 units, 5 display cols each!
+        k++;
+    }
+    _ = text.push_str(alloc: alloc, text: "END\n").expect(message: "end");
+
+    var sf = SourceFile.create_checked(alloc: alloc, id: 1u32, path: "coord.tmznr", content: text.as_bytes(), is_virtual: false).expect(message: "sf");
+    defer sf.deinit(alloc: alloc);
+
+    // Line 1 (pure ASCII O(1) fast path): offset 6 ("ascii") -> line 1, col 7, utf16 6, display 6
+    const p_ascii = sf.resolve_pos(offset: 6u32, tab_width: 4usize);
+    testing.expect_eq_u64(actual: UInt64(value: p_ascii.line), expected: 1u64, message: "ascii line");
+    testing.expect_eq_u64(actual: UInt64(value: p_ascii.utf16_col), expected: 6u64, message: "ascii utf16");
+    testing.expect_eq_u64(actual: UInt64(value: sf.utf16_to_offset(line_0: 0u32, utf16_col: 6u32)), expected: 6u64, message: "ascii u16 roundtrip");
+
+    // Line 2 ("\t// 日本語 👨‍👩‍👧‍👦 ok"):
+    // '\t' (1B, 1 u16, 4 disp) + "// " (3B, 3 u16, 3 disp) + "日本語 " (10B, 4 u16, 7 disp) + ZWJ family (25B, 11 u16, 2 disp) + " " (1B, 1 u16, 1 disp)
+    // Total before "ok": 40 bytes, 20 UTF-16 units, 17 display cols!
+    const line2_start = UInt32.truncate(value: len(value: "const ascii = 1i32;\n"));
+    const ok_off = line2_start + 40u32;
+    const p_ok = sf.resolve_pos(offset: ok_off, tab_width: 4usize);
+    testing.expect_eq_u64(actual: UInt64(value: p_ok.line), expected: 2u64, message: "line 2");
+    testing.expect_eq_u64(actual: UInt64(value: p_ok.utf16_col), expected: 20u64, message: "ZWJ + CJK UTF-16 col");
+    testing.expect_eq_u64(actual: UInt64(value: p_ok.display_col), expected: 17u64, message: "ZWJ + CJK + tab display col");
+    testing.expect_eq_u64(actual: UInt64(value: sf.utf16_to_offset(line_0: 1u32, utf16_col: 20u32)), expected: UInt64(value: ok_off), message: "ZWJ UTF-16 -> byte roundtrip");
+
+    // Line 3 (>960 bytes, exercises 256-byte intra-line checkpoints): 100 chunks * 8B = 800B, 400 UTF-16 units, 500 display cols
+    const line3_start = line2_start + UInt32.truncate(value: len(value: "\t// 日本語 👨‍👩‍👧‍👦 ok\n"));
+    const off_chunk100 = line3_start + 800u32;
+    const p_cp = sf.resolve_pos(offset: off_chunk100, tab_width: 4usize);
+    testing.expect_eq_u64(actual: UInt64(value: p_cp.line), expected: 3u64, message: "line 3");
+    testing.expect_eq_u64(actual: UInt64(value: p_cp.utf16_col), expected: 400u64, message: "checkpointed UTF-16 col");
+    testing.expect_eq_u64(actual: UInt64(value: p_cp.display_col), expected: 500u64, message: "checkpointed display col");
+    testing.expect_eq_u64(actual: UInt64(value: sf.utf16_to_offset(line_0: 2u32, utf16_col: 400u32)), expected: UInt64(value: off_chunk100), message: "checkpointed u16->byte roundtrip");
 }

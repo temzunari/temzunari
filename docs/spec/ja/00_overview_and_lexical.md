@@ -46,7 +46,7 @@ LineComment     ::= '//' [^\n]* ;
 BlockComment    ::= '/*' ( [^*] | '*' [^/] | BlockComment )* '*/' ;  (* ネスト対応 *)
 ```
 
-閉じられていない `BlockComment` は字句エラー（`E0002`）となります。
+閉じられていない `BlockComment` は字句エラー（`E0003`）となります。
 
 ### 3.2 予約語と識別子
 

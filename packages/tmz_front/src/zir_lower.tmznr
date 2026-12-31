@@ -1,0 +1,1123 @@
+//! Direct Red-Green CST -> 16-Byte Flat Untyped ZIR lowerer (`T10` / `T11`).
+//! Walks `(GreenNodeId, abs_offset)` cursors directly on `GreenArena` with zero
+//! intermediate `RedFlatView` materialization, emitting `E0001`/`E0201`/`E0202` + Fix-Its.
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front.cst;
+import tmz_front.green;
+import tmz_front.literals;
+import tmz_front.token;
+import tmz_front.zir;
+import tmz_front.zir_lower_expr;
+import tmz_front.zir_lower_type_pat;
+
+package const MAX_ZIR_LOWER_DEPTH: USize = 256usize;
+
+public type ZirDecodedInt struct {
+    public val: UInt64
+    public suffix_code: UInt16
+    public ok: Bool
+}
+
+public function decode_zir_int_literal(raw: []const Byte): ZirDecodedInt {
+    const n = len(value: raw);
+    if (n == 0usize) {
+        return ZirDecodedInt(val: 0u64, suffix_code: zir.ZIR_INTSUF_NONE, ok: false);
+    }
+    var base = 10u64;
+    var start = 0usize;
+    if (n >= 2usize && raw[0usize] == '0') {
+        const p = raw[1usize];
+        if (p == 'x' || p == 'X') { base = 16u64; start = 2usize; }
+        else if (p == 'b' || p == 'B') { base = 2u64; start = 2usize; }
+        else if (p == 'o' || p == 'O') { base = 8u64; start = 2usize; }
+    }
+
+    var suf_pos = n;
+    var i = start;
+    for (i < n) {
+        const b = raw[i];
+        if (b == 'i' || b == 'u') {
+            suf_pos = i;
+            break;
+        }
+        i++;
+    }
+
+    const suf_str = raw[suf_pos:n];
+    var suf = zir.ZIR_INTSUF_NONE;
+    if (suf_str == "i8") { suf = zir.ZIR_INTSUF_I8; }
+    else if (suf_str == "i16") { suf = zir.ZIR_INTSUF_I16; }
+    else if (suf_str == "i32") { suf = zir.ZIR_INTSUF_I32; }
+    else if (suf_str == "i64") { suf = zir.ZIR_INTSUF_I64; }
+    else if (suf_str == "isize") { suf = zir.ZIR_INTSUF_ISIZE; }
+    else if (suf_str == "u8") { suf = zir.ZIR_INTSUF_U8; }
+    else if (suf_str == "u16") { suf = zir.ZIR_INTSUF_U16; }
+    else if (suf_str == "u32") { suf = zir.ZIR_INTSUF_U32; }
+    else if (suf_str == "u64") { suf = zir.ZIR_INTSUF_U64; }
+    else if (suf_str == "usize") { suf = zir.ZIR_INTSUF_USIZE; }
+    else if (len(value: suf_str) > 0usize) {
+        return ZirDecodedInt(val: 0u64, suffix_code: zir.ZIR_INTSUF_NONE, ok: false);
+    }
+
+    var digit_end = suf_pos;
+    if (len(value: suf_str) > 0usize && digit_end > start && raw[digit_end - 1usize] == '_') {
+        digit_end--;
+    }
+    const parsed = literals.parse_uint_radix(digits_slice: raw[start:digit_end], base: base);
+    return ZirDecodedInt(val: parsed.val, suffix_code: suf, ok: parsed.ok);
+}
+
+package function valid_float_underscores(s: []const Byte): Bool {
+    const n = len(value: s);
+    if (n == 0usize) { return false; }
+    var i = 0usize;
+    for (i < n) {
+        if (s[i] == '_') {
+            if (i == 0usize || i + 1usize >= n) { return false; }
+            const prev = s[i - 1usize];
+            const nxt = s[i + 1usize];
+            if (prev < '0' || prev > '9' || nxt < '0' || nxt > '9') {
+                return false;
+            }
+        }
+        i++;
+    }
+    return true;
+}
+
+public type ZirDecodedString struct {
+    public range: zir.ZirExtraRange
+    public err: literals.EscapeErr
+}
+
+public function decode_zir_string_into(
+    alloc: mem.Allocator,
+    raw: []const Byte,
+    pool: *collections.Vec<Byte>,
+): result.Result<ZirDecodedString, mem.AllocError> {
+    const start_out = UInt32.truncate(value: pool.len());
+    const n = len(value: raw);
+    if (n < 2usize) {
+        return .Ok(ZirDecodedString(range: zir.ZirExtraRange(start: start_out, count: 0u32), err: .None));
+    }
+    if (raw[0usize] == 'r') {
+        var h = 1usize;
+        for (h < n && raw[h] == '#') { h++; }
+        const hashes = h - 1usize;
+        const inner_start = h + 1usize;
+        const inner_end = if (n >= inner_start + 1usize + hashes) { n - 1usize - hashes } else { inner_start };
+        _ = pool.extend_from_slice(alloc: alloc, slice: raw[inner_start:inner_end])?;
+        return .Ok(ZirDecodedString(range: zir.ZirExtraRange(start: start_out, count: UInt32.truncate(value: pool.len()) - start_out), err: .None));
+    }
+    if (n >= 6usize && raw[0usize] == '"' && raw[1usize] == '"' && raw[2usize] == '"') {
+        var s = 3usize;
+        if (s < n - 3usize && raw[s] == '\r') { s++; }
+        if (s < n - 3usize && raw[s] == '\n') { s++; }
+        const e = n - 3usize;
+        _ = pool.extend_from_slice(alloc: alloc, slice: raw[s:e])?;
+        return .Ok(ZirDecodedString(range: zir.ZirExtraRange(start: start_out, count: UInt32.truncate(value: pool.len()) - start_out), err: .None));
+    }
+    const err = literals.unescape_quoted_string_checked_into(alloc: alloc, body: raw[1usize:n - 1usize], pool: pool)?;
+    return .Ok(ZirDecodedString(range: zir.ZirExtraRange(start: start_out, count: UInt32.truncate(value: pool.len()) - start_out), err: err));
+}
+
+package type ZirTypeArgs struct {
+    package type_args: zir.ZirExtraRange
+    package assoc_bindings: zir.ZirExtraRange
+    package has_assoc: Bool
+}
+
+package type ZirLowerer struct {
+    package arena: *const green.GreenArena
+    package file_id: UInt32
+    package src: []const Byte
+    package interner: *tmz_core.intern.Interner
+    package bag: *tmz_core.diag.Bag
+    package out: *zir.ZirModule
+    package depth: USize
+    package depth_reported: Bool
+    package scratch: collections.Vec<UInt32>
+}
+
+public function lower_cst_to_zir(
+    alloc: mem.Allocator,
+    tree: *const cst.CstTree,
+    src: []const Byte,
+    interner: *tmz_core.intern.Interner,
+    bag: *tmz_core.diag.Bag,
+): result.Result<zir.ZirModule, mem.AllocError> {
+    var out = zir.ZirModule.init(file_id: tree.file_id);
+    errdefer out.deinit(alloc: alloc);
+    var l = ZirLowerer(
+        arena: &tree.arena,
+        file_id: tree.file_id,
+        src: src,
+        interner: interner,
+        bag: bag,
+        out: &out,
+        depth: 0usize,
+        depth_reported: false,
+        scratch: collections.vec_empty<UInt32>(),
+    );
+    defer l.scratch.deinit(alloc: alloc);
+    if (tree.root != cst.NO_NODE) {
+        out.top_decls = l.lower_decl_children(alloc: alloc, gid: tree.root, abs_off: 0u32)?;
+    }
+    return .Ok(out);
+}
+
+implement ZirLowerer {
+    package function node_kind(self: *const Self, gid: UInt32): cst.NodeKind {
+        return cst.NodeKind.from_tag(tag: self.arena.node_kind_tag(id: gid));
+    }
+
+    package function node_span(self: *const Self, gid: UInt32, abs_off: UInt32): tmz_core.source.Span {
+        const sl = self.arena.node_slots(id: gid);
+        var s = tmz_core.source.Span.empty();
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            const coff = abs_off + sl[i].rel_offset;
+            const el = sl[i].elem;
+            if (el.is_tok()) {
+                const tk = self.arena.token_kind(id: el.id());
+                if (!tk.is_trivia() && !(tk is .EOF)) {
+                    const tl = self.arena.token_len(id: el.id());
+                    s = s.merge(other: tmz_core.source.Span.new(file: self.file_id, start: coff, end: coff + tl));
+                }
+            } else {
+                const nl = self.arena.node_len(id: el.id());
+                if (nl > 0u32) {
+                    s = s.merge(other: self.node_span(gid: el.id(), abs_off: coff));
+                }
+            }
+            i++;
+        }
+        if (!s.is_valid()) {
+            const nl = self.arena.node_len(id: gid);
+            return tmz_core.source.Span.new(file: self.file_id, start: abs_off, end: abs_off + nl);
+        }
+        return s;
+    }
+
+    package function tok_span(self: *const Self, gtid: UInt32, abs_off: UInt32): tmz_core.source.Span {
+        const tl = self.arena.token_len(id: gtid);
+        return tmz_core.source.Span.new(file: self.file_id, start: abs_off, end: abs_off + tl);
+    }
+
+    package function intern_gtok(self: *Self, alloc: mem.Allocator, gtid: UInt32): result.Result<UInt32, mem.AllocError> {
+        return self.interner.intern(alloc: alloc, s: self.arena.token_text(id: gtid));
+    }
+
+    package function flush_scratch(self: *Self, alloc: mem.Allocator, mark: USize): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        const cur = self.scratch.len();
+        const r = self.out.push_extra_range(alloc: alloc, words: self.scratch.as_slice()[mark:cur])?;
+        self.scratch.truncate(new_len: mark);
+        return .Ok(r);
+    }
+
+    package function check_depth(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span): result.Result<Bool, mem.AllocError> {
+        if (self.depth >= MAX_ZIR_LOWER_DEPTH) {
+            if (!self.depth_reported) {
+                self.depth_reported = true;
+                _ = self.bag.error(alloc: alloc, code: "E0101", span: span, message: "maximum AST lowering depth exceeded")?;
+            }
+            return .Ok(false);
+        }
+        self.depth++;
+        return .Ok(true);
+    }
+
+    package function report_escape_err(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, err: literals.EscapeErr): result.Result<Void, mem.AllocError> {
+        switch (err) {
+            case .None: {}
+            case .TrailingBackslash: { _ = self.bag.error(alloc: alloc, code: "E0001", span: span, message: "unterminated escape sequence in literal")?; }
+            case .InvalidHex: { _ = self.bag.error(alloc: alloc, code: "E0001", span: span, message: "invalid hexadecimal escape sequence in literal")?; }
+            case .InvalidUnicode: { _ = self.bag.error(alloc: alloc, code: "E0001", span: span, message: "invalid Unicode escape sequence in literal")?; }
+            case .UnknownEscape: { _ = self.bag.error(alloc: alloc, code: "E0001", span: span, message: "unknown escape sequence in literal")?; }
+        }
+        return .Ok(());
+    }
+
+    package function emit_unsuffixed_int_error(
+        self: *Self,
+        alloc: mem.Allocator,
+        tspan: tmz_core.source.Span,
+        val: UInt64,
+    ): result.Result<Void, mem.AllocError> {
+        const didx = self.bag.error(alloc: alloc, code: "E0201", span: tspan, message: "integer literal requires explicit type suffix")?;
+        const suf = if (val <= 0x7fffffffu64) { "i32" } else { "u64" };
+        const end_sp = tmz_core.source.Span.new(file: self.file_id, start: tspan.end(), end: tspan.end());
+        self.bag.add_fixit(
+            alloc: alloc,
+            diag_idx: didx,
+            span: end_sp,
+            replacement: suf,
+            message: "add explicit integer type suffix",
+            machine_applicable: true,
+        )?;
+        return .Ok(());
+    }
+
+    package function decode_str_gtok(
+        self: *Self,
+        alloc: mem.Allocator,
+        gtid: UInt32,
+        abs_off: UInt32,
+    ): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        const ds = decode_zir_string_into(alloc: alloc, raw: self.arena.token_text(id: gtid), pool: &self.out.str_pool)?;
+        self.report_escape_err(alloc: alloc, span: self.tok_span(gtid: gtid, abs_off: abs_off), err: ds.err)?;
+        return .Ok(ds.range);
+    }
+
+    package function decode_byte_gtok(
+        self: *Self,
+        alloc: mem.Allocator,
+        gtid: UInt32,
+        abs_off: UInt32,
+    ): result.Result<Byte, mem.AllocError> {
+        const db = literals.decode_byte_tok_checked(raw: self.arena.token_text(id: gtid));
+        self.report_escape_err(alloc: alloc, span: self.tok_span(gtid: gtid, abs_off: abs_off), err: db.err)?;
+        return .Ok(db.val);
+    }
+
+    package function lower_path(self: *Self, alloc: mem.Allocator, gid: UInt32): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                const k = self.arena.token_kind(id: gtid);
+                if ((k is .Ident) || (k is .KwMacro)) {
+                    const sid = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                    _ = self.scratch.push(alloc: alloc, value: sid)?;
+                }
+            }
+            i++;
+        }
+        return self.flush_scratch(alloc: alloc, mark: mark);
+    }
+
+    package function extract_vis_and_unsafe(self: *const Self, gid: UInt32): UInt8 {
+        const sl = self.arena.node_slots(id: gid);
+        var flags: UInt8 = zir.ZIR_VIS_PRIVATE;
+        var got_vis = false;
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                const k = self.arena.token_kind(id: gtid);
+                if (!got_vis) {
+                    if (k is .KwPublic) { flags = (flags & ~zir.ZIR_VIS_MASK) | zir.ZIR_VIS_PUBLIC; got_vis = true; }
+                    else if ((k is .Ident) && self.arena.token_text(id: gtid) == "pub") {
+                        flags = (flags & ~zir.ZIR_VIS_MASK) | zir.ZIR_VIS_PUBLIC;
+                        got_vis = true;
+                    } else if (k is .KwPackage) {
+                        flags = (flags & ~zir.ZIR_VIS_MASK) | zir.ZIR_VIS_PACKAGE;
+                        got_vis = true;
+                    } else if (!k.is_trivia()) {
+                        got_vis = true;
+                    }
+                }
+                if (k is .KwUnsafe) {
+                    flags = flags | zir.ZIR_FLAG_UNSAFE;
+                }
+            }
+            i++;
+        }
+        return flags;
+    }
+
+    function lower_attrs(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_node()) {
+                const sub_gid = sl[i].elem.id();
+                const sub_off = abs_off + sl[i].rel_offset;
+                if (self.node_kind(gid: sub_gid) is .Attribute) {
+                    var name = tmz_core.intern.STR_EMPTY;
+                    var arg_name = tmz_core.intern.STR_EMPTY;
+                    var arg = zir.NO_ZIR;
+                    const asl = self.arena.node_slots(id: sub_gid);
+                    var j = 0usize;
+                    for (j < len(value: asl)) {
+                        if (asl[j].elem.is_tok()) {
+                            const gtid = asl[j].elem.id();
+                            if (self.arena.token_kind(id: gtid) is .Ident) {
+                                if (name == tmz_core.intern.STR_EMPTY) { name = self.intern_gtok(alloc: alloc, gtid: gtid)?; }
+                                else if (arg_name == tmz_core.intern.STR_EMPTY) { arg_name = self.intern_gtok(alloc: alloc, gtid: gtid)?; }
+                            }
+                        } else {
+                            arg = zir_lower_expr.lower_expr(l: self, alloc: alloc, gid: asl[j].elem.id(), abs_off: sub_off + asl[j].rel_offset)?;
+                        }
+                        j++;
+                    }
+                    const aid = self.out.add_inst(
+                        alloc: alloc,
+                        span: self.node_span(gid: sub_gid, abs_off: sub_off),
+                        inst: zir.ZirInst(tag: .Attr, flags: 0u8, aux: 0u16, a: name, b: arg_name, c: arg),
+                    )?;
+                    _ = self.scratch.push(alloc: alloc, value: aid)?;
+                }
+            }
+            i++;
+        }
+        return self.flush_scratch(alloc: alloc, mark: mark);
+    }
+
+    package function lower_decl_children(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_node()) {
+                const sub_gid = sl[i].elem.id();
+                if (!(self.node_kind(gid: sub_gid) is .Error)) {
+                    const did = self.lower_decl(alloc: alloc, gid: sub_gid, abs_off: abs_off + sl[i].rel_offset)?;
+                    _ = self.scratch.push(alloc: alloc, value: did)?;
+                }
+            }
+            i++;
+        }
+        return self.flush_scratch(alloc: alloc, mark: mark);
+    }
+
+    package function lower_decl(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<UInt32, mem.AllocError> {
+        const nk = self.node_kind(gid: gid);
+        const span = self.node_span(gid: gid, abs_off: abs_off);
+        const attrs = self.lower_attrs(alloc: alloc, gid: gid, abs_off: abs_off)?;
+        const base_flags = self.extract_vis_and_unsafe(gid: gid);
+        const sl = self.arena.node_slots(id: gid);
+
+        switch (nk) {
+            case .ImportDecl: {
+                return self.lower_import_decl(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs, flags: base_flags);
+            }
+            case .ImportAsmDecl: {
+                return self.lower_import_asm_decl(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs);
+            }
+            case .FunctionDecl: {
+                return self.lower_fn_decl(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs, base_flags: base_flags);
+            }
+            case .TypeDecl: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var tparams = zir.ZirExtraRange.empty();
+                var body = zir.NO_ZIR;
+                var i = 0usize;
+                for (i < len(value: sl)) {
+                    if (sl[i].elem.is_tok()) {
+                        const gtid = sl[i].elem.id();
+                        if ((self.arena.token_kind(id: gtid) is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                            name = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                        }
+                    } else {
+                        const sub = sl[i].elem.id();
+                        const soff = abs_off + sl[i].rel_offset;
+                        const sk = self.node_kind(gid: sub);
+                        if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, gid: sub, abs_off: soff)?; }
+                        else if (!(sk is .Attribute)) { body = self.lower_type(alloc: alloc, gid: sub, abs_off: soff)?; }
+                    }
+                    i++;
+                }
+                const payload: [4usize]UInt32 = [4usize]UInt32{attrs.start, attrs.count, tparams.start, tparams.count};
+                const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:4usize])?;
+                return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclType, flags: base_flags, aux: 0u16, a: name, b: body, c: ex));
+            }
+            case .TraitDecl: {
+                return self.lower_trait_decl(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs, flags: base_flags);
+            }
+            case .AssocTypeDecl: {
+                var name = tmz_core.intern.STR_EMPTY;
+                var target_ty = zir.NO_ZIR;
+                var i = 0usize;
+                for (i < len(value: sl)) {
+                    if (sl[i].elem.is_tok()) {
+                        const gtid = sl[i].elem.id();
+                        if ((self.arena.token_kind(id: gtid) is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                            name = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                        }
+                    } else {
+                        const sub = sl[i].elem.id();
+                        if (!(self.node_kind(gid: sub) is .Attribute)) {
+                            target_ty = self.lower_type(alloc: alloc, gid: sub, abs_off: abs_off + sl[i].rel_offset)?;
+                        }
+                    }
+                    i++;
+                }
+                const payload: [2usize]UInt32 = [2usize]UInt32{attrs.start, attrs.count};
+                const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:2usize])?;
+                return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclAssocType, flags: 0u8, aux: 0u16, a: name, b: target_ty, c: ex));
+            }
+            case .ImplementDecl: {
+                return self.lower_impl_decl(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs, flags: base_flags);
+            }
+            case .VarDecl: {
+                return self.lower_top_binding(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs, flags: base_flags, is_const: false);
+            }
+            case .ConstDecl: {
+                return self.lower_top_binding(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs, flags: base_flags, is_const: true);
+            }
+            case .MacroDecl: {
+                return self.lower_macro_decl(alloc: alloc, gid: gid, abs_off: abs_off, span: span, attrs: attrs, flags: base_flags);
+            }
+            case .MacroCallDecl: {
+                var expr = zir.NO_ZIR;
+                var i = 0usize;
+                for (i < len(value: sl)) {
+                    if (sl[i].elem.is_node()) {
+                        expr = zir_lower_expr.lower_expr(l: self, alloc: alloc, gid: sl[i].elem.id(), abs_off: abs_off + sl[i].rel_offset)?;
+                        break;
+                    }
+                    i++;
+                }
+                const payload: [2usize]UInt32 = [2usize]UInt32{attrs.start, attrs.count};
+                const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:2usize])?;
+                return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclMacroCall, flags: 0u8, aux: 0u16, a: expr, b: ex, c: 0u32));
+            }
+            case .StaticIfDecl, .StaticForDecl, .StaticSwitchDecl: {
+                return self.lower_static_decl(alloc: alloc, nk: nk, gid: gid, abs_off: abs_off, span: span, attrs: attrs);
+            }
+            default: {
+                return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclBad, flags: 0u8, aux: 0u16, a: 0u32, b: 0u32, c: 0u32));
+            }
+        }
+    }
+
+    function lower_import_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+        flags: UInt8,
+    ): result.Result<UInt32, mem.AllocError> {
+        var path_r = zir.ZirExtraRange.empty();
+        var alias = tmz_core.intern.STR_EMPTY;
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        var saw_as = false;
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                const k = self.arena.token_kind(id: gtid);
+                if (k is .KwAs) { saw_as = true; }
+                else if ((k is .Ident) && saw_as) {
+                    alias = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                    saw_as = false;
+                }
+            } else {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                const sk = self.node_kind(gid: sub);
+                if (sk is .Path) {
+                    path_r = self.lower_path(alloc: alloc, gid: sub)?;
+                } else if (sk is .ImportList) {
+                    const lsl = self.arena.node_slots(id: sub);
+                    var j = 0usize;
+                    for (j < len(value: lsl)) {
+                        if (lsl[j].elem.is_node()) {
+                            const igid = lsl[j].elem.id();
+                            const ioff = soff + lsl[j].rel_offset;
+                            if (self.node_kind(gid: igid) is .ImportItem) {
+                                var iname = tmz_core.intern.STR_EMPTY;
+                                var ialias = tmz_core.intern.STR_EMPTY;
+                                var i_as = false;
+                                const isl = self.arena.node_slots(id: igid);
+                                var m = 0usize;
+                                for (m < len(value: isl)) {
+                                    if (isl[m].elem.is_tok()) {
+                                        const itid = isl[m].elem.id();
+                                        const ik = self.arena.token_kind(id: itid);
+                                        if (ik is .KwAs) { i_as = true; }
+                                        else if (ik is .Ident) {
+                                            const sid = self.intern_gtok(alloc: alloc, gtid: itid)?;
+                                            if (i_as) { ialias = sid; } else { iname = sid; }
+                                        }
+                                    }
+                                    m++;
+                                }
+                                const iid = self.out.add_inst(
+                                    alloc: alloc,
+                                    span: self.node_span(gid: igid, abs_off: ioff),
+                                    inst: zir.ZirInst(tag: .ImportItem, flags: 0u8, aux: 0u16, a: iname, b: ialias, c: 0u32),
+                                )?;
+                                _ = self.scratch.push(alloc: alloc, value: iid)?;
+                            }
+                        }
+                        j++;
+                    }
+                }
+            }
+            i++;
+        }
+        const items_r = self.flush_scratch(alloc: alloc, mark: mark)?;
+        const payload: [6usize]UInt32 = [6usize]UInt32{
+            attrs.start, attrs.count, path_r.start, path_r.count, items_r.start, items_r.count,
+        };
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:6usize])?;
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclImport, flags: flags, aux: 0u16, a: alias, b: ex, c: 0u32));
+    }
+
+    function lower_import_asm_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+    ): result.Result<UInt32, mem.AllocError> {
+        var path_bytes = zir.ZirExtraRange.empty();
+        var alias = tmz_core.intern.STR_EMPTY;
+        var saw_as = false;
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                const k = self.arena.token_kind(id: gtid);
+                if (k is .String) { path_bytes = self.decode_str_gtok(alloc: alloc, gtid: gtid, abs_off: abs_off + sl[i].rel_offset)?; }
+                else if (k is .KwAs) { saw_as = true; }
+                else if ((k is .Ident) && saw_as) { alias = self.intern_gtok(alloc: alloc, gtid: gtid)?; saw_as = false; }
+            } else {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                if (self.node_kind(gid: sub) is .AsmItem) {
+                    var akind: UInt16 = zir.ZIR_ASM_FUNC;
+                    var aname = tmz_core.intern.STR_EMPTY;
+                    var aparams = zir.ZirExtraRange.empty();
+                    var aret = zir.NO_ZIR;
+                    var asym = tmz_core.intern.STR_EMPTY;
+                    const asl = self.arena.node_slots(id: sub);
+                    var j = 0usize;
+                    for (j < len(value: asl)) {
+                        if (asl[j].elem.is_tok()) {
+                            const atid = asl[j].elem.id();
+                            const atk = self.arena.token_kind(id: atid);
+                            if (atk is .KwFunction) { akind = zir.ZIR_ASM_FUNC; }
+                            else if (atk is .KwConst) { akind = zir.ZIR_ASM_CONST; }
+                            else if (atk is .KwVar) { akind = zir.ZIR_ASM_VAR; }
+                            else if ((atk is .Ident) && aname == tmz_core.intern.STR_EMPTY) {
+                                aname = self.intern_gtok(alloc: alloc, gtid: atid)?;
+                            } else if (atk is .String) {
+                                const sr = self.decode_str_gtok(alloc: alloc, gtid: atid, abs_off: soff + asl[j].rel_offset)?;
+                                asym = self.interner.intern(alloc: alloc, s: self.out.str_bytes(start: sr.start, count: sr.count))?;
+                            }
+                        } else {
+                            const asub = asl[j].elem.id();
+                            const asoff = soff + asl[j].rel_offset;
+                            const ask = self.node_kind(gid: asub);
+                            if (ask is .ParamList) { aparams = self.lower_param_list(alloc: alloc, gid: asub, abs_off: asoff)?; }
+                            else if (ask is .ReturnType) { aret = self.lower_return_type(alloc: alloc, gid: asub, abs_off: asoff)?; }
+                            else { aret = self.lower_type(alloc: alloc, gid: asub, abs_off: asoff)?; }
+                        }
+                        j++;
+                    }
+                    const ap: [3usize]UInt32 = [3usize]UInt32{asym, aparams.start, aparams.count};
+                    const aex = self.out.push_extra(alloc: alloc, words: ap[0usize:3usize])?;
+                    const aid = self.out.add_inst(
+                        alloc: alloc,
+                        span: self.node_span(gid: sub, abs_off: soff),
+                        inst: zir.ZirInst(tag: .AsmItem, flags: 0u8, aux: akind, a: aname, b: aret, c: aex),
+                    )?;
+                    _ = self.scratch.push(alloc: alloc, value: aid)?;
+                }
+            }
+            i++;
+        }
+        const items_r = self.flush_scratch(alloc: alloc, mark: mark)?;
+        const payload: [6usize]UInt32 = [6usize]UInt32{
+            attrs.start, attrs.count, path_bytes.start, path_bytes.count, items_r.start, items_r.count,
+        };
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:6usize])?;
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclImportAsm, flags: 0u8, aux: 0u16, a: alias, b: ex, c: 0u32));
+    }
+
+    function lower_fn_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+        base_flags: UInt8,
+    ): result.Result<UInt32, mem.AllocError> {
+        var flags = base_flags;
+        var extern_abi = tmz_core.intern.STR_EMPTY;
+        var saw_extern = false;
+        var saw_fn_kw = false;
+        var name = tmz_core.intern.STR_EMPTY;
+        var tparams = zir.ZirExtraRange.empty();
+        var params = zir.ZirExtraRange.empty();
+        var ret_ty = zir.NO_ZIR;
+        var wpreds = zir.ZirExtraRange.empty();
+        var body = zir.NO_ZIR;
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                const k = self.arena.token_kind(id: gtid);
+                if (k is .KwConst) { flags = flags | zir.ZIR_FLAG_CONST; }
+                else if (k is .KwUnsafe) { flags = flags | zir.ZIR_FLAG_UNSAFE; }
+                else if (k is .KwFunction) { saw_fn_kw = true; }
+                else if (k is .KwExtern) {
+                    saw_extern = true;
+                    extern_abi = self.interner.intern(alloc: alloc, s: "C")?;
+                } else if ((k is .String) && saw_extern) {
+                    const sr = self.decode_str_gtok(alloc: alloc, gtid: gtid, abs_off: abs_off + sl[i].rel_offset)?;
+                    extern_abi = self.interner.intern(alloc: alloc, s: self.out.str_bytes(start: sr.start, count: sr.count))?;
+                } else if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                    const txt = self.arena.token_text(id: gtid);
+                    if (!saw_fn_kw && (txt == "pub" || txt == "fn" || txt == "func" || txt == "def")) {
+                        if (txt != "pub") { saw_fn_kw = true; }
+                    } else if (!saw_fn_kw && i + 1usize < len(value: sl) && sl[i + 1usize].elem.is_tok()) {
+                        // Recovered typo before function name (e.g. `funtion add`)
+                        saw_fn_kw = true;
+                    } else {
+                        name = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                    }
+                }
+            } else {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                const sk = self.node_kind(gid: sub);
+                if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (sk is .ParamList) {
+                    params = self.lower_param_list(alloc: alloc, gid: sub, abs_off: soff)?;
+                    if (self.param_list_has_variadic(gid: sub)) { flags = flags | zir.ZIR_FLAG_VARIADIC; }
+                } else if (sk is .ReturnType) { ret_ty = self.lower_return_type(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (sk is .WhereClause) { wpreds = self.lower_where_clause(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (sk is .Block) { body = zir_lower_expr.lower_stmt(l: self, alloc: alloc, gid: sub, abs_off: soff)?; }
+            }
+            i++;
+        }
+        const payload: [10usize]UInt32 = [10usize]UInt32{
+            attrs.start, attrs.count, extern_abi,
+            tparams.start, tparams.count, params.start, params.count,
+            ret_ty, wpreds.start, wpreds.count,
+        };
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:10usize])?;
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclFn, flags: flags, aux: 0u16, a: name, b: body, c: ex));
+    }
+
+    function lower_trait_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+        flags: UInt8,
+    ): result.Result<UInt32, mem.AllocError> {
+        var name = tmz_core.intern.STR_EMPTY;
+        var tparams = zir.ZirExtraRange.empty();
+        var wpreds = zir.ZirExtraRange.empty();
+        const smark = self.scratch.len();
+        defer self.scratch.truncate(new_len: smark);
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                if ((self.arena.token_kind(id: gtid) is .Ident) && name == tmz_core.intern.STR_EMPTY) {
+                    name = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                }
+            } else {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                const sk = self.node_kind(gid: sub);
+                if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (sk is .TraitBound) { _ = self.scratch.push(alloc: alloc, value: self.lower_trait_bound(alloc: alloc, gid: sub, abs_off: soff)?)?; }
+                else if (sk is .WhereClause) { wpreds = self.lower_where_clause(alloc: alloc, gid: sub, abs_off: soff)?; }
+            }
+            i++;
+        }
+        const supers_r = self.flush_scratch(alloc: alloc, mark: smark)?;
+        const imark = self.scratch.len();
+        defer self.scratch.truncate(new_len: imark);
+        i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_node()) {
+                const sub = sl[i].elem.id();
+                const sk = self.node_kind(gid: sub);
+                if ((sk is .FunctionDecl) || (sk is .AssocTypeDecl)) {
+                    _ = self.scratch.push(alloc: alloc, value: self.lower_decl(alloc: alloc, gid: sub, abs_off: abs_off + sl[i].rel_offset)?)?;
+                }
+            }
+            i++;
+        }
+        const items_r = self.flush_scratch(alloc: alloc, mark: imark)?;
+        const payload: [10usize]UInt32 = [10usize]UInt32{
+            attrs.start, attrs.count, tparams.start, tparams.count,
+            supers_r.start, supers_r.count, wpreds.start, wpreds.count,
+            items_r.start, items_r.count,
+        };
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:10usize])?;
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclTrait, flags: flags, aux: 0u16, a: name, b: ex, c: 0u32));
+    }
+
+    function lower_impl_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+        flags: UInt8,
+    ): result.Result<UInt32, mem.AllocError> {
+        var tparams = zir.ZirExtraRange.empty();
+        var target_a = zir.NO_ZIR;
+        var target_b = zir.NO_ZIR;
+        var wpreds = zir.ZirExtraRange.empty();
+        const imark = self.scratch.len();
+        defer self.scratch.truncate(new_len: imark);
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_node()) {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                const sk = self.node_kind(gid: sub);
+                if (sk is .TypeParamList) { tparams = self.lower_type_param_list(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (sk is .WhereClause) { wpreds = self.lower_where_clause(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if ((sk is .FunctionDecl) || (sk is .AssocTypeDecl)) {
+                    _ = self.scratch.push(alloc: alloc, value: self.lower_decl(alloc: alloc, gid: sub, abs_off: soff)?)?;
+                } else if (!(sk is .Attribute)) {
+                    const ty = self.lower_type(alloc: alloc, gid: sub, abs_off: soff)?;
+                    if (target_a == zir.NO_ZIR) { target_a = ty; } else { target_b = ty; }
+                }
+            }
+            i++;
+        }
+        const items_r = self.flush_scratch(alloc: alloc, mark: imark)?;
+        const payload: [8usize]UInt32 = [8usize]UInt32{
+            attrs.start, attrs.count, tparams.start, tparams.count,
+            wpreds.start, wpreds.count, items_r.start, items_r.count,
+        };
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:8usize])?;
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclImpl, flags: flags & zir.ZIR_FLAG_UNSAFE, aux: 0u16, a: target_a, b: target_b, c: ex));
+    }
+
+    function lower_top_binding(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+        flags: UInt8,
+        is_const: Bool,
+    ): result.Result<UInt32, mem.AllocError> {
+        var name = tmz_core.intern.STR_EMPTY;
+        var ty = zir.NO_ZIR;
+        var init = zir.NO_ZIR;
+        var saw_colon = false;
+        var saw_eq = false;
+        var saw_kw = false;
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                const k = self.arena.token_kind(id: gtid);
+                if ((k is .KwConst) || (k is .KwVar)) { saw_kw = true; }
+                else if (k is .Colon) { saw_colon = true; }
+                else if (k is .Equal) { saw_eq = true; saw_colon = false; }
+                else if ((k is .Ident) && name == tmz_core.intern.STR_EMPTY && !saw_colon && !saw_eq) {
+                    const txt = self.arena.token_text(id: gtid);
+                    if (!saw_kw && (txt == "pub" || txt == "let")) {
+                        if (txt == "let") { saw_kw = true; }
+                    } else {
+                        name = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                    }
+                }
+            } else {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                const sk = self.node_kind(gid: sub);
+                if (sk is .Attribute) {}
+                else if (saw_colon && ty == zir.NO_ZIR) { ty = self.lower_type(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (saw_eq) { init = zir_lower_expr.lower_expr(l: self, alloc: alloc, gid: sub, abs_off: soff)?; }
+            }
+            i++;
+        }
+        const payload: [3usize]UInt32 = [3usize]UInt32{attrs.start, attrs.count, init};
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:3usize])?;
+        const tag = if (is_const) { zir.ZirTag.DeclConst } else { zir.ZirTag.DeclVar };
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: tag, flags: flags & zir.ZIR_VIS_MASK, aux: 0u16, a: name, b: ty, c: ex));
+    }
+
+    function lower_macro_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+        flags: UInt8,
+    ): result.Result<UInt32, mem.AllocError> {
+        var name = tmz_core.intern.STR_EMPTY;
+        var params_r = zir.ZirExtraRange.empty();
+        var binder_r = zir.ZirExtraRange.empty();
+        var block_param = zir.NO_ZIR;
+        var body = zir.NO_ZIR;
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const gtid = sl[i].elem.id();
+                if (name == tmz_core.intern.STR_EMPTY && (self.arena.token_kind(id: gtid) is .Ident)) {
+                    name = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                }
+            } else {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                const sk = self.node_kind(gid: sub);
+                if (sk is .ParamList) { params_r = self.lower_macro_param_list(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (sk is .MacroBinderClause) { binder_r = self.lower_macro_param_list(alloc: alloc, gid: sub, abs_off: soff)?; }
+                else if (sk is .MacroBlockParam) {
+                    const bpr = self.lower_macro_param_list(alloc: alloc, gid: sub, abs_off: soff)?;
+                    if (bpr.count > 0u32) { block_param = self.out.extra_at(off: bpr.start); }
+                } else if (sk is .Block) {
+                    body = zir_lower_expr.lower_stmt(l: self, alloc: alloc, gid: sub, abs_off: soff)?;
+                }
+            }
+            i++;
+        }
+        const payload: [7usize]UInt32 = [7usize]UInt32{
+            attrs.start, attrs.count, params_r.start, params_r.count,
+            binder_r.start, binder_r.count, block_param,
+        };
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:7usize])?;
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclMacro, flags: flags & zir.ZIR_VIS_MASK, aux: 0u16, a: name, b: body, c: ex));
+    }
+
+    function lower_macro_param_list(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const sl = self.arena.node_slots(id: gid);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_node()) {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                if (self.node_kind(gid: sub) is .MacroParam) {
+                    var pname = tmz_core.intern.STR_EMPTY;
+                    var pkind = tmz_core.intern.STR_EMPTY;
+                    var flags: UInt8 = 0u8;
+                    var saw_colon = false;
+                    const psl = self.arena.node_slots(id: sub);
+                    var j = 0usize;
+                    for (j < len(value: psl)) {
+                        if (psl[j].elem.is_tok()) {
+                            const gtid = psl[j].elem.id();
+                            const k = self.arena.token_kind(id: gtid);
+                            if (k is .DotDotDot) { flags = flags | zir.ZIR_FLAG_VARIADIC; }
+                            else if (k is .Colon) { saw_colon = true; }
+                            else if (k is .Ident) {
+                                if (!saw_colon && pname == tmz_core.intern.STR_EMPTY) { pname = self.intern_gtok(alloc: alloc, gtid: gtid)?; }
+                                else if (saw_colon && pkind == tmz_core.intern.STR_EMPTY) { pkind = self.intern_gtok(alloc: alloc, gtid: gtid)?; }
+                            }
+                        }
+                        j++;
+                    }
+                    const pid = self.out.add_inst(
+                        alloc: alloc,
+                        span: self.node_span(gid: sub, abs_off: soff),
+                        inst: zir.ZirInst(tag: .MacroParam, flags: flags, aux: 0u16, a: pname, b: pkind, c: 0u32),
+                    )?;
+                    _ = self.scratch.push(alloc: alloc, value: pid)?;
+                }
+            }
+            i++;
+        }
+        return self.flush_scratch(alloc: alloc, mark: mark);
+    }
+
+    function lower_static_decl(
+        self: *Self,
+        alloc: mem.Allocator,
+        nk: cst.NodeKind,
+        gid: UInt32,
+        abs_off: UInt32,
+        span: tmz_core.source.Span,
+        attrs: zir.ZirExtraRange,
+    ): result.Result<UInt32, mem.AllocError> {
+        const sl = self.arena.node_slots(id: gid);
+        if (nk is .StaticIfDecl) {
+            var cond = zir.NO_ZIR;
+            var then_decls = zir.ZirExtraRange.empty();
+            var else_decls = zir.ZirExtraRange.empty();
+            var got_then = false;
+            var i = 0usize;
+            for (i < len(value: sl)) {
+                if (sl[i].elem.is_node()) {
+                    const sub = sl[i].elem.id();
+                    const soff = abs_off + sl[i].rel_offset;
+                    const sk = self.node_kind(gid: sub);
+                    if (sk is .Block) {
+                        if (!got_then) {
+                            then_decls = self.lower_decl_children(alloc: alloc, gid: sub, abs_off: soff)?;
+                            got_then = true;
+                        } else {
+                            else_decls = self.lower_decl_children(alloc: alloc, gid: sub, abs_off: soff)?;
+                        }
+                    } else if (sk is .StaticIfDecl) {
+                        const ed = self.lower_decl(alloc: alloc, gid: sub, abs_off: soff)?;
+                        const one: [1usize]UInt32 = [1usize]UInt32{ed};
+                        else_decls = self.out.push_extra_range(alloc: alloc, words: one[0usize:1usize])?;
+                    } else if (!(sk is .Attribute) && cond == zir.NO_ZIR) {
+                        cond = zir_lower_expr.lower_expr(l: self, alloc: alloc, gid: sub, abs_off: soff)?;
+                    }
+                }
+                i++;
+            }
+            const payload: [6usize]UInt32 = [6usize]UInt32{
+                attrs.start, attrs.count, then_decls.start, then_decls.count, else_decls.start, else_decls.count,
+            };
+            const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:6usize])?;
+            return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclStaticIf, flags: 0u8, aux: 0u16, a: cond, b: ex, c: 0u32));
+        }
+        if (nk is .StaticForDecl) {
+            var vname = tmz_core.intern.STR_EMPTY;
+            var iter_e = zir.NO_ZIR;
+            var body_decls = zir.ZirExtraRange.empty();
+            var i = 0usize;
+            for (i < len(value: sl)) {
+                if (sl[i].elem.is_tok()) {
+                    const gtid = sl[i].elem.id();
+                    if (vname == tmz_core.intern.STR_EMPTY && (self.arena.token_kind(id: gtid) is .Ident)) {
+                        vname = self.intern_gtok(alloc: alloc, gtid: gtid)?;
+                    }
+                } else {
+                    const sub = sl[i].elem.id();
+                    const soff = abs_off + sl[i].rel_offset;
+                    const sk = self.node_kind(gid: sub);
+                    if (sk is .Block) { body_decls = self.lower_decl_children(alloc: alloc, gid: sub, abs_off: soff)?; }
+                    else if (!(sk is .Attribute) && iter_e == zir.NO_ZIR) { iter_e = zir_lower_expr.lower_expr(l: self, alloc: alloc, gid: sub, abs_off: soff)?; }
+                }
+                i++;
+            }
+            const payload: [4usize]UInt32 = [4usize]UInt32{attrs.start, attrs.count, body_decls.start, body_decls.count};
+            const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:4usize])?;
+            return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclStaticFor, flags: 0u8, aux: 0u16, a: vname, b: iter_e, c: ex));
+        }
+        // StaticSwitchDecl
+        var target = zir.NO_ZIR;
+        const cmark = self.scratch.len();
+        defer self.scratch.truncate(new_len: cmark);
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_node()) {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                const sk = self.node_kind(gid: sub);
+                if (sk is .StaticSwitchCase) {
+                    _ = self.scratch.push(alloc: alloc, value: self.lower_static_switch_decl_case(alloc: alloc, gid: sub, abs_off: soff)?)?;
+                } else if (!(sk is .Attribute) && target == zir.NO_ZIR) {
+                    target = zir_lower_expr.lower_expr(l: self, alloc: alloc, gid: sub, abs_off: soff)?;
+                }
+            }
+            i++;
+        }
+        const cases_r = self.flush_scratch(alloc: alloc, mark: cmark)?;
+        const payload: [4usize]UInt32 = [4usize]UInt32{attrs.start, attrs.count, cases_r.start, cases_r.count};
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:4usize])?;
+        return self.out.add_inst(alloc: alloc, span: span, inst: zir.ZirInst(tag: .DeclStaticSwitch, flags: 0u8, aux: 0u16, a: target, b: ex, c: 0u32));
+    }
+
+    function lower_static_switch_decl_case(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<UInt32, mem.AllocError> {
+        const sl = self.arena.node_slots(id: gid);
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        var flags: UInt8 = 0u8;
+        var saw_colon = false;
+        var pats = zir.ZirExtraRange.empty();
+        var i = 0usize;
+        for (i < len(value: sl)) {
+            if (sl[i].elem.is_tok()) {
+                const tk = self.arena.token_kind(id: sl[i].elem.id());
+                if (tk is .KwDefault) { flags = flags | zir.ZIR_FLAG_META; }
+                else if ((tk is .Colon) && !saw_colon) {
+                    pats = self.flush_scratch(alloc: alloc, mark: mark)?;
+                    saw_colon = true;
+                }
+            } else {
+                const sub = sl[i].elem.id();
+                const soff = abs_off + sl[i].rel_offset;
+                if (!saw_colon) {
+                    _ = self.scratch.push(alloc: alloc, value: self.lower_pat(alloc: alloc, gid: sub, abs_off: soff)?)?;
+                } else if (!(self.node_kind(gid: sub) is .Error)) {
+                    _ = self.scratch.push(alloc: alloc, value: self.lower_decl(alloc: alloc, gid: sub, abs_off: soff)?)?;
+                }
+            }
+            i++;
+        }
+        var dr = zir.ZirExtraRange.empty();
+        if (!saw_colon) { pats = self.flush_scratch(alloc: alloc, mark: mark)?; }
+        else { dr = self.flush_scratch(alloc: alloc, mark: mark)?; }
+        const payload: [4usize]UInt32 = [4usize]UInt32{pats.start, pats.count, dr.start, dr.count};
+        const ex = self.out.push_extra(alloc: alloc, words: payload[0usize:4usize])?;
+        return self.out.add_inst(
+            alloc: alloc,
+            span: self.node_span(gid: gid, abs_off: abs_off),
+            inst: zir.ZirInst(tag: .SwitchCase, flags: flags, aux: zir.ZIR_CASE_DECL, a: zir.NO_ZIR, b: zir.NO_ZIR, c: ex),
+        );
+    }
+
+    package function param_list_has_variadic(self: *const Self, gid: UInt32): Bool {
+        return zir_lower_type_pat.param_list_has_variadic(l: self, gid: gid);
+    }
+
+    package function lower_param_list(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        return zir_lower_type_pat.lower_param_list(l: self, alloc: alloc, gid: gid, abs_off: abs_off);
+    }
+
+    package function lower_return_type(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<UInt32, mem.AllocError> {
+        return zir_lower_type_pat.lower_return_type(l: self, alloc: alloc, gid: gid, abs_off: abs_off);
+    }
+
+    function lower_trait_bound(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<UInt32, mem.AllocError> {
+        return zir_lower_type_pat.lower_trait_bound(l: self, alloc: alloc, gid: gid, abs_off: abs_off);
+    }
+
+    function lower_type_param_list(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        return zir_lower_type_pat.lower_type_param_list(l: self, alloc: alloc, gid: gid, abs_off: abs_off);
+    }
+
+    function lower_where_clause(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<zir.ZirExtraRange, mem.AllocError> {
+        return zir_lower_type_pat.lower_where_clause(l: self, alloc: alloc, gid: gid, abs_off: abs_off);
+    }
+
+    package function lower_type_args(
+        self: *Self,
+        alloc: mem.Allocator,
+        gid: UInt32,
+        abs_off: UInt32,
+        keep_assoc: Bool,
+    ): result.Result<ZirTypeArgs, mem.AllocError> {
+        return zir_lower_type_pat.lower_type_args(l: self, alloc: alloc, gid: gid, abs_off: abs_off, keep_assoc: keep_assoc);
+    }
+
+    package function lower_type(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<UInt32, mem.AllocError> {
+        return zir_lower_type_pat.lower_type(l: self, alloc: alloc, gid: gid, abs_off: abs_off);
+    }
+
+    package function lower_pat(self: *Self, alloc: mem.Allocator, gid: UInt32, abs_off: UInt32): result.Result<UInt32, mem.AllocError> {
+        return zir_lower_type_pat.lower_pat(l: self, alloc: alloc, gid: gid, abs_off: abs_off);
+    }
+}

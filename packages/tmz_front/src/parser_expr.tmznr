@@ -1,0 +1,900 @@
+//! Pratt expression parser with O(N) stack-memoized `<` generic lookahead,
+//! O(N) tuple lookahead, `.Invalid` zero-cascade absorption, and `unsafe { ... }` blocks.
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_core;
+import tmz_front.cst;
+import tmz_front.parser;
+import tmz_front.parser_decl;
+import tmz_front.parser_stmt;
+import tmz_front.token;
+
+type AngleFrame struct {
+    sig_idx: USize
+    base_paren: Int32
+    base_brace: Int32
+    base_brack: Int32
+}
+
+package function parse_expr(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Bool, mem.AllocError> {
+    return .Ok(parse_expr_with_info(p: p, alloc: alloc, bag: bag)?.ok);
+}
+
+package function parse_expr_with_info(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<parser.ExprParseResult, mem.AllocError> {
+    return parse_expr_bp(p: p, alloc: alloc, bag: bag, min_bp: parser.BP_LOWEST);
+}
+
+package function parse_expr_bp(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+    min_bp: Int32,
+): result.Result<parser.ExprParseResult, mem.AllocError> {
+    p.depth++;
+    if (p.depth > parser.MAX_PARSE_DEPTH) {
+        p.depth--;
+        p.report_depth_exceeded(alloc: alloc, bag: bag, msg: "maximum expression nesting depth exceeded")?;
+        p.bump_error(alloc: alloc)?;
+        return .Ok(parser.ExprParseResult(ok: false, ended_with_block: false));
+    }
+    defer p.depth--;
+
+    const cp = p.checkpoint(alloc: alloc)?;
+    const pres = parse_prefix_expr(p: p, alloc: alloc, bag: bag)?;
+    if (pres.allow_ta < 0i32) {
+        return .Ok(parser.ExprParseResult(ok: false, ended_with_block: false));
+    }
+    var ended_with_block = parse_postfix_loop(
+        p: p, alloc: alloc, bag: bag, cp: cp,
+        allow_type_args: pres.allow_ta == 1i32,
+        init_ended_with_block: pres.ended_with_block,
+    )?;
+
+    var last_nonassoc: UInt8 = 0u8; // 1 = cmp/eq, 2 = range, 3 = is
+    for (true) {
+        if (p.at_ctx_ident(word: "is") && parser.BP_COMPARE >= min_bp) {
+            if (last_nonassoc == 3u8) {
+                _ = bag.error(alloc: alloc, code: "E0101", span: p.peek_tok().span, message: "chained `is` expressions require parentheses")?;
+            }
+            ended_with_block = false;
+            p.builder.start_node_at(alloc: alloc, cp: cp, kind: .IsExpr)?;
+            _ = p.bump(alloc: alloc)?; // is
+            parser_stmt.parse_pattern(p: p, alloc: alloc, bag: bag)?;
+            _ = p.builder.finish_node(alloc: alloc)?;
+            last_nonassoc = 3u8;
+            continue;
+        }
+        const op = p.peek_kind();
+        const lbp = parser.infix_bp(k: op);
+        if (lbp < 0i32 || lbp < min_bp) {
+            break;
+        }
+        const cur_na: UInt8 = if ((op is .DotDot) || (op is .DotDotEqual)) {
+            2u8
+        } else if ((op is .EqualEqual) || (op is .BangEqual) || (op is .Less) || (op is .LessEqual) || (op is .Greater) || (op is .GreaterEqual)) {
+            1u8
+        } else {
+            0u8
+        };
+        if (cur_na != 0u8 && last_nonassoc == cur_na) {
+            const msg = if (cur_na == 2u8) { "chained range expressions require parentheses" } else { "chained comparison operators require parentheses" };
+            _ = bag.error(alloc: alloc, code: "E0101", span: p.peek_tok().span, message: msg)?;
+        }
+        const nk = if (cur_na == 2u8) { cst.NodeKind.RangeExpr } else { cst.NodeKind.BinaryExpr };
+        p.builder.start_node_at(alloc: alloc, cp: cp, kind: nk)?;
+        _ = p.bump(alloc: alloc)?;
+        const rhs_res = parse_expr_bp(p: p, alloc: alloc, bag: bag, min_bp: lbp + 1i32)?;
+        ended_with_block = rhs_res.ended_with_block;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        last_nonassoc = cur_na;
+    }
+    return .Ok(parser.ExprParseResult(ok: true, ended_with_block: ended_with_block));
+}
+
+function parse_prefix_expr(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<parser.PrefixParseResult, mem.AllocError> {
+    const k = p.peek_kind();
+    // Absorb already-diagnosed lexer `.Invalid` token without emitting cascading E0101!
+    if (k is .Invalid) {
+        p.bump_error(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: false));
+    }
+    // Recover reversed `:label {` typo as `LabeledBlockExpr` (`label: { ... }`).
+    if ((k is .Colon) && (p.peek_nth_kind(offset: 1usize) is .Ident) && (p.peek_nth_kind(offset: 2usize) is .LBrace)) {
+        const colon_tok = p.peek_tok();
+        const lbl_tok = p.peek_nth_tok(offset: 1usize);
+        var rep = collections.String.from_bytes(alloc: alloc, bytes: p.tok_text(tok: lbl_tok))?;
+        defer rep.deinit(alloc: alloc);
+        _ = rep.push_byte(alloc: alloc, b: ':')?;
+        const didx = bag.error(alloc: alloc, code: "E0101", span: colon_tok.span, message: "expected label before `:` in labeled block")?;
+        bag.add_fixit(
+            alloc: alloc, diag_idx: didx, span: colon_tok.span.merge(other: lbl_tok.span),
+            replacement: rep.as_bytes(), message: "place block label before `:`", machine_applicable: true,
+        )?;
+        p.start_node(alloc: alloc, kind: .LabeledBlockExpr)?;
+        _ = p.bump(alloc: alloc)?; // :
+        _ = p.bump(alloc: alloc)?; // ident
+        parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+    }
+    if (k is .Ident) {
+        if (p.peek_nth_kind(offset: 1usize) is .Colon) {
+            const k2 = p.peek_nth_kind(offset: 2usize);
+            if (k2 is .LBrace) {
+                p.start_node(alloc: alloc, kind: .LabeledBlockExpr)?;
+                _ = p.bump(alloc: alloc)?;
+                _ = p.bump(alloc: alloc)?;
+                parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+                _ = p.builder.finish_node(alloc: alloc)?;
+                return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+            }
+            if (k2 is .KwFor) {
+                const cp = p.checkpoint(alloc: alloc)?;
+                _ = p.bump(alloc: alloc)?;
+                _ = p.bump(alloc: alloc)?;
+                parser_stmt.parse_for_stmt(p: p, alloc: alloc, bag: bag, cp: cp, has_label: true)?;
+                p.builder.start_node_at(alloc: alloc, cp: cp, kind: .LoopExpr)?;
+                _ = p.builder.finish_node(alloc: alloc)?;
+                return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+            }
+        }
+        if (p.at_ctx_ident(word: "matches") && (p.peek_nth_kind(offset: 1usize) is .Bang) && (p.peek_nth_kind(offset: 2usize) is .LParen)) {
+            p.start_node(alloc: alloc, kind: .IsExpr)?;
+            _ = p.bump(alloc: alloc)?;
+            _ = p.bump(alloc: alloc)?;
+            const open_tok = p.bump(alloc: alloc)?;
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+            _ = p.expect(alloc: alloc, bag: bag, k: .Comma, msg: "expected `,` in matches!")?;
+            parser_stmt.parse_pattern(p: p, alloc: alloc, bag: bag)?;
+            if (p.eat(alloc: alloc, k: .KwIf)?) {
+                _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+            }
+            _ = p.expect_closing(
+                alloc: alloc, bag: bag, close_k: .RParen, msg: "expected `)`",
+                open_span: open_tok.span, open_label: "unclosed `(` opened here",
+                close_str: ")", fix_msg: "insert closing `)`",
+            )?;
+            _ = p.builder.finish_node(alloc: alloc)?;
+            return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: false));
+        }
+        p.start_node(alloc: alloc, kind: .IdentExpr)?;
+        _ = p.bump(alloc: alloc)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 1i32, ended_with_block: false));
+    }
+    if (k is .KwMacro) {
+        p.start_node(alloc: alloc, kind: .IdentExpr)?;
+        _ = p.bump(alloc: alloc)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 1i32, ended_with_block: false));
+    }
+    if (k.is_literal()) {
+        p.start_node(alloc: alloc, kind: .LiteralExpr)?;
+        _ = p.bump(alloc: alloc)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: false));
+    }
+    if (k is .LParen) {
+        parse_paren_or_tuple_expr(p: p, alloc: alloc, bag: bag)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: false));
+    }
+    if (parser.is_unary_op(k: k)) {
+        p.start_node(alloc: alloc, kind: .UnaryExpr)?;
+        _ = p.bump(alloc: alloc)?;
+        const ures = parse_expr_bp(p: p, alloc: alloc, bag: bag, min_bp: parser.BP_PREFIX)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: ures.ended_with_block));
+    }
+    if (k is .KwSwitch) {
+        parse_switch_expr(p: p, alloc: alloc, bag: bag)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+    }
+    if (k is .KwIf) {
+        parse_if_expr(p: p, alloc: alloc, bag: bag)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+    }
+    if ((k is .KwUnsafe) && (p.peek_nth_kind(offset: 1usize) is .LBrace)) {
+        p.start_node(alloc: alloc, kind: .UnsafeBlockExpr)?;
+        _ = p.bump(alloc: alloc)?;
+        parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+    }
+    if (k is .LBrace) {
+        p.start_node(alloc: alloc, kind: .LabeledBlockExpr)?;
+        parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+    }
+    if (k is .KwFor) {
+        const cp = p.checkpoint(alloc: alloc)?;
+        parser_stmt.parse_for_stmt(p: p, alloc: alloc, bag: bag, cp: cp, has_label: false)?;
+        p.builder.start_node_at(alloc: alloc, cp: cp, kind: .LoopExpr)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+    }
+    if ((k is .Dot) && (p.peek_nth_kind(offset: 1usize) is .Ident)) {
+        p.start_node(alloc: alloc, kind: .LeadingDotExpr)?;
+        _ = p.bump(alloc: alloc)?;
+        _ = p.bump(alloc: alloc)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: false));
+    }
+    if (k is .LBracket) {
+        p.start_node(alloc: alloc, kind: .ArrayLitExpr)?;
+        parser_decl.parse_array_type(p: p, alloc: alloc, bag: bag)?;
+        if (p.at(k: .LBrace)) {
+            const open_tok = p.bump(alloc: alloc)?;
+            for (!p.at(k: .RBrace) && !p.at_eof()) {
+                _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+                if (!p.eat(alloc: alloc, k: .Comma)?) { break; }
+            }
+            _ = p.expect_closing(
+                alloc: alloc, bag: bag, close_k: .RBrace, msg: "expected `}`",
+                open_span: open_tok.span, open_label: "unclosed `{` opened here",
+                close_str: "}", fix_msg: "insert closing `}`",
+            )?;
+        } else {
+            _ = p.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?;
+        }
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: false));
+    }
+    if (k is .KwFunction) {
+        return parse_func_lit_expr(p: p, alloc: alloc, bag: bag);
+    }
+    if (k is .KwQuote) {
+        return parse_quote_expr(p: p, alloc: alloc, bag: bag);
+    }
+    if (k is .Dollar) {
+        p.start_node(alloc: alloc, kind: .MetaVarExpr)?;
+        _ = p.bump(alloc: alloc)?;
+        _ = p.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected metavar ident")?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(parser.PrefixParseResult(allow_ta: 1i32, ended_with_block: false));
+    }
+    _ = bag.error(alloc: alloc, code: "E0101", span: p.peek_tok().span, message: "expected expression")?;
+    return .Ok(parser.PrefixParseResult(allow_ta: -1i32, ended_with_block: false));
+}
+
+function parse_func_lit_expr(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<parser.PrefixParseResult, mem.AllocError> {
+    p.start_node(alloc: alloc, kind: .FuncLitExpr)?;
+    _ = p.bump(alloc: alloc)?;
+    if (p.at(k: .LBracket)) {
+        p.start_node(alloc: alloc, kind: .CaptureList)?;
+        const open_tok = p.bump(alloc: alloc)?;
+        for (!p.at(k: .RBracket) && !p.at_eof()) {
+            p.start_node(alloc: alloc, kind: .CaptureItem)?;
+            _ = p.eat(alloc: alloc, k: .Amp)?;
+            _ = p.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected capture name")?;
+            _ = p.builder.finish_node(alloc: alloc)?;
+            if (!p.eat(alloc: alloc, k: .Comma)?) { break; }
+        }
+        _ = p.expect_closing(
+            alloc: alloc, bag: bag, close_k: .RBracket, msg: "expected `]`",
+            open_span: open_tok.span, open_label: "unclosed `[` opened here",
+            close_str: "]", fix_msg: "insert closing `]`",
+        )?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+    }
+    parser_decl.parse_param_list(p: p, alloc: alloc, bag: bag)?;
+    if (p.at(k: .Colon)) { parser_decl.parse_return_type(p: p, alloc: alloc, bag: bag)?; }
+    parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+    _ = p.builder.finish_node(alloc: alloc)?;
+    return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+}
+
+function parse_quote_expr(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<parser.PrefixParseResult, mem.AllocError> {
+    p.start_node(alloc: alloc, kind: .QuoteExpr)?;
+    _ = p.bump(alloc: alloc)?;
+    var qkind_is_expr = false;
+    var qkind_is_decl = false;
+    if (p.at(k: .Ident)) {
+        const qtok = p.bump(alloc: alloc)?;
+        const qt = p.tok_text(tok: qtok);
+        if (qt == "expr") { qkind_is_expr = true; }
+        else if (qt == "decl") { qkind_is_decl = true; }
+    }
+    if (qkind_is_expr) {
+        p.start_node(alloc: alloc, kind: .Block)?;
+        if (p.at(k: .LBrace)) {
+            const open_tok = p.bump(alloc: alloc)?;
+            if (!p.at(k: .RBrace) && !p.at_eof()) {
+                _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+            }
+            _ = p.expect_closing(
+                alloc: alloc, bag: bag, close_k: .RBrace, msg: "expected `}`",
+                open_span: open_tok.span, open_label: "unclosed `{` opened here",
+                close_str: "}", fix_msg: "insert closing `}`",
+            )?;
+        } else {
+            _ = p.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?;
+        }
+        _ = p.builder.finish_node(alloc: alloc)?;
+    } else if (qkind_is_decl) {
+        parser_decl.parse_decl_block(p: p, alloc: alloc, bag: bag)?;
+    } else {
+        parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+    }
+    _ = p.builder.finish_node(alloc: alloc)?;
+    return .Ok(parser.PrefixParseResult(allow_ta: 0i32, ended_with_block: true));
+}
+
+function looks_like_tuple_expr(p: *parser.Parser, alloc: mem.Allocator): result.Result<Bool, mem.AllocError> {
+    if (p.peek_nth_kind(offset: 1usize) is .RParen) { return .Ok(true); }
+    const n_sig = p.sig_indices.len();
+    const base = if (p.pending_tok_idx == parser.NO_PENDING && p.sig_pos < n_sig) { p.sig_pos } else { n_sig };
+    if (base < n_sig) {
+        if (p.tuple_memo.len() < n_sig) {
+            _ = p.tuple_memo.resize(alloc: alloc, new_len: n_sig, fill: 0u8)?;
+        }
+        const cached = p.tuple_memo.as_slice()[base];
+        if (cached == 1u8) { return .Ok(false); }
+        if (cached == 2u8) { return .Ok(true); }
+    }
+    var paren_pos = collections.vec_empty<USize>();
+    defer paren_pos.deinit(alloc: alloc);
+    var paren_has_comma = collections.vec_empty<Bool>();
+    defer paren_has_comma.deinit(alloc: alloc);
+    var brace_depth = 0usize;
+    var brack_depth = 0usize;
+    var top_depth = 0usize;
+    var off = 1usize;
+    var top_result = false;
+    var decided = false;
+    for (!decided) {
+        const k = p.peek_nth_kind(offset: off);
+        if (k is .EOF) { break; }
+        if ((k is .Semicolon) && top_depth == 0usize && brace_depth == 0usize && brack_depth == 0usize) {
+            break;
+        }
+        if (k is .LBrace) { brace_depth++; }
+        else if (k is .RBrace) { if (brace_depth == 0usize) { break; } brace_depth--; }
+        else if (k is .LBracket) { brack_depth++; }
+        else if (k is .RBracket) { if (brack_depth == 0usize) { break; } brack_depth--; }
+        else if (k is .LParen) {
+            if (brace_depth == 0usize && brack_depth == 0usize && base < n_sig) {
+                _ = paren_pos.push(alloc: alloc, value: p.sig_pos + off)?;
+                _ = paren_has_comma.push(alloc: alloc, value: false)?;
+            }
+            top_depth++;
+        } else if (k is .RParen) {
+            if (top_depth == 0usize) {
+                if (brace_depth == 0usize && brack_depth == 0usize) { decided = true; }
+                break;
+            }
+            top_depth--;
+            if (brace_depth == 0usize && brack_depth == 0usize && paren_pos.len() > 0usize) {
+                const pi = paren_pos.pop().expect(message: "paren pos");
+                const hc = paren_has_comma.pop().expect(message: "paren comma");
+                if (pi < n_sig && pi < p.tuple_memo.len()) {
+                    p.tuple_memo.as_mut_slice()[pi] = if (hc) { 2u8 } else { 1u8 };
+                }
+            }
+        } else if ((k is .Comma) && brace_depth == 0usize && brack_depth == 0usize) {
+            if (top_depth == 0usize) {
+                top_result = true;
+                decided = true;
+            } else if (paren_has_comma.len() > 0usize) {
+                const last = paren_has_comma.len() - 1usize;
+                paren_has_comma.as_mut_slice()[last] = true;
+            }
+        }
+        off++;
+    }
+    if (base < n_sig && base < p.tuple_memo.len()) {
+        p.tuple_memo.as_mut_slice()[base] = if (top_result) { 2u8 } else { 1u8 };
+    }
+    return .Ok(top_result);
+}
+
+function parse_paren_or_tuple_expr(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Void, mem.AllocError> {
+    if (looks_like_tuple_expr(p: p, alloc: alloc)?) {
+        p.start_node(alloc: alloc, kind: .TupleExpr)?;
+        const open_tok = p.bump(alloc: alloc)?;
+        for (!p.at(k: .RParen) && !p.at_eof()) {
+            const before = p.mark();
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+            if (!p.consume_comma_or_recover(alloc: alloc, bag: bag, close_k: .RParen, before: before)?) { break; }
+        }
+        _ = p.expect_closing(
+            alloc: alloc, bag: bag, close_k: .RParen, msg: "expected `)`",
+            open_span: open_tok.span, open_label: "unclosed `(` opened here",
+            close_str: ")", fix_msg: "insert closing `)`",
+        )?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+    p.start_node(alloc: alloc, kind: .ParenExpr)?;
+    const open_tok = p.bump(alloc: alloc)?;
+    _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+    _ = p.expect_closing(
+        alloc: alloc, bag: bag, close_k: .RParen, msg: "expected `)`",
+        open_span: open_tok.span, open_label: "unclosed `(` opened here",
+        close_str: ")", fix_msg: "insert closing `)`",
+    )?;
+    _ = p.builder.finish_node(alloc: alloc)?;
+    return .Ok(());
+}
+
+function parse_if_expr(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Void, mem.AllocError> {
+    if (p.depth > parser.MAX_PARSE_DEPTH) {
+        p.report_depth_exceeded(alloc: alloc, bag: bag, msg: "maximum nesting depth exceeded")?;
+        p.bump_error(alloc: alloc)?;
+        return .Ok(());
+    }
+    p.depth++;
+    defer p.depth--;
+
+    var else_chain_depth = 0usize;
+    for (true) {
+        p.start_node(alloc: alloc, kind: .IfExpr)?;
+        _ = p.bump(alloc: alloc)?; // if
+        if (p.at_ctx_ident(word: "let")) {
+            _ = p.bump(alloc: alloc)?;
+            parser_stmt.parse_pattern(p: p, alloc: alloc, bag: bag)?;
+            _ = p.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=`")?;
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+        } else if (p.at(k: .LParen) && p.peek_nth_ctx_ident(offset: 1usize, word: "let")) {
+            const open_tok = p.bump(alloc: alloc)?;
+            _ = p.bump(alloc: alloc)?;
+            parser_stmt.parse_pattern(p: p, alloc: alloc, bag: bag)?;
+            _ = p.expect(alloc: alloc, bag: bag, k: .Equal, msg: "expected `=`")?;
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+            _ = p.expect_closing(
+                alloc: alloc, bag: bag, close_k: .RParen, msg: "expected `)`",
+                open_span: open_tok.span, open_label: "unclosed `(` opened here",
+                close_str: ")", fix_msg: "insert closing `)`",
+            )?;
+        } else if (p.at(k: .LParen)) {
+            const open_tok = p.bump(alloc: alloc)?;
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+            _ = p.expect_closing(
+                alloc: alloc, bag: bag, close_k: .RParen, msg: "expected `)`",
+                open_span: open_tok.span, open_label: "unclosed `(` opened here",
+                close_str: ")", fix_msg: "insert closing `)`",
+            )?;
+        } else {
+            _ = p.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+        }
+        parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+        if (p.at(k: .KwElse)) {
+            p.start_node(alloc: alloc, kind: .ElseClause)?;
+            _ = p.bump(alloc: alloc)?;
+            if (p.at(k: .KwIf)) {
+                else_chain_depth++;
+                continue;
+            }
+            parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+            _ = p.builder.finish_node(alloc: alloc)?;
+        }
+        break;
+    }
+    _ = p.builder.finish_node(alloc: alloc)?;
+    for (else_chain_depth > 0usize) {
+        _ = p.builder.finish_node(alloc: alloc)?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        else_chain_depth--;
+    }
+    return .Ok(());
+}
+
+function parse_switch_expr(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Void, mem.AllocError> {
+    p.start_node(alloc: alloc, kind: .SwitchExpr)?;
+    _ = p.bump(alloc: alloc)?;
+    if (p.at(k: .LParen)) {
+        const open_tok = p.bump(alloc: alloc)?;
+        _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+        _ = p.expect_closing(
+            alloc: alloc, bag: bag, close_k: .RParen, msg: "expected `)`",
+            open_span: open_tok.span, open_label: "unclosed `(` opened here",
+            close_str: ")", fix_msg: "insert closing `)`",
+        )?;
+    } else {
+        _ = p.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+        _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+    }
+    if (p.at(k: .LBrace)) {
+        const open_tok = p.bump(alloc: alloc)?;
+        for (!p.at(k: .RBrace) && !p.at_eof()) {
+            const before = p.mark();
+            if (p.at(k: .KwCase) || p.at(k: .KwDefault)) {
+                p.start_node(alloc: alloc, kind: .SwitchCase)?;
+                if (p.eat(alloc: alloc, k: .KwCase)?) {
+                    parser_stmt.parse_pattern_list(p: p, alloc: alloc, bag: bag)?;
+                    if (p.eat(alloc: alloc, k: .KwIf)?) {
+                        _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+                    }
+                } else {
+                    _ = p.bump(alloc: alloc)?;
+                }
+                _ = p.expect_colon(alloc: alloc, bag: bag, msg: "expected `:`")?;
+                _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+                _ = p.eat(alloc: alloc, k: .Comma)?;
+                _ = p.builder.finish_node(alloc: alloc)?;
+            } else {
+                p.skip_error_stmt(alloc: alloc)?;
+            }
+            if (p.mark() == before) { p.skip_error_stmt(alloc: alloc)?; }
+        }
+        _ = p.expect_closing(
+            alloc: alloc, bag: bag, close_k: .RBrace, msg: "expected `}`",
+            open_span: open_tok.span, open_label: "unclosed `{` opened here",
+            close_str: "}", fix_msg: "insert closing `}`",
+        )?;
+    } else {
+        _ = p.expect(alloc: alloc, bag: bag, k: .LBrace, msg: "expected `{`")?;
+    }
+    _ = p.builder.finish_node(alloc: alloc)?;
+    return .Ok(());
+}
+
+function decode_angle_memo(code: UInt8): option.Option<token.TokenKind> {
+    if (code == 2u8) { return .Some(.LParen); }
+    if (code == 3u8) { return .Some(.Dot); }
+    return .None;
+}
+
+function encode_follow_kind(k: token.TokenKind): UInt8 {
+    if (k is .LParen) { return 2u8; }
+    if (k is .Dot) { return 3u8; }
+    return 1u8;
+}
+
+function abort_frames_at_depth(
+    frames: *collections.Vec<AngleFrame>,
+    memo: []UInt8,
+    paren_d: Int32,
+    brace_d: Int32,
+    brack_d: Int32,
+) {
+    for (frames.len() > 0usize) {
+        const top = frames.as_slice()[frames.len() - 1usize];
+        if (top.base_paren == paren_d && top.base_brace == brace_d && top.base_brack == brack_d) {
+            _ = frames.pop();
+            if (top.sig_idx < len(value: memo) && memo[top.sig_idx] == 0u8) {
+                memo[top.sig_idx] = 1u8;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+function abort_frames_deeper_than(
+    frames: *collections.Vec<AngleFrame>,
+    memo: []UInt8,
+    paren_d: Int32,
+    brace_d: Int32,
+    brack_d: Int32,
+) {
+    for (frames.len() > 0usize) {
+        const top = frames.as_slice()[frames.len() - 1usize];
+        if (top.base_paren > paren_d || top.base_brace > brace_d || top.base_brack > brack_d) {
+            _ = frames.pop();
+            if (top.sig_idx < len(value: memo) && memo[top.sig_idx] == 0u8) {
+                memo[top.sig_idx] = 1u8;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Strict O(N) amortized generic `<...>(...)` / `<...>.` lookahead using a nested
+/// `AngleFrame` stack so every visited `.Less` token is memoized in a single pass.
+function looks_like_type_args_follow(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+): result.Result<option.Option<token.TokenKind>, mem.AllocError> {
+    if (!p.at(k: .Less)) { return .Ok(.None); }
+    const n_sig = p.sig_indices.len();
+    const use_memo = p.pending_tok_idx == parser.NO_PENDING && p.sig_pos < n_sig;
+    if (use_memo) {
+        if (p.angle_memo.len() < n_sig) {
+            _ = p.angle_memo.resize(alloc: alloc, new_len: n_sig, fill: 0u8)?;
+        }
+        const cached = p.angle_memo.as_slice()[p.sig_pos];
+        if (cached != 0u8) {
+            return .Ok(decode_angle_memo(code: cached));
+        }
+    }
+
+    var local_memo: [1usize]UInt8 = [1usize]UInt8{0u8};
+    const base_idx = if (use_memo) { p.sig_pos } else { 0usize };
+    var frames = collections.vec_empty<AngleFrame>();
+    defer frames.deinit(alloc: alloc);
+    _ = frames.push(alloc: alloc, value: AngleFrame(sig_idx: base_idx, base_paren: 0i32, base_brace: 0i32, base_brack: 0i32))?;
+
+    var off = 1usize;
+    var paren_d = 0i32;
+    var brace_d = 0i32;
+    var brack_d = 0i32;
+    var prev_kind = token.TokenKind.Less;
+
+    for (frames.len() > 0usize) {
+        const memo_s = if (use_memo) { p.angle_memo.as_mut_slice() } else { local_memo[0usize:1usize] };
+        const k = p.peek_nth_kind(offset: off);
+        if (k is .EOF) {
+            abort_frames_deeper_than(frames: &frames, memo: memo_s, paren_d: -1i32, brace_d: -1i32, brack_d: -1i32);
+            break;
+        }
+        if (k is .LParen) { paren_d++; }
+        else if (k is .RParen) {
+            paren_d--;
+            abort_frames_deeper_than(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+            if (paren_d < 0i32) { break; }
+        } else if (k is .LBrace) { brace_d++; }
+        else if (k is .RBrace) {
+            brace_d--;
+            abort_frames_deeper_than(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+            if (brace_d < 0i32) { break; }
+        } else if (k is .LBracket) { brack_d++; }
+        else if (k is .RBracket) {
+            brack_d--;
+            abort_frames_deeper_than(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+            if (brack_d < 0i32) { break; }
+        } else if (k is .Less) {
+            const sub_idx = if (use_memo) { p.sig_pos + off } else { n_sig + 1usize };
+            _ = frames.push(alloc: alloc, value: AngleFrame(sig_idx: sub_idx, base_paren: paren_d, base_brace: brace_d, base_brack: brack_d))?;
+        } else {
+            const top = frames.as_slice()[frames.len() - 1usize];
+            if (top.base_paren == paren_d && top.base_brace == brace_d && top.base_brack == brack_d) {
+                if (k is .Greater) {
+                    _ = frames.pop();
+                    const fk = p.peek_nth_kind(offset: off + 1usize);
+                    const fc = encode_follow_kind(k: fk);
+                    if (top.sig_idx < len(value: memo_s)) { memo_s[top.sig_idx] = fc; }
+                    if (fc == 2u8) {
+                        abort_frames_at_depth(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+                    }
+                } else if (k is .GreaterGreater) {
+                    _ = frames.pop();
+                    if (top.sig_idx < len(value: memo_s)) { memo_s[top.sig_idx] = 1u8; }
+                    if (frames.len() > 0usize) {
+                        const top2 = frames.as_slice()[frames.len() - 1usize];
+                        if (top2.base_paren == paren_d && top2.base_brace == brace_d && top2.base_brack == brack_d) {
+                            _ = frames.pop();
+                            const fk2 = p.peek_nth_kind(offset: off + 1usize);
+                            const fc2 = encode_follow_kind(k: fk2);
+                            if (top2.sig_idx < len(value: memo_s)) { memo_s[top2.sig_idx] = fc2; }
+                            if (fc2 == 2u8) {
+                                abort_frames_at_depth(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+                            }
+                        } else {
+                            abort_frames_at_depth(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+                        }
+                    }
+                } else if ((k is .Semicolon) || (k is .GreaterEqual) || (k is .GreaterGreaterEqual)
+                    || (k is .EqualEqual) || (k is .BangEqual) || (k is .AmpAmp)
+                    || (k is .PipePipe) || (k is .Plus) || (k is .Slash) || (k is .Percent))
+                {
+                    abort_frames_at_depth(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+                } else if (k is .Star) {
+                    const allow_ptr = (prev_kind is .Less) || (prev_kind is .Comma) || (prev_kind is .Equal)
+                        || (prev_kind is .Star) || (prev_kind is .LBracket) || (prev_kind is .LParen)
+                        || (prev_kind is .Colon);
+                    if (!allow_ptr) {
+                        abort_frames_at_depth(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+                    }
+                } else if (k is .Minus) {
+                    const allow_neg = (prev_kind is .Less) || (prev_kind is .Comma) || (prev_kind is .Equal);
+                    if (!allow_neg) {
+                        abort_frames_at_depth(frames: &frames, memo: memo_s, paren_d: paren_d, brace_d: brace_d, brack_d: brack_d);
+                    }
+                }
+            }
+        }
+        prev_kind = k;
+        off++;
+    }
+
+    const res_code = if (use_memo) { p.angle_memo.as_slice()[base_idx] } else { local_memo[0usize] };
+    return .Ok(decode_angle_memo(code: res_code));
+}
+
+function parse_postfix_loop(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+    cp: USize,
+    allow_type_args: Bool,
+    init_ended_with_block: Bool,
+): result.Result<Bool, mem.AllocError> {
+    var can_ta = allow_type_args;
+    var ended_with_block = init_ended_with_block;
+    for (true) {
+        const k = p.peek_kind();
+        if (k is .Dot) {
+            ended_with_block = false;
+            if (p.peek_nth_kind(offset: 1usize) is .Star) {
+                p.builder.start_node_at(alloc: alloc, cp: cp, kind: .DerefExpr)?;
+                _ = p.bump(alloc: alloc)?;
+                _ = p.bump(alloc: alloc)?;
+                _ = p.builder.finish_node(alloc: alloc)?;
+                can_ta = false;
+                continue;
+            }
+            p.builder.start_node_at(alloc: alloc, cp: cp, kind: .SelectorExpr)?;
+            _ = p.bump(alloc: alloc)?;
+            if (p.at(k: .Int) || p.at(k: .Float)) {
+                _ = p.bump(alloc: alloc)?;
+            } else {
+                _ = p.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected member name after `.`")?;
+            }
+            _ = p.builder.finish_node(alloc: alloc)?;
+            can_ta = true;
+            continue;
+        }
+        if (k is .LParen) {
+            p.builder.start_node_at(alloc: alloc, cp: cp, kind: .CallExpr)?;
+            parse_arg_list(p: p, alloc: alloc, bag: bag)?;
+            _ = p.builder.finish_node(alloc: alloc)?;
+            ended_with_block = false;
+            can_ta = false;
+            continue;
+        }
+        if ((k is .Less) && can_ta) {
+            if let .Some(follow) = looks_like_type_args_follow(p: p, alloc: alloc)? {
+                if (follow is .LParen) {
+                    p.builder.start_node_at(alloc: alloc, cp: cp, kind: .CallExpr)?;
+                    parser_decl.parse_type_arg_list(p: p, alloc: alloc, bag: bag)?;
+                    parse_arg_list(p: p, alloc: alloc, bag: bag)?;
+                    _ = p.builder.finish_node(alloc: alloc)?;
+                    ended_with_block = false;
+                    can_ta = false;
+                    continue;
+                }
+                if (follow is .Dot) {
+                    p.builder.start_node_at(alloc: alloc, cp: cp, kind: .TypeInstExpr)?;
+                    parser_decl.parse_type_arg_list(p: p, alloc: alloc, bag: bag)?;
+                    _ = p.builder.finish_node(alloc: alloc)?;
+                    ended_with_block = false;
+                    can_ta = false;
+                    continue;
+                }
+            }
+        }
+        if (k is .Question) {
+            ended_with_block = false;
+            p.builder.start_node_at(alloc: alloc, cp: cp, kind: .TryExpr)?;
+            _ = p.bump(alloc: alloc)?;
+            _ = p.builder.finish_node(alloc: alloc)?;
+            can_ta = false;
+            continue;
+        }
+        if (k is .LBracket) {
+            ended_with_block = false;
+            if (p.peek_nth_kind(offset: 1usize) is .Colon) {
+                p.builder.start_node_at(alloc: alloc, cp: cp, kind: .SliceExpr)?;
+                const open_tok = p.bump(alloc: alloc)?;
+                _ = p.bump(alloc: alloc)?;
+                if (!p.at(k: .RBracket) && !p.at_eof()) { _ = parse_expr(p: p, alloc: alloc, bag: bag)?; }
+                _ = p.expect_closing(
+                    alloc: alloc, bag: bag, close_k: .RBracket, msg: "expected `]`",
+                    open_span: open_tok.span, open_label: "unclosed `[` opened here",
+                    close_str: "]", fix_msg: "insert closing `]`",
+                )?;
+                _ = p.builder.finish_node(alloc: alloc)?;
+            } else {
+                const open_tok = p.bump(alloc: alloc)?; // [
+                _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+                if (p.eat(alloc: alloc, k: .Colon)?) {
+                    p.builder.start_node_at(alloc: alloc, cp: cp, kind: .SliceExpr)?;
+                    if (!p.at(k: .RBracket) && !p.at_eof()) { _ = parse_expr(p: p, alloc: alloc, bag: bag)?; }
+                    _ = p.expect_closing(
+                        alloc: alloc, bag: bag, close_k: .RBracket, msg: "expected `]`",
+                        open_span: open_tok.span, open_label: "unclosed `[` opened here",
+                        close_str: "]", fix_msg: "insert closing `]`",
+                    )?;
+                    _ = p.builder.finish_node(alloc: alloc)?;
+                } else {
+                    p.builder.start_node_at(alloc: alloc, cp: cp, kind: .IndexExpr)?;
+                    _ = p.expect_closing(
+                        alloc: alloc, bag: bag, close_k: .RBracket, msg: "expected `]`",
+                        open_span: open_tok.span, open_label: "unclosed `[` opened here",
+                        close_str: "]", fix_msg: "insert closing `]`",
+                    )?;
+                    _ = p.builder.finish_node(alloc: alloc)?;
+                }
+            }
+            can_ta = false;
+            continue;
+        }
+        if ((k is .Bang) && (p.peek_nth_kind(offset: 1usize) is .LParen)) {
+            ended_with_block = false;
+            p.builder.start_node_at(alloc: alloc, cp: cp, kind: .MacroCallExpr)?;
+            _ = p.bump(alloc: alloc)?; // !
+            parse_arg_list(p: p, alloc: alloc, bag: bag)?;
+            if (p.at(k: .Pipe)) {
+                p.start_node(alloc: alloc, kind: .MacroArgBinder)?;
+                _ = p.bump(alloc: alloc)?;
+                for (!p.at(k: .Pipe) && !p.at_eof()) {
+                    _ = p.expect(alloc: alloc, bag: bag, k: .Ident, msg: "expected binder ident")?;
+                    if (!p.eat(alloc: alloc, k: .Comma)?) { break; }
+                }
+                _ = p.expect(alloc: alloc, bag: bag, k: .Pipe, msg: "expected `|`")?;
+                _ = p.builder.finish_node(alloc: alloc)?;
+            }
+            if (p.at(k: .LBrace)) {
+                parser_stmt.parse_block(p: p, alloc: alloc, bag: bag, allow_tail: true)?;
+                ended_with_block = true;
+            }
+            _ = p.builder.finish_node(alloc: alloc)?;
+            can_ta = false;
+            continue;
+        }
+        break;
+    }
+    return .Ok(ended_with_block);
+}
+
+function parse_arg_list(
+    p: *parser.Parser,
+    alloc: mem.Allocator,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Void, mem.AllocError> {
+    p.start_node(alloc: alloc, kind: .ArgList)?;
+    if (!p.at(k: .LParen)) {
+        _ = p.expect(alloc: alloc, bag: bag, k: .LParen, msg: "expected `(`")?;
+        _ = p.builder.finish_node(alloc: alloc)?;
+        return .Ok(());
+    }
+    const open_tok = p.bump(alloc: alloc)?;
+    for (!p.at(k: .RParen) && !p.at_eof() && !p.at(k: .Semicolon) && !p.at(k: .RBrace)) {
+        const before = p.mark();
+        p.start_node(alloc: alloc, kind: .Arg)?;
+        if (p.at(k: .Ident) && (p.peek_nth_kind(offset: 1usize) is .Colon)) {
+            _ = p.bump(alloc: alloc)?;
+            _ = p.bump(alloc: alloc)?;
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+        } else {
+            _ = parse_expr(p: p, alloc: alloc, bag: bag)?;
+        }
+        _ = p.builder.finish_node(alloc: alloc)?;
+        if (!p.consume_comma_or_recover(alloc: alloc, bag: bag, close_k: .RParen, before: before)?) { break; }
+    }
+    _ = p.expect_closing(
+        alloc: alloc, bag: bag, close_k: .RParen, msg: "expected `)`",
+        open_span: open_tok.span, open_label: "unclosed `(` opened here",
+        close_str: ")", fix_msg: "insert closing `)`",
+    )?;
+    _ = p.builder.finish_node(alloc: alloc)?;
+    return .Ok(());
+}

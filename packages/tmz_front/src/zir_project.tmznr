@@ -1,0 +1,1141 @@
+//! Lightweight `16B ZIR -> FileAst` projection adapter for Phase 1 -> Phase 2 bridge (`T10`).
+//! Distributes nested `PatOr` patterns into disjunctive arms so `switch`, `is`, `matches!`,
+//! and `if let` execute nested OR patterns end-to-end through `tmz_sema` and `tmz_middle`.
+
+import builtin;
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front.ast;
+import tmz_front.zir;
+
+const MAX_OR_EXPANSION: USize = 64usize;
+
+type Projector struct {
+    zmod: *const zir.ZirModule
+    out: *ast.FileAst
+    scratch: collections.Vec<UInt32>
+}
+
+function decode_vis(flags: UInt8): ast.Visibility {
+    const v = flags & zir.ZIR_VIS_MASK;
+    if (v == zir.ZIR_VIS_PUBLIC) { return .Public; }
+    if (v == zir.ZIR_VIS_PACKAGE) { return .Package; }
+    return .Private;
+}
+
+function decode_binop(code: UInt16): ast.BinaryOp {
+    return switch (code) {
+        case 1u16: ast.BinaryOp.Sub
+        case 2u16: ast.BinaryOp.Mul
+        case 3u16: ast.BinaryOp.Div
+        case 4u16: ast.BinaryOp.Rem
+        case 5u16: ast.BinaryOp.BitAnd
+        case 6u16: ast.BinaryOp.BitOr
+        case 7u16: ast.BinaryOp.BitXor
+        case 8u16: ast.BinaryOp.Shl
+        case 9u16: ast.BinaryOp.Shr
+        case 10u16: ast.BinaryOp.Eq
+        case 11u16: ast.BinaryOp.Ne
+        case 12u16: ast.BinaryOp.Lt
+        case 13u16: ast.BinaryOp.Le
+        case 14u16: ast.BinaryOp.Gt
+        case 15u16: ast.BinaryOp.Ge
+        case 16u16: ast.BinaryOp.LogAnd
+        case 17u16: ast.BinaryOp.LogOr
+        case 18u16: ast.BinaryOp.RangeExcl
+        case 19u16: ast.BinaryOp.RangeIncl
+        default: ast.BinaryOp.Add
+    };
+}
+
+function decode_unop(code: UInt16): ast.UnaryOp {
+    return switch (code) {
+        case 1u16: ast.UnaryOp.Neg
+        case 2u16: ast.UnaryOp.Not
+        case 3u16: ast.UnaryOp.BitNot
+        case 4u16: ast.UnaryOp.AddrOf
+        default: ast.UnaryOp.Pos
+    };
+}
+
+function decode_assign_op(code: UInt16): ast.AssignOp {
+    return switch (code) {
+        case 1u16: ast.AssignOp.AddAssign
+        case 2u16: ast.AssignOp.SubAssign
+        case 3u16: ast.AssignOp.MulAssign
+        case 4u16: ast.AssignOp.DivAssign
+        case 5u16: ast.AssignOp.RemAssign
+        case 6u16: ast.AssignOp.ShlAssign
+        case 7u16: ast.AssignOp.ShrAssign
+        case 8u16: ast.AssignOp.BitAndAssign
+        case 9u16: ast.AssignOp.BitOrAssign
+        case 10u16: ast.AssignOp.BitXorAssign
+        default: ast.AssignOp.Assign
+    };
+}
+
+package function project_module(
+    alloc: mem.Allocator,
+    zmod: *const zir.ZirModule,
+): result.Result<ast.FileAst, mem.AllocError> {
+    var out = ast.FileAst.init(file_id: zmod.file_id);
+    errdefer out.deinit(alloc: alloc);
+    if (zmod.str_pool.len() > 0usize) {
+        _ = out.str_pool.extend_from_slice(alloc: alloc, slice: zmod.str_pool.as_slice())?;
+    }
+    var pr = Projector(zmod: zmod, out: &out, scratch: collections.vec_empty<UInt32>());
+    defer pr.scratch.deinit(alloc: alloc);
+    out.top_decls = pr.project_decl_list(alloc: alloc, r: zmod.top_decls)?;
+    return .Ok(out);
+}
+
+implement Projector {
+    function push_idx_slice(self: *Self, alloc: mem.Allocator, words: []const UInt32): result.Result<ast.IdxRange, mem.AllocError> {
+        const s = UInt32.truncate(value: self.out.idx_pool.len());
+        if (len(value: words) > 0usize) {
+            _ = self.out.idx_pool.extend_from_slice(alloc: alloc, slice: words)?;
+        }
+        return .Ok(ast.IdxRange(start: s, count: UInt32.truncate(value: len(value: words))));
+    }
+
+    function flush_scratch_idx(self: *Self, alloc: mem.Allocator, mark: USize): result.Result<ast.IdxRange, mem.AllocError> {
+        const cur = self.scratch.len();
+        const r = self.push_idx_slice(alloc: alloc, words: self.scratch.as_slice()[mark:cur])?;
+        self.scratch.truncate(new_len: mark);
+        return .Ok(r);
+    }
+
+    function copy_extra_to_idx(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        return self.push_idx_slice(alloc: alloc, words: self.zmod.extra_slice(r: r));
+    }
+
+    function add_decl(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, attrs: ast.IdxRange, kind: ast.DeclKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.decls.len());
+        _ = self.out.decls.push(alloc: alloc, value: ast.Decl(span: span, attrs: attrs, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function add_stmt(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: ast.StmtKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.stmts.len());
+        _ = self.out.stmts.push(alloc: alloc, value: ast.Stmt(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function add_expr(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: ast.ExprKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.exprs.len());
+        _ = self.out.exprs.push(alloc: alloc, value: ast.Expr(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function add_type(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: ast.TypeExprKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.types.len());
+        _ = self.out.types.push(alloc: alloc, value: ast.TypeExpr(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function add_pat(self: *Self, alloc: mem.Allocator, span: tmz_core.source.Span, kind: ast.PatKind): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.out.pats.len());
+        _ = self.out.pats.push(alloc: alloc, value: ast.Pat(span: span, kind: kind))?;
+        return .Ok(id);
+    }
+
+    function project_attrs(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        var tmp = collections.vec_with_capacity<ast.Attribute>(alloc: alloc, capacity: USize(value: r.count))?;
+        defer tmp.deinit(alloc: alloc);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const inst = self.zmod.get(idx: ids[i]);
+            const arg = if (inst.c != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.c)? } else { ast.NO_IDX };
+            _ = tmp.push(alloc: alloc, value: ast.Attribute(span: self.zmod.span_of(idx: ids[i]), name: inst.a, arg_name: inst.b, arg: arg))?;
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.attrs.len());
+        _ = self.out.attrs.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(ast.IdxRange(start: start, count: UInt32.truncate(value: tmp.len())));
+    }
+
+    function project_params(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        var tmp = collections.vec_with_capacity<ast.Param>(alloc: alloc, capacity: USize(value: r.count))?;
+        defer tmp.deinit(alloc: alloc);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const inst = self.zmod.get(idx: ids[i]);
+            const ty = if (inst.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+            _ = tmp.push(alloc: alloc, value: ast.Param(
+                span: self.zmod.span_of(idx: ids[i]),
+                omit_label: (inst.flags & zir.ZIR_FLAG_META) != 0u8,
+                name: inst.a,
+                ty: ty,
+            ))?;
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.params.len());
+        _ = self.out.params.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(ast.IdxRange(start: start, count: UInt32.truncate(value: tmp.len())));
+    }
+
+    function project_bounds(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        var tmp = collections.vec_with_capacity<ast.TraitBound>(alloc: alloc, capacity: USize(value: r.count))?;
+        defer tmp.deinit(alloc: alloc);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const inst = self.zmod.get(idx: ids[i]);
+            const ty = if (inst.a != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.a)? } else { ast.NO_IDX };
+            _ = tmp.push(alloc: alloc, value: ast.TraitBound(span: self.zmod.span_of(idx: ids[i]), ty: ty))?;
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.trait_bounds.len());
+        _ = self.out.trait_bounds.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(ast.IdxRange(start: start, count: UInt32.truncate(value: tmp.len())));
+    }
+
+    function project_type_params(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        var tmp = collections.vec_with_capacity<ast.TypeParam>(alloc: alloc, capacity: USize(value: r.count))?;
+        defer tmp.deinit(alloc: alloc);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const inst = self.zmod.get(idx: ids[i]);
+            const cty_z = self.zmod.extra_at(off: inst.b);
+            const dty_z = self.zmod.extra_at(off: inst.b + 1u32);
+            const br_z = self.zmod.extra_range_at(off: inst.b + 2u32);
+            const cty = if (cty_z != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: cty_z)? } else { ast.NO_IDX };
+            const dty = if (dty_z != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: dty_z)? } else { ast.NO_IDX };
+            const br = self.project_bounds(alloc: alloc, r: br_z)?;
+            _ = tmp.push(alloc: alloc, value: ast.TypeParam(
+                span: self.zmod.span_of(idx: ids[i]),
+                is_const: (inst.flags & zir.ZIR_FLAG_CONST) != 0u8,
+                name: inst.a, const_type: cty, default_ty: dty, bounds: br,
+            ))?;
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.type_params.len());
+        _ = self.out.type_params.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(ast.IdxRange(start: start, count: UInt32.truncate(value: tmp.len())));
+    }
+
+    function project_where_preds(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        var tmp = collections.vec_with_capacity<ast.WherePred>(alloc: alloc, capacity: USize(value: r.count))?;
+        defer tmp.deinit(alloc: alloc);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const inst = self.zmod.get(idx: ids[i]);
+            const br = self.project_bounds(alloc: alloc, r: zir.ZirExtraRange(start: inst.b, count: inst.c))?;
+            _ = tmp.push(alloc: alloc, value: ast.WherePred(span: self.zmod.span_of(idx: ids[i]), target: inst.a, bounds: br))?;
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.where_preds.len());
+        _ = self.out.where_preds.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(ast.IdxRange(start: start, count: UInt32.truncate(value: tmp.len())));
+    }
+
+    function project_decl_list(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            _ = self.scratch.push(alloc: alloc, value: self.project_decl(alloc: alloc, zidx: ids[i])?)?;
+            i++;
+        }
+        return self.flush_scratch_idx(alloc: alloc, mark: mark);
+    }
+
+    function project_type_list(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            _ = self.scratch.push(alloc: alloc, value: self.project_type(alloc: alloc, zidx: ids[i])?)?;
+            i++;
+        }
+        return self.flush_scratch_idx(alloc: alloc, mark: mark);
+    }
+
+    function project_expr_list(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            _ = self.scratch.push(alloc: alloc, value: self.project_expr(alloc: alloc, zidx: ids[i])?)?;
+            i++;
+        }
+        return self.flush_scratch_idx(alloc: alloc, mark: mark);
+    }
+
+    function project_stmt_list(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        const mark = self.scratch.len();
+        defer self.scratch.truncate(new_len: mark);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            _ = self.scratch.push(alloc: alloc, value: self.project_stmt(alloc: alloc, zidx: ids[i])?)?;
+            i++;
+        }
+        return self.flush_scratch_idx(alloc: alloc, mark: mark);
+    }
+
+    function project_decl(self: *Self, alloc: mem.Allocator, zidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        const inst = self.zmod.get(idx: zidx);
+        const span = self.zmod.span_of(idx: zidx);
+        const attrs = self.project_attrs(alloc: alloc, r: self.zmod.decl_attrs(idx: zidx))?;
+        const vis = decode_vis(flags: inst.flags);
+
+        switch (inst.tag) {
+            case .DeclImport: {
+                const path_r = self.copy_extra_to_idx(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 2u32))?;
+                const ir_z = self.zmod.extra_range_at(off: inst.b + 4u32);
+                const istart = UInt32.truncate(value: self.out.import_items.len());
+                const ids = self.zmod.extra_slice(r: ir_z);
+                var i = 0usize;
+                for (i < len(value: ids)) {
+                    const it = self.zmod.get(idx: ids[i]);
+                    _ = self.out.import_items.push(alloc: alloc, value: ast.ImportItem(span: self.zmod.span_of(idx: ids[i]), name: it.a, alias: it.b))?;
+                    i++;
+                }
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .Import(
+                    vis: vis, path: path_r, alias: inst.a, items: ast.IdxRange(start: istart, count: ir_z.count),
+                ));
+            }
+            case .DeclImportAsm: {
+                const pb_z = self.zmod.extra_range_at(off: inst.b + 2u32);
+                const ir_z = self.zmod.extra_range_at(off: inst.b + 4u32);
+                var tmp = collections.vec_with_capacity<ast.AsmItem>(alloc: alloc, capacity: USize(value: ir_z.count))?;
+                defer tmp.deinit(alloc: alloc);
+                const ids = self.zmod.extra_slice(r: ir_z);
+                var i = 0usize;
+                for (i < len(value: ids)) {
+                    const it = self.zmod.get(idx: ids[i]);
+                    const ak = if (it.aux == zir.ZIR_ASM_CONST) { ast.AsmItemKind.Const } else if (it.aux == zir.ZIR_ASM_VAR) { ast.AsmItemKind.Var } else { ast.AsmItemKind.Func };
+                    const asym = self.zmod.extra_at(off: it.c);
+                    const ap = self.project_params(alloc: alloc, r: self.zmod.extra_range_at(off: it.c + 1u32))?;
+                    const aret = if (it.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: it.b)? } else { ast.NO_IDX };
+                    _ = tmp.push(alloc: alloc, value: ast.AsmItem(span: self.zmod.span_of(idx: ids[i]), kind: ak, name: it.a, params: ap, ret_type: aret, sym_name: asym))?;
+                    i++;
+                }
+                const astart = UInt32.truncate(value: self.out.asm_items.len());
+                _ = self.out.asm_items.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .ImportAsm(
+                    path_bytes: ast.IdxRange(start: pb_z.start, count: pb_z.count),
+                    alias: inst.a,
+                    items: ast.IdxRange(start: astart, count: UInt32.truncate(value: tmp.len())),
+                ));
+            }
+            case .DeclFn: {
+                const extern_abi = self.zmod.extra_at(off: inst.c + 2u32);
+                const tparams = self.project_type_params(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 3u32))?;
+                const params = self.project_params(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 5u32))?;
+                const ret_z = self.zmod.extra_at(off: inst.c + 7u32);
+                const ret_ty = if (ret_z != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: ret_z)? } else { ast.NO_IDX };
+                const wpreds = self.project_where_preds(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 8u32))?;
+                const body = if (inst.b != zir.NO_ZIR) { self.project_stmt(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .Function(
+                    vis: vis,
+                    is_const: (inst.flags & zir.ZIR_FLAG_CONST) != 0u8,
+                    extern_abi: extern_abi,
+                    is_variadic: (inst.flags & zir.ZIR_FLAG_VARIADIC) != 0u8,
+                    name: inst.a, type_params: tparams, params: params,
+                    ret_type: ret_ty, where_preds: wpreds, body: body,
+                ));
+            }
+            case .DeclType: {
+                const tparams = self.project_type_params(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 2u32))?;
+                const body = if (inst.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .TypeDecl(vis: vis, name: inst.a, type_params: tparams, body: body));
+            }
+            case .DeclTrait: {
+                const tparams = self.project_type_params(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 2u32))?;
+                const supers = self.project_bounds(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 4u32))?;
+                const wpreds = self.project_where_preds(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 6u32))?;
+                const items = self.project_decl_list(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 8u32))?;
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .TraitDecl(
+                    vis: vis, name: inst.a, type_params: tparams, supers: supers, where_preds: wpreds, items: items,
+                ));
+            }
+            case .DeclAssocType: {
+                const tty = if (inst.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .AssocType(name: inst.a, target_ty: tty));
+            }
+            case .DeclImpl: {
+                const tparams = self.project_type_params(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 2u32))?;
+                const ta = if (inst.a != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.a)? } else { ast.NO_IDX };
+                const tb = if (inst.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                const wpreds = self.project_where_preds(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 4u32))?;
+                const items = self.project_decl_list(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 6u32))?;
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .Implement(
+                    type_params: tparams, target_a: ta, target_b: tb, where_preds: wpreds, items: items,
+                ));
+            }
+            case .DeclVar, .DeclConst: {
+                const ty = if (inst.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                const init_z = self.zmod.extra_at(off: inst.c + 2u32);
+                const init = if (init_z != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: init_z)? } else { ast.NO_IDX };
+                const kind = if (inst.tag is .DeclConst) { ast.DeclKind.Const(vis: vis, name: inst.a, ty: ty, init: init) }
+                    else { ast.DeclKind.Var(vis: vis, name: inst.a, ty: ty, init: init) };
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: kind);
+            }
+            case .DeclStaticIf: {
+                const cond = if (inst.a != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.a)? } else { ast.NO_IDX };
+                const td = self.project_decl_list(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 2u32))?;
+                const ed = self.project_decl_list(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 4u32))?;
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .StaticIf(cond: cond, then_decls: td, else_decls: ed));
+            }
+            case .DeclStaticFor: {
+                const iter_e = if (inst.b != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                const bd = self.project_decl_list(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 2u32))?;
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .StaticFor(var_name: inst.a, iter: iter_e, body_decls: bd));
+            }
+            case .DeclStaticSwitch: {
+                const tgt = if (inst.a != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.a)? } else { ast.NO_IDX };
+                const cr = self.project_cases(alloc: alloc, r: self.zmod.extra_range_at(off: inst.b + 2u32))?;
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .StaticSwitch(target: tgt, cases: cr));
+            }
+            case .DeclMacro: {
+                const pr = self.project_macro_params(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 2u32))?;
+                const br = self.project_macro_params(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 4u32))?;
+                const bp_z = self.zmod.extra_at(off: inst.c + 6u32);
+                var bp = ast.NO_IDX;
+                if (bp_z != zir.NO_ZIR) {
+                    const one: [1usize]UInt32 = [1usize]UInt32{bp_z};
+                    const r1 = self.zmod.extra_slice(r: zir.ZirExtraRange.empty());
+                    _ = r1;
+                    const mp_inst = self.zmod.get(idx: one[0usize]);
+                    bp = UInt32.truncate(value: self.out.macro_params.len());
+                    _ = self.out.macro_params.push(alloc: alloc, value: ast.MacroParam(
+                        name: mp_inst.a, kind_name: mp_inst.b, is_variadic: (mp_inst.flags & zir.ZIR_FLAG_VARIADIC) != 0u8,
+                    ))?;
+                }
+                const body = if (inst.b != zir.NO_ZIR) { self.project_stmt(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .Macro(
+                    vis: vis, name: inst.a, params: pr, binder_params: br, block_param: bp, body: body,
+                ));
+            }
+            case .DeclMacroCall: {
+                const ex = if (inst.a != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.a)? } else { ast.NO_IDX };
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .MacroCall(expr: ex));
+            }
+            default: {
+                return self.add_decl(alloc: alloc, span: span, attrs: attrs, kind: .Bad);
+            }
+        }
+    }
+
+    function project_macro_params(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        const start = UInt32.truncate(value: self.out.macro_params.len());
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const it = self.zmod.get(idx: ids[i]);
+            _ = self.out.macro_params.push(alloc: alloc, value: ast.MacroParam(
+                name: it.a, kind_name: it.b, is_variadic: (it.flags & zir.ZIR_FLAG_VARIADIC) != 0u8,
+            ))?;
+            i++;
+        }
+        return .Ok(ast.IdxRange(start: start, count: r.count));
+    }
+
+    function project_type(self: *Self, alloc: mem.Allocator, zidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        if (zidx == zir.NO_ZIR) { return .Ok(ast.NO_IDX); }
+        const inst = self.zmod.get(idx: zidx);
+        const span = self.zmod.span_of(idx: zidx);
+        const is_c = (inst.flags & zir.ZIR_FLAG_CONST) != 0u8;
+
+        switch (inst.tag) {
+            case .TyNamed: {
+                const path_r = self.copy_extra_to_idx(alloc: alloc, r: zir.ZirExtraRange(start: inst.a, count: inst.b))?;
+                var ta_r = ast.IdxRange.empty();
+                var assoc_r = ast.IdxRange.empty();
+                if (inst.c != zir.NO_ZIR) {
+                    ta_r = self.project_type_list(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c))?;
+                    const ar_z = self.zmod.extra_range_at(off: inst.c + 2u32);
+                    if (ar_z.count > 0u32) {
+                        var tmp = collections.vec_with_capacity<ast.AssocBinding>(alloc: alloc, capacity: USize(value: ar_z.count))?;
+                        defer tmp.deinit(alloc: alloc);
+                        const ids = self.zmod.extra_slice(r: ar_z);
+                        var i = 0usize;
+                        for (i < len(value: ids)) {
+                            const ab = self.zmod.get(idx: ids[i]);
+                            const aty = if (ab.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: ab.b)? } else { ast.NO_IDX };
+                            _ = tmp.push(alloc: alloc, value: ast.AssocBinding(span: self.zmod.span_of(idx: ids[i]), name: ab.a, ty: aty))?;
+                            i++;
+                        }
+                        const astart = UInt32.truncate(value: self.out.assoc_bindings.len());
+                        _ = self.out.assoc_bindings.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+                        assoc_r = ast.IdxRange(start: astart, count: UInt32.truncate(value: tmp.len()));
+                    }
+                }
+                return self.add_type(alloc: alloc, span: span, kind: .Named(path: path_r, type_args: ta_r, assoc_bindings: assoc_r));
+            }
+            case .TySlice: { return self.add_type(alloc: alloc, span: span, kind: .Slice(elem: self.project_type(alloc: alloc, zidx: inst.a)?, is_const: is_c)); }
+            case .TyPtr: { return self.add_type(alloc: alloc, span: span, kind: .Pointer(elem: self.project_type(alloc: alloc, zidx: inst.a)?, is_const: is_c)); }
+            case .TyMultiPtr: { return self.add_type(alloc: alloc, span: span, kind: .MultiPointer(elem: self.project_type(alloc: alloc, zidx: inst.a)?, is_const: is_c)); }
+            case .TyArray: {
+                const le = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const el = self.project_type(alloc: alloc, zidx: inst.b)?;
+                return self.add_type(alloc: alloc, span: span, kind: .Array(len_expr: le, elem: el));
+            }
+            case .TyDynTrait: { return self.add_type(alloc: alloc, span: span, kind: .DynTrait(inner: self.project_type(alloc: alloc, zidx: inst.a)?)); }
+            case .TyFunc: {
+                const pr = self.project_params(alloc: alloc, r: zir.ZirExtraRange(start: inst.a, count: inst.b))?;
+                const rt = if (inst.c != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.c)? } else { ast.NO_IDX };
+                return self.add_type(alloc: alloc, span: span, kind: .Func(params: pr, ret: rt));
+            }
+            case .TyTuple: {
+                const er = self.project_type_list(alloc: alloc, r: zir.ZirExtraRange(start: inst.a, count: inst.b))?;
+                return self.add_type(alloc: alloc, span: span, kind: .Tuple(elems: er));
+            }
+            case .TyStruct: {
+                const ids = self.zmod.extra_slice(r: zir.ZirExtraRange(start: inst.a, count: inst.b));
+                var tmp = collections.vec_with_capacity<ast.FieldDecl>(alloc: alloc, capacity: len(value: ids))?;
+                defer tmp.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: ids)) {
+                    const fd = self.zmod.get(idx: ids[i]);
+                    const fty = self.project_type(alloc: alloc, zidx: fd.b)?;
+                    _ = tmp.push(alloc: alloc, value: ast.FieldDecl(span: self.zmod.span_of(idx: ids[i]), vis: decode_vis(flags: fd.flags), name: fd.a, ty: fty))?;
+                    i++;
+                }
+                const fstart = UInt32.truncate(value: self.out.fields.len());
+                _ = self.out.fields.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+                return self.add_type(alloc: alloc, span: span, kind: .Struct(fields: ast.IdxRange(start: fstart, count: UInt32.truncate(value: tmp.len()))));
+            }
+            case .TyEnum: {
+                const ids = self.zmod.extra_slice(r: zir.ZirExtraRange(start: inst.a, count: inst.b));
+                var tmp = collections.vec_with_capacity<ast.EnumVariant>(alloc: alloc, capacity: len(value: ids))?;
+                defer tmp.deinit(alloc: alloc);
+                var i = 0usize;
+                for (i < len(value: ids)) {
+                    const ev = self.zmod.get(idx: ids[i]);
+                    const vp = self.project_params(alloc: alloc, r: zir.ZirExtraRange(start: ev.b, count: ev.c))?;
+                    _ = tmp.push(alloc: alloc, value: ast.EnumVariant(span: self.zmod.span_of(idx: ids[i]), name: ev.a, params: vp))?;
+                    i++;
+                }
+                const vstart = UInt32.truncate(value: self.out.variants.len());
+                _ = self.out.variants.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+                return self.add_type(alloc: alloc, span: span, kind: .Enum(variants: ast.IdxRange(start: vstart, count: UInt32.truncate(value: tmp.len()))));
+            }
+            case .TyCapturing: {
+                const base = self.project_type(alloc: alloc, zidx: inst.a)?;
+                const cr = self.copy_extra_to_idx(alloc: alloc, r: zir.ZirExtraRange(start: inst.b, count: inst.c))?;
+                return self.add_type(alloc: alloc, span: span, kind: .Capturing(base: base, caps: cr));
+            }
+            case .TyConstArg: {
+                return self.add_type(alloc: alloc, span: span, kind: .ConstArg(expr: self.project_expr(alloc: alloc, zidx: inst.a)?));
+            }
+            default: { return self.add_type(alloc: alloc, span: span, kind: .Bad); }
+        }
+    }
+
+    /// Expands a ZIR pattern (possibly containing nested `PatOr`) into 1..64 flat `FileAst` `PatIdx`s.
+    function expand_pat_into(
+        self: *Self,
+        alloc: mem.Allocator,
+        zidx: UInt32,
+        out_ids: *collections.Vec<UInt32>,
+    ): result.Result<Void, mem.AllocError> {
+        if (zidx == zir.NO_ZIR) { return .Ok(()); }
+        const inst = self.zmod.get(idx: zidx);
+        const span = self.zmod.span_of(idx: zidx);
+
+        switch (inst.tag) {
+            case .PatOr: {
+                const alts = self.zmod.extra_slice(r: zir.ZirExtraRange(start: inst.a, count: inst.b));
+                var i = 0usize;
+                for (i < len(value: alts) && out_ids.len() < MAX_OR_EXPANSION) {
+                    self.expand_pat_into(alloc: alloc, zidx: alts[i], out_ids: out_ids)?;
+                    i++;
+                }
+                return .Ok(());
+            }
+            case .PatWildcard: { _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .Wildcard)?)?; return .Ok(()); }
+            case .PatIdent: { _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .Ident(name: inst.a))?)?; return .Ok(()); }
+            case .PatInt: {
+                const val = zir.unpack_u64(lo: inst.a, hi: inst.b);
+                const neg = (inst.flags & zir.ZIR_FLAG_ALT) != 0u8;
+                _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .IntLit(val: val, neg: neg, suffix: ast.int_suffix_from_code(code: inst.aux)))?)?;
+                return .Ok(());
+            }
+            case .PatByte: { _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .ByteLit(val: Byte.truncate(value: inst.aux)))?)?; return .Ok(()); }
+            case .PatBool: { _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .BoolLit(val: inst.aux != 0u16))?)?; return .Ok(()); }
+            case .PatString: {
+                _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .StringLit(bytes: ast.IdxRange(start: inst.a, count: inst.b)))?)?;
+                return .Ok(());
+            }
+            case .PatRange: {
+                const lo = zir.unpack_u64(lo: self.zmod.extra_at(off: inst.a), hi: self.zmod.extra_at(off: inst.a + 1u32));
+                const hi = zir.unpack_u64(lo: self.zmod.extra_at(off: inst.a + 2u32), hi: self.zmod.extra_at(off: inst.a + 3u32));
+                _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .Range(
+                    lo: lo, lo_neg: (inst.flags & zir.ZIR_FLAG_META) != 0u8,
+                    hi: hi, hi_neg: (inst.flags & zir.ZIR_FLAG_ALT) != 0u8,
+                    inclusive: (inst.flags & zir.ZIR_FLAG_ALT2) != 0u8,
+                    suffix: ast.int_suffix_from_code(code: inst.aux),
+                ))?)?;
+                return .Ok(());
+            }
+            case .PatTuple, .PatSlice: {
+                return self.expand_seq_pat_into(alloc: alloc, inst: inst, span: span, out_ids: out_ids);
+            }
+            case .PatVariant: {
+                return self.expand_variant_pat_into(alloc: alloc, inst: inst, span: span, out_ids: out_ids);
+            }
+            default: { _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .Bad)?)?; return .Ok(()); }
+        }
+    }
+
+    function expand_seq_pat_into(
+        self: *Self,
+        alloc: mem.Allocator,
+        inst: zir.ZirInst,
+        span: tmz_core.source.Span,
+        out_ids: *collections.Vec<UInt32>,
+    ): result.Result<Void, mem.AllocError> {
+        const elems_z = self.zmod.extra_slice(r: zir.ZirExtraRange(start: inst.a, count: inst.b));
+        const arity = len(value: elems_z);
+        const rest_pos = if (inst.tag is .PatSlice) { self.zmod.extra_at(off: inst.c) } else { ast.NO_IDX };
+        const rest_name = if (inst.tag is .PatSlice) { self.zmod.extra_at(off: inst.c + 1u32) } else { tmz_core.intern.STR_EMPTY };
+        if (arity == 0usize) {
+            const k = if (inst.tag is .PatSlice) { ast.PatKind.Slice(elems: ast.IdxRange.empty(), rest_pos: rest_pos, rest_name: rest_name) }
+                else { ast.PatKind.Tuple(elems: ast.IdxRange.empty()) };
+            _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: k)?)?;
+            return .Ok(());
+        }
+
+        var pool = collections.vec_empty<UInt32>();
+        defer pool.deinit(alloc: alloc);
+        var starts = collections.vec_with_capacity<USize>(alloc: alloc, capacity: arity)?;
+        defer starts.deinit(alloc: alloc);
+        var counts = collections.vec_with_capacity<USize>(alloc: alloc, capacity: arity)?;
+        defer counts.deinit(alloc: alloc);
+        var idx = collections.vec_with_capacity<USize>(alloc: alloc, capacity: arity)?;
+        defer idx.deinit(alloc: alloc);
+
+        var i = 0usize;
+        for (i < arity) {
+            const s = pool.len();
+            self.expand_pat_into(alloc: alloc, zidx: elems_z[i], out_ids: &pool)?;
+            const cnt = if (pool.len() > s) { pool.len() - s } else { 0usize };
+            if (cnt == 0usize) { return .Ok(()); }
+            _ = starts.push(alloc: alloc, value: s)?;
+            _ = counts.push(alloc: alloc, value: cnt)?;
+            _ = idx.push(alloc: alloc, value: 0usize)?;
+            i++;
+        }
+
+        var combo = collections.vec_with_capacity<UInt32>(alloc: alloc, capacity: arity)?;
+        defer combo.deinit(alloc: alloc);
+        var emitted = 0usize;
+        for (emitted < MAX_OR_EXPANSION) {
+            combo.clear();
+            var k = 0usize;
+            for (k < arity) {
+                _ = combo.push(alloc: alloc, value: pool.as_slice()[starts.as_slice()[k] + idx.as_slice()[k]])?;
+                k++;
+            }
+            const er = self.push_idx_slice(alloc: alloc, words: combo.as_slice())?;
+            const pk = if (inst.tag is .PatSlice) { ast.PatKind.Slice(elems: er, rest_pos: rest_pos, rest_name: rest_name) }
+                else { ast.PatKind.Tuple(elems: er) };
+            _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: pk)?)?;
+            emitted++;
+
+            var pos = arity;
+            var advanced = false;
+            for (pos > 0usize) {
+                pos--;
+                const nxt = idx.as_slice()[pos] + 1usize;
+                if (nxt < counts.as_slice()[pos]) {
+                    idx.as_mut_slice()[pos] = nxt;
+                    advanced = true;
+                    break;
+                }
+                idx.as_mut_slice()[pos] = 0usize;
+            }
+            if (!advanced) { break; }
+        }
+        return .Ok(());
+    }
+
+    function expand_variant_pat_into(
+        self: *Self,
+        alloc: mem.Allocator,
+        inst: zir.ZirInst,
+        span: tmz_core.source.Span,
+        out_ids: *collections.Vec<UInt32>,
+    ): result.Result<Void, mem.AllocError> {
+        const path_r = self.copy_extra_to_idx(alloc: alloc, r: zir.ZirExtraRange(start: inst.a, count: inst.b))?;
+        const ldot = (inst.flags & zir.ZIR_FLAG_META) != 0u8;
+        var ta_r = ast.IdxRange.empty();
+        var args_z_r = zir.ZirExtraRange.empty();
+        if (inst.c != zir.NO_ZIR) {
+            ta_r = self.project_type_list(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c))?;
+            args_z_r = self.zmod.extra_range_at(off: inst.c + 2u32);
+        }
+        const args_z = self.zmod.extra_slice(r: args_z_r);
+        const arity = len(value: args_z);
+        if (arity == 0usize) {
+            _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .Variant(
+                path: path_r, type_args: ta_r, leading_dot: ldot, args: ast.IdxRange.empty(),
+            ))?)?;
+            return .Ok(());
+        }
+
+        var pool = collections.vec_empty<UInt32>();
+        defer pool.deinit(alloc: alloc);
+        var starts = collections.vec_with_capacity<USize>(alloc: alloc, capacity: arity)?;
+        defer starts.deinit(alloc: alloc);
+        var counts = collections.vec_with_capacity<USize>(alloc: alloc, capacity: arity)?;
+        defer counts.deinit(alloc: alloc);
+        var idx = collections.vec_with_capacity<USize>(alloc: alloc, capacity: arity)?;
+        defer idx.deinit(alloc: alloc);
+
+        var i = 0usize;
+        for (i < arity) {
+            const va = self.zmod.get(idx: args_z[i]);
+            const s = pool.len();
+            self.expand_pat_into(alloc: alloc, zidx: va.b, out_ids: &pool)?;
+            const cnt = if (pool.len() > s) { pool.len() - s } else { 0usize };
+            if (cnt == 0usize) { return .Ok(()); }
+            _ = starts.push(alloc: alloc, value: s)?;
+            _ = counts.push(alloc: alloc, value: cnt)?;
+            _ = idx.push(alloc: alloc, value: 0usize)?;
+            i++;
+        }
+
+        var emitted = 0usize;
+        for (emitted < MAX_OR_EXPANSION) {
+            const vstart = UInt32.truncate(value: self.out.vpat_args.len());
+            var k = 0usize;
+            for (k < arity) {
+                const va = self.zmod.get(idx: args_z[k]);
+                const chosen = pool.as_slice()[starts.as_slice()[k] + idx.as_slice()[k]];
+                _ = self.out.vpat_args.push(alloc: alloc, value: ast.VariantPatArg(
+                    span: self.zmod.span_of(idx: args_z[k]), label: va.a, pat: chosen,
+                ))?;
+                k++;
+            }
+            _ = out_ids.push(alloc: alloc, value: self.add_pat(alloc: alloc, span: span, kind: .Variant(
+                path: path_r, type_args: ta_r, leading_dot: ldot,
+                args: ast.IdxRange(start: vstart, count: UInt32.truncate(value: arity)),
+            ))?)?;
+            emitted++;
+
+            var pos = arity;
+            var advanced = false;
+            for (pos > 0usize) {
+                pos--;
+                const nxt = idx.as_slice()[pos] + 1usize;
+                if (nxt < counts.as_slice()[pos]) {
+                    idx.as_mut_slice()[pos] = nxt;
+                    advanced = true;
+                    break;
+                }
+                idx.as_mut_slice()[pos] = 0usize;
+            }
+            if (!advanced) { break; }
+        }
+        return .Ok(());
+    }
+
+    function project_single_pat(self: *Self, alloc: mem.Allocator, zidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        if (zidx == zir.NO_ZIR) { return .Ok(ast.NO_IDX); }
+        var tmp = collections.vec_empty<UInt32>();
+        defer tmp.deinit(alloc: alloc);
+        self.expand_pat_into(alloc: alloc, zidx: zidx, out_ids: &tmp)?;
+        if (tmp.len() == 0usize) { return self.add_pat(alloc: alloc, span: self.zmod.span_of(idx: zidx), kind: .Bad); }
+        return .Ok(tmp.as_slice()[0usize]);
+    }
+
+    function project_cases(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        var tmp = collections.vec_with_capacity<ast.SwitchCase>(alloc: alloc, capacity: USize(value: r.count))?;
+        defer tmp.deinit(alloc: alloc);
+        var exp_pats = collections.vec_empty<UInt32>();
+        defer exp_pats.deinit(alloc: alloc);
+
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const sc = self.zmod.get(idx: ids[i]);
+            const pats_z = self.zmod.extra_range_at(off: sc.c);
+            const items_z = self.zmod.extra_range_at(off: sc.c + 2u32);
+            exp_pats.clear();
+            const pz_slice = self.zmod.extra_slice(r: pats_z);
+            var j = 0usize;
+            for (j < len(value: pz_slice)) {
+                self.expand_pat_into(alloc: alloc, zidx: pz_slice[j], out_ids: &exp_pats)?;
+                j++;
+            }
+            const pats_r = self.push_idx_slice(alloc: alloc, words: exp_pats.as_slice())?;
+            const guard = if (sc.a != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: sc.a)? } else { ast.NO_IDX };
+            var body_stmts = ast.IdxRange.empty();
+            var body_expr = ast.NO_IDX;
+            var body_decls = ast.IdxRange.empty();
+            if (sc.aux == zir.ZIR_CASE_EXPR) {
+                if (sc.b != zir.NO_ZIR) { body_expr = self.project_expr(alloc: alloc, zidx: sc.b)?; }
+            } else if (sc.aux == zir.ZIR_CASE_DECL) {
+                body_decls = self.project_decl_list(alloc: alloc, r: items_z)?;
+            } else {
+                body_stmts = self.project_stmt_list(alloc: alloc, r: items_z)?;
+            }
+            _ = tmp.push(alloc: alloc, value: ast.SwitchCase(
+                span: self.zmod.span_of(idx: ids[i]),
+                is_default: (sc.flags & zir.ZIR_FLAG_META) != 0u8,
+                pats: pats_r, guard: guard,
+                body_stmts: body_stmts, body_expr: body_expr, body_decls: body_decls,
+            ))?;
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.cases.len());
+        _ = self.out.cases.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(ast.IdxRange(start: start, count: UInt32.truncate(value: tmp.len())));
+    }
+
+    function project_if_stmt_iter(self: *Self, alloc: mem.Allocator, root_zidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        var chain = collections.vec_empty<UInt32>();
+        defer chain.deinit(alloc: alloc);
+        var cur = root_zidx;
+        var tail_else = ast.NO_IDX;
+        for (cur != zir.NO_ZIR) {
+            const inst = self.zmod.get(idx: cur);
+            if (!(inst.tag is .StmtIf)) {
+                tail_else = self.project_stmt(alloc: alloc, zidx: cur)?;
+                break;
+            }
+            _ = chain.push(alloc: alloc, value: cur)?;
+            cur = if (inst.aux == 0u16) { inst.c } else { self.zmod.extra_at(off: inst.c + 1u32) };
+        }
+        var exp_pats = collections.vec_empty<UInt32>();
+        defer exp_pats.deinit(alloc: alloc);
+        var else_st = tail_else;
+        var k = chain.len();
+        for (k > 0usize) {
+            k--;
+            const zi = chain.as_slice()[k];
+            const inst = self.zmod.get(idx: zi);
+            const span = self.zmod.span_of(idx: zi);
+            if (inst.aux == 0u16) {
+                const cond = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const tb = self.project_stmt(alloc: alloc, zidx: inst.b)?;
+                else_st = self.add_stmt(alloc: alloc, span: span, kind: .If(pat: ast.NO_IDX, cond: cond, then_blk: tb, else_stmt: else_st))?;
+            } else {
+                exp_pats.clear();
+                self.expand_pat_into(alloc: alloc, zidx: inst.a, out_ids: &exp_pats)?;
+                const cond = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                const tb = self.project_stmt(alloc: alloc, zidx: self.zmod.extra_at(off: inst.c))?;
+                if (exp_pats.len() <= 1usize) {
+                    const p0 = if (exp_pats.len() == 1usize) { exp_pats.as_slice()[0usize] } else { ast.NO_IDX };
+                    else_st = self.add_stmt(alloc: alloc, span: span, kind: .If(pat: p0, cond: cond, then_blk: tb, else_stmt: else_st))?;
+                } else {
+                    const pr = self.push_idx_slice(alloc: alloc, words: exp_pats.as_slice())?;
+                    const one_tb: [1usize]UInt32 = [1usize]UInt32{tb};
+                    const tbr = self.push_idx_slice(alloc: alloc, words: one_tb[0usize:1usize])?;
+                    var ebr = ast.IdxRange.empty();
+                    if (else_st != ast.NO_IDX) {
+                        const one_el: [1usize]UInt32 = [1usize]UInt32{else_st};
+                        ebr = self.push_idx_slice(alloc: alloc, words: one_el[0usize:1usize])?;
+                    }
+                    const cstart = UInt32.truncate(value: self.out.cases.len());
+                    _ = self.out.cases.push(alloc: alloc, value: ast.SwitchCase(span: span, is_default: false, pats: pr, guard: ast.NO_IDX, body_stmts: tbr, body_expr: ast.NO_IDX, body_decls: ast.IdxRange.empty()))?;
+                    _ = self.out.cases.push(alloc: alloc, value: ast.SwitchCase(span: span, is_default: true, pats: ast.IdxRange.empty(), guard: ast.NO_IDX, body_stmts: ebr, body_expr: ast.NO_IDX, body_decls: ast.IdxRange.empty()))?;
+                    else_st = self.add_stmt(alloc: alloc, span: span, kind: .Switch(target: cond, cases: ast.IdxRange(start: cstart, count: 2u32)))?;
+                }
+            }
+        }
+        return .Ok(else_st);
+    }
+
+    function project_stmt(self: *Self, alloc: mem.Allocator, zidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        if (zidx == zir.NO_ZIR) { return .Ok(ast.NO_IDX); }
+        const inst = self.zmod.get(idx: zidx);
+        const span = self.zmod.span_of(idx: zidx);
+
+        switch (inst.tag) {
+            case .StmtBlock, .StmtUnsafeBlock: {
+                const sr = self.project_stmt_list(alloc: alloc, r: zir.ZirExtraRange(start: inst.a, count: inst.b))?;
+                return self.add_stmt(alloc: alloc, span: span, kind: .Block(stmts: sr));
+            }
+            case .StmtVar, .StmtConst: {
+                const is_meta = (inst.flags & zir.ZIR_FLAG_META) != 0u8;
+                const name = if (inst.aux == 0u16) { inst.a } else { tmz_core.intern.STR_EMPTY };
+                const pat = if (inst.aux != 0u16) { self.project_single_pat(alloc: alloc, zidx: inst.a)? } else { ast.NO_IDX };
+                const ty = if (inst.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                const init = if (inst.c != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.c)? } else { ast.NO_IDX };
+                const kind = if (inst.tag is .StmtConst) { ast.StmtKind.ConstDecl(name: name, pat: pat, ty: ty, init: init, is_meta: is_meta) }
+                    else { ast.StmtKind.VarDecl(name: name, pat: pat, ty: ty, init: init, is_meta: is_meta) };
+                return self.add_stmt(alloc: alloc, span: span, kind: kind);
+            }
+            case .StmtReturn: {
+                const v = if (inst.a != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.a)? } else { ast.NO_IDX };
+                return self.add_stmt(alloc: alloc, span: span, kind: .Return(value: v));
+            }
+            case .StmtIf: { return self.project_if_stmt_iter(alloc: alloc, root_zidx: zidx); }
+            case .StmtFor: {
+                const is_z = self.zmod.extra_at(off: inst.c);
+                const ce_z = self.zmod.extra_at(off: inst.c + 1u32);
+                const ps_z = self.zmod.extra_at(off: inst.c + 2u32);
+                const init_s = if (is_z != zir.NO_ZIR) { self.project_stmt(alloc: alloc, zidx: is_z)? } else { ast.NO_IDX };
+                const cond_e = if (ce_z != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: ce_z)? } else { ast.NO_IDX };
+                const post_s = if (ps_z != zir.NO_ZIR) { self.project_stmt(alloc: alloc, zidx: ps_z)? } else { ast.NO_IDX };
+                const body = self.project_stmt(alloc: alloc, zidx: inst.b)?;
+                return self.add_stmt(alloc: alloc, span: span, kind: .For(label: inst.a, init: init_s, cond: cond_e, post: post_s, body: body));
+            }
+            case .StmtForIn: {
+                const label = if (inst.aux == 0u16) { tmz_core.intern.STR_EMPTY } else { self.zmod.extra_at(off: inst.c) };
+                const body_z = if (inst.aux == 0u16) { inst.c } else { self.zmod.extra_at(off: inst.c + 1u32) };
+                const iter_e = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                const body = self.project_stmt(alloc: alloc, zidx: body_z)?;
+                return self.add_stmt(alloc: alloc, span: span, kind: .ForIn(label: label, var_name: inst.a, iter: iter_e, body: body));
+            }
+            case .StmtWhileLet: {
+                const pat = self.project_single_pat(alloc: alloc, zidx: inst.a)?;
+                const ex = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                const label = self.zmod.extra_at(off: inst.c);
+                const body = self.project_stmt(alloc: alloc, zidx: self.zmod.extra_at(off: inst.c + 1u32))?;
+                return self.add_stmt(alloc: alloc, span: span, kind: .WhileLet(label: label, pat: pat, expr: ex, body: body));
+            }
+            case .StmtBreak: {
+                const v = if (inst.b != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                return self.add_stmt(alloc: alloc, span: span, kind: .Break(label: inst.a, explicit_label: (inst.flags & zir.ZIR_FLAG_META) != 0u8, value: v));
+            }
+            case .StmtContinue: { return self.add_stmt(alloc: alloc, span: span, kind: .Continue(label: inst.a)); }
+            case .StmtDefer: { return self.add_stmt(alloc: alloc, span: span, kind: .Defer(is_err: (inst.flags & zir.ZIR_FLAG_META) != 0u8, body: self.project_stmt(alloc: alloc, zidx: inst.a)?)); }
+            case .StmtSwitch, .StmtStaticSwitch: {
+                const tgt = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const cr = self.project_cases(alloc: alloc, r: zir.ZirExtraRange(start: inst.b, count: inst.c))?;
+                const k = if (inst.tag is .StmtStaticSwitch) { ast.StmtKind.StaticSwitch(target: tgt, cases: cr) } else { ast.StmtKind.Switch(target: tgt, cases: cr) };
+                return self.add_stmt(alloc: alloc, span: span, kind: k);
+            }
+            case .StmtAssign: {
+                const t = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const v = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                return self.add_stmt(alloc: alloc, span: span, kind: .Assign(op: decode_assign_op(code: inst.aux), target: t, value: v));
+            }
+            case .StmtIncDec: { return self.add_stmt(alloc: alloc, span: span, kind: .IncDec(is_inc: (inst.flags & zir.ZIR_FLAG_META) != 0u8, target: self.project_expr(alloc: alloc, zidx: inst.a)?)); }
+            case .StmtExpr: { return self.add_stmt(alloc: alloc, span: span, kind: .ExprStmt(expr: self.project_expr(alloc: alloc, zidx: inst.a)?)); }
+            case .StmtStaticIf: {
+                const c = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const tb = self.project_stmt(alloc: alloc, zidx: inst.b)?;
+                const es = if (inst.c != zir.NO_ZIR) { self.project_stmt(alloc: alloc, zidx: inst.c)? } else { ast.NO_IDX };
+                return self.add_stmt(alloc: alloc, span: span, kind: .StaticIf(cond: c, then_blk: tb, else_stmt: es));
+            }
+            case .StmtStaticFor: {
+                const ie = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                const bd = self.project_stmt(alloc: alloc, zidx: inst.c)?;
+                return self.add_stmt(alloc: alloc, span: span, kind: .StaticFor(var_name: inst.a, iter: ie, body: bd));
+            }
+            case .StmtMetaVar: { return self.add_stmt(alloc: alloc, span: span, kind: .MetaVarStmt(name: inst.a)); }
+            default: { return self.add_stmt(alloc: alloc, span: span, kind: .Bad); }
+        }
+    }
+
+    function project_if_expr_iter(self: *Self, alloc: mem.Allocator, root_zidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        var chain = collections.vec_empty<UInt32>();
+        defer chain.deinit(alloc: alloc);
+        var cur = root_zidx;
+        var tail_else = ast.NO_IDX;
+        for (cur != zir.NO_ZIR) {
+            const inst = self.zmod.get(idx: cur);
+            if (!(inst.tag is .ExprIf)) {
+                tail_else = self.project_expr(alloc: alloc, zidx: cur)?;
+                break;
+            }
+            _ = chain.push(alloc: alloc, value: cur)?;
+            cur = if (inst.aux == 0u16) { inst.c } else { self.zmod.extra_at(off: inst.c + 1u32) };
+        }
+        var exp_pats = collections.vec_empty<UInt32>();
+        defer exp_pats.deinit(alloc: alloc);
+        var else_e = tail_else;
+        var k = chain.len();
+        for (k > 0usize) {
+            k--;
+            const zi = chain.as_slice()[k];
+            const inst = self.zmod.get(idx: zi);
+            const span = self.zmod.span_of(idx: zi);
+            if (inst.aux == 0u16) {
+                const cond = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const tb = self.project_stmt(alloc: alloc, zidx: inst.b)?;
+                else_e = self.add_expr(alloc: alloc, span: span, kind: .IfExpr(pat: ast.NO_IDX, cond: cond, then_blk: tb, else_expr: else_e))?;
+            } else {
+                exp_pats.clear();
+                self.expand_pat_into(alloc: alloc, zidx: inst.a, out_ids: &exp_pats)?;
+                const cond = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                const tb = self.project_stmt(alloc: alloc, zidx: self.zmod.extra_at(off: inst.c))?;
+                if (exp_pats.len() <= 1usize) {
+                    const p0 = if (exp_pats.len() == 1usize) { exp_pats.as_slice()[0usize] } else { ast.NO_IDX };
+                    else_e = self.add_expr(alloc: alloc, span: span, kind: .IfExpr(pat: p0, cond: cond, then_blk: tb, else_expr: else_e))?;
+                } else {
+                    const pr = self.push_idx_slice(alloc: alloc, words: exp_pats.as_slice())?;
+                    const then_e = self.add_expr(alloc: alloc, span: span, kind: .LabeledBlock(label: tmz_core.intern.STR_EMPTY, body: tb))?;
+                    const cstart = UInt32.truncate(value: self.out.cases.len());
+                    _ = self.out.cases.push(alloc: alloc, value: ast.SwitchCase(span: span, is_default: false, pats: pr, guard: ast.NO_IDX, body_stmts: ast.IdxRange.empty(), body_expr: then_e, body_decls: ast.IdxRange.empty()))?;
+                    _ = self.out.cases.push(alloc: alloc, value: ast.SwitchCase(span: span, is_default: true, pats: ast.IdxRange.empty(), guard: ast.NO_IDX, body_stmts: ast.IdxRange.empty(), body_expr: else_e, body_decls: ast.IdxRange.empty()))?;
+                    else_e = self.add_expr(alloc: alloc, span: span, kind: .SwitchExpr(target: cond, cases: ast.IdxRange(start: cstart, count: 2u32)))?;
+                }
+            }
+        }
+        return .Ok(else_e);
+    }
+
+    function project_call_args(self: *Self, alloc: mem.Allocator, r: zir.ZirExtraRange): result.Result<ast.IdxRange, mem.AllocError> {
+        if (r.count == 0u32) { return .Ok(ast.IdxRange.empty()); }
+        var tmp = collections.vec_with_capacity<ast.CallArg>(alloc: alloc, capacity: USize(value: r.count))?;
+        defer tmp.deinit(alloc: alloc);
+        const ids = self.zmod.extra_slice(r: r);
+        var i = 0usize;
+        for (i < len(value: ids)) {
+            const ca = self.zmod.get(idx: ids[i]);
+            const v = self.project_expr(alloc: alloc, zidx: ca.b)?;
+            _ = tmp.push(alloc: alloc, value: ast.CallArg(span: self.zmod.span_of(idx: ids[i]), label: ca.a, value: v))?;
+            i++;
+        }
+        const start = UInt32.truncate(value: self.out.args.len());
+        _ = self.out.args.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        return .Ok(ast.IdxRange(start: start, count: UInt32.truncate(value: tmp.len())));
+    }
+
+    function project_expr(self: *Self, alloc: mem.Allocator, zidx: UInt32): result.Result<UInt32, mem.AllocError> {
+        if (zidx == zir.NO_ZIR) { return .Ok(ast.NO_IDX); }
+        const inst = self.zmod.get(idx: zidx);
+        const span = self.zmod.span_of(idx: zidx);
+
+        switch (inst.tag) {
+            case .ExprIdent: { return self.add_expr(alloc: alloc, span: span, kind: .Ident(name: inst.a)); }
+            case .ExprInt: {
+                return self.add_expr(alloc: alloc, span: span, kind: .IntLit(
+                    val: zir.unpack_u64(lo: inst.a, hi: inst.b),
+                    suffix: ast.int_suffix_from_code(code: inst.aux),
+                ));
+            }
+            case .ExprFloat: {
+                const bits = zir.unpack_u64(lo: inst.a, hi: inst.b);
+                const fval = builtin.bit_cast<Float64, UInt64>(val: bits);
+                const suf = if (inst.aux == zir.ZIR_FLOATSUF_F32) { ast.FloatSuffix.F32 } else { ast.FloatSuffix.F64 };
+                return self.add_expr(alloc: alloc, span: span, kind: .FloatLit(val: fval, suffix: suf));
+            }
+            case .ExprByte: { return self.add_expr(alloc: alloc, span: span, kind: .ByteLit(val: Byte.truncate(value: inst.aux))); }
+            case .ExprBool: { return self.add_expr(alloc: alloc, span: span, kind: .BoolLit(val: inst.aux != 0u16)); }
+            case .ExprString: { return self.add_expr(alloc: alloc, span: span, kind: .StringLit(bytes: ast.IdxRange(start: inst.a, count: inst.b))); }
+            case .ExprParen: { return self.add_expr(alloc: alloc, span: span, kind: .Paren(inner: self.project_expr(alloc: alloc, zidx: inst.a)?)); }
+            case .ExprTuple: { return self.add_expr(alloc: alloc, span: span, kind: .Tuple(elems: self.project_expr_list(alloc: alloc, r: zir.ZirExtraRange(start: inst.a, count: inst.b))?)); }
+            case .ExprUnary: { return self.add_expr(alloc: alloc, span: span, kind: .Unary(op: decode_unop(code: inst.aux), operand: self.project_expr(alloc: alloc, zidx: inst.a)?)); }
+            case .ExprBinary: {
+                const l = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const r = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                return self.add_expr(alloc: alloc, span: span, kind: .Binary(op: decode_binop(code: inst.aux), left: l, right: r));
+            }
+            case .ExprSelector: {
+                const b = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                return self.add_expr(alloc: alloc, span: span, kind: .Selector(base: b, member: inst.b, tuple_idx: Int32.bit_cast(value: inst.c)));
+            }
+            case .ExprLeadingDot: { return self.add_expr(alloc: alloc, span: span, kind: .LeadingDot(name: inst.a)); }
+            case .ExprDeref: { return self.add_expr(alloc: alloc, span: span, kind: .Deref(operand: self.project_expr(alloc: alloc, zidx: inst.a)?)); }
+            case .ExprTry: { return self.add_expr(alloc: alloc, span: span, kind: .Try(operand: self.project_expr(alloc: alloc, zidx: inst.a)?)); }
+            case .ExprIndex: {
+                const b = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const ix = self.project_expr(alloc: alloc, zidx: inst.b)?;
+                return self.add_expr(alloc: alloc, span: span, kind: .Index(base: b, index: ix));
+            }
+            case .ExprSlice: {
+                const b = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const lo = if (inst.b != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                const hi = if (inst.c != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.c)? } else { ast.NO_IDX };
+                return self.add_expr(alloc: alloc, span: span, kind: .Slice(base: b, low: lo, high: hi));
+            }
+            case .ExprTypeInst: {
+                const b = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const ta = self.project_type_list(alloc: alloc, r: zir.ZirExtraRange(start: inst.b, count: inst.c))?;
+                return self.add_expr(alloc: alloc, span: span, kind: .TypeInst(base: b, type_args: ta));
+            }
+            case .ExprCall: {
+                const (cz, taz, arz) = self.zmod.call_parts(inst: inst);
+                const c = self.project_expr(alloc: alloc, zidx: cz)?;
+                const ta = self.project_type_list(alloc: alloc, r: taz)?;
+                const ar = self.project_call_args(alloc: alloc, r: arz)?;
+                return self.add_expr(alloc: alloc, span: span, kind: .Call(callee: c, type_args: ta, args: ar));
+            }
+            case .ExprArrayLit: {
+                const aty = self.project_type(alloc: alloc, zidx: inst.a)?;
+                const er = self.project_expr_list(alloc: alloc, r: zir.ZirExtraRange(start: inst.b, count: inst.c))?;
+                return self.add_expr(alloc: alloc, span: span, kind: .ArrayLit(arr_ty: aty, elems: er));
+            }
+            case .ExprFuncLit: {
+                const cr_z = self.zmod.extra_range_at(off: inst.c);
+                const pr_z = self.zmod.extra_range_at(off: inst.c + 2u32);
+                const cstart = UInt32.truncate(value: self.out.captures.len());
+                const cids = self.zmod.extra_slice(r: cr_z);
+                var i = 0usize;
+                for (i < len(value: cids)) {
+                    const ci = self.zmod.get(idx: cids[i]);
+                    _ = self.out.captures.push(alloc: alloc, value: ast.CaptureItem(
+                        span: self.zmod.span_of(idx: cids[i]), by_ref: (ci.flags & zir.ZIR_FLAG_META) != 0u8, name: ci.a,
+                    ))?;
+                    i++;
+                }
+                const pr = self.project_params(alloc: alloc, r: pr_z)?;
+                const ret = if (inst.b != zir.NO_ZIR) { self.project_type(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                const body = self.project_stmt(alloc: alloc, zidx: inst.a)?;
+                return self.add_expr(alloc: alloc, span: span, kind: .FuncLit(
+                    captures: ast.IdxRange(start: cstart, count: cr_z.count), params: pr, ret: ret, body: body,
+                ));
+            }
+            case .ExprIf: { return self.project_if_expr_iter(alloc: alloc, root_zidx: zidx); }
+            case .ExprSwitch: {
+                const tgt = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const cr = self.project_cases(alloc: alloc, r: zir.ZirExtraRange(start: inst.b, count: inst.c))?;
+                return self.add_expr(alloc: alloc, span: span, kind: .SwitchExpr(target: tgt, cases: cr));
+            }
+            case .ExprLabeledBlock, .ExprUnsafeBlock: {
+                const bd = self.project_stmt(alloc: alloc, zidx: inst.b)?;
+                return self.add_expr(alloc: alloc, span: span, kind: .LabeledBlock(label: inst.a, body: bd));
+            }
+            case .ExprLoop: { return self.add_expr(alloc: alloc, span: span, kind: .LoopExpr(loop_stmt: self.project_stmt(alloc: alloc, zidx: inst.a)?)); }
+            case .ExprIs: {
+                const ex = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const gd = if (inst.c != zir.NO_ZIR) { self.project_expr(alloc: alloc, zidx: inst.c)? } else { ast.NO_IDX };
+                var exp_pats = collections.vec_empty<UInt32>();
+                defer exp_pats.deinit(alloc: alloc);
+                self.expand_pat_into(alloc: alloc, zidx: inst.b, out_ids: &exp_pats)?;
+                if (exp_pats.len() <= 1usize) {
+                    const p0 = if (exp_pats.len() == 1usize) { exp_pats.as_slice()[0usize] } else { ast.NO_IDX };
+                    return self.add_expr(alloc: alloc, span: span, kind: .IsExpr(expr: ex, pat: p0, guard: gd));
+                }
+                const pr = self.push_idx_slice(alloc: alloc, words: exp_pats.as_slice())?;
+                const t_e = self.add_expr(alloc: alloc, span: span, kind: .BoolLit(val: true))?;
+                const f_e = self.add_expr(alloc: alloc, span: span, kind: .BoolLit(val: false))?;
+                const cstart = UInt32.truncate(value: self.out.cases.len());
+                _ = self.out.cases.push(alloc: alloc, value: ast.SwitchCase(span: span, is_default: false, pats: pr, guard: gd, body_stmts: ast.IdxRange.empty(), body_expr: t_e, body_decls: ast.IdxRange.empty()))?;
+                _ = self.out.cases.push(alloc: alloc, value: ast.SwitchCase(span: span, is_default: true, pats: ast.IdxRange.empty(), guard: ast.NO_IDX, body_stmts: ast.IdxRange.empty(), body_expr: f_e, body_decls: ast.IdxRange.empty()))?;
+                return self.add_expr(alloc: alloc, span: span, kind: .SwitchExpr(target: ex, cases: ast.IdxRange(start: cstart, count: 2u32)));
+            }
+            case .ExprMacroCall: {
+                const ce = self.project_expr(alloc: alloc, zidx: inst.a)?;
+                const ar = self.project_call_args(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c))?;
+                const br = self.copy_extra_to_idx(alloc: alloc, r: self.zmod.extra_range_at(off: inst.c + 2u32))?;
+                const bd = if (inst.b != zir.NO_ZIR) { self.project_stmt(alloc: alloc, zidx: inst.b)? } else { ast.NO_IDX };
+                return self.add_expr(alloc: alloc, span: span, kind: .MacroCall(callee: ce, args: ar, binders: br, body: bd));
+            }
+            case .ExprQuote: {
+                return self.add_expr(alloc: alloc, span: span, kind: .Quote(kind_name: inst.a, raw_bytes: ast.IdxRange(start: inst.b, count: inst.c)));
+            }
+            case .ExprMetaVar: { return self.add_expr(alloc: alloc, span: span, kind: .MetaVar(name: inst.a)); }
+            default: { return self.add_expr(alloc: alloc, span: span, kind: .Bad); }
+        }
+    }
+}

@@ -1,0 +1,436 @@
+//! Rowan-style position-independent immutable `GreenToken` / `GreenNode` arena
+//! with open-addressed hash-consing structural sharing (`T09`).
+//!
+//! Green nodes and tokens store ONLY relative byte lengths (`text_len: UInt32`)
+//! and relative child offsets (`rel_offset: UInt32`) — never `file_id` or absolute `Span`.
+//! Identical tokens and identical syntax subtrees share a single `GreenId` both within
+//! a source file and across incremental `TextEdit` reparses.
+
+import builtin;
+import std.collections;
+import std.hash;
+import std.mem;
+import std.result;
+import std.testing;
+import tmz_front.token;
+
+public const NO_GREEN: UInt32 = 0xffffffffu32;
+public const GREEN_TOK_BIT: UInt32 = 0x80000000u32;
+public const GREEN_IDX_MASK: UInt32 = 0x7fffffffu32;
+
+const GREEN_TOK_SEED: UInt64 = 0x544d5a5f47544f4bu64;
+const GREEN_NODE_SEED: UInt64 = 0x544d5a5f474e4f44u64;
+
+/// 4-byte MSB-packed reference to either a `GreenNode` (`MSB == 0`) or a `GreenToken` (`MSB == 1`).
+public type GreenElem struct {
+    public raw: UInt32
+}
+
+implement GreenElem {
+    public function node(id: UInt32): GreenElem {
+        return GreenElem(raw: id & GREEN_IDX_MASK);
+    }
+
+    public function tok(id: UInt32): GreenElem {
+        return GreenElem(raw: GREEN_TOK_BIT | (id & GREEN_IDX_MASK));
+    }
+
+    public function is_tok(self: Self): Bool {
+        return (self.raw & GREEN_TOK_BIT) != 0u32;
+    }
+
+    public function is_node(self: Self): Bool {
+        return (self.raw & GREEN_TOK_BIT) == 0u32;
+    }
+
+    public function id(self: Self): UInt32 {
+        return self.raw & GREEN_IDX_MASK;
+    }
+}
+
+/// Position-independent immutable leaf token storing only `kind` and relative slice in `text_pool`.
+public type GreenTokenData struct {
+    public kind: token.TokenKind
+    public text_off: UInt32
+    public text_len: UInt32
+    public hash: UInt32
+}
+
+/// 8-byte child slot inside a `GreenNode`: relative byte offset from parent start + `GreenElem`.
+public type GreenSlot struct {
+    public rel_offset: UInt32
+    public elem: GreenElem
+}
+
+/// Position-independent immutable interior node storing `kind_tag`, relative `text_len`,
+/// child slots range, synthesized `has_error` flag, and structural hash.
+public type GreenNodeData struct {
+    public kind_tag: UInt16
+    public has_error: Bool
+    public text_len: UInt32
+    public slot_start: UInt32
+    public slot_len: UInt32
+    public hash: UInt32
+}
+
+public type GreenArena struct {
+    public text_pool: collections.Vec<Byte>
+    public tokens: collections.Vec<GreenTokenData>
+    public nodes: collections.Vec<GreenNodeData>
+    public slots: collections.Vec<GreenSlot>
+    tok_buckets: collections.Vec<UInt32>  // 0 = empty, id + 1 = occupied
+    node_buckets: collections.Vec<UInt32> // 0 = empty, id + 1 = occupied
+    public reused_node_hits: USize
+    public created_node_count: USize
+}
+
+function hash_green_tok(kind: token.TokenKind, kind_ordinal: UInt32, text: []const Byte): UInt32 {
+    _ = kind;
+    const mixed_seed = GREEN_TOK_SEED ^ UInt64(value: kind_ordinal).wrapping_mul(other: 0x9e3779b97f4a7c15u64);
+    const h64 = hash.wyhash(seed: mixed_seed, data: text);
+    return UInt32.truncate(value: h64 ^ (h64 >> 32u64));
+}
+
+function hash_green_node(kind_tag: UInt16, elems: []const GreenElem): UInt32 {
+    var acc: UInt64 = GREEN_NODE_SEED ^ UInt64(value: kind_tag).wrapping_mul(other: 0xbf58476d1ce4e5b9u64);
+    var i = 0usize;
+    for (i < len(value: elems)) {
+        const term = UInt64(value: elems[i].raw).wrapping_add(other: 0x9e3779b97f4a7c15u64);
+        acc = (acc ^ term).wrapping_mul(other: 0x94d049bb133111ebu64);
+        acc = acc ^ (acc >> 29u64);
+        i++;
+    }
+    return UInt32.truncate(value: acc ^ (acc >> 32u64));
+}
+
+function token_kind_tag(k: token.TokenKind): UInt32 {
+    // 1-byte enum representation bit-cast for deterministic hashing.
+    const b = builtin.bit_cast<UInt8, token.TokenKind>(val: k);
+    return UInt32(value: b);
+}
+
+implement GreenArena {
+    public function init(): GreenArena {
+        return GreenArena(
+            text_pool: collections.vec_empty<Byte>(),
+            tokens: collections.vec_empty<GreenTokenData>(),
+            nodes: collections.vec_empty<GreenNodeData>(),
+            slots: collections.vec_empty<GreenSlot>(),
+            tok_buckets: collections.vec_empty<UInt32>(),
+            node_buckets: collections.vec_empty<UInt32>(),
+            reused_node_hits: 0usize,
+            created_node_count: 0usize,
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.text_pool.deinit(alloc: alloc);
+        self.tokens.deinit(alloc: alloc);
+        self.nodes.deinit(alloc: alloc);
+        self.slots.deinit(alloc: alloc);
+        self.tok_buckets.deinit(alloc: alloc);
+        self.node_buckets.deinit(alloc: alloc);
+    }
+
+    public function token_text(self: *const Self, id: UInt32): []const Byte {
+        const ts = self.tokens.as_slice();
+        if (USize(value: id) >= len(value: ts)) { return ""; }
+        const t = ts[USize(value: id)];
+        const s = USize(value: t.text_off);
+        const e = s + USize(value: t.text_len);
+        return self.text_pool.as_slice()[s:e];
+    }
+
+    public function token_kind(self: *const Self, id: UInt32): token.TokenKind {
+        return self.tokens.as_slice()[USize(value: id)].kind;
+    }
+
+    public function token_len(self: *const Self, id: UInt32): UInt32 {
+        return self.tokens.as_slice()[USize(value: id)].text_len;
+    }
+
+    public function node_len(self: *const Self, id: UInt32): UInt32 {
+        return self.nodes.as_slice()[USize(value: id)].text_len;
+    }
+
+    public function node_kind_tag(self: *const Self, id: UInt32): UInt16 {
+        return self.nodes.as_slice()[USize(value: id)].kind_tag;
+    }
+
+    public function node_has_error(self: *const Self, id: UInt32): Bool {
+        if (USize(value: id) >= self.nodes.len()) { return false; }
+        return self.nodes.as_slice()[USize(value: id)].has_error;
+    }
+
+    public function node_slots(self: *const Self, id: UInt32): []const GreenSlot {
+        const nd = self.nodes.as_slice()[USize(value: id)];
+        const s = USize(value: nd.slot_start);
+        const e = s + USize(value: nd.slot_len);
+        return self.slots.as_slice()[s:e];
+    }
+
+    public function elem_len(self: *const Self, elem: GreenElem): UInt32 {
+        if (elem.is_tok()) {
+            return self.token_len(id: elem.id());
+        }
+        return self.node_len(id: elem.id());
+    }
+
+    function grow_tok_buckets(self: *Self, alloc: mem.Allocator, new_cap: USize): result.Result<Void, mem.AllocError> {
+        var nb = collections.vec_empty<UInt32>();
+        errdefer nb.deinit(alloc: alloc);
+        _ = nb.resize(alloc: alloc, new_len: new_cap, fill: 0u32)?;
+        const mask = new_cap - 1usize;
+        const dst = nb.as_mut_slice();
+        const ts = self.tokens.as_slice();
+        var i = 0usize;
+        for (i < len(value: ts)) {
+            var slot = USize(value: ts[i].hash) & mask;
+            for (dst[slot] != 0u32) {
+                slot = (slot + 1usize) & mask;
+            }
+            dst[slot] = UInt32.truncate(value: i + 1usize);
+            i++;
+        }
+        self.tok_buckets.deinit(alloc: alloc);
+        self.tok_buckets = nb;
+        return .Ok(());
+    }
+
+    function grow_node_buckets(self: *Self, alloc: mem.Allocator, new_cap: USize): result.Result<Void, mem.AllocError> {
+        var nb = collections.vec_empty<UInt32>();
+        errdefer nb.deinit(alloc: alloc);
+        _ = nb.resize(alloc: alloc, new_len: new_cap, fill: 0u32)?;
+        const mask = new_cap - 1usize;
+        const dst = nb.as_mut_slice();
+        const ns = self.nodes.as_slice();
+        var i = 0usize;
+        for (i < len(value: ns)) {
+            var slot = USize(value: ns[i].hash) & mask;
+            for (dst[slot] != 0u32) {
+                slot = (slot + 1usize) & mask;
+            }
+            dst[slot] = UInt32.truncate(value: i + 1usize);
+            i++;
+        }
+        self.node_buckets.deinit(alloc: alloc);
+        self.node_buckets = nb;
+        return .Ok(());
+    }
+
+    /// Hash-conses a `(kind, text)` leaf token, returning an existing `GreenTokenId` on hit.
+    public function intern_token(
+        self: *Self,
+        alloc: mem.Allocator,
+        kind: token.TokenKind,
+        text: []const Byte,
+    ): result.Result<UInt32, mem.AllocError> {
+        const h = hash_green_tok(kind: kind, kind_ordinal: token_kind_tag(k: kind), text: text);
+        const bcap = self.tok_buckets.len();
+        if (bcap > 0usize) {
+            const mask = bcap - 1usize;
+            const bs = self.tok_buckets.as_slice();
+            const ts = self.tokens.as_slice();
+            const raw = self.text_pool.as_slice();
+            var slot = USize(value: h) & mask;
+            for (bs[slot] != 0u32) {
+                const tid = bs[slot] - 1u32;
+                const td = ts[USize(value: tid)];
+                if (td.hash == h && td.kind == kind && USize(value: td.text_len) == len(value: text)) {
+                    const s = USize(value: td.text_off);
+                    if (raw[s:s + len(value: text)] == text) {
+                        return .Ok(tid);
+                    }
+                }
+                slot = (slot + 1usize) & mask;
+            }
+        }
+
+        if (self.tok_buckets.len() == 0usize || (self.tokens.len() + 1usize) * 10usize >= self.tok_buckets.len() * 7usize) {
+            const ncap = if (self.tok_buckets.len() == 0usize) { 256usize } else { self.tok_buckets.len() * 2usize };
+            self.grow_tok_buckets(alloc: alloc, new_cap: ncap)?;
+        }
+
+        const off = UInt32.truncate(value: self.text_pool.len());
+        _ = self.text_pool.extend_from_slice(alloc: alloc, slice: text)?;
+        errdefer self.text_pool.truncate(new_len: USize(value: off));
+
+        const new_id = UInt32.truncate(value: self.tokens.len());
+        _ = self.tokens.push(alloc: alloc, value: GreenTokenData(
+            kind: kind,
+            text_off: off,
+            text_len: UInt32.truncate(value: len(value: text)),
+            hash: h,
+        ))?;
+
+        const mask = self.tok_buckets.len() - 1usize;
+        const bs = self.tok_buckets.as_mut_slice();
+        var slot = USize(value: h) & mask;
+        for (bs[slot] != 0u32) {
+            slot = (slot + 1usize) & mask;
+        }
+        bs[slot] = new_id + 1u32;
+        return .Ok(new_id);
+    }
+
+    function node_matches(self: *const Self, nid: UInt32, kind_tag: UInt16, h: UInt32, elems: []const GreenElem): Bool {
+        const nd = self.nodes.as_slice()[USize(value: nid)];
+        if (nd.hash != h || nd.kind_tag != kind_tag || USize(value: nd.slot_len) != len(value: elems)) {
+            return false;
+        }
+        const sl = self.node_slots(id: nid);
+        var i = 0usize;
+        for (i < len(value: elems)) {
+            if (sl[i].elem.raw != elems[i].raw) {
+                return false;
+            }
+            i++;
+        }
+        return true;
+    }
+
+    /// Hash-conses an interior `(kind_tag, elems)` node, computing relative child offsets
+    /// and returning an existing `GreenNodeId` whenever an identical subtree already exists.
+    public function intern_node(
+        self: *Self,
+        alloc: mem.Allocator,
+        kind_tag: UInt16,
+        is_error_kind: Bool,
+        elems: []const GreenElem,
+    ): result.Result<UInt32, mem.AllocError> {
+        const h = hash_green_node(kind_tag: kind_tag, elems: elems);
+        const bcap = self.node_buckets.len();
+        if (bcap > 0usize) {
+            const mask = bcap - 1usize;
+            const bs = self.node_buckets.as_slice();
+            var slot = USize(value: h) & mask;
+            for (bs[slot] != 0u32) {
+                const nid = bs[slot] - 1u32;
+                if (self.node_matches(nid: nid, kind_tag: kind_tag, h: h, elems: elems)) {
+                    self.reused_node_hits++;
+                    return .Ok(nid);
+                }
+                slot = (slot + 1usize) & mask;
+            }
+        }
+
+        if (self.node_buckets.len() == 0usize || (self.nodes.len() + 1usize) * 10usize >= self.node_buckets.len() * 7usize) {
+            const ncap = if (self.node_buckets.len() == 0usize) { 256usize } else { self.node_buckets.len() * 2usize };
+            self.grow_node_buckets(alloc: alloc, new_cap: ncap)?;
+        }
+
+        const slot_start = UInt32.truncate(value: self.slots.len());
+        var rel_off = 0u32;
+        var has_err = is_error_kind;
+        var i = 0usize;
+        for (i < len(value: elems)) {
+            const el = elems[i];
+            if (el.is_tok()) {
+                if (self.token_kind(id: el.id()) is .Invalid) { has_err = true; }
+            } else {
+                if (self.node_has_error(id: el.id())) { has_err = true; }
+            }
+            _ = self.slots.push(alloc: alloc, value: GreenSlot(rel_offset: rel_off, elem: el))?;
+            rel_off += self.elem_len(elem: el);
+            i++;
+        }
+        errdefer self.slots.truncate(new_len: USize(value: slot_start));
+
+        const new_id = UInt32.truncate(value: self.nodes.len());
+        _ = self.nodes.push(alloc: alloc, value: GreenNodeData(
+            kind_tag: kind_tag,
+            has_error: has_err,
+            text_len: rel_off,
+            slot_start: slot_start,
+            slot_len: UInt32.truncate(value: len(value: elems)),
+            hash: h,
+        ))?;
+        self.created_node_count++;
+
+        const mask = self.node_buckets.len() - 1usize;
+        const bs = self.node_buckets.as_mut_slice();
+        var slot = USize(value: h) & mask;
+        for (bs[slot] != 0u32) {
+            slot = (slot + 1usize) & mask;
+        }
+        bs[slot] = new_id + 1u32;
+        return .Ok(new_id);
+    }
+
+    /// Reconstructs exact source bytes directly from a `GreenNode` without external `src` slice.
+    public function write_subtree_text(
+        self: *const Self,
+        alloc: mem.Allocator,
+        root_node_id: UInt32,
+        out: *collections.String,
+    ): result.Result<Void, mem.AllocError> {
+        if (root_node_id == NO_GREEN || USize(value: root_node_id) >= self.nodes.len()) {
+            return .Ok(());
+        }
+        var stack = collections.vec_empty<GreenElem>();
+        defer stack.deinit(alloc: alloc);
+        _ = stack.push(alloc: alloc, value: GreenElem.node(id: root_node_id))?;
+        for (stack.len() > 0usize) {
+            const cur = stack.pop().expect(message: "green stack");
+            if (cur.is_tok()) {
+                _ = out.push_str(alloc: alloc, text: self.token_text(id: cur.id()))?;
+            } else {
+                const sl = self.node_slots(id: cur.id());
+                var k = len(value: sl);
+                for (k > 0usize) {
+                    k--;
+                    _ = stack.push(alloc: alloc, value: sl[k].elem)?;
+                }
+            }
+        }
+        return .Ok(());
+    }
+
+    /// Binary searches `GreenSlot.rel_offset` to find the child slot covering `rel_byte` (`0 <= rel_byte <= node_len`).
+    public function find_slot_at_rel_offset(self: *const Self, node_id: UInt32, rel_byte: UInt32): USize {
+        const sl = self.node_slots(id: node_id);
+        const n = len(value: sl);
+        if (n == 0usize) { return 0usize; }
+        var lo = 0usize;
+        var hi = n;
+        for (lo + 1usize < hi) {
+            const mid = lo + (hi - lo) / 2usize;
+            if (sl[mid].rel_offset <= rel_byte) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+}
+
+@test
+function test_green_arena_hash_consing_position_independence(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    testing.expect_eq_u64(actual: UInt64(value: builtin.size_of<GreenElem>()), expected: 4u64, message: "GreenElem 4B");
+    testing.expect_eq_u64(actual: UInt64(value: builtin.size_of<GreenSlot>()), expected: 8u64, message: "GreenSlot 8B");
+
+    var arena = GreenArena.init();
+    defer arena.deinit(alloc: alloc);
+
+    const t_a1 = arena.intern_token(alloc: alloc, kind: .Ident, text: "alpha").expect(message: "t_a1");
+    const t_a2 = arena.intern_token(alloc: alloc, kind: .Ident, text: "alpha").expect(message: "t_a2");
+    testing.expect_eq_u64(actual: UInt64(value: t_a1), expected: UInt64(value: t_a2), message: "GreenToken hash-consed");
+
+    const t_ws = arena.intern_token(alloc: alloc, kind: .Whitespace, text: " ").expect(message: "ws");
+    const t_plus = arena.intern_token(alloc: alloc, kind: .Plus, text: "+").expect(message: "plus");
+
+    var kids1: [3usize]GreenElem = [3usize]GreenElem{
+        GreenElem.tok(id: t_a1), GreenElem.tok(id: t_ws), GreenElem.tok(id: t_plus),
+    };
+    const n1 = arena.intern_node(alloc: alloc, kind_tag: 10u16, is_error_kind: false, elems: kids1[0usize:3usize]).expect(message: "n1");
+    const n2 = arena.intern_node(alloc: alloc, kind_tag: 10u16, is_error_kind: false, elems: kids1[0usize:3usize]).expect(message: "n2");
+    testing.expect_eq_u64(actual: UInt64(value: n1), expected: UInt64(value: n2), message: "identical GreenNode structurally shared");
+    testing.expect_eq_usize(actual: arena.reused_node_hits, expected: 1usize, message: "recorded reuse hit");
+
+    var out = collections.String.init();
+    defer out.deinit(alloc: alloc);
+    arena.write_subtree_text(alloc: alloc, root_node_id: n1, out: &out).expect(message: "write");
+    testing.expect_bytes_eq(actual: out.as_bytes(), expected: "alpha +", message: "self-contained green reconstruction");
+}
