@@ -1,0 +1,386 @@
+//! Pattern Binding (`E0302` Duplicate Pattern Bindings, `E0321` Destructured Field
+//! Visibility, `mark_struct_field_read`) and Switch `@exhaustive` / Maranget Diagnostics (`T13`).
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.checker;
+import tmz_sema.exhaustiveness;
+import tmz_sema.symbols;
+import tmz_sema.types;
+
+function mod_ast(chk: *const checker.Checker, mod_id: UInt32): *const tmz_front.ast.FileAst {
+    return &chk.prog.modules.as_slice()[USize(value: mod_id)].ast;
+}
+
+function case_at(chk: *const checker.Checker, mod_id: UInt32, cr: tmz_front.ast.IdxRange, idx: USize): tmz_front.ast.SwitchCase {
+    return mod_ast(chk: chk, mod_id: mod_id).cases.as_slice()[USize(value: cr.start) + idx];
+}
+
+function arm_has_catch_all(ast: *const tmz_front.ast.FileAst, arm: tmz_front.ast.SwitchCase): Bool {
+    if (arm.is_default) { return true; }
+    if (arm.guard != tmz_front.ast.NO_IDX) { return false; }
+    const st = USize(value: arm.pats.start);
+    for (pid in ast.idx_pool.as_slice()[st:st + USize(value: arm.pats.count)]) {
+        const pk = ast.pats.as_slice()[USize(value: pid)].kind;
+        if ((pk is .Wildcard) || (pk is .Ident(_))) { return true; }
+    }
+    return false;
+}
+
+/// Rejects `default:` or wildcard/catch-all arms on `@exhaustive` enums (`E0344`).
+public function verify_exhaustive_attr_arms(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scrutinee_ty: UInt32,
+    cr: tmz_front.ast.IdxRange,
+): result.Result<Void, mem.AllocError> {
+    if let .Enum(def_id: edid, type_args: _) = chk.prog.types.get(id: scrutinee_ty) {
+        if (!chk.prog.enums.as_slice()[USize(value: edid)].is_exhaustive) { return .Ok(()); }
+        var ci = 0usize;
+        for (ci < USize(value: cr.count)) {
+            const arm = case_at(chk: chk, mod_id: mod_id, cr: cr, idx: ci);
+            if (arm_has_catch_all(ast: mod_ast(chk: chk, mod_id: mod_id), arm: arm)) {
+                _ = chk.bag.error(alloc: alloc, code: "E0344", span: arm.span, message: "`switch` on `@exhaustive` enum cannot use a `default:` or wildcard catch-all arm")?;
+            }
+            ci++;
+        }
+    }
+    return .Ok(());
+}
+
+public function run_switch_exhaustiveness_diags(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    tty: UInt32,
+    cr: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+    is_expr: Bool,
+): result.Result<Bool, mem.AllocError> {
+    verify_exhaustive_attr_arms(chk: chk, alloc: alloc, mod_id: mod_id, scrutinee_ty: tty, cr: cr)?;
+    var exh = exhaustiveness.check_switch_exhaustiveness_for_target(
+        alloc: alloc, prog: &chk.prog, interner: &chk.interner,
+        file_ast: mod_ast(chk: chk, mod_id: mod_id),
+        scrutinee_ty: tty, cases_range: cr,
+        ptr_width_bytes: UInt8.truncate(value: chk.lay.ptr_size),
+    )?;
+    defer exh.deinit(alloc: alloc);
+    if (!exh.is_exhaustive && tty != types.TY_INVALID) {
+        const base_msg = if (is_expr) { "non-exhaustive switch expression" } else { "non-exhaustive switch statement" };
+        const msg = if (exh.budget_exceeded) {
+            "switch exhaustiveness check exceeded complexity budget (100000 steps); simplify patterns or add a wildcard arm"
+        } else {
+            base_msg
+        };
+        const didx = chk.bag.error(alloc: alloc, code: "E0326", span: span, message: msg)?;
+        if (!exh.missing_witness.is_empty()) {
+            var note = collections.String.from_bytes(alloc: alloc, bytes: "missing pattern: `")?;
+            defer note.deinit(alloc: alloc);
+            _ = note.push_str(alloc: alloc, text: exh.missing_witness.as_bytes())?;
+            _ = note.push_byte(alloc: alloc, b: '`')?;
+            chk.bag.add_note(alloc: alloc, diag_idx: didx, message: note.as_bytes())?;
+        }
+    }
+    for (raw_idx in exh.unreachable_arms.as_slice()) {
+        const u_arm_idx = USize(value: raw_idx);
+        if (u_arm_idx < USize(value: cr.count)) {
+            const uarm = case_at(chk: chk, mod_id: mod_id, cr: cr, idx: u_arm_idx);
+            _ = chk.bag.warn(alloc: alloc, code: "W0301", span: uarm.span, message: "unreachable switch arm")?;
+        }
+    }
+    return .Ok(exh.is_exhaustive);
+}
+
+type PatBindCtx struct {
+    mod_id: UInt32
+    scope_id: UInt32
+    is_mut: Bool
+    allow_or_reuse: Bool
+}
+
+public function bind_pattern(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    pat_idx: UInt32,
+    ty: UInt32,
+    is_mut: Bool,
+    allow_or_reuse: Bool,
+): result.Result<Void, mem.AllocError> {
+    var seen = collections.vec_empty<UInt32>();
+    defer seen.deinit(alloc: alloc);
+    const ctx = PatBindCtx(mod_id: mod_id, scope_id: scope_id, is_mut: is_mut, allow_or_reuse: allow_or_reuse);
+    return bind_pattern_rec(chk: chk, alloc: alloc, ctx: ctx, pat_idx: pat_idx, ty: ty, seen_names: &seen);
+}
+
+function bind_pat_ident(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ctx: PatBindCtx,
+    pat_idx: UInt32,
+    name: UInt32,
+    ty: UInt32,
+    span: tmz_core.source.Span,
+    seen_names: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const nm_s = chk.interner.get(id: name);
+    if (nm_s == "_") { return .Ok(()); }
+    for (prev_nm in seen_names.as_slice()) {
+        if (prev_nm == name) {
+            chk.emit_dup_def(alloc: alloc, kind_label: "pattern binding", name: name, span: span, prev_span: tmz_core.source.Span.empty())?;
+            return .Ok(());
+        }
+    }
+    _ = seen_names.push(alloc: alloc, value: name)?;
+
+    if let .Some(prev_sid) = chk.prog.scope_lookup_local(scope_id: ctx.scope_id, name: name) {
+        if (ctx.allow_or_reuse) {
+            if let .Some(mp) = chk.prog.modules.get_mut_ptr(index: USize(value: ctx.mod_id)) {
+                _ = mp.pat_syms.insert(alloc: alloc, key: pat_idx, value: prev_sid)?;
+            }
+            return .Ok(());
+        }
+        const psp = chk.prog.symbols.as_slice()[USize(value: prev_sid)].span;
+        chk.emit_dup_def(alloc: alloc, kind_label: "local binding", name: name, span: span, prev_span: psp)?;
+        return .Ok(());
+    }
+
+    var sym = symbols.Symbol.basic(
+        kind: if (ctx.is_mut) { symbols.SymKind.Var } else { symbols.SymKind.Const },
+        name: name, mod_id: ctx.mod_id, vis: .Private, ty: ty, def_id: pat_idx, span: span,
+    );
+    sym.is_mut = ctx.is_mut;
+    sym.used = len(value: nm_s) > 0usize && nm_s[0usize] == '_';
+    const sym_id = chk.prog.add_sym(alloc: alloc, sym: sym)?;
+    _ = chk.prog.scope_define(alloc: alloc, scope_id: ctx.scope_id, name: name, sym_id: sym_id)?;
+    if let .Some(mp) = chk.prog.modules.get_mut_ptr(index: USize(value: ctx.mod_id)) {
+        _ = mp.pat_syms.insert(alloc: alloc, key: pat_idx, value: sym_id)?;
+    }
+    return .Ok(());
+}
+
+function bind_tuple_pat(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ctx: PatBindCtx,
+    er: tmz_front.ast.IdxRange,
+    ty: UInt32,
+    span: tmz_core.source.Span,
+    seen_names: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    if let .Tuple(elems: ter) = chk.prog.types.get(id: ty) {
+        var i = 0usize;
+        for (i < USize(value: er.count) && i < USize(value: ter.count)) {
+            const pid = mod_ast(chk: chk, mod_id: ctx.mod_id).idx_pool.as_slice()[USize(value: er.start) + i];
+            const ety = chk.prog.types.type_pool.as_slice()[USize(value: ter.start) + i];
+            bind_pattern_rec(chk: chk, alloc: alloc, ctx: ctx, pat_idx: pid, ty: ety, seen_names: seen_names)?;
+            i++;
+        }
+    } else if (ty != types.TY_INVALID) {
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "tuple pattern cannot match non-tuple type")?;
+    }
+    return .Ok(());
+}
+
+function bind_slice_pat(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ctx: PatBindCtx,
+    pat_idx: UInt32,
+    er: tmz_front.ast.IdxRange,
+    rname: UInt32,
+    ty: UInt32,
+    span: tmz_core.source.Span,
+    seen_names: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var ety = types.TY_INVALID;
+    switch (chk.prog.types.get(id: ty)) {
+        case .Slice(elem: e, is_const: _), .Array(elem: e, length: _): { ety = e; }
+        default: {
+            if (ty != types.TY_INVALID) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "slice pattern requires a slice or array scrutinee")?;
+            }
+        }
+    }
+    var i = 0usize;
+    for (i < USize(value: er.count)) {
+        const pid = mod_ast(chk: chk, mod_id: ctx.mod_id).idx_pool.as_slice()[USize(value: er.start) + i];
+        bind_pattern_rec(chk: chk, alloc: alloc, ctx: ctx, pat_idx: pid, ty: ety, seen_names: seen_names)?;
+        i++;
+    }
+    if (rname != tmz_core.intern.STR_EMPTY) {
+        bind_pat_ident(chk: chk, alloc: alloc, ctx: ctx, pat_idx: pat_idx, name: rname, ty: ty, span: span, seen_names: seen_names)?;
+    }
+    return .Ok(());
+}
+
+function resolve_pat_eff_caller(chk: *checker.Checker, ctx: PatBindCtx, pat_idx: UInt32, pr: tmz_front.ast.IdxRange, ld: Bool): UInt32 {
+    var eff_caller = ctx.mod_id;
+    const pom = chk.prog.modules.as_slice()[USize(value: ctx.mod_id)].pat_origin_mods.as_slice();
+    if (USize(value: pat_idx) < len(value: pom)) {
+        const om = pom[USize(value: pat_idx)];
+        if (om != symbols.NO_MOD && USize(value: om) < chk.prog.modules.len()) {
+            eff_caller = om;
+        }
+    }
+    if (!ld && pr.count > 0u32) {
+        const seg0 = mod_ast(chk: chk, mod_id: ctx.mod_id).idx_pool.as_slice()[USize(value: pr.start)];
+        const lscope = if (eff_caller != ctx.mod_id) { chk.prog.modules.as_slice()[USize(value: eff_caller)].scope_id } else { ctx.scope_id };
+        if let .Some(sid0) = chk.prog.lookup(scope_id: lscope, name: seg0) { chk.mark_sym_used(sym_id: sid0); }
+        else if let .Some(sid1) = chk.prog.lookup(scope_id: ctx.scope_id, name: seg0) { chk.mark_sym_used(sym_id: sid1); }
+    }
+    return eff_caller;
+}
+
+function bind_pattern_rec(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ctx: PatBindCtx,
+    pat_idx: UInt32,
+    ty: UInt32,
+    seen_names: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    if (pat_idx == tmz_front.ast.NO_IDX) { return .Ok(()); }
+    const pat = mod_ast(chk: chk, mod_id: ctx.mod_id).pats.as_slice()[USize(value: pat_idx)];
+    switch (pat.kind) {
+        case .Ident(name: name): {
+            bind_pat_ident(chk: chk, alloc: alloc, ctx: ctx, pat_idx: pat_idx, name: name, ty: ty, span: pat.span, seen_names: seen_names)?;
+        }
+        case .Tuple(elems: er): {
+            bind_tuple_pat(chk: chk, alloc: alloc, ctx: ctx, er: er, ty: ty, span: pat.span, seen_names: seen_names)?;
+        }
+        case .Variant(path: pr, type_args: _, leading_dot: ld, args: vargs): {
+            const eff_caller = resolve_pat_eff_caller(chk: chk, ctx: ctx, pat_idx: pat_idx, pr: pr, ld: ld);
+            bind_variant_or_struct_pat(chk: chk, alloc: alloc, ctx: ctx, eff_caller: eff_caller, ty: ty, pr: pr, vargs: vargs, span: pat.span, seen_names: seen_names)?;
+        }
+        case .Slice(elems: er, rest_pos: _, rest_name: rname): {
+            bind_slice_pat(chk: chk, alloc: alloc, ctx: ctx, pat_idx: pat_idx, er: er, rname: rname, ty: ty, span: pat.span, seen_names: seen_names)?;
+        }
+        default: {}
+    }
+    return .Ok(());
+}
+
+function find_field_in_range(chk: *const checker.Checker, fr: tmz_front.ast.IdxRange, label: UInt32, pos: USize): USize {
+    const cnt = USize(value: fr.count);
+    if (label == tmz_core.intern.STR_EMPTY) {
+        return if (pos < cnt) { pos } else { cnt };
+    }
+    const flds = chk.prog.field_pool.as_slice()[USize(value: fr.start):USize(value: fr.start) + cnt];
+    var fi = 0usize;
+    for (fi < cnt) {
+        if (flds[fi].name == label) { return fi; }
+        fi++;
+    }
+    return cnt;
+}
+
+function bind_field_vpat_args(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ctx: PatBindCtx,
+    fr: tmz_front.ast.IdxRange,
+    vargs: tmz_front.ast.IdxRange,
+    tp_r: tmz_front.ast.IdxRange,
+    ta_r: tmz_front.ast.IdxRange,
+    struct_check: Bool,
+    sdid: UInt32,
+    sdef_mod: UInt32,
+    eff_caller: UInt32,
+    seen_names: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var tp_ids = collections.vec_empty<UInt32>();
+    defer tp_ids.deinit(alloc: alloc);
+    var ta_ids = collections.vec_empty<UInt32>();
+    defer ta_ids.deinit(alloc: alloc);
+    _ = tp_ids.extend_from_slice(alloc: alloc, slice: chk.prog.types.pool_slice(r: tp_r))?;
+    _ = ta_ids.extend_from_slice(alloc: alloc, slice: chk.prog.types.pool_slice(r: ta_r))?;
+    var ai = 0usize;
+    for (ai < USize(value: vargs.count)) {
+        const va = mod_ast(chk: chk, mod_id: ctx.mod_id).vpat_args.as_slice()[USize(value: vargs.start) + ai];
+        const mfi = find_field_in_range(chk: chk, fr: fr, label: va.label, pos: ai);
+        var fty = types.TY_INVALID;
+        if (mfi < USize(value: fr.count)) {
+            const fld = chk.prog.field_pool.as_slice()[USize(value: fr.start) + mfi];
+            if (struct_check) {
+                if (!chk.can_access_vis(vis: fld.vis, def_mod: sdef_mod, caller_mod: eff_caller)) {
+                    _ = chk.bag.error(alloc: alloc, code: "E0321", span: va.span, message: "cannot destructure inaccessible struct field")?;
+                }
+                chk.prog.mark_struct_field_read(def_id: sdid, field_idx: mfi);
+            }
+            fty = chk.prog.types.subst(alloc: alloc, ty: fld.ty, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())?;
+        }
+        bind_pattern_rec(chk: chk, alloc: alloc, ctx: ctx, pat_idx: va.pat, ty: fty, seen_names: seen_names)?;
+        ai++;
+    }
+    return .Ok(());
+}
+
+function bind_enum_variant_pat(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ctx: PatBindCtx,
+    edid: UInt32,
+    etar: tmz_front.ast.IdxRange,
+    pr: tmz_front.ast.IdxRange,
+    vargs: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+    seen_names: *collections.Vec<UInt32>,
+): result.Result<Bool, mem.AllocError> {
+    if (pr.count == 0u32) { return .Ok(false); }
+    const vname = mod_ast(chk: chk, mod_id: ctx.mod_id).idx_pool.as_slice()[USize(value: pr.start) + USize(value: pr.count) - 1usize];
+    const vs = chk.prog.enum_variants(def_id: edid);
+    var found_vi = len(value: vs);
+    var vi = 0usize;
+    for (vi < len(value: vs)) {
+        if (vs[vi].name == vname) { found_vi = vi; break; }
+        vi++;
+    }
+    if (found_vi < len(value: vs)) {
+        const edef = chk.prog.enums.as_slice()[USize(value: edid)];
+        const vfr = chk.prog.variant_pool.as_slice()[USize(value: edef.variants.start) + found_vi].fields;
+        bind_field_vpat_args(chk: chk, alloc: alloc, ctx: ctx, fr: vfr, vargs: vargs, tp_r: edef.type_params, ta_r: etar, struct_check: false, sdid: 0u32, sdef_mod: 0u32, eff_caller: ctx.mod_id, seen_names: seen_names)?;
+        return .Ok(true);
+    }
+    var msg = collections.String.from_bytes(alloc: alloc, bytes: "no variant named `")?;
+    defer msg.deinit(alloc: alloc);
+    _ = msg.push_str(alloc: alloc, text: chk.interner.get(id: vname))?;
+    _ = msg.push_str(alloc: alloc, text: "` on enum `")?;
+    _ = msg.push_str(alloc: alloc, text: chk.interner.get(id: chk.prog.enums.as_slice()[USize(value: edid)].name))?;
+    _ = msg.push_byte(alloc: alloc, b: '`')?;
+    _ = chk.bag.error(alloc: alloc, code: "E0304", span: span, message: msg.as_bytes())?;
+    return .Ok(false);
+}
+
+function bind_variant_or_struct_pat(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ctx: PatBindCtx,
+    eff_caller: UInt32,
+    ty: UInt32,
+    pr: tmz_front.ast.IdxRange,
+    vargs: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+    seen_names: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    if let .Enum(def_id: edid, type_args: etar) = chk.prog.types.get(id: ty) {
+        if (bind_enum_variant_pat(chk: chk, alloc: alloc, ctx: ctx, edid: edid, etar: etar, pr: pr, vargs: vargs, span: span, seen_names: seen_names)?) {
+            return .Ok(());
+        }
+    } else if let .Struct(def_id: sdid, type_args: star) = chk.prog.types.get(id: ty) {
+        const sdef = chk.prog.structs.as_slice()[USize(value: sdid)];
+        return bind_field_vpat_args(chk: chk, alloc: alloc, ctx: ctx, fr: sdef.fields, vargs: vargs, tp_r: sdef.type_params, ta_r: star, struct_check: true, sdid: sdid, sdef_mod: sdef.mod_id, eff_caller: eff_caller, seen_names: seen_names);
+    }
+    var ai = 0usize;
+    for (ai < USize(value: vargs.count)) {
+        const va = mod_ast(chk: chk, mod_id: ctx.mod_id).vpat_args.as_slice()[USize(value: vargs.start) + ai];
+        bind_pattern_rec(chk: chk, alloc: alloc, ctx: ctx, pat_idx: va.pat, ty: types.TY_INVALID, seen_names: seen_names)?;
+        ai++;
+    }
+    return .Ok(());
+}

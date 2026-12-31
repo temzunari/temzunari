@@ -1,0 +1,1014 @@
+//! Flatt (POPL 2016) "Binding as Sets of Scopes" over Parsed AST (`FileAst`)
+//! covering all value, destructuring pattern, loop, switch, closure, and type binders,
+//! plus Fresh-ID AST Deep Cloning for repeated `$arg` / `$body` and `static for` (`T15`).
+
+import std.collections;
+import std.mem;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_core;
+import tmz_front;
+import tmz_sema.symbols;
+import tmz_sema.vm_bytecode;
+
+/// Flatt (POPL 2016) sorted unique set of lexical and macro-introduction scope IDs.
+public type ScopeSet struct {
+    public ids: collections.Vec<UInt32>
+}
+
+implement ScopeSet {
+    public function init(): ScopeSet {
+        return ScopeSet(ids: collections.vec_empty<UInt32>());
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.ids.deinit(alloc: alloc);
+    }
+
+    public function from_slice(alloc: mem.Allocator, vals: []const UInt32): result.Result<ScopeSet, mem.AllocError> {
+        var ss = ScopeSet.init();
+        errdefer ss.deinit(alloc: alloc);
+        for (v in vals) { ss.add(alloc: alloc, scope_id: v)?; }
+        return .Ok(ss);
+    }
+
+    public function add(self: *Self, alloc: mem.Allocator, scope_id: UInt32): result.Result<Void, mem.AllocError> {
+        var i = 0usize;
+        for (i < self.ids.len()) {
+            const cur = self.ids.as_slice()[i];
+            if (cur == scope_id) { return .Ok(()); }
+            if (cur > scope_id) { break; }
+            i++;
+        }
+        _ = self.ids.push(alloc: alloc, value: scope_id)?;
+        var j = self.ids.len() - 1usize;
+        for (j > i) {
+            const prev = self.ids.as_slice()[j - 1usize];
+            _ = self.ids.set(index: j, value: prev);
+            j--;
+        }
+        _ = self.ids.set(index: i, value: scope_id);
+        return .Ok(());
+    }
+
+    public function contains(self: *const Self, scope_id: UInt32): Bool {
+        for (cur in self.ids.as_slice()) {
+            if (cur == scope_id) { return true; }
+            if (cur > scope_id) { return false; }
+        }
+        return false;
+    }
+
+    /// Returns `true` iff `self ⊆ other`.
+    public function is_subset(self: *const Self, other: *const ScopeSet): Bool {
+        const a = self.ids.as_slice();
+        const b = other.ids.as_slice();
+        var i = 0usize;
+        var j = 0usize;
+        for (i < len(value: a)) {
+            for (j < len(value: b) && b[j] < a[i]) { j++; }
+            if (j >= len(value: b) || b[j] != a[i]) { return false; }
+            i++;
+            j++;
+        }
+        return true;
+    }
+
+    public function cardinality(self: *const Self): USize {
+        return self.ids.len();
+    }
+}
+
+public type ScopeBinding struct {
+    public name_id: UInt32
+    public name: collections.String
+    public scopes: ScopeSet
+    public hyg_id: UInt32
+    public hyg_name: collections.String
+    public decl_pos: USize
+}
+
+implement ScopeBinding {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+        self.scopes.deinit(alloc: alloc);
+        self.hyg_name.deinit(alloc: alloc);
+    }
+}
+
+public type ResolveStatus enum {
+    None,
+    Found(hyg_id: UInt32, name: []const Byte),
+    Ambiguous,
+}
+
+/// Flatt (POPL 2016) maximal-subset resolution: among all bindings of `name` whose `ScopeSet`
+/// is a subset of `use_scopes` (and declared at or before `use_pos`), return the unique maximal
+/// binding, or `.Ambiguous` when two maximal bindings have incomparable scope sets.
+public function resolve_scoped_binding_checked(
+    bindings: []const ScopeBinding,
+    name: []const Byte,
+    use_scopes: *const ScopeSet,
+    use_pos: USize,
+): ResolveStatus {
+    var best_idx = len(value: bindings);
+    var ambiguous = false;
+    var i = 0usize;
+    for (i < len(value: bindings)) {
+        const b = &bindings[i];
+        if (b.name.as_bytes() == name && b.decl_pos <= use_pos && b.scopes.is_subset(other: use_scopes)) {
+            if (best_idx == len(value: bindings) || bindings[best_idx].scopes.is_subset(other: &b.scopes)) {
+                best_idx = i;
+                ambiguous = false;
+            } else if (!b.scopes.is_subset(other: &bindings[best_idx].scopes)) {
+                ambiguous = true;
+            }
+        }
+        i++;
+    }
+    if (ambiguous) { return .Ambiguous; }
+    if (best_idx < len(value: bindings)) {
+        return .Found(hyg_id: bindings[best_idx].hyg_id, name: bindings[best_idx].hyg_name.as_bytes());
+    }
+    return .None;
+}
+
+public type AstHygieneResult struct {
+    public expr_origins: collections.Vec<UInt32>
+    public type_origins: collections.Vec<UInt32>
+    public pat_origins: collections.Vec<UInt32>
+}
+
+implement AstHygieneResult {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.expr_origins.deinit(alloc: alloc);
+        self.type_origins.deinit(alloc: alloc);
+        self.pat_origins.deinit(alloc: alloc);
+    }
+}
+
+function classify_splice_pos(splices: []const vm_bytecode.SpliceSpan, byte_pos: UInt32): (Bool, UInt32) {
+    var is_caller = false;
+    var qscope = 0u32;
+    for (sp in splices) {
+        if (byte_pos >= sp.start && byte_pos < sp.end) {
+            if (sp.scope_tag == vm_bytecode.CALLER_SCOPE) { is_caller = true; } else { qscope = sp.scope_tag; }
+        }
+    }
+    return (is_caller, qscope);
+}
+
+type AstHygieneWalker struct {
+    sub: *tmz_front.ast.FileAst
+    raw_src: []const Byte
+    intro_scope: UInt32
+    splices: []const vm_bytecode.SpliceSpan
+    hyg_counter: *UInt64
+    interner: *tmz_core.intern.Interner
+    bag: *tmz_core.diag.Bag
+    call_span: tmz_core.source.Span
+    lex_stack: collections.Vec<UInt32>
+    bindings: collections.Vec<ScopeBinding>
+    label_stack: collections.Vec<(UInt32, UInt32)>
+    out_hyg_names: *collections.Vec<UInt32>
+    order_seq: USize
+    had_err: Bool
+}
+
+implement AstHygieneWalker {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.lex_stack.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.bindings.len()) {
+            self.bindings.as_mut_slice()[i].deinit(alloc: alloc);
+            i++;
+        }
+        self.bindings.deinit(alloc: alloc);
+        self.label_stack.deinit(alloc: alloc);
+    }
+
+    function is_caller_pos(self: *const Self, byte_pos: UInt32): Bool {
+        return classify_splice_pos(splices: self.splices, byte_pos: byte_pos).0;
+    }
+
+    function ident_pos(self: *const Self, lo: UInt32, hi: UInt32, id: UInt32): UInt32 {
+        return find_ident_byte_pos(raw: self.raw_src, lo: lo, hi: hi, ident: self.interner.get(id: id));
+    }
+
+    function set_stmt_kind(self: *Self, idx: UInt32, k: tmz_front.ast.StmtKind) {
+        self.sub.stmts.as_mut_slice()[USize(value: idx)].kind = k;
+    }
+
+    function set_expr_kind(self: *Self, idx: UInt32, k: tmz_front.ast.ExprKind) {
+        self.sub.exprs.as_mut_slice()[USize(value: idx)].kind = k;
+    }
+
+    function push_hyg_label(self: *Self, alloc: mem.Allocator, lbl: UInt32, byte_pos: UInt32): result.Result<(UInt32, Bool), mem.AllocError> {
+        if (lbl == tmz_core.intern.STR_EMPTY || self.is_caller_pos(byte_pos: byte_pos)) {
+            return .Ok((lbl, false));
+        }
+        var hs = collections.String.from_bytes(alloc: alloc, bytes: "__tmz_lbl_")?;
+        defer hs.deinit(alloc: alloc);
+        const seq = self.hyg_counter.*;
+        self.hyg_counter.* = seq + 1u64;
+        tmz_core.diag.append_u64_dec(out: &hs, alloc: alloc, val: seq)?;
+        _ = hs.push_byte(alloc: alloc, b: '_')?;
+        _ = hs.push_str(alloc: alloc, text: self.interner.get(id: lbl))?;
+        const hid = self.interner.intern(alloc: alloc, s: hs.as_bytes())?;
+        _ = self.label_stack.push(alloc: alloc, value: (lbl, hid))?;
+        return .Ok((hid, true));
+    }
+
+    function resolve_hyg_label(self: *const Self, lbl: UInt32, byte_pos: UInt32): UInt32 {
+        if (lbl == tmz_core.intern.STR_EMPTY || self.is_caller_pos(byte_pos: byte_pos)) { return lbl; }
+        var i = self.label_stack.len();
+        for (i > 0usize) {
+            i--;
+            const (orig, hid) = self.label_stack.as_slice()[i];
+            if (orig == lbl) { return hid; }
+        }
+        return lbl;
+    }
+
+    function next_lex_scope(self: *Self): UInt32 {
+        const v = self.hyg_counter.*;
+        self.hyg_counter.* = v + 1u64;
+        return UInt32.truncate(value: v & 0xffffffffu64);
+    }
+
+    function next_order(self: *Self): USize {
+        const o = self.order_seq;
+        self.order_seq += 1usize;
+        return o;
+    }
+
+    function build_scopes_at(self: *const Self, alloc: mem.Allocator, byte_pos: UInt32): result.Result<ScopeSet, mem.AllocError> {
+        var ss = ScopeSet.init();
+        errdefer ss.deinit(alloc: alloc);
+        const (is_caller_splice, extra_qscope) = classify_splice_pos(splices: self.splices, byte_pos: byte_pos);
+        if (is_caller_splice) {
+            ss.add(alloc: alloc, scope_id: vm_bytecode.CALLER_SCOPE)?;
+        } else {
+            ss.add(alloc: alloc, scope_id: self.intro_scope)?;
+            if (extra_qscope != 0u32) { ss.add(alloc: alloc, scope_id: extra_qscope)?; }
+        }
+        if (extra_qscope == 0u32) {
+            for (ls in self.lex_stack.as_slice()) { ss.add(alloc: alloc, scope_id: ls)?; }
+        }
+        return .Ok(ss);
+    }
+
+    function register_binder(
+        self: *Self, alloc: mem.Allocator, orig_id: UInt32, byte_pos: UInt32,
+        reuse_in_current_arm: Bool, arm_bind_mark: USize,
+    ): result.Result<UInt32, mem.AllocError> {
+        if (orig_id == tmz_core.intern.STR_EMPTY) { return .Ok(orig_id); }
+        const nm_bytes = self.interner.get(id: orig_id);
+        if (nm_bytes == "_" || slices.starts_with(haystack: nm_bytes, prefix: "__tmz_uarg_") || slices.starts_with(haystack: nm_bytes, prefix: "__tmz_ublk_")) {
+            return .Ok(orig_id);
+        }
+        if (slices.starts_with(haystack: nm_bytes, prefix: "__tmz_hyg_")) {
+            add_unique_u32(vec: self.out_hyg_names, alloc: alloc, val: orig_id)?;
+            return .Ok(orig_id);
+        }
+        if (reuse_in_current_arm) {
+            var ai = arm_bind_mark;
+            for (ai < self.bindings.len()) {
+                if (self.bindings.as_slice()[ai].name_id == orig_id) { return .Ok(self.bindings.as_slice()[ai].hyg_id); }
+                ai++;
+            }
+        }
+
+        var ss = self.build_scopes_at(alloc: alloc, byte_pos: byte_pos)?;
+        errdefer ss.deinit(alloc: alloc);
+
+        var nm_copy = collections.String.from_bytes(alloc: alloc, bytes: nm_bytes)?;
+        errdefer nm_copy.deinit(alloc: alloc);
+
+        var hyg_id = orig_id;
+        var hstr = collections.String.init();
+        errdefer hstr.deinit(alloc: alloc);
+        if (ss.contains(scope_id: self.intro_scope)) {
+            const cnt = self.hyg_counter.*;
+            self.hyg_counter.* = cnt + 1u64;
+            _ = hstr.push_str(alloc: alloc, text: "__tmz_hyg_")?;
+            vm_bytecode.append_u64_dec(out: &hstr, alloc: alloc, v: cnt)?;
+            _ = hstr.push_byte(alloc: alloc, b: '_')?;
+            _ = hstr.push_str(alloc: alloc, text: nm_copy.as_bytes())?;
+            hyg_id = self.interner.intern(alloc: alloc, s: hstr.as_bytes())?;
+            add_unique_u32(vec: self.out_hyg_names, alloc: alloc, val: hyg_id)?;
+        } else {
+            _ = hstr.push_str(alloc: alloc, text: nm_copy.as_bytes())?;
+        }
+
+        _ = self.bindings.push(alloc: alloc, value: ScopeBinding(
+            name_id: orig_id, name: nm_copy, scopes: ss,
+            hyg_id: hyg_id, hyg_name: hstr, decl_pos: self.next_order(),
+        ))?;
+        return .Ok(hyg_id);
+    }
+
+    function resolve_use_ident(self: *Self, alloc: mem.Allocator, orig_id: UInt32, byte_pos: UInt32): result.Result<UInt32, mem.AllocError> {
+        const nm_bytes = self.interner.get(id: orig_id);
+        if (nm_bytes == "_" || slices.starts_with(haystack: nm_bytes, prefix: "__tmz_")) {
+            if (slices.starts_with(haystack: nm_bytes, prefix: "__tmz_hyg_")) {
+                add_unique_u32(vec: self.out_hyg_names, alloc: alloc, val: orig_id)?;
+            }
+            return .Ok(orig_id);
+        }
+        if (self.bindings.is_empty()) { return .Ok(orig_id); }
+        var use_ss = self.build_scopes_at(alloc: alloc, byte_pos: byte_pos)?;
+        defer use_ss.deinit(alloc: alloc);
+        const ord = self.next_order();
+        switch (resolve_scoped_binding_checked(bindings: self.bindings.as_slice(), name: nm_bytes, use_scopes: &use_ss, use_pos: ord)) {
+            case .Found(hyg_id: hid, name: _): { return .Ok(hid); }
+            case .Ambiguous: {
+                if (!self.had_err) {
+                    _ = self.bag.error(alloc: alloc, code: "E0401", span: self.call_span, message: "ambiguous hygienic macro identifier (incomparable scope sets)")?;
+                    self.had_err = true;
+                }
+                return .Ok(orig_id);
+            }
+            case .None: { return .Ok(orig_id); }
+        }
+    }
+
+    function bind_pat_range(self: *Self, alloc: mem.Allocator, r: tmz_front.ast.IdxRange, reuse_arm: Bool, arm_mark: USize): result.Result<Void, mem.AllocError> {
+        var i = 0usize;
+        for (i < USize(value: r.count)) {
+            const sub_p = self.sub.idx_pool.as_slice()[USize(value: r.start) + i];
+            self.bind_pat(alloc: alloc, pat_idx: sub_p, reuse_arm: reuse_arm, arm_mark: arm_mark)?;
+            i++;
+        }
+        return .Ok(());
+    }
+
+    function walk_type_range(self: *Self, alloc: mem.Allocator, r: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+        for (id in self.sub.idx_slice(r: r)) { self.walk_type(alloc: alloc, ty_idx: id)?; }
+        return .Ok(());
+    }
+
+    function walk_expr_range(self: *Self, alloc: mem.Allocator, r: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+        for (id in self.sub.idx_slice(r: r)) { self.walk_expr(alloc: alloc, expr_idx: id)?; }
+        return .Ok(());
+    }
+
+    function walk_stmt_range(self: *Self, alloc: mem.Allocator, r: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+        for (id in self.sub.idx_slice(r: r)) { self.walk_stmt(alloc: alloc, stmt_idx: id)?; }
+        return .Ok(());
+    }
+
+    function walk_call_args(self: *Self, alloc: mem.Allocator, r: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+        var ai = 0usize;
+        for (ai < USize(value: r.count)) {
+            self.walk_expr(alloc: alloc, expr_idx: self.sub.args.as_slice()[USize(value: r.start) + ai].value)?;
+            ai++;
+        }
+        return .Ok(());
+    }
+
+    function bind_pat(self: *Self, alloc: mem.Allocator, pat_idx: UInt32, reuse_arm: Bool, arm_mark: USize): result.Result<Void, mem.AllocError> {
+        if (pat_idx == tmz_front.ast.NO_IDX || USize(value: pat_idx) >= self.sub.pats.len()) { return .Ok(()); }
+        const pat = self.sub.pats.as_slice()[USize(value: pat_idx)];
+        switch (pat.kind) {
+            case .Tuple(elems: er): { self.bind_pat_range(alloc: alloc, r: er, reuse_arm: reuse_arm, arm_mark: arm_mark)?; }
+            case .Ident(name: nm): {
+                const hid = self.register_binder(alloc: alloc, orig_id: nm, byte_pos: pat.span.start(), reuse_in_current_arm: reuse_arm, arm_bind_mark: arm_mark)?;
+                self.sub.pats.as_mut_slice()[USize(value: pat_idx)].kind = .Ident(name: hid);
+            }
+            case .Variant(path: _, type_args: tar, leading_dot: _, args: ar): {
+                self.walk_type_range(alloc: alloc, r: tar)?;
+                var ai = 0usize;
+                for (ai < USize(value: ar.count)) {
+                    const vp_pat = self.sub.vpat_args.as_slice()[USize(value: ar.start) + ai].pat;
+                    self.bind_pat(alloc: alloc, pat_idx: vp_pat, reuse_arm: reuse_arm, arm_mark: arm_mark)?;
+                    ai++;
+                }
+            }
+            case .Slice(elems: er, rest_pos: rp, rest_name: rn): {
+                self.bind_pat_range(alloc: alloc, r: er, reuse_arm: reuse_arm, arm_mark: arm_mark)?;
+                if (rn != tmz_core.intern.STR_EMPTY) {
+                    const rpos = self.ident_pos(lo: pat.span.start(), hi: pat.span.end(), id: rn);
+                    const hid = self.register_binder(alloc: alloc, orig_id: rn, byte_pos: rpos, reuse_in_current_arm: reuse_arm, arm_bind_mark: arm_mark)?;
+                    self.sub.pats.as_mut_slice()[USize(value: pat_idx)].kind = .Slice(elems: er, rest_pos: rp, rest_name: hid);
+                }
+            }
+            default: {}
+        }
+        return .Ok(());
+    }
+
+    function walk_type(self: *Self, alloc: mem.Allocator, ty_idx: UInt32): result.Result<Void, mem.AllocError> {
+        if (ty_idx == tmz_front.ast.NO_IDX || USize(value: ty_idx) >= self.sub.types.len()) { return .Ok(()); }
+        const te = self.sub.types.as_slice()[USize(value: ty_idx)];
+        switch (te.kind) {
+            case .Named(path: _, type_args: tar, assoc_bindings: abr): {
+                self.walk_type_range(alloc: alloc, r: tar)?;
+                var i = 0usize;
+                for (i < USize(value: abr.count)) {
+                    self.walk_type(alloc: alloc, ty_idx: self.sub.assoc_bindings.as_slice()[USize(value: abr.start) + i].ty)?;
+                    i++;
+                }
+            }
+            case .Slice(elem: e, is_const: _), .Pointer(elem: e, is_const: _), .MultiPointer(elem: e, is_const: _): {
+                self.walk_type(alloc: alloc, ty_idx: e)?;
+            }
+            case .DynTrait(inner: inn): { self.walk_type(alloc: alloc, ty_idx: inn)?; }
+            case .Array(len_expr: le, elem: e): {
+                self.walk_expr(alloc: alloc, expr_idx: le)?;
+                self.walk_type(alloc: alloc, ty_idx: e)?;
+            }
+            case .Func(params: pr, ret: rt): {
+                self.walk_type_range(alloc: alloc, r: pr)?;
+                self.walk_type(alloc: alloc, ty_idx: rt)?;
+            }
+            case .Tuple(elems: er): { self.walk_type_range(alloc: alloc, r: er)?; }
+            case .Capturing(base: b, caps: cr): {
+                self.walk_type(alloc: alloc, ty_idx: b)?;
+                var ci = 0usize;
+                for (ci < USize(value: cr.count)) {
+                    const pool_i = USize(value: cr.start) + ci;
+                    const raw_w = self.sub.idx_pool.as_slice()[pool_i];
+                    const reach_bit = raw_w & 0x80000000u32;
+                    const cap_nm = raw_w & 0x7fffffffu32;
+                    if (cap_nm != tmz_core.intern.STR_EMPTY) {
+                        const cpos = self.ident_pos(lo: te.span.start(), hi: te.span.end(), id: cap_nm);
+                        const hid = self.resolve_use_ident(alloc: alloc, orig_id: cap_nm, byte_pos: cpos)?;
+                        _ = self.sub.idx_pool.set(index: pool_i, value: hid | reach_bit);
+                    }
+                    ci++;
+                }
+            }
+            case .ConstArg(expr: e): { self.walk_expr(alloc: alloc, expr_idx: e)?; }
+            default: {}
+        }
+        return .Ok(());
+    }
+
+    function walk_if_head_and_then(self: *Self, alloc: mem.Allocator, pt: UInt32, cond: UInt32, then_blk: UInt32): result.Result<Void, mem.AllocError> {
+        self.walk_expr(alloc: alloc, expr_idx: cond)?;
+        if (pt != tmz_front.ast.NO_IDX) {
+            _ = self.lex_stack.push(alloc: alloc, value: self.next_lex_scope())?;
+            self.bind_pat(alloc: alloc, pat_idx: pt, reuse_arm: false, arm_mark: self.bindings.len())?;
+            self.walk_stmt(alloc: alloc, stmt_idx: then_blk)?;
+            _ = self.lex_stack.pop();
+        } else {
+            self.walk_stmt(alloc: alloc, stmt_idx: then_blk)?;
+        }
+        return .Ok(());
+    }
+
+    function walk_loop_stmt(self: *Self, alloc: mem.Allocator, stmt_idx: UInt32, st: tmz_front.ast.Stmt): result.Result<Void, mem.AllocError> {
+        const (lbl, pre_expr) = switch (st.kind) {
+            case .For(label: l, init: _, cond: _, post: _, body: _): (l, tmz_front.ast.NO_IDX)
+            case .ForIn(label: l, var_name: _, iter: it, body: _): (l, it)
+            case .WhileLet(label: l, pat: _, expr: ex, body: _): (l, ex)
+            default: { return .Ok(()); }
+        };
+        self.walk_expr(alloc: alloc, expr_idx: pre_expr)?;
+        const (hlbl, pushed_l) = self.push_hyg_label(alloc: alloc, lbl: lbl, byte_pos: st.span.start())?;
+        _ = self.lex_stack.push(alloc: alloc, value: self.next_lex_scope())?;
+
+        switch (st.kind) {
+            case .For(label: _, init: ini, cond: c, post: p, body: b): {
+                self.set_stmt_kind(idx: stmt_idx, k: .For(label: hlbl, init: ini, cond: c, post: p, body: b));
+                self.walk_stmt(alloc: alloc, stmt_idx: ini)?;
+                self.walk_expr(alloc: alloc, expr_idx: c)?;
+                self.walk_stmt(alloc: alloc, stmt_idx: b)?;
+                self.walk_stmt(alloc: alloc, stmt_idx: p)?;
+            }
+            case .ForIn(label: _, var_name: vn, iter: it, body: b): {
+                const hi_it = if (it != tmz_front.ast.NO_IDX && USize(value: it) < self.sub.exprs.len()) { self.sub.exprs.as_slice()[USize(value: it)].span.start() } else { st.span.end() };
+                const bpos = self.ident_pos(lo: st.span.start(), hi: hi_it, id: vn);
+                const hid = self.register_binder(alloc: alloc, orig_id: vn, byte_pos: bpos, reuse_in_current_arm: false, arm_bind_mark: self.bindings.len())?;
+                self.set_stmt_kind(idx: stmt_idx, k: .ForIn(label: hlbl, var_name: hid, iter: it, body: b));
+                self.walk_stmt(alloc: alloc, stmt_idx: b)?;
+            }
+            case .WhileLet(label: _, pat: pt, expr: ex, body: b): {
+                self.set_stmt_kind(idx: stmt_idx, k: .WhileLet(label: hlbl, pat: pt, expr: ex, body: b));
+                self.bind_pat(alloc: alloc, pat_idx: pt, reuse_arm: false, arm_mark: self.bindings.len())?;
+                self.walk_stmt(alloc: alloc, stmt_idx: b)?;
+            }
+            default: {}
+        }
+        _ = self.lex_stack.pop();
+        if (pushed_l) { _ = self.label_stack.pop(); }
+        return .Ok(());
+    }
+
+    function walk_stmt(self: *Self, alloc: mem.Allocator, stmt_idx: UInt32): result.Result<Void, mem.AllocError> {
+        if (stmt_idx == tmz_front.ast.NO_IDX || USize(value: stmt_idx) >= self.sub.stmts.len()) { return .Ok(()); }
+        const st = self.sub.stmts.as_slice()[USize(value: stmt_idx)];
+        switch (st.kind) {
+            case .Block(stmts: sr): {
+                _ = self.lex_stack.push(alloc: alloc, value: self.next_lex_scope())?;
+                self.walk_stmt_range(alloc: alloc, r: sr)?;
+                _ = self.lex_stack.pop();
+            }
+            case .VarDecl(name: nm, pat: pt, ty: ty_e, init: ini, is_meta: im): {
+                self.walk_local_decl(alloc: alloc, stmt_idx: stmt_idx, st_sp: st.span, is_const: false, nm: nm, pt: pt, ty_e: ty_e, ini: ini, im: im)?;
+            }
+            case .ConstDecl(name: nm, pat: pt, ty: ty_e, init: ini, is_meta: im): {
+                self.walk_local_decl(alloc: alloc, stmt_idx: stmt_idx, st_sp: st.span, is_const: true, nm: nm, pt: pt, ty_e: ty_e, ini: ini, im: im)?;
+            }
+            case .Return(value: v): { self.walk_expr(alloc: alloc, expr_idx: v)?; }
+            case .If(pat: pt, cond: c, then_blk: tb, else_stmt: eb): {
+                self.walk_if_head_and_then(alloc: alloc, pt: pt, cond: c, then_blk: tb)?;
+                self.walk_stmt(alloc: alloc, stmt_idx: eb)?;
+            }
+            case .For(_, _, _, _, _), .ForIn(_, _, _, _), .WhileLet(_, _, _, _): {
+                self.walk_loop_stmt(alloc: alloc, stmt_idx: stmt_idx, st: st)?;
+            }
+            case .Switch(target: tgt, cases: cr), .StaticSwitch(target: tgt, cases: cr): {
+                self.walk_expr(alloc: alloc, expr_idx: tgt)?;
+                self.walk_switch_cases(alloc: alloc, cr: cr)?;
+            }
+            case .Defer(is_err: _, body: b): { self.walk_stmt(alloc: alloc, stmt_idx: b)?; }
+            case .Break(label: lbl, explicit_label: el, value: v): {
+                const hlbl = self.resolve_hyg_label(lbl: lbl, byte_pos: st.span.start());
+                self.set_stmt_kind(idx: stmt_idx, k: .Break(label: hlbl, explicit_label: el, value: v));
+                self.walk_expr(alloc: alloc, expr_idx: v)?;
+            }
+            case .Continue(label: lbl): {
+                const hlbl = self.resolve_hyg_label(lbl: lbl, byte_pos: st.span.start());
+                self.set_stmt_kind(idx: stmt_idx, k: .Continue(label: hlbl));
+            }
+            case .Assign(op: _, target: t, value: v): {
+                self.walk_expr(alloc: alloc, expr_idx: t)?;
+                self.walk_expr(alloc: alloc, expr_idx: v)?;
+            }
+            case .IncDec(is_inc: _, target: t): { self.walk_expr(alloc: alloc, expr_idx: t)?; }
+            case .ExprStmt(expr: e): { self.walk_expr(alloc: alloc, expr_idx: e)?; }
+            case .StaticIf(cond: c, then_blk: tb, else_stmt: eb): {
+                self.walk_expr(alloc: alloc, expr_idx: c)?;
+                self.walk_stmt(alloc: alloc, stmt_idx: tb)?;
+                self.walk_stmt(alloc: alloc, stmt_idx: eb)?;
+            }
+            case .StaticFor(var_name: _, iter: it, body: b): {
+                self.walk_expr(alloc: alloc, expr_idx: it)?;
+                self.walk_stmt(alloc: alloc, stmt_idx: b)?;
+            }
+            default: {}
+        }
+        return .Ok(());
+    }
+
+    function walk_local_decl(
+        self: *Self, alloc: mem.Allocator, stmt_idx: UInt32, st_sp: tmz_core.source.Span,
+        is_const: Bool, nm: UInt32, pt: UInt32, ty_e: UInt32, ini: UInt32, im: Bool,
+    ): result.Result<Void, mem.AllocError> {
+        self.walk_type(alloc: alloc, ty_idx: ty_e)?;
+        self.walk_expr(alloc: alloc, expr_idx: ini)?;
+        if (pt != tmz_front.ast.NO_IDX) {
+            self.bind_pat(alloc: alloc, pat_idx: pt, reuse_arm: false, arm_mark: self.bindings.len())?;
+        } else if (nm != tmz_core.intern.STR_EMPTY) {
+            const hi_bnd = decl_binder_search_hi(sub: self.sub, st_sp: st_sp, ty_e: ty_e, ini: ini);
+            const bpos = self.ident_pos(lo: st_sp.start(), hi: hi_bnd, id: nm);
+            const hid = self.register_binder(alloc: alloc, orig_id: nm, byte_pos: bpos, reuse_in_current_arm: false, arm_bind_mark: self.bindings.len())?;
+            const nk = if (is_const) {
+                tmz_front.ast.StmtKind.ConstDecl(name: hid, pat: pt, ty: ty_e, init: ini, is_meta: im)
+            } else {
+                tmz_front.ast.StmtKind.VarDecl(name: hid, pat: pt, ty: ty_e, init: ini, is_meta: im)
+            };
+            self.set_stmt_kind(idx: stmt_idx, k: nk);
+        }
+        return .Ok(());
+    }
+
+    function walk_switch_cases(self: *Self, alloc: mem.Allocator, cr: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+        var ci = 0usize;
+        for (ci < USize(value: cr.count)) {
+            const arm = self.sub.cases.as_slice()[USize(value: cr.start) + ci];
+            _ = self.lex_stack.push(alloc: alloc, value: self.next_lex_scope())?;
+            const arm_mark = self.bindings.len();
+            var pi = 0usize;
+            for (pi < USize(value: arm.pats.count)) {
+                const pid = self.sub.idx_pool.as_slice()[USize(value: arm.pats.start) + pi];
+                self.bind_pat(alloc: alloc, pat_idx: pid, reuse_arm: pi > 0usize, arm_mark: arm_mark)?;
+                pi++;
+            }
+            self.walk_expr(alloc: alloc, expr_idx: arm.guard)?;
+            self.walk_expr(alloc: alloc, expr_idx: arm.body_expr)?;
+            self.walk_stmt_range(alloc: alloc, r: arm.body_stmts)?;
+            _ = self.lex_stack.pop();
+            ci++;
+        }
+        return .Ok(());
+    }
+
+    function walk_expr(self: *Self, alloc: mem.Allocator, expr_idx: UInt32): result.Result<Void, mem.AllocError> {
+        if (expr_idx == tmz_front.ast.NO_IDX || USize(value: expr_idx) >= self.sub.exprs.len()) { return .Ok(()); }
+        const ex = self.sub.exprs.as_slice()[USize(value: expr_idx)];
+        switch (ex.kind) {
+            case .Ident(name: nm): {
+                const hid = self.resolve_use_ident(alloc: alloc, orig_id: nm, byte_pos: ex.span.start())?;
+                self.set_expr_kind(idx: expr_idx, k: .Ident(name: hid));
+            }
+            case .Paren(inner: inn), .Unary(op: _, operand: inn), .Deref(operand: inn), .Try(operand: inn), .Selector(base: inn, member: _, tuple_idx: _): {
+                self.walk_expr(alloc: alloc, expr_idx: inn)?;
+            }
+            case .Tuple(elems: er): { self.walk_expr_range(alloc: alloc, r: er)?; }
+            case .ArrayLit(arr_ty: aty, elems: er): {
+                self.walk_type(alloc: alloc, ty_idx: aty)?;
+                self.walk_expr_range(alloc: alloc, r: er)?;
+            }
+            case .Binary(op: _, left: l, right: r), .Index(base: l, index: r): {
+                self.walk_expr(alloc: alloc, expr_idx: l)?;
+                self.walk_expr(alloc: alloc, expr_idx: r)?;
+            }
+            case .Slice(base: b, low: lo, high: hi): {
+                self.walk_expr(alloc: alloc, expr_idx: b)?;
+                self.walk_expr(alloc: alloc, expr_idx: lo)?;
+                self.walk_expr(alloc: alloc, expr_idx: hi)?;
+            }
+            case .TypeInst(base: b, type_args: tar): {
+                self.walk_expr(alloc: alloc, expr_idx: b)?;
+                self.walk_type_range(alloc: alloc, r: tar)?;
+            }
+            case .Call(callee: c, type_args: tar, args: ar): {
+                self.walk_expr(alloc: alloc, expr_idx: c)?;
+                self.walk_type_range(alloc: alloc, r: tar)?;
+                self.walk_call_args(alloc: alloc, r: ar)?;
+            }
+            case .FuncLit(captures: cr, params: pr, ret: rt, body: b): {
+                self.walk_func_lit(alloc: alloc, cr: cr, pr: pr, rt: rt, body: b)?;
+            }
+            case .IfExpr(pat: pt, cond: c, then_blk: tb, else_expr: ee): {
+                self.walk_if_head_and_then(alloc: alloc, pt: pt, cond: c, then_blk: tb)?;
+                self.walk_expr(alloc: alloc, expr_idx: ee)?;
+            }
+            case .SwitchExpr(target: tgt, cases: cr): {
+                self.walk_expr(alloc: alloc, expr_idx: tgt)?;
+                self.walk_switch_cases(alloc: alloc, cr: cr)?;
+            }
+            case .LabeledBlock(label: lbl, body: b): {
+                const (hlbl, pushed_l) = self.push_hyg_label(alloc: alloc, lbl: lbl, byte_pos: ex.span.start())?;
+                self.set_expr_kind(idx: expr_idx, k: .LabeledBlock(label: hlbl, body: b));
+                self.walk_stmt(alloc: alloc, stmt_idx: b)?;
+                if (pushed_l) { _ = self.label_stack.pop(); }
+            }
+            case .LoopExpr(loop_stmt: ls): { self.walk_stmt(alloc: alloc, stmt_idx: ls)?; }
+            case .IsExpr(expr: e, pat: pt, guard: g): {
+                self.walk_expr(alloc: alloc, expr_idx: e)?;
+                _ = self.lex_stack.push(alloc: alloc, value: self.next_lex_scope())?;
+                self.bind_pat(alloc: alloc, pat_idx: pt, reuse_arm: false, arm_mark: self.bindings.len())?;
+                self.walk_expr(alloc: alloc, expr_idx: g)?;
+                _ = self.lex_stack.pop();
+            }
+            case .MacroCall(callee: c, args: ar, binders: _, body: b): {
+                self.walk_expr(alloc: alloc, expr_idx: c)?;
+                self.walk_call_args(alloc: alloc, r: ar)?;
+                self.walk_stmt(alloc: alloc, stmt_idx: b)?;
+            }
+            default: {}
+        }
+        return .Ok(());
+    }
+
+    function walk_func_lit(
+        self: *Self, alloc: mem.Allocator, cr: tmz_front.ast.IdxRange,
+        pr: tmz_front.ast.IdxRange, rt: UInt32, body: UInt32,
+    ): result.Result<Void, mem.AllocError> {
+        var ci = 0usize;
+        for (ci < USize(value: cr.count)) {
+            const cap = self.sub.captures.as_slice()[USize(value: cr.start) + ci];
+            const cpos = self.ident_pos(lo: cap.span.start(), hi: cap.span.end(), id: cap.name);
+            const hid = self.resolve_use_ident(alloc: alloc, orig_id: cap.name, byte_pos: cpos)?;
+            if (hid != cap.name) {
+                self.sub.captures.as_mut_slice()[USize(value: cr.start) + ci].name = hid;
+                const ss = self.build_scopes_at(alloc: alloc, byte_pos: cpos)?;
+                const nm_c = collections.String.from_bytes(alloc: alloc, bytes: self.interner.get(id: cap.name))?;
+                const hn_c = collections.String.from_bytes(alloc: alloc, bytes: self.interner.get(id: hid))?;
+                _ = self.bindings.push(alloc: alloc, value: ScopeBinding(
+                    name_id: cap.name, name: nm_c, scopes: ss, hyg_id: hid, hyg_name: hn_c, decl_pos: self.next_order(),
+                ))?;
+            }
+            ci++;
+        }
+        var pi = 0usize;
+        for (pi < USize(value: pr.count)) {
+            self.walk_type(alloc: alloc, ty_idx: self.sub.params.as_slice()[USize(value: pr.start) + pi].ty)?;
+            pi++;
+        }
+        self.walk_type(alloc: alloc, ty_idx: rt)?;
+
+        _ = self.lex_stack.push(alloc: alloc, value: self.next_lex_scope())?;
+        pi = 0usize;
+        for (pi < USize(value: pr.count)) {
+            const p = self.sub.params.as_slice()[USize(value: pr.start) + pi];
+            const hid = self.register_binder(alloc: alloc, orig_id: p.name, byte_pos: p.span.start(), reuse_in_current_arm: false, arm_bind_mark: self.bindings.len())?;
+            self.sub.params.as_mut_slice()[USize(value: pr.start) + pi].name = hid;
+            pi++;
+        }
+        self.walk_stmt(alloc: alloc, stmt_idx: body)?;
+        _ = self.lex_stack.pop();
+        return .Ok(());
+    }
+}
+
+public function apply_ast_sets_of_scopes(
+    alloc: mem.Allocator,
+    sub: *tmz_front.ast.FileAst,
+    raw_src: []const Byte,
+    is_decl: Bool,
+    caller_mod: UInt32,
+    def_mod: UInt32,
+    intro_scope: UInt32,
+    splices: []const vm_bytecode.SpliceSpan,
+    hyg_counter: *UInt64,
+    interner: *tmz_core.intern.Interner,
+    bag: *tmz_core.diag.Bag,
+    call_span: tmz_core.source.Span,
+    out_hyg_names: *collections.Vec<UInt32>,
+): result.Result<AstHygieneResult, mem.AllocError> {
+    var w = AstHygieneWalker(
+        sub: sub, raw_src: raw_src,
+        intro_scope: intro_scope, splices: splices, hyg_counter: hyg_counter,
+        interner: interner, bag: bag, call_span: call_span,
+        lex_stack: collections.vec_empty<UInt32>(),
+        bindings: collections.vec_empty<ScopeBinding>(),
+        label_stack: collections.vec_empty<(UInt32, UInt32)>(),
+        out_hyg_names: out_hyg_names, order_seq: 1usize, had_err: false,
+    );
+    defer w.deinit(alloc: alloc);
+
+    const tds = sub.idx_slice(r: sub.top_decls);
+    if (!is_decl) {
+        if (len(value: tds) >= 1usize) {
+            const fd = sub.decls.as_slice()[USize(value: tds[0usize])];
+            if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: _, ret_type: _, where_preds: _, body: b) = fd.kind {
+                w.walk_stmt(alloc: alloc, stmt_idx: b)?;
+            }
+        }
+    } else {
+        for (didx in tds) {
+            const d = sub.decls.as_slice()[USize(value: didx)];
+            if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: pr, ret_type: rt, where_preds: _, body: b) = d.kind {
+                var pi = 0usize;
+                for (pi < USize(value: pr.count)) {
+                    w.walk_type(alloc: alloc, ty_idx: sub.params.as_slice()[USize(value: pr.start) + pi].ty)?;
+                    pi++;
+                }
+                w.walk_type(alloc: alloc, ty_idx: rt)?;
+                w.walk_stmt(alloc: alloc, stmt_idx: b)?;
+            }
+        }
+    }
+
+    var res = AstHygieneResult(
+        expr_origins: collections.vec_empty<UInt32>(),
+        type_origins: collections.vec_empty<UInt32>(),
+        pat_origins: collections.vec_empty<UInt32>(),
+    );
+    errdefer res.deinit(alloc: alloc);
+
+    for (ex in sub.exprs.as_slice()) { _ = res.expr_origins.push(alloc: alloc, value: origin_mod_for_span(sp: ex.span, splices: splices, caller_mod: caller_mod, def_mod: def_mod))?; }
+    for (ty in sub.types.as_slice()) { _ = res.type_origins.push(alloc: alloc, value: origin_mod_for_span(sp: ty.span, splices: splices, caller_mod: caller_mod, def_mod: def_mod))?; }
+    for (pt in sub.pats.as_slice()) { _ = res.pat_origins.push(alloc: alloc, value: origin_mod_for_span(sp: pt.span, splices: splices, caller_mod: caller_mod, def_mod: def_mod))?; }
+    return .Ok(res);
+}
+
+function origin_mod_for_span(sp: tmz_core.source.Span, splices: []const vm_bytecode.SpliceSpan, caller_mod: UInt32, def_mod: UInt32): UInt32 {
+    return if (classify_splice_pos(splices: splices, byte_pos: sp.start()).0) { caller_mod } else { def_mod };
+}
+
+function decl_binder_search_hi(sub: *const tmz_front.ast.FileAst, st_sp: tmz_core.source.Span, ty_e: UInt32, ini: UInt32): UInt32 {
+    var hi = st_sp.end();
+    if (ty_e != tmz_front.ast.NO_IDX && USize(value: ty_e) < sub.types.len()) {
+        const ts = sub.types.as_slice()[USize(value: ty_e)].span.start();
+        if (ts >= st_sp.start() && ts < hi) { hi = ts; }
+    }
+    if (ini != tmz_front.ast.NO_IDX && USize(value: ini) < sub.exprs.len()) {
+        const is_s = sub.exprs.as_slice()[USize(value: ini)].span.start();
+        if (is_s >= st_sp.start() && is_s < hi) { hi = is_s; }
+    }
+    return hi;
+}
+
+function is_ident_char(b: Byte): Bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+function find_ident_byte_pos(raw: []const Byte, lo: UInt32, hi: UInt32, ident: []const Byte): UInt32 {
+    const n = len(value: raw);
+    const ilen = len(value: ident);
+    if (ilen == 0usize) { return lo; }
+    var s = USize(value: lo);
+    var e = USize(value: hi);
+    if (e > n) { e = n; }
+    for (s + ilen <= e) {
+        if (raw[s:s + ilen] == ident) {
+            const prev_ok = s == 0usize || !is_ident_char(b: raw[s - 1usize]);
+            const next_ok = (s + ilen) >= n || !is_ident_char(b: raw[s + ilen]);
+            if (prev_ok && next_ok) { return UInt32.truncate(value: s); }
+        }
+        s++;
+    }
+    return lo;
+}
+
+function add_unique_u32(vec: *collections.Vec<UInt32>, alloc: mem.Allocator, val: UInt32): result.Result<Void, mem.AllocError> {
+    for (cur in vec.as_slice()) { if (cur == val) { return .Ok(()); } }
+    _ = vec.push(alloc: alloc, value: val)?;
+    return .Ok(());
+}
+
+// =============================================================================
+// Complete Fresh-ID AST Deep Cloner (`Expr` & `Stmt`) for Repeated `$arg` / `$body`
+// and `static for` Body Unrolling (Preserving Caller `Span`s & Hygiene Side Tables)
+// =============================================================================
+
+function push_padded_bool(vec: *collections.Vec<Bool>, alloc: mem.Allocator, idx: USize, val: Bool): result.Result<Void, mem.AllocError> {
+    if (vec.len() < idx) { _ = vec.resize(alloc: alloc, new_len: idx, fill: false)?; }
+    _ = vec.push(alloc: alloc, value: val)?;
+    return .Ok(());
+}
+
+function push_padded_mod(vec: *collections.Vec<UInt32>, alloc: mem.Allocator, idx: USize, val: UInt32): result.Result<Void, mem.AllocError> {
+    if (vec.len() < idx) { _ = vec.resize(alloc: alloc, new_len: idx, fill: symbols.NO_MOD)?; }
+    _ = vec.push(alloc: alloc, value: val)?;
+    return .Ok(());
+}
+
+public function push_cloned_expr(
+    alloc: mem.Allocator, mp: *symbols.Module, e: tmz_front.ast.Expr, is_uns: Bool, om: UInt32, ihl: Bool,
+): result.Result<UInt32, mem.AllocError> {
+    const idx = mp.ast.exprs.len();
+    _ = mp.ast.exprs.push(alloc: alloc, value: e)?;
+    push_padded_bool(vec: &mp.ast.unsafe_exprs, alloc: alloc, idx: idx, val: is_uns)?;
+    push_padded_mod(vec: &mp.expr_origin_mods, alloc: alloc, idx: idx, val: om)?;
+    push_padded_bool(vec: &mp.expr_is_hyg_local, alloc: alloc, idx: idx, val: ihl)?;
+    return .Ok(UInt32.truncate(value: idx));
+}
+
+public function push_cloned_stmt(
+    alloc: mem.Allocator, mp: *symbols.Module, s: tmz_front.ast.Stmt, is_uns: Bool, om: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const idx = mp.ast.stmts.len();
+    _ = mp.ast.stmts.push(alloc: alloc, value: s)?;
+    push_padded_bool(vec: &mp.ast.unsafe_stmts, alloc: alloc, idx: idx, val: is_uns)?;
+    push_padded_mod(vec: &mp.stmt_origin_mods, alloc: alloc, idx: idx, val: om)?;
+    return .Ok(UInt32.truncate(value: idx));
+}
+
+function make_idx_range(start: USize, count: UInt32): tmz_front.ast.IdxRange {
+    return if (count == 0u32) { tmz_front.ast.IdxRange.empty() } else { tmz_front.ast.IdxRange(start: UInt32.truncate(value: start), count: count) };
+}
+
+function range_bounds(r: tmz_front.ast.IdxRange): (USize, USize) {
+    const lo = USize(value: r.start);
+    return (lo, lo + USize(value: r.count));
+}
+
+function clone_pool_range_in_module(
+    alloc: mem.Allocator, mp: *symbols.Module, r: tmz_front.ast.IdxRange, is_stmt: Bool,
+): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    var (i, hi) = range_bounds(r: r);
+    var elems = collections.vec_empty<UInt32>();
+    defer elems.deinit(alloc: alloc);
+    for (i < hi) {
+        const sub = mp.ast.idx_pool.as_slice()[i];
+        const cid = if (is_stmt) { deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: sub)? } else { deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: sub)? };
+        _ = elems.push(alloc: alloc, value: cid)?;
+        i++;
+    }
+    const out_r = make_idx_range(start: mp.ast.idx_pool.len(), count: r.count);
+    _ = mp.ast.idx_pool.extend_from_slice(alloc: alloc, slice: elems.as_slice())?;
+    return .Ok(out_r);
+}
+
+function clone_cases_in_module(alloc: mem.Allocator, mp: *symbols.Module, cr: tmz_front.ast.IdxRange): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    var (ci, hi) = range_bounds(r: cr);
+    var new_cases = collections.vec_empty<tmz_front.ast.SwitchCase>();
+    defer new_cases.deinit(alloc: alloc);
+    for (ci < hi) {
+        var arm = mp.ast.cases.as_slice()[ci];
+        arm.guard = deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: arm.guard)?;
+        arm.body_expr = deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: arm.body_expr)?;
+        arm.body_stmts = clone_pool_range_in_module(alloc: alloc, mp: mp, r: arm.body_stmts, is_stmt: true)?;
+        _ = new_cases.push(alloc: alloc, value: arm)?;
+        ci++;
+    }
+    const out_r = make_idx_range(start: mp.ast.cases.len(), count: cr.count);
+    _ = mp.ast.cases.extend_from_slice(alloc: alloc, slice: new_cases.as_slice())?;
+    return .Ok(out_r);
+}
+
+function clone_args_in_module(alloc: mem.Allocator, mp: *symbols.Module, ar: tmz_front.ast.IdxRange): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    var (ai, hi) = range_bounds(r: ar);
+    var new_args = collections.vec_empty<tmz_front.ast.CallArg>();
+    defer new_args.deinit(alloc: alloc);
+    for (ai < hi) {
+        var ca = mp.ast.args.as_slice()[ai];
+        ca.value = deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ca.value)?;
+        _ = new_args.push(alloc: alloc, value: ca)?;
+        ai++;
+    }
+    const out_r = make_idx_range(start: mp.ast.args.len(), count: ar.count);
+    _ = mp.ast.args.extend_from_slice(alloc: alloc, slice: new_args.as_slice())?;
+    return .Ok(out_r);
+}
+
+public function deep_clone_expr_in_module(alloc: mem.Allocator, mp: *symbols.Module, eidx: UInt32): result.Result<UInt32, mem.AllocError> {
+    if (eidx == tmz_front.ast.NO_IDX || USize(value: eidx) >= mp.ast.exprs.len()) { return .Ok(eidx); }
+    const orig = mp.ast.exprs.as_slice()[USize(value: eidx)];
+    const is_uns = mp.ast.is_expr_unsafe(idx: eidx);
+    const om = if (USize(value: eidx) < mp.expr_origin_mods.len()) { mp.expr_origin_mods.as_slice()[USize(value: eidx)] } else { symbols.NO_MOD };
+    const ihl = if (USize(value: eidx) < mp.expr_is_hyg_local.len()) { mp.expr_is_hyg_local.as_slice()[USize(value: eidx)] } else { false };
+    const nk: tmz_front.ast.ExprKind = switch (orig.kind) {
+        case .Paren(inner: inn): .Paren(inner: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: inn)?)
+        case .Unary(op: op, operand: opnd): .Unary(op: op, operand: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: opnd)?)
+        case .Binary(op: op, left: l, right: r): .Binary(op: op, left: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: l)?, right: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: r)?)
+        case .Selector(base: b, member: m, tuple_idx: ti): .Selector(base: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: b)?, member: m, tuple_idx: ti)
+        case .Deref(operand: opnd): .Deref(operand: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: opnd)?)
+        case .Try(operand: opnd): .Try(operand: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: opnd)?)
+        case .Index(base: b, index: ix): .Index(base: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: b)?, index: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ix)?)
+        case .Slice(base: b, low: lo, high: hi): .Slice(base: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: b)?, low: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: lo)?, high: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: hi)?)
+        case .Call(callee: c, type_args: tar, args: ar): .Call(callee: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: c)?, type_args: tar, args: clone_args_in_module(alloc: alloc, mp: mp, ar: ar)?)
+        case .LabeledBlock(label: l, body: b): .LabeledBlock(label: l, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        case .IfExpr(pat: pt, cond: c, then_blk: tb, else_expr: ee): .IfExpr(pat: pt, cond: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: c)?, then_blk: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: tb)?, else_expr: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ee)?)
+        case .ArrayLit(arr_ty: aty, elems: er): .ArrayLit(arr_ty: aty, elems: clone_pool_range_in_module(alloc: alloc, mp: mp, r: er, is_stmt: false)?)
+        case .Tuple(elems: er): .Tuple(elems: clone_pool_range_in_module(alloc: alloc, mp: mp, r: er, is_stmt: false)?)
+        case .SwitchExpr(target: tgt, cases: cr): .SwitchExpr(target: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: tgt)?, cases: clone_cases_in_module(alloc: alloc, mp: mp, cr: cr)?)
+        case .IsExpr(expr: ex, pat: pt, guard: g): .IsExpr(expr: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ex)?, pat: pt, guard: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: g)?)
+        case .FuncLit(captures: cr, params: pr, ret: rt, body: b): .FuncLit(captures: cr, params: pr, ret: rt, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        case .LoopExpr(loop_stmt: ls): .LoopExpr(loop_stmt: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: ls)?)
+        case .TypeInst(base: b, type_args: tar): .TypeInst(base: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: b)?, type_args: tar)
+        case .MacroCall(callee: c, args: ar, binders: br, body: b): .MacroCall(callee: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: c)?, args: clone_args_in_module(alloc: alloc, mp: mp, ar: ar)?, binders: br, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        default: orig.kind
+    };
+    return push_cloned_expr(alloc: alloc, mp: mp, e: tmz_front.ast.Expr(span: orig.span, kind: nk), is_uns: is_uns, om: om, ihl: ihl);
+}
+
+public function deep_clone_stmt_in_module(alloc: mem.Allocator, mp: *symbols.Module, stmt_idx: UInt32): result.Result<UInt32, mem.AllocError> {
+    if (stmt_idx == tmz_front.ast.NO_IDX || USize(value: stmt_idx) >= mp.ast.stmts.len()) { return .Ok(stmt_idx); }
+    const orig = mp.ast.stmts.as_slice()[USize(value: stmt_idx)];
+    const is_uns = mp.ast.is_stmt_unsafe(idx: stmt_idx);
+    const om = if (USize(value: stmt_idx) < mp.stmt_origin_mods.len()) { mp.stmt_origin_mods.as_slice()[USize(value: stmt_idx)] } else { symbols.NO_MOD };
+    const nk: tmz_front.ast.StmtKind = switch (orig.kind) {
+        case .Block(stmts: sr): .Block(stmts: clone_pool_range_in_module(alloc: alloc, mp: mp, r: sr, is_stmt: true)?)
+        case .VarDecl(name: nm, pat: pt, ty: ty, init: ini, is_meta: im): .VarDecl(name: nm, pat: pt, ty: ty, init: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ini)?, is_meta: im)
+        case .ConstDecl(name: nm, pat: pt, ty: ty, init: ini, is_meta: im): .ConstDecl(name: nm, pat: pt, ty: ty, init: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ini)?, is_meta: im)
+        case .Return(value: v): .Return(value: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: v)?)
+        case .If(pat: pt, cond: c, then_blk: tb, else_stmt: eb): .If(pat: pt, cond: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: c)?, then_blk: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: tb)?, else_stmt: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: eb)?)
+        case .For(label: l, init: ini, cond: c, post: p, body: b): .For(label: l, init: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: ini)?, cond: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: c)?, post: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: p)?, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        case .ForIn(label: l, var_name: vn, iter: it, body: b): .ForIn(label: l, var_name: vn, iter: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: it)?, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        case .WhileLet(label: l, pat: pt, expr: ex, body: b): .WhileLet(label: l, pat: pt, expr: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ex)?, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        case .Defer(is_err: ie, body: b): .Defer(is_err: ie, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        case .Break(label: l, explicit_label: el, value: v): .Break(label: l, explicit_label: el, value: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: v)?)
+        case .Switch(target: tgt, cases: cr): .Switch(target: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: tgt)?, cases: clone_cases_in_module(alloc: alloc, mp: mp, cr: cr)?)
+        case .StaticIf(cond: c, then_blk: tb, else_stmt: eb): .StaticIf(cond: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: c)?, then_blk: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: tb)?, else_stmt: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: eb)?)
+        case .StaticFor(var_name: vn, iter: it, body: b): .StaticFor(var_name: vn, iter: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: it)?, body: deep_clone_stmt_in_module(alloc: alloc, mp: mp, stmt_idx: b)?)
+        case .StaticSwitch(target: tgt, cases: cr): .StaticSwitch(target: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: tgt)?, cases: clone_cases_in_module(alloc: alloc, mp: mp, cr: cr)?)
+        case .Assign(op: op, target: t, value: v): .Assign(op: op, target: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: t)?, value: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: v)?)
+        case .IncDec(is_inc: ii, target: t): .IncDec(is_inc: ii, target: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: t)?)
+        case .ExprStmt(expr: ex): .ExprStmt(expr: deep_clone_expr_in_module(alloc: alloc, mp: mp, eidx: ex)?)
+        default: orig.kind
+    };
+    return push_cloned_stmt(alloc: alloc, mp: mp, s: tmz_front.ast.Stmt(span: orig.span, kind: nk), is_uns: is_uns, om: om);
+}
+
+function make_test_binding(alloc: mem.Allocator, vals: []const UInt32, hid: UInt32, hname: []const Byte, pos: USize): ScopeBinding {
+    return ScopeBinding(
+        name_id: 1u32,
+        name: collections.String.from_bytes(alloc: alloc, bytes: "x").expect(message: "n"),
+        scopes: ScopeSet.from_slice(alloc: alloc, vals: vals).expect(message: "ss"),
+        hyg_id: hid,
+        hyg_name: collections.String.from_bytes(alloc: alloc, bytes: hname).expect(message: "h"),
+        decl_pos: pos,
+    );
+}
+
+@test
+function test_flatt_scopeset_ast_binders_and_ambiguity(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const ids_outer = [1usize]UInt32{ 1u32 };
+    const ids_inner = [2usize]UInt32{ 2u32, 1u32 };
+    var s_outer = ScopeSet.from_slice(alloc: alloc, vals: ids_outer[0usize:1usize]).expect(message: "s1");
+    defer s_outer.deinit(alloc: alloc);
+    var s_inner = ScopeSet.from_slice(alloc: alloc, vals: ids_inner[0usize:2usize]).expect(message: "s2");
+    defer s_inner.deinit(alloc: alloc);
+
+    testing.expect_eq_usize(actual: s_inner.cardinality(), expected: 2usize, message: "sorted unique scopes");
+    testing.expect_true(cond: s_outer.is_subset(other: &s_inner), message: "{1} <= {1, 2}");
+    testing.expect_true(cond: !s_inner.is_subset(other: &s_outer), message: "{1, 2} </= {1}");
+
+    const ids_a = [2usize]UInt32{ 1u32, 2u32 };
+    const ids_b = [3usize]UInt32{ 1u32, 3u32, 4u32 };
+    const ids_u = [4usize]UInt32{ 1u32, 2u32, 3u32, 4u32 };
+    var s_union = ScopeSet.from_slice(alloc: alloc, vals: ids_u[0usize:4usize]).expect(message: "union");
+    defer s_union.deinit(alloc: alloc);
+
+    var bindings = collections.vec_empty<ScopeBinding>();
+    defer {
+        var k = 0usize;
+        for (k < bindings.len()) { bindings.as_mut_slice()[k].deinit(alloc: alloc); k++; }
+        bindings.deinit(alloc: alloc);
+    }
+    _ = bindings.push(alloc: alloc, value: make_test_binding(alloc: alloc, vals: ids_a[0usize:2usize], hid: 10u32, hname: "__hyg_a", pos: 1usize)).expect(message: "push a");
+    _ = bindings.push(alloc: alloc, value: make_test_binding(alloc: alloc, vals: ids_b[0usize:3usize], hid: 11u32, hname: "__hyg_b", pos: 2usize)).expect(message: "push b");
+
+    const r = resolve_scoped_binding_checked(bindings: bindings.as_slice(), name: "x", use_scopes: &s_union, use_pos: 10usize);
+    testing.expect_true(cond: r is .Ambiguous, message: "incomparable scope sets of unequal cardinality still report Ambiguous");
+}

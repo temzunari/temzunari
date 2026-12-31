@@ -1,0 +1,350 @@
+//! Unit tests for Phase 2 `T17`:
+//!   1. 8-Byte Enum Niche optimization (`sizeof(Option<*T>) == 8`, `sizeof(Option<Bool>) == 1`,
+//!      `sizeof(Option<Option<Bool>>) == 1`, `sizeof(Option<*dyn Trait>) == 16`, non-niche `Option<[*]T>`).
+//!   2. `@repr(transparent)` layout inheritance & `E0341` diagnostics (`> 1` non-ZST field or conflicting `@repr`).
+//!   3. Translation-unit-independent Structural SHA-256 symbol mangling (`tmznr__<pkg_mod>__<name>__h<16hex>`).
+//!   4. `.tmzmeta` (`"TMZMETA\x02"`) deterministic binary package metadata roundtrip & checksum tamper rejection.
+//!   5. Unification-based `mono.extract_impl_type_args` (reordered/pointer/blanket/nested) & `impl_type_args` depth limit.
+
+import std.collections;
+import std.mem;
+import std.slices;
+import std.testing;
+import tmz_sema.checker as checker;
+import tmz_sema.layout as layout;
+import tmz_sema.loader as loader;
+import tmz_sema.mangle_meta as mangle_meta;
+import tmz_sema.mono as mono;
+import tmz_sema.sema_t13_tests as t13;
+
+function assert_type_size_align(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ty: UInt32,
+    want_sz: UInt64,
+    want_al: UInt64,
+    msg: []const Byte,
+) {
+    const (sz, al) = chk.lay.size_align_of(alloc: alloc, prog: &chk.prog, ty: ty).expect(message: msg);
+    testing.expect_eq_u64(actual: sz, expected: want_sz, message: msg);
+    testing.expect_eq_u64(actual: al, expected: want_al, message: msg);
+}
+
+function assert_sysv_reg_classes(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ty: UInt32,
+    want_hi_int: Bool,
+    msg: []const Byte,
+) {
+    const abi = layout.classify_sysv_abi(eng: &chk.lay, alloc: alloc, prog: &chk.prog, ty: ty);
+    const hi_ok = if (want_hi_int) { abi.hi is .Integer } else { abi.hi is .NoClass };
+    testing.expect_true(cond: !abi.is_memory && (abi.lo is .Integer) && hi_ok, message: msg);
+}
+
+@test
+function test_t17_enum_niche_abi_sizes_and_sysv_classification(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var chk = checker.Checker.init(alloc: alloc).expect(message: "chk");
+    defer chk.deinit(alloc: alloc);
+    var ml = loader.ModuleLoader.init(alloc: alloc, io_ctx: tc.io(), root_dir: "", package_name: "niche_pkg").expect(message: "ml");
+    defer ml.deinit(alloc: alloc);
+
+    const src = """
+public trait Draw {
+    function draw(self: *const Self): Int32;
+}
+public var G_OPT_PTR: Option<*const Int32> = .None;
+public var G_OPT_BOOL: Option<Bool> = .None;
+public var G_OPT_OPT_BOOL: Option<Option<Bool>> = .None;
+public var G_OPT_DYN: Option<*const dyn Draw> = .None;
+public var G_OPT_MPTR: Option<[*]Int32> = .None;
+function main(): Int32 { return 0i32; }
+""";
+    _ = chk.check_source(
+        alloc: alloc, mod_loader: &ml, entry_mod_name: "niche_pkg",
+        entry_path: "niche.tmznr", entry_src: src, entry_package_dir: "",
+    ).expect(message: "check");
+    testing.expect_true(cond: !chk.bag.has_errors(), message: "niche globals typecheck cleanly");
+
+    var saw_ptr = false;
+    var saw_bool = false;
+    var saw_opt_bool = false;
+    var saw_dyn = false;
+    var saw_mptr = false;
+    var si = 0usize;
+    for (si < chk.prog.symbols.len()) {
+        const sym = chk.prog.symbols.as_slice()[si];
+        const nm = chk.interner.get(id: sym.name);
+        if (nm == "G_OPT_PTR") {
+            assert_type_size_align(chk: &chk, alloc: alloc, ty: sym.ty, want_sz: 8u64, want_al: 8u64, msg: "Option<*const Int32> 8B/8A");
+            assert_sysv_reg_classes(chk: &chk, alloc: alloc, ty: sym.ty, want_hi_int: false, msg: "Option<*T> is 1-reg INTEGER");
+            saw_ptr = true;
+        } else if (nm == "G_OPT_BOOL") {
+            assert_type_size_align(chk: &chk, alloc: alloc, ty: sym.ty, want_sz: 1u64, want_al: 1u64, msg: "Option<Bool> 1B/1A");
+            saw_bool = true;
+        } else if (nm == "G_OPT_OPT_BOOL") {
+            assert_type_size_align(chk: &chk, alloc: alloc, ty: sym.ty, want_sz: 1u64, want_al: 1u64, msg: "Option<Option<Bool>> 1B/1A");
+            saw_opt_bool = true;
+        } else if (nm == "G_OPT_DYN") {
+            assert_type_size_align(chk: &chk, alloc: alloc, ty: sym.ty, want_sz: 16u64, want_al: 8u64, msg: "Option<*const dyn Draw> 16B/8A");
+            assert_sysv_reg_classes(chk: &chk, alloc: alloc, ty: sym.ty, want_hi_int: true, msg: "Option<*dyn Trait> is 2-reg (INTEGER, INTEGER)");
+            saw_dyn = true;
+        } else if (nm == "G_OPT_MPTR") {
+            assert_type_size_align(chk: &chk, alloc: alloc, ty: sym.ty, want_sz: 16u64, want_al: 8u64, msg: "Option<[*]Int32> 16B/8A");
+            saw_mptr = true;
+        }
+        si++;
+    }
+    testing.expect_true(cond: saw_ptr && saw_bool && saw_opt_bool && saw_dyn && saw_mptr, message: "all 5 niche test globals verified");
+}
+
+@test
+function test_t17_repr_transparent_layout_and_e0341_validation(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const io_ctx = tc.io();
+
+    // 1. Valid `@repr(transparent)` wrapper around `*const Int32` + ZST phantom field inherits 8B niche!
+    var chk = checker.Checker.init(alloc: alloc).expect(message: "chk");
+    defer chk.deinit(alloc: alloc);
+    var ml = loader.ModuleLoader.init(alloc: alloc, io_ctx: io_ctx, root_dir: "", package_name: "tr_pkg").expect(message: "ml");
+    defer ml.deinit(alloc: alloc);
+    const ok_trans = """
+@repr(transparent)
+public type NonNullPtr<T> struct {
+    public raw: *const T
+    public _marker: [0usize]UInt64
+}
+public var G_WRAP: Option<NonNullPtr<Int32>> = .None;
+function main(): Int32 { return 0i32; }
+""";
+    _ = chk.check_source(
+        alloc: alloc, mod_loader: &ml, entry_mod_name: "tr_pkg",
+        entry_path: "tr.tmznr", entry_src: ok_trans, entry_package_dir: "",
+    ).expect(message: "check");
+    testing.expect_true(cond: !chk.bag.has_errors(), message: "valid @repr(transparent) with ZST field accepted");
+    var found_wrap = false;
+    var si = 0usize;
+    for (si < chk.prog.symbols.len()) {
+        const sym = chk.prog.symbols.as_slice()[si];
+        if (chk.interner.get(id: sym.name) == "G_WRAP") {
+            const (sz, _) = chk.lay.size_align_of(alloc: alloc, prog: &chk.prog, ty: sym.ty).expect(message: "wrap_sz");
+            testing.expect_eq_u64(actual: sz, expected: 8u64, message: "Option<@repr(transparent) NonNullPtr<Int32>> == 8B");
+            found_wrap = true;
+        }
+        si++;
+    }
+    testing.expect_true(cond: found_wrap, message: "found G_WRAP");
+
+    // 2. `@repr(transparent)` with 2 non-ZST fields emits E0341!
+    const bad_two_fields = """
+@repr(transparent)
+public type BadTrans struct {
+    public a: Int32
+    public b: Int32
+}
+function main(): Int32 { return 0i32; }
+""";
+    testing.expect_true(
+        cond: t13.check_snippet_has_code(alloc: alloc, io_ctx: io_ctx, pkg_name: "app", src: bad_two_fields, want_code: "E0341"),
+        message: "@repr(transparent) with >1 non-ZST fields emits E0341",
+    );
+
+    // 3. `@repr(transparent)` combined with `@repr(C)` or `@align(8)` emits E0341!
+    const bad_conflict = """
+@repr(transparent)
+@align(8)
+public type BadAlign struct {
+    public a: Int32
+}
+function main(): Int32 { return 0i32; }
+""";
+    testing.expect_true(
+        cond: t13.check_snippet_has_code(alloc: alloc, io_ctx: io_ctx, pkg_name: "app", src: bad_conflict, want_code: "E0341"),
+        message: "@repr(transparent) + @align emits E0341",
+    );
+}
+
+function find_inst_link_name_containing(
+    alloc: mem.Allocator,
+    unit: *const mono.MonoUnit,
+    needle: []const Byte,
+): collections.String {
+    var i = 0usize;
+    for (i < unit.instances.len()) {
+        const ln = unit.instances.as_slice()[i].link_name.as_bytes();
+        if (slices.contains(haystack: ln, needle: needle)) {
+            return collections.String.from_bytes(alloc: alloc, bytes: ln).expect(message: "ln");
+        }
+        i++;
+    }
+    return collections.String.init();
+}
+
+@test
+function test_t17_sha256_mangling_tu_independence_and_tmzmeta_roundtrip(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const io_ctx = tc.io();
+
+    // Two translation units defining extra unrelated structs/impls BEFORE `BoxVal<T>.get`
+    // (shifting all internal `TypeId`/`DefId`/`ImplId` indices!) MUST produce the EXACT same SHA-256 link symbol!
+    const tu_a = """
+public type BoxVal<T> struct { public v: T }
+implement<T> BoxVal<T> {
+    public function get(self: Self): T { return self.v; }
+}
+function main(): Int32 {
+    const b = BoxVal<Int32>(v: 42i32);
+    return b.get();
+}
+""";
+    const tu_b = """
+public type NoiseA struct {
+    public x: UInt64
+    public y: Float64
+}
+public type NoiseB enum { One, Two(v: Bool) }
+implement NoiseA { public function ping(self: Self): UInt64 { return self.x; } }
+public type BoxVal<T> struct { public v: T }
+implement<T> BoxVal<T> {
+    public function get(self: Self): T { return self.v; }
+}
+function main(): Int32 {
+    const n = NoiseA(x: 1u64, y: 2.0);
+    _ = n.ping();
+    const b = BoxVal<Int32>(v: 42i32);
+    return b.get();
+}
+""";
+
+    var chk_a = checker.Checker.init(alloc: alloc).expect(message: "chka");
+    defer chk_a.deinit(alloc: alloc);
+    var ml_a = loader.ModuleLoader.init(alloc: alloc, io_ctx: io_ctx, root_dir: "", package_name: "mylib").expect(message: "mla");
+    defer ml_a.deinit(alloc: alloc);
+    _ = chk_a.check_source(alloc: alloc, mod_loader: &ml_a, entry_mod_name: "mylib", entry_path: "a.tmznr", entry_src: tu_a, entry_package_dir: "").expect(message: "ca");
+    var unit_a = mono.collect_program(alloc: alloc, prog: &chk_a.prog, interner: &chk_a.interner).expect(message: "ua");
+    defer unit_a.deinit(alloc: alloc);
+
+    var chk_b = checker.Checker.init(alloc: alloc).expect(message: "chkb");
+    defer chk_b.deinit(alloc: alloc);
+    var ml_b = loader.ModuleLoader.init(alloc: alloc, io_ctx: io_ctx, root_dir: "", package_name: "mylib").expect(message: "mlb");
+    defer ml_b.deinit(alloc: alloc);
+    _ = chk_b.check_source(alloc: alloc, mod_loader: &ml_b, entry_mod_name: "mylib", entry_path: "b.tmznr", entry_src: tu_b, entry_package_dir: "").expect(message: "cb");
+    var unit_b = mono.collect_program(alloc: alloc, prog: &chk_b.prog, interner: &chk_b.interner).expect(message: "ub");
+    defer unit_b.deinit(alloc: alloc);
+
+    var sym_a = find_inst_link_name_containing(alloc: alloc, unit: &unit_a, needle: "tmznr__mylib__get__h");
+    defer sym_a.deinit(alloc: alloc);
+    var sym_b = find_inst_link_name_containing(alloc: alloc, unit: &unit_b, needle: "tmznr__mylib__get__h");
+    defer sym_b.deinit(alloc: alloc);
+    testing.expect_true(cond: !sym_a.is_empty(), message: "mangled symbol uses tmznr__<pkg>__<fn>__h<16hex> format");
+    testing.expect_bytes_eq(actual: sym_a.as_bytes(), expected: sym_b.as_bytes(), message: "SHA-256 link symbol invariant to TypeId/ImplId shifts across TUs");
+
+    // `.tmzmeta` (`"TMZMETA\x02"`) binary roundtrip + SHA-256 checksum tamper rejection!
+    var meta_bytes = mangle_meta.encode_package_tmzmeta(
+        alloc: alloc, prog: &chk_b.prog, lay: &chk_b.lay, interner: &chk_b.interner, package_name: "mylib",
+    ).expect(message: "encode tmzmeta");
+    defer meta_bytes.deinit(alloc: alloc);
+    testing.expect_true(cond: meta_bytes.len() > 48usize && meta_bytes.as_slice()[0usize:7usize] == "TMZMETA" && meta_bytes.as_slice()[7usize] == 2u8, message: "TMZMETA\\x02 header");
+
+    var decoded = mangle_meta.decode_package_tmzmeta(alloc: alloc, raw: meta_bytes.as_slice()).expect(message: "decode tmzmeta");
+    defer decoded.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: decoded.package_name.as_bytes(), expected: "mylib", message: "decoded package_name");
+    testing.expect_true(cond: decoded.exports.len() >= 3usize && decoded.struct_count >= 2u32 && decoded.enum_count >= 1u32, message: "decoded exports and nominal counts");
+
+    // Flip 1 bit in payload -> `ChecksumMismatch`!
+    meta_bytes.as_mut_slice()[12usize] = meta_bytes.as_slice()[12usize] ^ 0x01u8;
+    const tampered = mangle_meta.decode_package_tmzmeta(alloc: alloc, raw: meta_bytes.as_slice());
+    testing.expect_true(cond: tampered.is_err(), message: "tampered .tmzmeta rejected by SHA-256 checksum");
+}
+
+@test
+function test_t17_unification_mono_impl_type_args_and_depth_guard(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const io_ctx = tc.io();
+
+    // 1. Reordered type parameters + pointer-target trait impls (`implement<T> Score for *const T`
+    //    and `implement<A, B> Score for Swapped<B, A>`) unified via `*const dyn Score` vtable!
+    const unify_src = """
+public trait Score {
+    function score(self: *const Self): Int32;
+}
+public type Swapped<X, Y> struct {
+    public first: X
+    public second: Y
+}
+implement<A, B> Score for Swapped<B, A> {
+    public function score(self: *const Self): Int32 {
+        return 77i32;
+    }
+}
+implement<T> Score for *const T {
+    public function score(self: *const Self): Int32 {
+        return 99i32;
+    }
+}
+function run_dyn(d: *const dyn Score): Int32 {
+    return d.score();
+}
+function main(): Int32 {
+    const sw = Swapped<Int32, Bool>(first: 10i32, second: true);
+    const val: Int32 = 5i32;
+    const p: *const Int32 = &val;
+    return run_dyn(d: &sw) + run_dyn(d: &p);
+}
+""";
+    var chk = checker.Checker.init(alloc: alloc).expect(message: "chk");
+    defer chk.deinit(alloc: alloc);
+    var ml = loader.ModuleLoader.init(alloc: alloc, io_ctx: io_ctx, root_dir: "", package_name: "u_pkg").expect(message: "ml");
+    defer ml.deinit(alloc: alloc);
+    _ = chk.check_source(alloc: alloc, mod_loader: &ml, entry_mod_name: "u_pkg", entry_path: "u.tmznr", entry_src: unify_src, entry_package_dir: "").expect(message: "cu");
+    testing.expect_true(cond: !chk.bag.has_errors(), message: "unification impls typecheck");
+
+    var unit = mono.collect_program(alloc: alloc, prog: &chk.prog, interner: &chk.interner).expect(message: "mono");
+    defer unit.deinit(alloc: alloc);
+    testing.expect_true(cond: !unit.missing_vtable_method && unit.vtables.len() == 2usize, message: "both vtables resolved without missing method");
+
+    // Verify `Swapped<Int32, Bool>` against `implement<A, B> Score for Swapped<B, A>` extracted `A = Bool, B = Int32`!
+    var saw_reordered = false;
+    var saw_ptr_target = false;
+    var ii = 0usize;
+    for (ii < unit.instances.len()) {
+        const inst = &unit.instances.as_slice()[ii];
+        if (inst.impl_type_args.len() == 2usize) {
+            const a_ty = inst.impl_type_args.as_slice()[0usize];
+            const b_ty = inst.impl_type_args.as_slice()[1usize];
+            if ((chk.prog.types.get(id: a_ty) is .Bool) && (chk.prog.types.get(id: b_ty) is .Int(_, _, _))) {
+                saw_reordered = true;
+            }
+        } else if (inst.impl_type_args.len() == 1usize) {
+            const t_ty = inst.impl_type_args.as_slice()[0usize];
+            if (chk.prog.types.get(id: t_ty) is .Int(_, _, _)) {
+                saw_ptr_target = true;
+            }
+        }
+        ii++;
+    }
+    testing.expect_true(cond: saw_reordered, message: "reordered impl<A, B> for Swapped<B, A> unified A=Bool, B=Int32");
+    testing.expect_true(cond: saw_ptr_target, message: "pointer-target impl<T> for *const T unified T=Int32");
+
+    // 2. Polymorphic recursion via `impl_type_args` (`Chain<T>.dive -> Chain<*const T>.dive`) hits `MAX_MONO_DEPTH`!
+    const poly_rec_impl = """
+public type Chain<T> struct { public v: T }
+implement<T> Chain<T> {
+    public function dive(x: T): Int32 {
+        return Chain<*const T>.dive(x: &x);
+    }
+}
+function main(): Int32 {
+    return Chain<Int32>.dive(x: 1i32);
+}
+""";
+    var chk2 = checker.Checker.init(alloc: alloc).expect(message: "chk2");
+    defer chk2.deinit(alloc: alloc);
+    var ml2 = loader.ModuleLoader.init(alloc: alloc, io_ctx: io_ctx, root_dir: "", package_name: "p_pkg").expect(message: "ml2");
+    defer ml2.deinit(alloc: alloc);
+    _ = chk2.check_source(alloc: alloc, mod_loader: &ml2, entry_mod_name: "p_pkg", entry_path: "p.tmznr", entry_src: poly_rec_impl, entry_package_dir: "").expect(message: "cp");
+    var unit2 = mono.collect_program(alloc: alloc, prog: &chk2.prog, interner: &chk2.interner).expect(message: "mono2");
+    defer unit2.deinit(alloc: alloc);
+    testing.expect_true(cond: unit2.depth_exceeded, message: "polymorphic recursion on impl_type_args caught by MAX_MONO_DEPTH");
+}

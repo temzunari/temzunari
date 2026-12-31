@@ -1,0 +1,1036 @@
+//! $O(1)$ `ImplIndex` trait & inherent method resolution, Rust RFC 2451 Package Orphan
+//! Rule (`E0502`), Union-Find blanket/concrete Coherence (`E0501`), supertrait cycle
+//! & completeness checking (`E0320`), `*dyn` object safety (`E0343`), and `Send`/`Sync`
+//! marker bound verification (`E0319`) (`T13`).
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.checker;
+import tmz_sema.symbols;
+import tmz_sema.types;
+import tmz_sema.unify;
+
+function is_tparam_ty(chk: *const checker.Checker, ty: UInt32): Bool {
+    return chk.prog.types.get(id: ty) is .TypeParam(_, _, _, _);
+}
+
+function elem_matches_or_tparam(chk: *const checker.Checker, e1: UInt32, e2: UInt32): Bool {
+    return e1 == e2 || is_tparam_ty(chk: chk, ty: e2);
+}
+
+function clone_u32s(alloc: mem.Allocator, slice: []const UInt32): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+    var v = collections.vec_empty<UInt32>();
+    errdefer v.deinit(alloc: alloc);
+    _ = v.extend_from_slice(alloc: alloc, slice: slice)?;
+    return .Ok(v);
+}
+
+function u32_slice_contains(s: []const UInt32, val: UInt32): Bool {
+    for (x in s) {
+        if (x == val) { return true; }
+    }
+    return false;
+}
+
+function nominal_or_tuple_matches(ts: *const types.TypeTable, ty1: UInt32, ty2: UInt32): Int8 {
+    switch (ts.get(id: ty1)) {
+        case .Struct(def_id: d1, type_args: _): {
+            if let .Struct(def_id: d2, type_args: _) = ts.get(id: ty2) { return if (d1 == d2) { 1i8 } else { 0i8 }; }
+            return 0i8;
+        }
+        case .Enum(def_id: d1, type_args: _): {
+            if let .Enum(def_id: d2, type_args: _) = ts.get(id: ty2) { return if (d1 == d2) { 1i8 } else { 0i8 }; }
+            return 0i8;
+        }
+        case .Distinct(def_id: d1, underlying: _, type_args: _): {
+            if let .Distinct(def_id: d2, underlying: _, type_args: _) = ts.get(id: ty2) { return if (d1 == d2) { 1i8 } else { 0i8 }; }
+            return 0i8;
+        }
+        case .Tuple(elems: r1): {
+            if let .Tuple(elems: r2) = ts.get(id: ty2) { return if (r1.count == r2.count) { 1i8 } else { 0i8 }; }
+            return 0i8;
+        }
+        default: { return -1i8; }
+    }
+}
+
+function impl_target_matches(chk: *const checker.Checker, imp: *const symbols.ImplDef, target_ty: UInt32): Bool {
+    if (imp.target_ty == target_ty) { return true; }
+    if (imp.type_params.count == 0u32) { return false; }
+    const itk = chk.prog.types.get(id: imp.target_ty);
+    if (itk is .TypeParam(_, _, _, _)) { return true; }
+    const nom = nominal_or_tuple_matches(ts: &chk.prog.types, ty1: target_ty, ty2: imp.target_ty);
+    if (nom >= 0i8) {
+        return nom == 1i8;
+    }
+    const ttk = chk.prog.types.get(id: target_ty);
+    switch (ttk) {
+        case .Slice(elem: e1, is_const: _): {
+            if let .Slice(elem: e2, is_const: _) = itk {
+                return elem_matches_or_tparam(chk: chk, e1: e1, e2: e2);
+            }
+        }
+        case .Pointer(elem: e1, is_const: c1): {
+            if let .Pointer(elem: e2, is_const: c2) = itk {
+                return c1 == c2 && elem_matches_or_tparam(chk: chk, e1: e1, e2: e2);
+            }
+        }
+        case .MultiPointer(elem: e1, is_const: c1): {
+            if let .MultiPointer(elem: e2, is_const: c2) = itk {
+                return c1 == c2 && elem_matches_or_tparam(chk: chk, e1: e1, e2: e2);
+            }
+        }
+        case .Array(elem: e1, length: l1): {
+            if let .Array(elem: e2, length: l2) = itk {
+                const len_ok = l1 == l2 || ((l2 & 0x8000000000000000u64) != 0u64);
+                return len_ok && elem_matches_or_tparam(chk: chk, e1: e1, e2: e2);
+            }
+        }
+        default: {}
+    }
+    return false;
+}
+
+function pop_chain_impl_id(chk: *const checker.Checker, cur: *UInt32): UInt32 {
+    const idx = cur.*;
+    const nodes = chk.prog.impl_chain_pool.as_slice();
+    if (idx == symbols.NO_SYM || USize(value: idx) >= len(value: nodes)) { return symbols.NO_SYM; }
+    const node = nodes[USize(value: idx)];
+    cur.* = node.next;
+    return node.impl_id;
+}
+
+function find_method_in_impl(chk: *const checker.Checker, imp: *const symbols.ImplDef, method_name: UInt32): option.Option<UInt32> {
+    for (fdef_id in chk.prog.u32_slice(r: imp.methods)) {
+        if (chk.prog.funcs.as_slice()[USize(value: fdef_id)].name == method_name) {
+            return .Some(fdef_id);
+        }
+    }
+    return .None;
+}
+
+function pop_matching_chain_impl_id(chk: *const checker.Checker, cur: *UInt32, target_ty: UInt32): UInt32 {
+    for (true) {
+        const iid = pop_chain_impl_id(chk: chk, cur: cur);
+        if (iid == symbols.NO_SYM) { return symbols.NO_SYM; }
+        if (impl_target_matches(chk: chk, imp: &chk.prog.impls.as_slice()[USize(value: iid)], target_ty: target_ty)) {
+            return iid;
+        }
+    }
+    return symbols.NO_SYM;
+}
+
+function search_impl_chain_for_method(
+    chk: *const checker.Checker,
+    chain_head: UInt32,
+    target_ty: UInt32,
+    method_name: UInt32,
+): option.Option<UInt32> {
+    var cur = chain_head;
+    for (true) {
+        const iid = pop_matching_chain_impl_id(chk: chk, cur: &cur, target_ty: target_ty);
+        if (iid == symbols.NO_SYM) { return .None; }
+        if let .Some(fid) = find_method_in_impl(chk: chk, imp: &chk.prog.impls.as_slice()[USize(value: iid)], method_name: method_name) {
+            return .Some(fid);
+        }
+    }
+    return .None;
+}
+
+/// $O(1)$ `ImplIndex`-backed method lookup (inherent head -> inherent blanket -> trait head -> trait blanket).
+public function lookup_method(chk: *const checker.Checker, target_ty: UInt32, method_name: UInt32): option.Option<UInt32> {
+    const heads: [4usize]UInt32 = [4usize]UInt32{
+        chk.prog.inherent_impl_chain_head(target_ty: target_ty),
+        chk.prog.inherent_blanket_chain_head(),
+        chk.prog.any_trait_impl_chain_head(target_ty: target_ty),
+        chk.prog.any_trait_blanket_chain_head(),
+    };
+    var i = 0usize;
+    for (i < 4usize) {
+        if let .Some(fid) = search_impl_chain_for_method(chk: chk, chain_head: heads[i], target_ty: target_ty, method_name: method_name) {
+            return .Some(fid);
+        }
+        i++;
+    }
+    return .None;
+}
+
+/// Looks up `implement From<src_err> for dst_err` via `ImplIndex` for `?` error conversion.
+public function lookup_from_conv_method(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    dst_err: UInt32,
+    src_err: UInt32,
+): result.Result<option.Option<UInt32>, mem.AllocError> {
+    const from_tr_nm = chk.interner.intern(alloc: alloc, s: "From")?;
+    const from_fn_nm = chk.interner.intern(alloc: alloc, s: "from")?;
+    const tsym = switch (chk.prog.lookup(scope_id: chk.prog.universe_scope, name: from_tr_nm)) {
+        case .Some(s): s
+        case .None: { return .Ok(.None); }
+    };
+    const td_id = chk.prog.symbols.as_slice()[USize(value: tsym)].def_id;
+    var cur = chk.prog.trait_impl_chain_head(trait_def_id: td_id, target_ty: dst_err);
+    for (true) {
+        const iid = pop_chain_impl_id(chk: chk, cur: &cur);
+        if (iid == symbols.NO_SYM) { break; }
+        const imp = &chk.prog.impls.as_slice()[USize(value: iid)];
+        if (impl_target_matches(chk: chk, imp: imp, target_ty: dst_err)) {
+            const targs = chk.prog.u32_slice(r: imp.trait_type_args);
+            const arg_ok = len(value: targs) == 0usize || elem_matches_or_tparam(chk: chk, e1: src_err, e2: targs[0usize]);
+            if (arg_ok) {
+                if let .Some(fid) = find_method_in_impl(chk: chk, imp: imp, method_name: from_fn_nm) {
+                    return .Ok(.Some(fid));
+                }
+            }
+        }
+    }
+    return .Ok(.None);
+}
+
+function supertrait_reachable(
+    chk: *const checker.Checker,
+    cur: UInt32,
+    want_td: UInt32,
+    depth: USize,
+    max_depth: USize,
+    on_limit: Bool,
+): Bool {
+    if (depth >= max_depth) { return on_limit; }
+    if (USize(value: cur) >= chk.prog.traits.len()) { return false; }
+    for (sup in chk.prog.u32_slice(r: chk.prog.traits.as_slice()[USize(value: cur)].super_traits)) {
+        if (sup == want_td || supertrait_reachable(chk: chk, cur: sup, want_td: want_td, depth: depth + 1usize, max_depth: max_depth, on_limit: on_limit)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+public function is_supertrait_of(chk: *const checker.Checker, sub_td: UInt32, want_td: UInt32, depth: USize): Bool {
+    return supertrait_reachable(chk: chk, cur: sub_td, want_td: want_td, depth: depth, max_depth: 32usize, on_limit: false);
+}
+
+function find_matching_impl_id_in_chain(chk: *const checker.Checker, chain_head: UInt32, ty: UInt32): UInt32 {
+    var cur = chain_head;
+    return pop_matching_chain_impl_id(chk: chk, cur: &cur, target_ty: ty);
+}
+
+public function type_has_direct_trait_impl(chk: *const checker.Checker, ty: UInt32, trait_def_id: UInt32): Bool {
+    if (ty == types.TY_INVALID || trait_def_id == symbols.NO_SYM) { return true; }
+    if (find_matching_impl_id_in_chain(chk: chk, chain_head: chk.prog.trait_impl_chain_head(trait_def_id: trait_def_id, target_ty: ty), ty: ty) != symbols.NO_SYM) {
+        return true;
+    }
+    return find_matching_impl_id_in_chain(chk: chk, chain_head: chk.prog.trait_blanket_chain_head(trait_def_id: trait_def_id), ty: ty) != symbols.NO_SYM;
+}
+
+/// $O(1)$ `ImplIndex`-backed `T: Trait` predicate.
+public function type_implements_trait(chk: *const checker.Checker, ty: UInt32, trait_def_id: UInt32): Bool {
+    if (type_has_direct_trait_impl(chk: chk, ty: ty, trait_def_id: trait_def_id)) {
+        return true;
+    }
+    var cur = chk.prog.any_trait_impl_chain_head(target_ty: ty);
+    for (true) {
+        const matched_iid = pop_matching_chain_impl_id(chk: chk, cur: &cur, target_ty: ty);
+        if (matched_iid == symbols.NO_SYM) { return false; }
+        const sub_td = chk.prog.impls.as_slice()[USize(value: matched_iid)].trait_def_id;
+        if (is_supertrait_of(chk: chk, sub_td: sub_td, want_td: trait_def_id, depth: 0usize)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function has_valid_mod_ast(chk: *const checker.Checker, mod_id: UInt32): Bool {
+    return USize(value: mod_id) < chk.prog.modules.len() && chk.prog.modules.as_slice()[USize(value: mod_id)].has_ast;
+}
+
+function mod_ast_ref(chk: *const checker.Checker, mod_id: UInt32): *const tmz_front.ast.FileAst {
+    return &chk.prog.modules.as_slice()[USize(value: mod_id)].ast;
+}
+
+type FuncAstParts struct {
+    tps: tmz_front.ast.IdxRange
+    fps: tmz_front.ast.IdxRange
+    frt: UInt32
+    wps: tmz_front.ast.IdxRange
+}
+
+function empty_func_ast_parts(): FuncAstParts {
+    const er = tmz_front.ast.IdxRange.empty();
+    return FuncAstParts(tps: er, fps: er, frt: tmz_front.ast.NO_IDX, wps: er);
+}
+
+function func_ast_parts(chk: *const checker.Checker, fd: *const symbols.FuncDef, out: *FuncAstParts): Bool {
+    const d_idx = fd.ast_decl_idx;
+    if (d_idx == tmz_front.ast.NO_IDX || (d_idx & 0x80000000u32) != 0u32) { return false; }
+    if (has_valid_mod_ast(chk: chk, mod_id: fd.mod_id)) {
+        const mast = mod_ast_ref(chk: chk, mod_id: fd.mod_id);
+        if (USize(value: d_idx) < mast.decls.len()) {
+            const fdecl = mast.decls.as_slice()[USize(value: d_idx)];
+            if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: tps, params: fps, ret_type: frt, where_preds: wps, body: _) = fdecl.kind {
+                out.* = FuncAstParts(tps: tps, fps: fps, frt: frt, wps: wps);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function single_named_bound_ident(ast: *const tmz_front.ast.FileAst, bounds: tmz_front.ast.IdxRange, idx: USize): UInt32 {
+    const tb = ast.trait_bounds.as_slice()[USize(value: bounds.start) + idx];
+    if let .Named(path: pr, type_args: _, assoc_bindings: _) = ast.types.as_slice()[USize(value: tb.ty)].kind {
+        if (pr.count == 1u32) {
+            return ast.idx_pool.as_slice()[USize(value: pr.start)];
+        }
+    }
+    return tmz_core.intern.STR_EMPTY;
+}
+
+function type_expr_range_mentions_self(
+    chk: *const checker.Checker,
+    mod_id: UInt32,
+    mast: *const tmz_front.ast.FileAst,
+    r: tmz_front.ast.IdxRange,
+    depth: USize,
+): Bool {
+    const st = USize(value: r.start);
+    for (sub_ty in mast.idx_pool.as_slice()[st:st + USize(value: r.count)]) {
+        if (type_expr_mentions_self(chk: chk, mod_id: mod_id, ty_idx: sub_ty, depth: depth)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function type_expr_mentions_self(chk: *const checker.Checker, mod_id: UInt32, ty_idx: UInt32, depth: USize): Bool {
+    if (ty_idx == tmz_front.ast.NO_IDX || depth >= 32usize || !has_valid_mod_ast(chk: chk, mod_id: mod_id)) { return false; }
+    const mast = &chk.prog.modules.as_slice()[USize(value: mod_id)].ast;
+    if (USize(value: ty_idx) >= mast.types.len()) { return false; }
+    const te = mast.types.as_slice()[USize(value: ty_idx)];
+    switch (te.kind) {
+        case .Named(path: pr, type_args: tar, assoc_bindings: _): {
+            if (pr.count == 1u32 && chk.interner.get(id: mast.idx_pool.as_slice()[USize(value: pr.start)]) == "Self") {
+                return true;
+            }
+            return type_expr_range_mentions_self(chk: chk, mod_id: mod_id, mast: mast, r: tar, depth: depth + 1usize);
+        }
+        case .Pointer(elem: e, is_const: _), .MultiPointer(elem: e, is_const: _), .Slice(elem: e, is_const: _),
+             .Array(len_expr: _, elem: e), .Capturing(base: e, caps: _), .DynTrait(inner: e): {
+            return type_expr_mentions_self(chk: chk, mod_id: mod_id, ty_idx: e, depth: depth + 1usize);
+        }
+        case .Tuple(elems: er): {
+            return type_expr_range_mentions_self(chk: chk, mod_id: mod_id, mast: mast, r: er, depth: depth + 1usize);
+        }
+        case .Func(params: pr, ret: rt): {
+            var i = 0usize;
+            for (i < USize(value: pr.count)) {
+                const p = mast.params.as_slice()[USize(value: pr.start) + i];
+                if (type_expr_mentions_self(chk: chk, mod_id: mod_id, ty_idx: p.ty, depth: depth + 1usize)) { return true; }
+                i++;
+            }
+            return type_expr_mentions_self(chk: chk, mod_id: mod_id, ty_idx: rt, depth: depth + 1usize);
+        }
+        default: { return false; }
+    }
+}
+
+function wp_has_sized_bound(chk: *const checker.Checker, mast: *const tmz_front.ast.FileAst, bounds: tmz_front.ast.IdxRange): Bool {
+    var bi = 0usize;
+    for (bi < USize(value: bounds.count)) {
+        const bnm = single_named_bound_ident(ast: mast, bounds: bounds, idx: bi);
+        if (bnm != tmz_core.intern.STR_EMPTY && chk.interner.get(id: bnm) == "Sized") {
+            return true;
+        }
+        bi++;
+    }
+    return false;
+}
+
+function method_has_where_self_sized(chk: *const checker.Checker, mfd: *const symbols.FuncDef): Bool {
+    var parts = empty_func_ast_parts();
+    if (!func_ast_parts(chk: chk, fd: mfd, out: &parts)) { return false; }
+    const mast = mod_ast_ref(chk: chk, mod_id: mfd.mod_id);
+    var wpi = 0usize;
+    for (wpi < USize(value: parts.wps.count)) {
+        const wp = mast.where_preds.as_slice()[USize(value: parts.wps.start) + wpi];
+        if (chk.interner.get(id: wp.target) == "Self" && wp_has_sized_bound(chk: chk, mast: mast, bounds: wp.bounds)) {
+            return true;
+        }
+        wpi++;
+    }
+    return false;
+}
+
+function extract_dyn_self_recv_tparam(chk: *const checker.Checker, ps: []const symbols.ParamInfo): UInt32 {
+    if (len(value: ps) == 0usize) { return types.TY_INVALID; }
+    if let .Pointer(elem: recv_elem, is_const: _) = chk.prog.types.get(id: ps[0usize].ty) {
+        if let .TypeParam(owner_sym: _, index: _, name: rnm, is_const: _) = chk.prog.types.get(id: recv_elem) {
+            if (chk.interner.get(id: rnm) == "Self") { return recv_elem; }
+        }
+    }
+    return types.TY_INVALID;
+}
+
+function func_ast_mentions_self_outside_recv(chk: *const checker.Checker, mfd: *const symbols.FuncDef): Bool {
+    var parts = empty_func_ast_parts();
+    if (func_ast_parts(chk: chk, fd: mfd, out: &parts)) {
+        const pslice = mod_ast_ref(chk: chk, mod_id: mfd.mod_id).params.as_slice();
+        if (type_expr_mentions_self(chk: chk, mod_id: mfd.mod_id, ty_idx: parts.frt, depth: 0usize)) { return true; }
+        var ai = 1usize;
+        for (ai < USize(value: parts.fps.count)) {
+            if (type_expr_mentions_self(chk: chk, mod_id: mfd.mod_id, ty_idx: pslice[USize(value: parts.fps.start) + ai].ty, depth: 0usize)) {
+                return true;
+            }
+            ai++;
+        }
+    }
+    return false;
+}
+
+function is_trait_method_dyn_safe(chk: *const checker.Checker, mfd: *const symbols.FuncDef): Bool {
+    if (method_has_where_self_sized(chk: chk, mfd: mfd)) { return true; }
+    if (mfd.type_params.count > 0u32) { return false; }
+    const ps = chk.prog.params_slice(r: mfd.params);
+    const self_tp = extract_dyn_self_recv_tparam(chk: chk, ps: ps);
+    if (self_tp == types.TY_INVALID) { return false; }
+    if (unify.type_contains_param(ts: &chk.prog.types, haystack: mfd.ret_ty, needle: self_tp)) { return false; }
+    var pi = 1usize;
+    for (pi < len(value: ps)) {
+        if (unify.type_contains_param(ts: &chk.prog.types, haystack: ps[pi].ty, needle: self_tp)) { return false; }
+        pi++;
+    }
+    return !func_ast_mentions_self_outside_recv(chk: chk, mfd: mfd);
+}
+
+public function check_dyn_compatible(chk: *checker.Checker, alloc: mem.Allocator, td_id: UInt32, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    if (USize(value: td_id) >= chk.prog.traits.len()) { return .Ok(()); }
+    const tms = chk.prog.trait_methods(def_id: td_id);
+    var mi = 0usize;
+    for (mi < len(value: tms)) {
+        const mfd = &chk.prog.funcs.as_slice()[USize(value: tms[mi].func_def_id)];
+        if (!is_trait_method_dyn_safe(chk: chk, mfd: mfd)) {
+            _ = chk.bag.error(alloc: alloc, code: "E0343", span: span, message: "trait is not dyn-compatible (object-safe)")?;
+            return .Ok(());
+        }
+        mi++;
+    }
+    return .Ok(());
+}
+
+// --- Rust RFC 2451 Package Orphan Rule (`E0502`) & Unification Coherence (`E0501`) ---
+
+function unwrap_fundamental_ty(ts: *const types.TypeTable, ty: UInt32): UInt32 {
+    var cur = ty;
+    var depth = 0u32;
+    for (depth < 16u32) {
+        switch (ts.get(id: cur)) {
+            case .Pointer(elem: e, is_const: _), .MultiPointer(elem: e, is_const: _): { cur = e; depth++; }
+            default: { return cur; }
+        }
+    }
+    return cur;
+}
+
+function type_defining_package(chk: *const checker.Checker, std_pkg: UInt32, ty: UInt32): UInt32 {
+    switch (chk.prog.types.get(id: ty)) {
+        case .Struct(def_id: d, type_args: _): {
+            return chk.prog.modules.as_slice()[USize(value: chk.prog.structs.as_slice()[USize(value: d)].mod_id)].package_name_id;
+        }
+        case .Enum(def_id: d, type_args: _): {
+            return chk.prog.modules.as_slice()[USize(value: chk.prog.enums.as_slice()[USize(value: d)].mod_id)].package_name_id;
+        }
+        case .Distinct(def_id: sym_id, underlying: _, type_args: _): {
+            return chk.prog.modules.as_slice()[USize(value: chk.prog.symbols.as_slice()[USize(value: sym_id)].mod_id)].package_name_id;
+        }
+        case .DynTrait(trait_def: td, type_args: _), .Trait(def_id: td, type_args: _): {
+            return chk.prog.modules.as_slice()[USize(value: chk.prog.traits.as_slice()[USize(value: td)].mod_id)].package_name_id;
+        }
+        default: { return std_pkg; }
+    }
+}
+
+function check_impl_orphan_rule(chk: *checker.Checker, alloc: mem.Allocator, imp: *const symbols.ImplDef, std_pkg: UInt32): result.Result<Void, mem.AllocError> {
+    if (imp.target_ty == types.TY_INVALID) { return .Ok(()); }
+    const imp_pkg = chk.prog.modules.as_slice()[USize(value: imp.mod_id)].package_name_id;
+    if (imp_pkg == tmz_core.intern.STR_EMPTY) { return .Ok(()); }
+
+    if (!imp.is_trait_impl) {
+        const core_t = unwrap_fundamental_ty(ts: &chk.prog.types, ty: imp.target_ty);
+        if (is_tparam_ty(chk: chk, ty: core_t)) {
+            _ = chk.bag.error(alloc: alloc, code: "E0502", span: imp.span, message: "cannot define inherent `implement` block on bare generic type parameter")?;
+            return .Ok(());
+        }
+        if (type_defining_package(chk: chk, std_pkg: std_pkg, ty: core_t) != imp_pkg) {
+            _ = chk.bag.error(alloc: alloc, code: "E0502", span: imp.span, message: "cannot define inherent `implement` on a type defined outside the current package")?;
+        }
+        return .Ok(());
+    }
+
+    if (imp.trait_def_id == symbols.NO_SYM || USize(value: imp.trait_def_id) >= chk.prog.traits.len()) {
+        return .Ok(());
+    }
+    const tr_mod = chk.prog.traits.as_slice()[USize(value: imp.trait_def_id)].mod_id;
+    if (chk.prog.modules.as_slice()[USize(value: tr_mod)].package_name_id == imp_pkg) { return .Ok(()); }
+
+    const targs = chk.prog.u32_slice(r: imp.trait_type_args);
+    var pos = 0usize;
+    const total = 1usize + len(value: targs);
+    for (pos < total) {
+        const raw_ty = if (pos == 0usize) { imp.target_ty } else { targs[pos - 1usize] };
+        const un_ty = unwrap_fundamental_ty(ts: &chk.prog.types, ty: raw_ty);
+        if (is_tparam_ty(chk: chk, ty: un_ty)) {
+            _ = chk.bag.error(alloc: alloc, code: "E0502", span: imp.span, message: "orphan trait implementation: uncovered type parameter appears before any local type")?;
+            return .Ok(());
+        }
+        if (type_defining_package(chk: chk, std_pkg: std_pkg, ty: un_ty) == imp_pkg) {
+            return .Ok(());
+        }
+        pos++;
+    }
+    _ = chk.bag.error(alloc: alloc, code: "E0502", span: imp.span, message: "orphan trait implementation: neither trait nor target type is defined in the current package")?;
+    return .Ok(());
+}
+
+function two_impls_overlap(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    ia: *const symbols.ImplDef,
+    ib: *const symbols.ImplDef,
+): result.Result<Bool, mem.AllocError> {
+    if (ia.target_ty == types.TY_INVALID || ib.target_ty == types.TY_INVALID) { return .Ok(false); }
+    var tp_a = clone_u32s(alloc: alloc, slice: chk.prog.types.pool_slice(r: ia.type_params))?;
+    defer tp_a.deinit(alloc: alloc);
+    var tp_b = clone_u32s(alloc: alloc, slice: chk.prog.types.pool_slice(r: ib.type_params))?;
+    defer tp_b.deinit(alloc: alloc);
+    var ta_a = clone_u32s(alloc: alloc, slice: chk.prog.u32_slice(r: ia.trait_type_args))?;
+    defer ta_a.deinit(alloc: alloc);
+    var ta_b = clone_u32s(alloc: alloc, slice: chk.prog.u32_slice(r: ib.trait_type_args))?;
+    defer ta_b.deinit(alloc: alloc);
+    return unify.impl_headers_overlap(
+        alloc: alloc, ts: &chk.prog.types,
+        tp_a: tp_a.as_slice(), target_a: ia.target_ty, trait_args_a: ta_a.as_slice(),
+        tp_b: tp_b.as_slice(), target_b: ib.target_ty, trait_args_b: ta_b.as_slice(),
+    );
+}
+
+function check_trait_coherence(chk: *checker.Checker, alloc: mem.Allocator, td_id: UInt32): result.Result<Void, mem.AllocError> {
+    var impl_ids = collections.vec_empty<UInt32>();
+    defer impl_ids.deinit(alloc: alloc);
+    var cur = chk.prog.trait_all_chain_head(trait_def_id: td_id);
+    for (cur != symbols.NO_SYM && USize(value: cur) < chk.prog.impl_chain_pool.len()) {
+        const node = chk.prog.impl_chain_pool.as_slice()[USize(value: cur)];
+        _ = impl_ids.push(alloc: alloc, value: node.impl_id)?;
+        cur = node.next;
+    }
+
+    var i = 0usize;
+    for (i < impl_ids.len()) {
+        const ia = chk.prog.impls.as_slice()[USize(value: impl_ids.as_slice()[i])];
+        var j = 0usize;
+        for (j < i) {
+            const ib = chk.prog.impls.as_slice()[USize(value: impl_ids.as_slice()[j])];
+            if (two_impls_overlap(chk: chk, alloc: alloc, ia: &ia, ib: &ib)?) {
+                const didx = chk.bag.error(alloc: alloc, code: "E0501", span: ia.span, message: "conflicting or duplicate trait implementation")?;
+                if (ib.span.is_valid()) {
+                    chk.bag.add_label(alloc: alloc, diag_idx: didx, span: ib.span, message: "conflicting implementation here", is_primary: false)?;
+                }
+                break;
+            }
+            j++;
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function find_trait_self_tparam(chk: *const checker.Checker, trait_sym_id: UInt32): UInt32 {
+    if let .Some(snm) = chk.interner.lookup(s: "Self") {
+        var tid = 20u32;
+        for (USize(value: tid) < chk.prog.types.defs.len()) {
+            if let .TypeParam(owner_sym: ow, index: idx, name: nm, is_const: _) = chk.prog.types.get(id: tid) {
+                if (ow == trait_sym_id && idx == 0x7fffu16 && nm == snm) { return tid; }
+            }
+            tid++;
+        }
+    }
+    return types.TY_INVALID;
+}
+
+function append_matched_assoc_subst(
+    alloc: mem.Allocator,
+    req_names: []const UInt32,
+    req_tparams: []const UInt32,
+    got_names: []const UInt32,
+    got_tys: []const UInt32,
+    sub_p: *collections.Vec<UInt32>,
+    sub_a: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var ak = 0usize;
+    for (ak < len(value: req_names) && ak < len(value: req_tparams)) {
+        var gi = 0usize;
+        for (gi < len(value: got_names) && gi < len(value: got_tys)) {
+            if (got_names[gi] == req_names[ak]) {
+                _ = sub_p.push(alloc: alloc, value: req_tparams[ak])?;
+                _ = sub_a.push(alloc: alloc, value: got_tys[gi])?;
+                break;
+            }
+            gi++;
+        }
+        ak++;
+    }
+    return .Ok(());
+}
+
+function verify_impl_assoc_type_names(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    span: tmz_core.source.Span,
+    req_assocs: []const UInt32,
+    got_assocs: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    for (req in req_assocs) {
+        if (!u32_slice_contains(s: got_assocs, val: req)) {
+            _ = chk.bag.error(alloc: alloc, code: "E0501", span: span, message: "missing required associated type in trait implementation")?;
+        }
+    }
+    for (got in got_assocs) {
+        if (!u32_slice_contains(s: req_assocs, val: got)) {
+            _ = chk.bag.error(alloc: alloc, code: "E0501", span: span, message: "associated type is not a member of target trait")?;
+        }
+    }
+    return .Ok(());
+}
+
+function verify_single_trait_impl(chk: *checker.Checker, alloc: mem.Allocator, imp_idx: USize): result.Result<Void, mem.AllocError> {
+    const imp = chk.prog.impls.as_slice()[imp_idx];
+    const tdef = chk.prog.traits.as_slice()[USize(value: imp.trait_def_id)];
+    if (tdef.is_unsafe && !imp.is_unsafe) {
+        _ = chk.bag.error(alloc: alloc, code: "E0360", span: imp.span, message: "implementing an `unsafe trait` requires `implement unsafe`")?;
+    } else if (!tdef.is_unsafe && imp.is_unsafe) {
+        _ = chk.bag.error(alloc: alloc, code: "E0360", span: imp.span, message: "cannot use `implement unsafe` on a safe trait")?;
+    }
+
+    const req_assocs = chk.prog.u32_slice(r: tdef.assoc_names);
+    const got_assocs = chk.prog.u32_slice(r: imp.assoc_names);
+    verify_impl_assoc_type_names(chk: chk, alloc: alloc, span: imp.span, req_assocs: req_assocs, got_assocs: got_assocs)?;
+
+    var sub_p = collections.vec_empty<UInt32>();
+    defer sub_p.deinit(alloc: alloc);
+    var sub_a = collections.vec_empty<UInt32>();
+    defer sub_a.deinit(alloc: alloc);
+    const self_tp = find_trait_self_tparam(chk: chk, trait_sym_id: tdef.sym_id);
+    if (self_tp != types.TY_INVALID) {
+        _ = sub_p.push(alloc: alloc, value: self_tp)?;
+        _ = sub_a.push(alloc: alloc, value: imp.target_ty)?;
+    }
+    const t_tps = chk.prog.types.pool_slice(r: tdef.type_params);
+    const i_tas = chk.prog.u32_slice(r: imp.trait_type_args);
+    var k = 0usize;
+    for (k < len(value: t_tps) && k < len(value: i_tas)) {
+        _ = sub_p.push(alloc: alloc, value: t_tps[k])?;
+        _ = sub_a.push(alloc: alloc, value: i_tas[k])?;
+        k++;
+    }
+    append_matched_assoc_subst(
+        alloc: alloc,
+        req_names: req_assocs,
+        req_tparams: chk.prog.u32_slice(r: tdef.assoc_tparams),
+        got_names: got_assocs,
+        got_tys: chk.prog.u32_slice(r: imp.assoc_types),
+        sub_p: &sub_p,
+        sub_a: &sub_a,
+    )?;
+    bind_supertrait_assoc_subst(chk: chk, alloc: alloc, tdef: &tdef, target_ty: imp.target_ty, sub_p: &sub_p, sub_a: &sub_a)?;
+    verify_impl_methods_against_trait(chk: chk, alloc: alloc, imp: &imp, tdef: &tdef, sub_p: sub_p.as_slice(), sub_a: sub_a.as_slice())?;
+
+    for (sup_td in chk.prog.u32_slice(r: tdef.super_traits)) {
+        if (!type_has_direct_trait_impl(chk: chk, ty: imp.target_ty, trait_def_id: sup_td)) {
+            _ = chk.bag.error(alloc: alloc, code: "E0320", span: imp.span, message: "missing supertrait implementation for trait bound")?;
+        }
+    }
+    return .Ok(());
+}
+
+function bind_supertrait_assoc_subst(
+    chk: *const checker.Checker,
+    alloc: mem.Allocator,
+    tdef: *const symbols.TraitDef,
+    target_ty: UInt32,
+    sub_p: *collections.Vec<UInt32>,
+    sub_a: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    for (sup_td in chk.prog.u32_slice(r: tdef.super_traits)) {
+        const sup_def = &chk.prog.traits.as_slice()[USize(value: sup_td)];
+        const sup_self = find_trait_self_tparam(chk: chk, trait_sym_id: sup_def.sym_id);
+        if (sup_self != types.TY_INVALID) {
+            _ = sub_p.push(alloc: alloc, value: sup_self)?;
+            _ = sub_a.push(alloc: alloc, value: target_ty)?;
+        }
+        const head = chk.prog.trait_impl_chain_head(trait_def_id: sup_td, target_ty: target_ty);
+        const siid = find_matching_impl_id_in_chain(chk: chk, chain_head: head, ty: target_ty);
+        if (siid != symbols.NO_SYM) {
+            const simp = &chk.prog.impls.as_slice()[USize(value: siid)];
+            append_matched_assoc_subst(
+                alloc: alloc,
+                req_names: chk.prog.u32_slice(r: sup_def.assoc_names),
+                req_tparams: chk.prog.u32_slice(r: sup_def.assoc_tparams),
+                got_names: chk.prog.u32_slice(r: simp.assoc_names),
+                got_tys: chk.prog.u32_slice(r: simp.assoc_types),
+                sub_p: sub_p,
+                sub_a: sub_a,
+            )?;
+        }
+    }
+    return .Ok(());
+}
+
+function is_inherited_supertrait_method(chk: *const checker.Checker, tdef: *const symbols.TraitDef, mname: UInt32): Bool {
+    for (sup_td in chk.prog.u32_slice(r: tdef.super_traits)) {
+        for (stm in chk.prog.trait_methods(def_id: sup_td)) {
+            if (stm.name == mname) { return true; }
+        }
+    }
+    return false;
+}
+
+function verify_impl_methods_against_trait(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    imp: *const symbols.ImplDef,
+    tdef: *const symbols.TraitDef,
+    sub_p: []const UInt32,
+    sub_a: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    const tms = chk.prog.trait_methods(def_id: imp.trait_def_id);
+    const ims = chk.prog.u32_slice(r: imp.methods);
+
+    for (tm in tms) {
+        const found_fdef = find_method_in_impl(chk: chk, imp: imp, method_name: tm.name).unwrap_or(fallback: symbols.NO_SYM);
+        if (found_fdef == symbols.NO_SYM) {
+            if (!tm.has_default && !is_inherited_supertrait_method(chk: chk, tdef: tdef, mname: tm.name)) {
+                _ = chk.bag.error(alloc: alloc, code: "E0501", span: imp.span, message: "missing required trait method in implementation")?;
+            }
+        } else {
+            verify_one_trait_method_sig(chk: chk, alloc: alloc, tm_fdef: tm.func_def_id, tm_ret_ov: tm.ret_ty_override, im_fdef: found_fdef, sub_p: sub_p, sub_a: sub_a)?;
+        }
+    }
+
+    for (im_id in ims) {
+        const im_fd = chk.prog.funcs.as_slice()[USize(value: im_id)];
+        var in_trait = false;
+        for (tm in tms) {
+            if (tm.name == im_fd.name) { in_trait = true; break; }
+        }
+        if (!in_trait) {
+            const msp = chk.prog.symbols.as_slice()[USize(value: im_fd.sym_id)].span;
+            _ = chk.bag.error(alloc: alloc, code: "E0501", span: msp, message: "method is not a member of implemented trait")?;
+        }
+    }
+    return .Ok(());
+}
+
+function subst_sig_ty_mismatches(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    raw_ty: UInt32,
+    got_ty: UInt32,
+    all_p: []const UInt32,
+    all_a: []const UInt32,
+): result.Result<Bool, mem.AllocError> {
+    const exp_ty = chk.prog.types.subst(alloc: alloc, ty: raw_ty, param_ids: all_p, arg_ids: all_a)?;
+    if (exp_ty == types.TY_INVALID || got_ty == types.TY_INVALID || exp_ty == got_ty) {
+        return .Ok(false);
+    }
+    if let .Pointer(elem: pe, is_const: true) = chk.prog.types.get(id: exp_ty) {
+        if (pe == got_ty) { return .Ok(false); }
+    }
+    return .Ok(!is_tparam_ty(chk: chk, ty: exp_ty));
+}
+
+function verify_one_trait_method_sig(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    tm_fdef: UInt32,
+    tm_ret_ov: UInt32,
+    im_fdef: UInt32,
+    sub_p: []const UInt32,
+    sub_a: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    const tf = chk.prog.funcs.as_slice()[USize(value: tm_fdef)];
+    const imf = chk.prog.funcs.as_slice()[USize(value: im_fdef)];
+    const msp = chk.prog.symbols.as_slice()[USize(value: imf.sym_id)].span;
+
+    if (tf.params.count != imf.params.count || tf.type_params.count != imf.type_params.count) {
+        _ = chk.bag.error(alloc: alloc, code: "E0501", span: msp, message: "trait method implementation parameter or generic arity mismatch")?;
+        return .Ok(());
+    }
+    if (tf.is_const_fn && !imf.is_const_fn) {
+        _ = chk.bag.error(alloc: alloc, code: "E0501", span: msp, message: "trait requires `const function` implementation")?;
+    }
+    if (!tf.is_unsafe && imf.is_unsafe) {
+        _ = chk.bag.error(alloc: alloc, code: "E0501", span: msp, message: "cannot implement safe trait method as `unsafe function`")?;
+    }
+
+    var all_p = clone_u32s(alloc: alloc, slice: sub_p)?;
+    defer all_p.deinit(alloc: alloc);
+    var all_a = clone_u32s(alloc: alloc, slice: sub_a)?;
+    defer all_a.deinit(alloc: alloc);
+    _ = all_p.extend_from_slice(alloc: alloc, slice: chk.prog.types.pool_slice(r: tf.type_params))?;
+    _ = all_a.extend_from_slice(alloc: alloc, slice: chk.prog.types.pool_slice(r: imf.type_params))?;
+
+    var pi = 0usize;
+    for (pi < USize(value: tf.params.count)) {
+        const tp_ty = chk.prog.param_pool.as_slice()[USize(value: tf.params.start) + pi].ty;
+        const ip_ty = chk.prog.param_pool.as_slice()[USize(value: imf.params.start) + pi].ty;
+        if (subst_sig_ty_mismatches(chk: chk, alloc: alloc, raw_ty: tp_ty, got_ty: ip_ty, all_p: all_p.as_slice(), all_a: all_a.as_slice())?) {
+            _ = chk.bag.error(alloc: alloc, code: "E0501", span: msp, message: "trait method implementation parameter type mismatch")?;
+            return .Ok(());
+        }
+        pi++;
+    }
+    const raw_tret = if (tm_ret_ov != types.TY_INVALID) { tm_ret_ov } else { tf.ret_ty };
+    if (subst_sig_ty_mismatches(chk: chk, alloc: alloc, raw_ty: raw_tret, got_ty: imf.ret_ty, all_p: all_p.as_slice(), all_a: all_a.as_slice())?) {
+        _ = chk.bag.error(alloc: alloc, code: "E0501", span: msp, message: "trait method implementation return type mismatch")?;
+    }
+    return .Ok(());
+}
+
+function has_supertrait_cycle(chk: *const checker.Checker, td_id: UInt32, cur: UInt32, depth: USize): Bool {
+    return supertrait_reachable(chk: chk, cur: cur, want_td: td_id, depth: depth, max_depth: 64usize, on_limit: true);
+}
+
+public function verify_all_traits_and_impls(chk: *checker.Checker, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+    const std_pkg = chk.interner.intern(alloc: alloc, s: "std")?;
+    var ti = 0usize;
+    for (ti < chk.prog.traits.len()) {
+        const td_id = UInt32.truncate(value: ti);
+        if (has_supertrait_cycle(chk: chk, td_id: td_id, cur: td_id, depth: 0usize)) {
+            const sym_id = chk.prog.traits.as_slice()[ti].sym_id;
+            const sp = chk.prog.symbols.as_slice()[USize(value: sym_id)].span;
+            _ = chk.bag.error(alloc: alloc, code: "E0320", span: sp, message: "cyclic supertrait bound detected")?;
+        }
+        check_trait_coherence(chk: chk, alloc: alloc, td_id: td_id)?;
+        ti++;
+    }
+
+    var ii = 0usize;
+    for (ii < chk.prog.impls.len()) {
+        const imp = chk.prog.impls.as_slice()[ii];
+        check_impl_orphan_rule(chk: chk, alloc: alloc, imp: &imp, std_pkg: std_pkg)?;
+        if (imp.is_trait_impl && imp.trait_def_id != symbols.NO_SYM && USize(value: imp.trait_def_id) < chk.prog.traits.len()) {
+            verify_single_trait_impl(chk: chk, alloc: alloc, imp_idx: ii)?;
+        }
+        ii++;
+    }
+    return .Ok(());
+}
+
+// --- `Send` / `Sync` & Generic Trait Bound Verification (`E0319`) ---
+
+function has_explicit_marker_impl(chk: *const checker.Checker, ty: UInt32, trait_name: []const Byte): Bool {
+    if let .Some(tn_id) = chk.interner.lookup(s: trait_name) {
+        if let .Some(tsym) = chk.prog.lookup(scope_id: chk.prog.universe_scope, name: tn_id) {
+            const td_id = chk.prog.symbols.as_slice()[USize(value: tsym)].def_id;
+            return type_implements_trait(chk: chk, ty: ty, trait_def_id: td_id);
+        }
+    }
+    return false;
+}
+
+public function is_type_send_sync(chk: *checker.Checker, alloc: mem.Allocator, ty: UInt32, want_sync: Bool, depth: UInt32): result.Result<Bool, mem.AllocError> {
+    if (depth > 16u32) { return .Ok(false); }
+    if (ty == types.TY_INVALID) { return .Ok(true); }
+    const tname = if (want_sync) { "Sync" } else { "Send" };
+    if (has_explicit_marker_impl(chk: chk, ty: ty, trait_name: tname)) { return .Ok(true); }
+    switch (chk.prog.types.get(id: ty)) {
+        case .Pointer(_, _), .MultiPointer(_, _), .DynTrait(_, _), .Func(_, _, _, _): { return .Ok(false); }
+        case .Slice(elem: e, is_const: _), .Array(elem: e, length: _), .Distinct(def_id: _, underlying: e, type_args: _): {
+            return is_type_send_sync(chk: chk, alloc: alloc, ty: e, want_sync: want_sync, depth: depth + 1u32);
+        }
+        case .Tuple(elems: er): {
+            var i = 0usize;
+            for (i < USize(value: er.count)) {
+                const et = chk.prog.types.type_pool.as_slice()[USize(value: er.start) + i];
+                if (!is_type_send_sync(chk: chk, alloc: alloc, ty: et, want_sync: want_sync, depth: depth + 1u32)?) { return .Ok(false); }
+                i++;
+            }
+            return .Ok(true);
+        }
+        case .Struct(def_id: sdid, type_args: star): {
+            return is_struct_send_sync(chk: chk, alloc: alloc, sdid: sdid, star: star, want_sync: want_sync, depth: depth);
+        }
+        case .Enum(def_id: edid, type_args: etar): {
+            return is_enum_send_sync(chk: chk, alloc: alloc, edid: edid, etar: etar, want_sync: want_sync, depth: depth);
+        }
+        default: { return .Ok(true); }
+    }
+}
+
+function are_subst_fields_send_sync(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    fr: tmz_front.ast.IdxRange,
+    tp_r: tmz_front.ast.IdxRange,
+    ta_r: tmz_front.ast.IdxRange,
+    want_sync: Bool,
+    next_depth: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    var tp_ids = clone_u32s(alloc: alloc, slice: chk.prog.types.pool_slice(r: tp_r))?;
+    defer tp_ids.deinit(alloc: alloc);
+    var ta_ids = clone_u32s(alloc: alloc, slice: chk.prog.types.pool_slice(r: ta_r))?;
+    defer ta_ids.deinit(alloc: alloc);
+    var fi = 0usize;
+    for (fi < USize(value: fr.count)) {
+        const raw_ft = chk.prog.field_pool.as_slice()[USize(value: fr.start) + fi].ty;
+        const ft = chk.prog.types.subst(alloc: alloc, ty: raw_ft, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())?;
+        if (!is_type_send_sync(chk: chk, alloc: alloc, ty: ft, want_sync: want_sync, depth: next_depth)?) {
+            return .Ok(false);
+        }
+        fi++;
+    }
+    return .Ok(true);
+}
+
+function is_struct_send_sync(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    sdid: UInt32,
+    star: tmz_front.ast.IdxRange,
+    want_sync: Bool,
+    depth: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    if (sdid == chk.prog.unsafe_cell_struct_def) {
+        if (want_sync) { return .Ok(false); }
+        if (star.count >= 1u32) {
+            return is_type_send_sync(chk: chk, alloc: alloc, ty: chk.prog.types.type_pool.as_slice()[USize(value: star.start)], want_sync: false, depth: depth + 1u32);
+        }
+        return .Ok(true);
+    }
+    const sd = chk.prog.structs.as_slice()[USize(value: sdid)];
+    return are_subst_fields_send_sync(chk: chk, alloc: alloc, fr: sd.fields, tp_r: sd.type_params, ta_r: star, want_sync: want_sync, next_depth: depth + 1u32);
+}
+
+function is_enum_send_sync(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    edid: UInt32,
+    etar: tmz_front.ast.IdxRange,
+    want_sync: Bool,
+    depth: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    const ed = chk.prog.enums.as_slice()[USize(value: edid)];
+    var vi = 0usize;
+    for (vi < USize(value: ed.variants.count)) {
+        const fr = chk.prog.variant_pool.as_slice()[USize(value: ed.variants.start) + vi].fields;
+        if (!are_subst_fields_send_sync(chk: chk, alloc: alloc, fr: fr, tp_r: ed.type_params, ta_r: etar, want_sync: want_sync, next_depth: depth + 1u32)?) {
+            return .Ok(false);
+        }
+        vi++;
+    }
+    return .Ok(true);
+}
+
+function is_prim_ord_eq_satisfied(chk: *const checker.Checker, bnm: []const Byte, arg_ty: UInt32): Bool {
+    if (bnm != "Ord" && bnm != "PartialOrd" && bnm != "Eq" && bnm != "PartialEq") {
+        return false;
+    }
+    const tk = chk.prog.types.get(id: arg_ty);
+    return (tk is .Bool) || (tk is .Int(_, _, _)) || (tk is .Float(_)) || (tk is .Slice(_, _));
+}
+
+function check_single_named_bound(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    fmod: UInt32,
+    arg_ty: UInt32,
+    bname_id: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const bnm = chk.interner.get(id: bname_id);
+    if (bnm == "Send") {
+        if (!is_type_send_sync(chk: chk, alloc: alloc, ty: arg_ty, want_sync: false, depth: 0u32)?) {
+            _ = chk.bag.error(alloc: alloc, code: "E0319", span: span, message: "type does not satisfy `Send` bound")?;
+        }
+        return .Ok(());
+    }
+    if (bnm == "Sync") {
+        if (!is_type_send_sync(chk: chk, alloc: alloc, ty: arg_ty, want_sync: true, depth: 0u32)?) {
+            _ = chk.bag.error(alloc: alloc, code: "E0319", span: span, message: "type does not satisfy `Sync` bound")?;
+        }
+        return .Ok(());
+    }
+    if (bnm == "Sized" || bnm == "Copy" || is_prim_ord_eq_satisfied(chk: chk, bnm: bnm, arg_ty: arg_ty)) {
+        return .Ok(());
+    }
+    const fscope = chk.prog.modules.as_slice()[USize(value: fmod)].scope_id;
+    if let .Some(tsym) = chk.prog.lookup(scope_id: fscope, name: bname_id) {
+        const ts = chk.prog.symbols.as_slice()[USize(value: tsym)];
+        if ((ts.kind is .Trait) && ts.def_id != symbols.NO_SYM && !type_implements_trait(chk: chk, ty: arg_ty, trait_def_id: ts.def_id)) {
+            _ = chk.bag.error(alloc: alloc, code: "E0319", span: span, message: "type does not satisfy required trait bound")?;
+        }
+    }
+    return .Ok(());
+}
+
+function check_one_bound_range(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    fmod: UInt32,
+    arg_ty: UInt32,
+    bounds_r: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if (arg_ty == types.TY_INVALID || is_tparam_ty(chk: chk, ty: arg_ty)) {
+        return .Ok(());
+    }
+    var bi = 0usize;
+    for (bi < USize(value: bounds_r.count)) {
+        const bname_id = single_named_bound_ident(ast: &chk.prog.modules.as_slice()[USize(value: fmod)].ast, bounds: bounds_r, idx: bi);
+        if (bname_id != tmz_core.intern.STR_EMPTY) {
+            check_single_named_bound(chk: chk, alloc: alloc, fmod: fmod, arg_ty: arg_ty, bname_id: bname_id, span: span)?;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+public function check_call_trait_bounds(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    fdef_id: UInt32,
+    tp_ids: []const UInt32,
+    ta_ids: []const UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if (len(value: tp_ids) == 0usize || len(value: ta_ids) == 0usize) { return .Ok(()); }
+    const fd = chk.prog.funcs.as_slice()[USize(value: fdef_id)];
+    var parts = empty_func_ast_parts();
+    if (!func_ast_parts(chk: chk, fd: &fd, out: &parts)) { return .Ok(()); }
+    const ast_tps = parts.tps;
+    const ast_wps = parts.wps;
+    const fmod = fd.mod_id;
+    var wpi = 0usize;
+    for (wpi < USize(value: ast_wps.count)) {
+        const wp = chk.prog.modules.as_slice()[USize(value: fmod)].ast.where_preds.as_slice()[USize(value: ast_wps.start) + wpi];
+        var arg_ty = types.TY_INVALID;
+        var k = 0usize;
+        for (k < len(value: tp_ids) && k < len(value: ta_ids)) {
+            if let .TypeParam(owner_sym: _, index: _, name: tpn, is_const: _) = chk.prog.types.get(id: tp_ids[k]) {
+                if (tpn == wp.target) { arg_ty = ta_ids[k]; break; }
+            }
+            k++;
+        }
+        check_one_bound_range(chk: chk, alloc: alloc, fmod: fmod, arg_ty: arg_ty, bounds_r: wp.bounds, span: span)?;
+        wpi++;
+    }
+    var tpi = 0usize;
+    for (tpi < USize(value: ast_tps.count) && tpi < len(value: ta_ids)) {
+        const tp = chk.prog.modules.as_slice()[USize(value: fmod)].ast.type_params.as_slice()[USize(value: ast_tps.start) + tpi];
+        check_one_bound_range(chk: chk, alloc: alloc, fmod: fmod, arg_ty: ta_ids[tpi], bounds_r: tp.bounds, span: span)?;
+        tpi++;
+    }
+    return .Ok(());
+}

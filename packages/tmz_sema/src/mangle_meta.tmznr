@@ -1,0 +1,927 @@
+//! Structural SHA-256 Symbol Mangling & `.tmzmeta` (`"TMZMETA\x02"`) Binary Package Metadata Codec (`T17`).
+//!
+//! Guarantees translation-unit-independent link symbols (`tmznr__<pkg_mod>__<name>__h<16hex>`)
+//! free of session-local `TypeId`/`DefId`/`ImplId` indices, and emits/verifies deterministic
+//! `.tmzmeta` interface artifacts with trailing FIPS 180-4 SHA-256 integrity verification.
+
+import std.collections;
+import std.encoding;
+import std.hash;
+import std.mem;
+import std.result;
+import std.slices;
+import tmz_core;
+import tmz_front;
+import tmz_sema.layout;
+import tmz_sema.symbols;
+
+public const TMZMETA_MAGIC: [8usize]Byte = [8usize]Byte{'T', 'M', 'Z', 'M', 'E', 'T', 'A', 2u8};
+
+public type MetaDecodeError enum {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    ChecksumMismatch,
+    OutOfMemory,
+}
+
+public type MetaExportItem struct {
+    public mod_path: collections.String
+    public name: collections.String
+    public vis: UInt8
+    public kind: UInt8
+    public sig_hash_hex: collections.String
+}
+
+implement MetaExportItem {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.mod_path.deinit(alloc: alloc);
+        self.name.deinit(alloc: alloc);
+        self.sig_hash_hex.deinit(alloc: alloc);
+    }
+}
+
+public type PackageMetaSummary struct {
+    public compiler_version: collections.String
+    public package_name: collections.String
+    public ptr_size: UInt64
+    public interface_hash: [32usize]Byte
+    public module_paths: collections.Vec<collections.String>
+    public exports: collections.Vec<MetaExportItem>
+    public struct_count: UInt32
+    public enum_count: UInt32
+    public trait_count: UInt32
+    public func_count: UInt32
+}
+
+implement PackageMetaSummary {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.compiler_version.deinit(alloc: alloc);
+        self.package_name.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.module_paths.len()) {
+            if let .Some(mp) = self.module_paths.get_mut_ptr(index: i) { mp.deinit(alloc: alloc); }
+            i++;
+        }
+        self.module_paths.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.exports.len()) {
+            if let .Some(ep) = self.exports.get_mut_ptr(index: i) { ep.deinit(alloc: alloc); }
+            i++;
+        }
+        self.exports.deinit(alloc: alloc);
+    }
+}
+
+function bool_flag(cond: Bool, bit: UInt8): UInt8 {
+    return if (cond) { bit } else { 0u8 };
+}
+
+function push_hex_byte(out: *collections.String, alloc: mem.Allocator, b: Byte): result.Result<Void, mem.AllocError> {
+    const hex = "0123456789abcdef";
+    _ = out.push_byte(alloc: alloc, b: hex[USize(value: (b >> 4u8) & 0x0fu8)])?;
+    _ = out.push_byte(alloc: alloc, b: hex[USize(value: b & 0x0fu8)])?;
+    return .Ok(());
+}
+
+/// Injective identifier encoding so distinct module/item names (`a.b` vs `a_b`) never collide.
+public function append_sanitized(out: *collections.String, alloc: mem.Allocator, text: []const Byte): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < len(value: text)) {
+        const b = text[i];
+        if (b == '_') {
+            _ = out.push_str(alloc: alloc, text: "_u")?;
+        } else if (b == '.') {
+            _ = out.push_str(alloc: alloc, text: "_d")?;
+        } else if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+            _ = out.push_byte(alloc: alloc, b: b)?;
+        } else {
+            _ = out.push_str(alloc: alloc, text: "_x")?;
+            push_hex_byte(out: out, alloc: alloc, b: b)?;
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function hash_u8(h: *hash.Sha256, v: Byte) {
+    var b: [1usize]Byte = [1usize]Byte{v};
+    h.update(data: b[0usize:1usize]);
+}
+
+function hash_u32_le(h: *hash.Sha256, v: UInt32) {
+    var b: [4usize]Byte;
+    encoding.write_u32_le(dst: b[0usize:4usize], value: v);
+    h.update(data: b[0usize:4usize]);
+}
+
+function hash_u64_le(h: *hash.Sha256, v: UInt64) {
+    var b: [8usize]Byte;
+    encoding.write_u64_le(dst: b[0usize:8usize], value: v);
+    h.update(data: b[0usize:8usize]);
+}
+
+function hash_len_bytes(h: *hash.Sha256, s: []const Byte) {
+    hash_u32_le(h: h, v: UInt32.truncate(value: len(value: s)));
+    h.update(data: s);
+}
+
+function append_hex_prefix(out: *collections.String, alloc: mem.Allocator, digest: *const [32usize]Byte, nbytes: USize): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < nbytes && i < 32usize) {
+        push_hex_byte(out: out, alloc: alloc, b: digest.*[i])?;
+        i++;
+    }
+    return .Ok(());
+}
+
+function mod_path_of(prog: *const symbols.Program, interner: *const tmz_core.intern.Interner, mod_id: UInt32): []const Byte {
+    if (USize(value: mod_id) >= prog.modules.len()) { return ""; }
+    return interner.get(id: prog.modules.as_slice()[USize(value: mod_id)].path);
+}
+
+function hash_type_slice(
+    h: *hash.Sha256,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    r: tmz_front.ast.IdxRange,
+    depth: USize,
+) {
+    const sl = prog.types.pool_slice(r: r);
+    hash_u32_le(h: h, v: UInt32.truncate(value: len(value: sl)));
+    var i = 0usize;
+    for (i < len(value: sl)) {
+        hash_canonical_type(h: h, prog: prog, interner: interner, ty: sl[i], depth: depth);
+        i++;
+    }
+}
+
+function hash_nominal_type(
+    h: *hash.Sha256,
+    tag: Byte,
+    mod_id: UInt32,
+    name_id: UInt32,
+    args: tmz_front.ast.IdxRange,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    depth: USize,
+) {
+    hash_u8(h: h, v: tag);
+    hash_len_bytes(h: h, s: mod_path_of(prog: prog, interner: interner, mod_id: mod_id));
+    hash_len_bytes(h: h, s: interner.get(id: name_id));
+    hash_type_slice(h: h, prog: prog, interner: interner, r: args, depth: depth);
+}
+
+function hash_qualified_elem_type(
+    h: *hash.Sha256,
+    tag: Byte,
+    is_const: Bool,
+    elem: UInt32,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    depth: USize,
+) {
+    hash_u8(h: h, v: tag);
+    hash_u8(h: h, v: bool_flag(cond: is_const, bit: 1u8));
+    hash_canonical_type(h: h, prog: prog, interner: interner, ty: elem, depth: depth);
+}
+
+function hash_distinct_type(
+    h: *hash.Sha256,
+    did: UInt32,
+    underlying: UInt32,
+    args: tmz_front.ast.IdxRange,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    depth: USize,
+) {
+    if (USize(value: did) < prog.symbols.len()) {
+        const dsym = prog.symbols.as_slice()[USize(value: did)];
+        hash_nominal_type(h: h, tag: 'D', mod_id: dsym.mod_id, name_id: dsym.name, args: args, prog: prog, interner: interner, depth: depth);
+    } else {
+        hash_u8(h: h, v: 'D');
+        hash_type_slice(h: h, prog: prog, interner: interner, r: args, depth: depth);
+    }
+    hash_canonical_type(h: h, prog: prog, interner: interner, ty: underlying, depth: depth);
+}
+
+/// Recursively hashes canonical type structure without referencing any session-local `TypeId` or `DefId`.
+public function hash_canonical_type(
+    h: *hash.Sha256,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    ty: UInt32,
+    depth: USize,
+) {
+    if (depth > 48usize) { hash_u8(h: h, v: '?'); return; }
+    const nd = depth + 1usize;
+    switch (prog.types.get(id: ty)) {
+        case .Invalid: { hash_u8(h: h, v: '!'); }
+        case .Void: { hash_u8(h: h, v: 'v'); }
+        case .Never: { hash_u8(h: h, v: 'z'); }
+        case .Bool: { hash_u8(h: h, v: 'b'); }
+        case .Int(bits: b, signed: s, is_ptr_sized: ips): {
+            hash_u8(h: h, v: if (s) { 'i' } else { 'u' });
+            hash_u8(h: h, v: b);
+            hash_u8(h: h, v: bool_flag(cond: ips, bit: 1u8));
+        }
+        case .Float(bits: b): { hash_u8(h: h, v: 'f'); hash_u8(h: h, v: b); }
+        case .Simd(elem: e, lanes: ln): {
+            hash_u8(h: h, v: 'x'); hash_u8(h: h, v: ln);
+            hash_canonical_type(h: h, prog: prog, interner: interner, ty: e, depth: nd);
+        }
+        case .Pointer(elem: e, is_const: ic): {
+            hash_qualified_elem_type(h: h, tag: 'P', is_const: ic, elem: e, prog: prog, interner: interner, depth: nd);
+        }
+        case .MultiPointer(elem: e, is_const: ic): {
+            hash_qualified_elem_type(h: h, tag: 'M', is_const: ic, elem: e, prog: prog, interner: interner, depth: nd);
+        }
+        case .Slice(elem: e, is_const: ic): {
+            hash_qualified_elem_type(h: h, tag: 'S', is_const: ic, elem: e, prog: prog, interner: interner, depth: nd);
+        }
+        case .Array(elem: e, length: l): {
+            hash_u8(h: h, v: 'A'); hash_u64_le(h: h, v: l);
+            hash_canonical_type(h: h, prog: prog, interner: interner, ty: e, depth: nd);
+        }
+        case .Tuple(elems: er): {
+            hash_u8(h: h, v: 'T');
+            hash_type_slice(h: h, prog: prog, interner: interner, r: er, depth: nd);
+        }
+        case .Func(params: pr, ret: rty, is_variadic: iv, is_closure: ic): {
+            hash_u8(h: h, v: 'F');
+            hash_u8(h: h, v: bool_flag(cond: iv, bit: 1u8) | bool_flag(cond: ic, bit: 2u8));
+            hash_type_slice(h: h, prog: prog, interner: interner, r: pr, depth: nd);
+            hash_canonical_type(h: h, prog: prog, interner: interner, ty: rty, depth: nd);
+        }
+        case .Struct(def_id: did, type_args: r): {
+            const sd = &prog.structs.as_slice()[USize(value: did)];
+            hash_nominal_type(h: h, tag: 'N', mod_id: sd.mod_id, name_id: sd.name, args: r, prog: prog, interner: interner, depth: nd);
+        }
+        case .Enum(def_id: did, type_args: r): {
+            const ed = &prog.enums.as_slice()[USize(value: did)];
+            hash_nominal_type(h: h, tag: 'E', mod_id: ed.mod_id, name_id: ed.name, args: r, prog: prog, interner: interner, depth: nd);
+        }
+        case .Distinct(def_id: did, underlying: u, type_args: r): {
+            hash_distinct_type(h: h, did: did, underlying: u, args: r, prog: prog, interner: interner, depth: nd);
+        }
+        case .Trait(def_id: tdid, type_args: r): {
+            const td = &prog.traits.as_slice()[USize(value: tdid)];
+            hash_nominal_type(h: h, tag: 'R', mod_id: td.mod_id, name_id: td.name, args: r, prog: prog, interner: interner, depth: nd);
+        }
+        case .DynTrait(trait_def: tdid, type_args: r): {
+            const td = &prog.traits.as_slice()[USize(value: tdid)];
+            hash_nominal_type(h: h, tag: 'Y', mod_id: td.mod_id, name_id: td.name, args: r, prog: prog, interner: interner, depth: nd);
+        }
+        case .TypeParam(owner_sym: _, index: idx, name: nm, is_const: ic): {
+            hash_u8(h: h, v: 'V');
+            hash_u32_le(h: h, v: UInt32(value: idx));
+            hash_u8(h: h, v: bool_flag(cond: ic, bit: 1u8));
+            hash_len_bytes(h: h, s: interner.get(id: nm));
+        }
+        case .AssocProj(base: b, name: nm): {
+            hash_u8(h: h, v: 'Q');
+            hash_canonical_type(h: h, prog: prog, interner: interner, ty: b, depth: nd);
+            hash_len_bytes(h: h, s: interner.get(id: nm));
+        }
+        case .ConstInt(val: cv, ty: cty): {
+            hash_u8(h: h, v: 'C');
+            hash_u64_le(h: h, v: UInt64.bit_cast(from: cv));
+            hash_canonical_type(h: h, prog: prog, interner: interner, ty: cty, depth: nd);
+        }
+    }
+}
+
+function subst_with_impl_args(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    raw_ty: UInt32,
+    itps: []const UInt32,
+    impl_type_args: []const UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    if (len(value: itps) > 0usize && len(value: impl_type_args) >= len(value: itps)) {
+        return prog.types.subst(alloc: alloc, ty: raw_ty, param_ids: itps, arg_ids: impl_type_args[0usize:len(value: itps)]);
+    }
+    return .Ok(raw_ty);
+}
+
+function clone_u32_slice(alloc: mem.Allocator, slice: []const UInt32): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+    var out = collections.vec_empty<UInt32>();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.extend_from_slice(alloc: alloc, slice: slice)?;
+    return .Ok(out);
+}
+
+function hash_owner_impl_identity(
+    alloc: mem.Allocator,
+    h: *hash.Sha256,
+    prog: *symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    owner_impl: UInt32,
+    impl_type_args: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    if (owner_impl == symbols.NO_SYM || USize(value: owner_impl) >= prog.impls.len()) {
+        hash_u8(h: h, v: 0u8);
+        return .Ok(());
+    }
+    hash_u8(h: h, v: 1u8);
+    const imp = prog.impls.as_slice()[USize(value: owner_impl)];
+    var itps = clone_u32_slice(alloc: alloc, slice: prog.types.pool_slice(r: imp.type_params))?;
+    defer itps.deinit(alloc: alloc);
+
+    const conc_target = subst_with_impl_args(
+        alloc: alloc, prog: prog, raw_ty: imp.target_ty, itps: itps.as_slice(), impl_type_args: impl_type_args,
+    )?;
+    hash_canonical_type(h: h, prog: prog, interner: interner, ty: conc_target, depth: 0usize);
+
+    if (imp.is_trait_impl && imp.trait_def_id != symbols.NO_SYM && USize(value: imp.trait_def_id) < prog.traits.len()) {
+        hash_u8(h: h, v: 2u8);
+        const td = &prog.traits.as_slice()[USize(value: imp.trait_def_id)];
+        hash_len_bytes(h: h, s: mod_path_of(prog: prog, interner: interner, mod_id: td.mod_id));
+        hash_len_bytes(h: h, s: interner.get(id: td.name));
+        var raw_ttas = clone_u32_slice(alloc: alloc, slice: prog.u32_slice(r: imp.trait_type_args))?;
+        defer raw_ttas.deinit(alloc: alloc);
+        hash_u32_le(h: h, v: UInt32.truncate(value: raw_ttas.len()));
+        var ti = 0usize;
+        for (ti < raw_ttas.len()) {
+            const sub_t = subst_with_impl_args(
+                alloc: alloc, prog: prog, raw_ty: raw_ttas.as_slice()[ti],
+                itps: itps.as_slice(), impl_type_args: impl_type_args,
+            )?;
+            hash_canonical_type(h: h, prog: prog, interner: interner, ty: sub_t, depth: 0usize);
+            ti++;
+        }
+    } else {
+        hash_u8(h: h, v: 0u8);
+    }
+    return .Ok(());
+}
+
+function init_domain_hash(tag: []const Byte, a: []const Byte, b: []const Byte): hash.Sha256 {
+    var h = hash.Sha256.init();
+    h.update(data: tag);
+    hash_len_bytes(h: &h, s: a);
+    hash_len_bytes(h: &h, s: b);
+    return h;
+}
+
+function hash_type_id_list(
+    h: *hash.Sha256,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    tys: []const UInt32,
+) {
+    hash_u32_le(h: h, v: UInt32.truncate(value: len(value: tys)));
+    var i = 0usize;
+    for (i < len(value: tys)) {
+        hash_canonical_type(h: h, prog: prog, interner: interner, ty: tys[i], depth: 0usize);
+        i++;
+    }
+}
+
+function finalize_mangled_with_tail_ty(
+    alloc: mem.Allocator,
+    h: *hash.Sha256,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    tail_ty: UInt32,
+    prefix: []const Byte,
+    mod_part: []const Byte,
+    has_mod: Bool,
+    item_name: []const Byte,
+): result.Result<collections.String, mem.AllocError> {
+    hash_canonical_type(h: h, prog: prog, interner: interner, ty: tail_ty, depth: 0usize);
+    const dig = h.finalize();
+    var out = collections.String.init();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: prefix)?;
+    if (has_mod) {
+        append_sanitized(out: &out, alloc: alloc, text: mod_part)?;
+        _ = out.push_str(alloc: alloc, text: "__")?;
+    }
+    append_sanitized(out: &out, alloc: alloc, text: item_name)?;
+    _ = out.push_str(alloc: alloc, text: "__h")?;
+    append_hex_prefix(out: &out, alloc: alloc, digest: &dig.bytes, nbytes: 8usize)?;
+    return .Ok(out);
+}
+
+/// Mangles a monomorphized function/method instance as `tmznr__<pkg_mod>__<name>__h<16hex>`.
+public function mangle_func_instance(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    fdef_id: UInt32,
+    type_args: []const UInt32,
+    impl_type_args: []const UInt32,
+    param_types: []const UInt32,
+    ret_type: UInt32,
+): result.Result<collections.String, mem.AllocError> {
+    const fd = prog.funcs.as_slice()[USize(value: fdef_id)];
+    if (fd.is_extern) {
+        const es = if (fd.extern_sym != tmz_core.intern.STR_EMPTY) { fd.extern_sym } else { fd.name };
+        return collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: es));
+    }
+    const mpath = mod_path_of(prog: prog, interner: interner, mod_id: fd.mod_id);
+    const fname = interner.get(id: fd.name);
+
+    var h = init_domain_hash(tag: "tmznr:fn:v2\x00", a: mpath, b: fname);
+    hash_owner_impl_identity(alloc: alloc, h: &h, prog: prog, interner: interner, owner_impl: fd.owner_impl, impl_type_args: impl_type_args)?;
+    hash_type_id_list(h: &h, prog: prog, interner: interner, tys: impl_type_args);
+    hash_type_id_list(h: &h, prog: prog, interner: interner, tys: type_args);
+    hash_type_id_list(h: &h, prog: prog, interner: interner, tys: param_types);
+    return finalize_mangled_with_tail_ty(
+        alloc: alloc, h: &h, prog: prog, interner: interner, tail_ty: ret_type,
+        prefix: "tmznr__", mod_part: mpath, has_mod: true, item_name: fname,
+    );
+}
+
+/// Mangles a `*dyn Trait` vtable symbol as `tmznr__vtable__<trait_name>__h<16hex>`.
+public function mangle_vtable_symbol(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    trait_def_id: UInt32,
+    trait_type_args: []const UInt32,
+    concrete_ty: UInt32,
+): result.Result<collections.String, mem.AllocError> {
+    const td = &prog.traits.as_slice()[USize(value: trait_def_id)];
+    const tmod = mod_path_of(prog: prog, interner: interner, mod_id: td.mod_id);
+    const tname = interner.get(id: td.name);
+
+    var h = init_domain_hash(tag: "tmznr:vtable:v2\x00", a: tmod, b: tname);
+    hash_type_id_list(h: &h, prog: prog, interner: interner, tys: trait_type_args);
+    return finalize_mangled_with_tail_ty(
+        alloc: alloc, h: &h, prog: prog, interner: interner, tail_ty: concrete_ty,
+        prefix: "tmznr__vtable__", mod_part: "", has_mod: false, item_name: tname,
+    );
+}
+
+/// Mangles a module global symbol as `tmznr__global__<pkg_mod>__<name>__h<16hex>`.
+public function mangle_global_symbol(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    gsym_id: UInt32,
+): result.Result<collections.String, mem.AllocError> {
+    const gsym = prog.symbols.as_slice()[USize(value: gsym_id)];
+    if (gsym.is_extern && gsym.extern_sym != tmz_core.intern.STR_EMPTY) {
+        return collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: gsym.extern_sym));
+    }
+    const mpath = mod_path_of(prog: prog, interner: interner, mod_id: gsym.mod_id);
+    const gname = interner.get(id: gsym.name);
+
+    var h = init_domain_hash(tag: "tmznr:global:v2\x00", a: mpath, b: gname);
+    return finalize_mangled_with_tail_ty(
+        alloc: alloc, h: &h, prog: prog, interner: interner, tail_ty: gsym.ty,
+        prefix: "tmznr__global__", mod_part: mpath, has_mod: true, item_name: gname,
+    );
+}
+
+// ============================================================================
+// `.tmzmeta` (`"TMZMETA\x02"`) Deterministic Binary Metadata Emitter & Reader
+// ============================================================================
+
+function put_bytes(buf: *collections.Vec<Byte>, alloc: mem.Allocator, s: []const Byte): result.Result<Void, mem.AllocError> {
+    _ = buf.extend_from_slice(alloc: alloc, slice: s)?;
+    return .Ok(());
+}
+
+function put_u8(buf: *collections.Vec<Byte>, alloc: mem.Allocator, v: Byte): result.Result<Void, mem.AllocError> {
+    _ = buf.push(alloc: alloc, value: v)?;
+    return .Ok(());
+}
+
+function put_u32_le(buf: *collections.Vec<Byte>, alloc: mem.Allocator, v: UInt32): result.Result<Void, mem.AllocError> {
+    var b: [4usize]Byte;
+    encoding.write_u32_le(dst: b[0usize:4usize], value: v);
+    return put_bytes(buf: buf, alloc: alloc, s: b[0usize:4usize]);
+}
+
+function put_u64_le(buf: *collections.Vec<Byte>, alloc: mem.Allocator, v: UInt64): result.Result<Void, mem.AllocError> {
+    var b: [8usize]Byte;
+    encoding.write_u64_le(dst: b[0usize:8usize], value: v);
+    return put_bytes(buf: buf, alloc: alloc, s: b[0usize:8usize]);
+}
+
+function put_str(buf: *collections.Vec<Byte>, alloc: mem.Allocator, s: []const Byte): result.Result<Void, mem.AllocError> {
+    put_u32_le(buf: buf, alloc: alloc, v: UInt32.truncate(value: len(value: s)))?;
+    return put_bytes(buf: buf, alloc: alloc, s: s);
+}
+
+function sym_kind_code(k: symbols.SymKind): UInt8 {
+    return switch (k) {
+        case .Func: 1u8
+        case .Type: 2u8
+        case .Trait: 3u8
+        case .Const: 4u8
+        case .Var: 5u8
+        case .Macro: 6u8
+        default: 0u8
+    };
+}
+
+function is_target_pkg_module(
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    mod_id: USize,
+    package_name: []const Byte,
+): Bool {
+    if (mod_id == 0usize || mod_id >= prog.modules.len()) { return false; }
+    const m = &prog.modules.as_slice()[mod_id];
+    const mpath = interner.get(id: m.path);
+    if (package_name != "std" && (mpath == "builtin" || slices.starts_with(haystack: mpath, prefix: "std."))) {
+        return false;
+    }
+    if (m.package_name_id != tmz_core.intern.STR_EMPTY) {
+        const mp = interner.get(id: m.package_name_id);
+        if (len(value: mp) > 0usize && len(value: package_name) > 0usize) {
+            return mp == package_name || UInt32.truncate(value: mod_id) == prog.entry_mod;
+        }
+    }
+    return true;
+}
+
+function pack_struct_meta_flags(sd: symbols.StructDef): UInt8 {
+    return bool_flag(cond: sd.is_c_layout, bit: 1u8)
+        | bool_flag(cond: sd.is_packed, bit: 2u8)
+        | bool_flag(cond: sd.is_transparent, bit: 4u8)
+        | bool_flag(cond: sd.is_must_use, bit: 8u8)
+        | bool_flag(cond: sd.is_must_destroy, bit: 16u8);
+}
+
+function pack_enum_meta_flags(ed: symbols.EnumDef, is_niche: Bool): UInt8 {
+    return bool_flag(cond: ed.is_exhaustive, bit: 1u8)
+        | bool_flag(cond: ed.is_must_use, bit: 2u8)
+        | bool_flag(cond: ed.is_must_destroy, bit: 4u8)
+        | bool_flag(cond: is_niche, bit: 8u8);
+}
+
+function write_nominal_meta_record(
+    buf: *collections.Vec<Byte>,
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    mod_id: UInt32,
+    name_id: UInt32,
+    tp_count: UInt32,
+    flags: UInt8,
+    sz: UInt64,
+    al: UInt64,
+    member_count: UInt32,
+): result.Result<Void, mem.AllocError> {
+    put_str(buf: buf, alloc: alloc, s: mod_path_of(prog: prog, interner: interner, mod_id: mod_id))?;
+    put_str(buf: buf, alloc: alloc, s: interner.get(id: name_id))?;
+    put_u32_le(buf: buf, alloc: alloc, v: tp_count)?;
+    put_u8(buf: buf, alloc: alloc, v: flags)?;
+    put_u64_le(buf: buf, alloc: alloc, v: sz)?;
+    put_u64_le(buf: buf, alloc: alloc, v: al)?;
+    put_u32_le(buf: buf, alloc: alloc, v: member_count)?;
+    return .Ok(());
+}
+
+function reserve_u32_slot(buf: *collections.Vec<Byte>, alloc: mem.Allocator): result.Result<USize, mem.AllocError> {
+    const pos = buf.len();
+    put_u32_le(buf: buf, alloc: alloc, v: 0u32)?;
+    return .Ok(pos);
+}
+
+function patch_u32_slot(buf: *collections.Vec<Byte>, slot_pos: USize, val: UInt32) {
+    encoding.write_u32_le(dst: buf.as_mut_slice()[slot_pos : slot_pos + 4usize], value: val);
+}
+
+function in_target_pkg(
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    mod_id: UInt32,
+    package_name: []const Byte,
+): Bool {
+    return is_target_pkg_module(prog: prog, interner: interner, mod_id: USize(value: mod_id), package_name: package_name);
+}
+
+function query_concrete_nominal_meta(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lay: *layout.LayoutEngine,
+    is_enum: Bool,
+    def_id: UInt32,
+    tp_count: UInt32,
+): result.Result<(UInt64, UInt64, Bool), mem.AllocError> {
+    if (tp_count != 0u32) { return .Ok((0u64, 1u64, false)); }
+    var empty_ta: [0usize]UInt32 = [0usize]UInt32{};
+    const ty = if (is_enum) {
+        prog.types.intern_enum(alloc: alloc, def_id: def_id, type_args: empty_ta[0usize:0usize])?
+    } else {
+        prog.types.intern_struct(alloc: alloc, def_id: def_id, type_args: empty_ta[0usize:0usize])?
+    };
+    if let .Ok(lid) = lay.layout_id_of(alloc: alloc, prog: prog, ty: ty) {
+        const tl = &lay.layouts_slice()[USize(value: lid)];
+        return .Ok((tl.size, tl.align, tl.is_niche_enum));
+    }
+    return .Ok((0u64, 1u64, false));
+}
+
+function inspect_nominal_meta_item(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lay: *layout.LayoutEngine,
+    is_enum: Bool,
+    idx: USize,
+): result.Result<(UInt32, UInt32, UInt32, UInt8, UInt64, UInt64, UInt32), mem.AllocError> {
+    const def_id = UInt32.truncate(value: idx);
+    if (is_enum) {
+        const ed = prog.enums.as_slice()[idx];
+        const meta = query_concrete_nominal_meta(alloc: alloc, prog: prog, lay: lay, is_enum: true, def_id: def_id, tp_count: ed.type_params.count)?;
+        return .Ok((ed.mod_id, ed.name, ed.type_params.count, pack_enum_meta_flags(ed: ed, is_niche: meta.2), meta.0, meta.1, ed.variants.count));
+    }
+    const sd = prog.structs.as_slice()[idx];
+    const smeta = query_concrete_nominal_meta(alloc: alloc, prog: prog, lay: lay, is_enum: false, def_id: def_id, tp_count: sd.type_params.count)?;
+    return .Ok((sd.mod_id, sd.name, sd.type_params.count, pack_struct_meta_flags(sd: sd), smeta.0, smeta.1, sd.fields.count));
+}
+
+function emit_nominal_type_section(
+    buf: *collections.Vec<Byte>,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lay: *layout.LayoutEngine,
+    interner: *const tmz_core.intern.Interner,
+    package_name: []const Byte,
+    is_enum: Bool,
+): result.Result<Void, mem.AllocError> {
+    const slot = reserve_u32_slot(buf: buf, alloc: alloc)?;
+    const total = if (is_enum) { prog.enums.len() } else { prog.structs.len() };
+    var cnt = 0u32;
+    var i = 0usize;
+    for (i < total) {
+        const mod_id = if (is_enum) { prog.enums.as_slice()[i].mod_id } else { prog.structs.as_slice()[i].mod_id };
+        if (in_target_pkg(prog: prog, interner: interner, mod_id: mod_id, package_name: package_name)) {
+            cnt++;
+            const rec = inspect_nominal_meta_item(alloc: alloc, prog: prog, lay: lay, is_enum: is_enum, idx: i)?;
+            write_nominal_meta_record(
+                buf: buf, alloc: alloc, prog: prog, interner: interner,
+                mod_id: rec.0, name_id: rec.1, tp_count: rec.2,
+                flags: rec.3, sz: rec.4, al: rec.5, member_count: rec.6,
+            )?;
+        }
+        i++;
+    }
+    patch_u32_slot(buf: buf, slot_pos: slot, val: cnt);
+    return .Ok(());
+}
+
+function write_tmzmeta_types_and_funcs(
+    buf: *collections.Vec<Byte>,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lay: *layout.LayoutEngine,
+    interner: *const tmz_core.intern.Interner,
+    package_name: []const Byte,
+): result.Result<Void, mem.AllocError> {
+    emit_nominal_type_section(buf: buf, alloc: alloc, prog: prog, lay: lay, interner: interner, package_name: package_name, is_enum: false)?;
+    emit_nominal_type_section(buf: buf, alloc: alloc, prog: prog, lay: lay, interner: interner, package_name: package_name, is_enum: true)?;
+    var tcnt = 0u32;
+    for (td in prog.traits.as_slice()) {
+        if (in_target_pkg(prog: prog, interner: interner, mod_id: td.mod_id, package_name: package_name)) { tcnt++; }
+    }
+    put_u32_le(buf: buf, alloc: alloc, v: tcnt)?;
+    var fcnt = 0u32;
+    for (fd in prog.funcs.as_slice()) {
+        if (in_target_pkg(prog: prog, interner: interner, mod_id: fd.mod_id, package_name: package_name)) { fcnt++; }
+    }
+    put_u32_le(buf: buf, alloc: alloc, v: fcnt)?;
+    return .Ok(());
+}
+
+/// Serializes deterministic `.tmzmeta` (`"TMZMETA\x02"`) package metadata with trailing SHA-256 checksum.
+public function encode_package_tmzmeta(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lay: *layout.LayoutEngine,
+    interner: *const tmz_core.intern.Interner,
+    package_name: []const Byte,
+): result.Result<collections.Vec<Byte>, mem.AllocError> {
+    var mod_ids = collections.vec_empty<USize>();
+    defer mod_ids.deinit(alloc: alloc);
+    var mi = 1usize;
+    for (mi < prog.modules.len()) {
+        if (is_target_pkg_module(prog: prog, interner: interner, mod_id: mi, package_name: package_name)) {
+            _ = mod_ids.push(alloc: alloc, value: mi)?;
+        }
+        mi++;
+    }
+    // Sort `mod_ids` lexicographically by module path for deterministic emission.
+    var s = 1usize;
+    for (s < mod_ids.len()) {
+        var j = s;
+        for (j > 0usize) {
+            const p_prev = interner.get(id: prog.modules.as_slice()[mod_ids.as_slice()[j - 1usize]].path);
+            const p_cur = interner.get(id: prog.modules.as_slice()[mod_ids.as_slice()[j]].path);
+            if (!(slices.compare<Byte>(a: p_cur, b: p_prev) is .Less)) { break; }
+            const tmp = mod_ids.as_slice()[j];
+            _ = mod_ids.set(index: j, value: mod_ids.as_slice()[j - 1usize]);
+            _ = mod_ids.set(index: j - 1usize, value: tmp);
+            j--;
+        }
+        s++;
+    }
+
+    var pkg_h = hash.Sha256.init();
+    pkg_h.update(data: "tmzmeta:iface:v2\x00");
+    hash_len_bytes(h: &pkg_h, s: package_name);
+    var k = 0usize;
+    for (k < mod_ids.len()) {
+        const m = &prog.modules.as_slice()[mod_ids.as_slice()[k]];
+        hash_len_bytes(h: &pkg_h, s: interner.get(id: m.path));
+        var ih = m.interface_hash;
+        pkg_h.update(data: ih[0usize:32usize]);
+        k++;
+    }
+    const pkg_iface = pkg_h.finalize();
+
+    var buf = collections.vec_empty<Byte>();
+    errdefer buf.deinit(alloc: alloc);
+    var magic = TMZMETA_MAGIC;
+    _ = buf.extend_from_slice(alloc: alloc, slice: magic[0usize:8usize])?;
+    put_str(buf: &buf, alloc: alloc, s: tmz_core.buildinfo.VERSION)?;
+    put_str(buf: &buf, alloc: alloc, s: package_name)?;
+    put_u64_le(buf: &buf, alloc: alloc, v: lay.ptr_size)?;
+    var pih = pkg_iface.bytes;
+    _ = buf.extend_from_slice(alloc: alloc, slice: pih[0usize:32usize])?;
+
+    // Section 1: Modules
+    put_u32_le(buf: &buf, alloc: alloc, v: UInt32.truncate(value: mod_ids.len()))?;
+    k = 0usize;
+    for (k < mod_ids.len()) {
+        const m = &prog.modules.as_slice()[mod_ids.as_slice()[k]];
+        put_str(buf: &buf, alloc: alloc, s: interner.get(id: m.path))?;
+        var ih = m.interface_hash;
+        _ = buf.extend_from_slice(alloc: alloc, slice: ih[0usize:32usize])?;
+        k++;
+    }
+
+    // Section 2: Exported (`Public` / `Package`) module-scope symbols
+    var exp_syms = collections.vec_empty<UInt32>();
+    defer exp_syms.deinit(alloc: alloc);
+    k = 0usize;
+    for (k < mod_ids.len()) {
+        const sc_id = prog.modules.as_slice()[mod_ids.as_slice()[k]].scope_id;
+        const sc = prog.scopes.as_slice()[USize(value: sc_id)];
+        var ei = 0usize;
+        for (ei < USize(value: sc.count)) {
+            const sid = prog.scope_entry_pool.as_slice()[USize(value: sc.start) + ei].sym_id;
+            const sym = prog.symbols.as_slice()[USize(value: sid)];
+            if (sym.mod_id == UInt32.truncate(value: mod_ids.as_slice()[k]) && !(sym.vis is .Private) && sym_kind_code(k: sym.kind) != 0u8) {
+                _ = exp_syms.push(alloc: alloc, value: sid)?;
+            }
+            ei++;
+        }
+        k++;
+    }
+    put_u32_le(buf: &buf, alloc: alloc, v: UInt32.truncate(value: exp_syms.len()))?;
+    k = 0usize;
+    for (k < exp_syms.len()) {
+        const sym = prog.symbols.as_slice()[USize(value: exp_syms.as_slice()[k])];
+        const mpath = mod_path_of(prog: prog, interner: interner, mod_id: sym.mod_id);
+        const sname = interner.get(id: sym.name);
+        put_str(buf: &buf, alloc: alloc, s: mpath)?;
+        put_str(buf: &buf, alloc: alloc, s: sname)?;
+        put_u8(buf: &buf, alloc: alloc, v: if (sym.vis is .Public) { 2u8 } else { 1u8 })?;
+        put_u8(buf: &buf, alloc: alloc, v: sym_kind_code(k: sym.kind))?;
+        var sh = hash.Sha256.init();
+        hash_len_bytes(h: &sh, s: mpath);
+        hash_len_bytes(h: &sh, s: sname);
+        hash_canonical_type(h: &sh, prog: prog, interner: interner, ty: sym.ty, depth: 0usize);
+        const sdig = sh.finalize();
+        var shex = collections.String.init();
+        defer shex.deinit(alloc: alloc);
+        append_hex_prefix(out: &shex, alloc: alloc, digest: &sdig.bytes, nbytes: 8usize)?;
+        put_str(buf: &buf, alloc: alloc, s: shex.as_bytes())?;
+        k++;
+    }
+
+    // Section 3 & 4: Exported nominal layouts and function counts
+    write_tmzmeta_types_and_funcs(buf: &buf, alloc: alloc, prog: prog, lay: lay, interner: interner, package_name: package_name)?;
+
+    // Footer: 32-byte FIPS 180-4 SHA-256 checksum over entire payload
+    const csum = hash.sha256(data: buf.as_slice());
+    var cb = csum.bytes;
+    _ = buf.extend_from_slice(alloc: alloc, slice: cb[0usize:32usize])?;
+    return .Ok(buf);
+}
+
+function rd_slice(data: []const Byte, pos: *USize, n: USize): result.Result<[]const Byte, MetaDecodeError> {
+    if (n > len(value: data) || pos.* > len(value: data) - n) { return .Err(.Truncated); }
+    const s = data[pos.* : pos.* + n];
+    pos.* = pos.* + n;
+    return .Ok(s);
+}
+
+function rd_u8(data: []const Byte, pos: *USize): result.Result<Byte, MetaDecodeError> {
+    const s = rd_slice(data: data, pos: pos, n: 1usize)?;
+    return .Ok(s[0usize]);
+}
+
+function rd_u32(data: []const Byte, pos: *USize): result.Result<UInt32, MetaDecodeError> {
+    return .Ok(encoding.read_u32_le(src: rd_slice(data: data, pos: pos, n: 4usize)?));
+}
+
+function rd_u64(data: []const Byte, pos: *USize): result.Result<UInt64, MetaDecodeError> {
+    return .Ok(encoding.read_u64_le(src: rd_slice(data: data, pos: pos, n: 8usize)?));
+}
+
+function rd_len_prefixed_bytes(data: []const Byte, pos: *USize): result.Result<[]const Byte, MetaDecodeError> {
+    const slen = USize(value: rd_u32(data: data, pos: pos)?);
+    return rd_slice(data: data, pos: pos, n: slen);
+}
+
+function rd_str(alloc: mem.Allocator, data: []const Byte, pos: *USize): result.Result<collections.String, MetaDecodeError> {
+    const raw_s = rd_len_prefixed_bytes(data: data, pos: pos)?;
+    return switch (collections.String.from_bytes(alloc: alloc, bytes: raw_s)) {
+        case .Ok(v): .Ok(v)
+        case .Err(_): .Err(.OutOfMemory)
+    };
+}
+
+function skip_nominal_meta_records(payload: []const Byte, pos: *USize): result.Result<UInt32, MetaDecodeError> {
+    const cnt = rd_u32(data: payload, pos: pos)?;
+    var i = 0u32;
+    for (i < cnt) {
+        _ = rd_len_prefixed_bytes(data: payload, pos: pos)?;
+        _ = rd_len_prefixed_bytes(data: payload, pos: pos)?;
+        _ = rd_slice(data: payload, pos: pos, n: 25usize)?;
+        i++;
+    }
+    return .Ok(cnt);
+}
+
+function decode_one_export_item(alloc: mem.Allocator, payload: []const Byte, pos: *USize): result.Result<MetaExportItem, MetaDecodeError> {
+    var xm = rd_str(alloc: alloc, data: payload, pos: pos)?;
+    errdefer xm.deinit(alloc: alloc);
+    var xn = rd_str(alloc: alloc, data: payload, pos: pos)?;
+    errdefer xn.deinit(alloc: alloc);
+    const vis = rd_u8(data: payload, pos: pos)?;
+    const knd = rd_u8(data: payload, pos: pos)?;
+    const xh = rd_str(alloc: alloc, data: payload, pos: pos)?;
+    return .Ok(MetaExportItem(mod_path: xm, name: xn, vis: vis, kind: knd, sig_hash_hex: xh));
+}
+
+/// Validates `"TMZMETA\x02"` header and trailing SHA-256 checksum, then decodes `PackageMetaSummary`.
+public function decode_package_tmzmeta(
+    alloc: mem.Allocator,
+    raw: []const Byte,
+): result.Result<PackageMetaSummary, MetaDecodeError> {
+    if (len(value: raw) < 40usize) { return .Err(.Truncated); }
+    if (raw[0usize:7usize] != "TMZMETA") { return .Err(.BadMagic); }
+    if (raw[7usize] != 2u8) { return .Err(.UnsupportedVersion); }
+
+    const payload_end = len(value: raw) - 32usize;
+    const payload = raw[0usize:payload_end];
+    const expected_csum = hash.sha256(data: payload);
+    var exp_b = expected_csum.bytes;
+    if (exp_b[0usize:32usize] != raw[payload_end : len(value: raw)]) {
+        return .Err(.ChecksumMismatch);
+    }
+
+    var pos = 8usize;
+    var cver = rd_str(alloc: alloc, data: payload, pos: &pos)?;
+    errdefer cver.deinit(alloc: alloc);
+    var pname = rd_str(alloc: alloc, data: payload, pos: &pos)?;
+    errdefer pname.deinit(alloc: alloc);
+    const ptr_sz = rd_u64(data: payload, pos: &pos)?;
+    if (pos + 32usize > payload_end) { return .Err(.Truncated); }
+    var iface: [32usize]Byte;
+    var hi = 0usize;
+    for (hi < 32usize) { iface[hi] = payload[pos + hi]; hi++; }
+    pos += 32usize;
+
+    var out = PackageMetaSummary(
+        compiler_version: cver, package_name: pname, ptr_size: ptr_sz, interface_hash: iface,
+        module_paths: collections.vec_empty<collections.String>(),
+        exports: collections.vec_empty<MetaExportItem>(),
+        struct_count: 0u32, enum_count: 0u32, trait_count: 0u32, func_count: 0u32,
+    );
+    errdefer out.deinit(alloc: alloc);
+
+    const mcnt = USize(value: rd_u32(data: payload, pos: &pos)?);
+    var mi = 0usize;
+    for (mi < mcnt) {
+        var mp = rd_str(alloc: alloc, data: payload, pos: &pos)?;
+        if (pos + 32usize > payload_end) { mp.deinit(alloc: alloc); return .Err(.Truncated); }
+        pos += 32usize;
+        if (out.module_paths.push(alloc: alloc, value: mp).is_err()) { mp.deinit(alloc: alloc); return .Err(.OutOfMemory); }
+        mi++;
+    }
+
+    const xcnt = USize(value: rd_u32(data: payload, pos: &pos)?);
+    var xi = 0usize;
+    for (xi < xcnt) {
+        var item = decode_one_export_item(alloc: alloc, payload: payload, pos: &pos)?;
+        if (out.exports.push(alloc: alloc, value: item).is_err()) { item.deinit(alloc: alloc); return .Err(.OutOfMemory); }
+        xi++;
+    }
+
+    out.struct_count = skip_nominal_meta_records(payload: payload, pos: &pos)?;
+    out.enum_count = skip_nominal_meta_records(payload: payload, pos: &pos)?;
+    out.trait_count = rd_u32(data: payload, pos: &pos)?;
+    out.func_count = rd_u32(data: payload, pos: &pos)?;
+    if (pos != payload_end) { return .Err(.Truncated); }
+    return .Ok(out);
+}

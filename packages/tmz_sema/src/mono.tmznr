@@ -1,6 +1,7 @@
-//! Reachability-based monomorphizer (`collect_program`, `collect_library`).
-//! Enforces polymorphic recursion depth guard (`MAX_MONO_DEPTH = 32`), generates deterministic
-//! mangled symbol names (`tmznr__<mod>__<fn>`), and collects `*dyn Trait` vtables.
+//! Reachability-based monomorphizer v2 (`collect_program`, `collect_library`) (`T17`).
+//! Enforces polymorphic recursion depth guard (`MAX_MONO_DEPTH = 32`) across both `type_args`
+//! and `impl_type_args`, emits translation-unit-independent SHA-256 mangled symbols via `mangle_meta`,
+//! and extracts `impl_type_args` via structural pattern unification across blanket/pointer/reordered impls.
 
 import std.collections;
 import std.mem;
@@ -9,7 +10,9 @@ import std.result;
 import std.testing;
 import tmz_core;
 import tmz_front;
+import tmz_sema.mangle_meta;
 import tmz_sema.symbols;
+import tmz_sema.types;
 
 public const NO_INSTANCE: UInt32 = 0xffffffffu32;
 public const MAX_MONO_DEPTH: USize = 32usize;
@@ -40,7 +43,7 @@ public type VTableInfo struct {
     public concrete_ty: UInt32
     public trait_def_id: UInt32
     public trait_type_args: collections.Vec<UInt32>
-    public methods: collections.Vec<UInt32> // InstanceIds
+    public methods: collections.Vec<UInt32>
 }
 
 implement VTableInfo {
@@ -72,15 +75,10 @@ public type MonoUnit struct {
     public instances: collections.Vec<MonoInstance>
     public vtables: collections.Vec<VTableInfo>
     public globals: collections.Vec<GlobalItem>
-    // Key: (inst_id << 32) | expr_idx -> target InstanceId
     public call_targets: collections.HashMap<UInt64, UInt32>
-    // Key: (inst_id << 32) | expr_idx -> function value InstanceId (for function pointers!)
     public func_val_targets: collections.HashMap<UInt64, UInt32>
-    // Key: (inst_id << 32) | expr_idx -> VTableInfo index
     public vtable_by_expr: collections.HashMap<UInt64, UInt32>
-    // Key: SymId -> GlobalItem index
     public global_by_sym: collections.HashMap<UInt32, UInt32>
-    // Explicit error flags (never silently swallow polymorphic recursion / instance cap / missing vtable method)
     public depth_exceeded: Bool
     public instance_limit_exceeded: Bool
     public missing_vtable_method: Bool
@@ -129,82 +127,13 @@ implement MonoUnit {
     }
 }
 
-// Injective symbol mangling encoding so distinct names like `a.b` and `a_b` never collide.
-function append_sanitized(out: *collections.String, alloc: mem.Allocator, text: []const Byte): result.Result<Void, mem.AllocError> {
-    const hex = "0123456789abcdef";
-    var i = 0usize;
-    for (i < len(value: text)) {
-        const b = text[i];
-        if (b == '_') {
-            _ = out.push_str(alloc: alloc, text: "_u")?;
-        } else if (b == '.') {
-            _ = out.push_str(alloc: alloc, text: "_d")?;
-        } else if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
-            _ = out.push_byte(alloc: alloc, b: b)?;
-        } else {
-            _ = out.push_str(alloc: alloc, text: "_x")?;
-            _ = out.push_byte(alloc: alloc, b: hex[USize(value: (b >> 4u8) & 0x0fu8)])?;
-            _ = out.push_byte(alloc: alloc, b: hex[USize(value: b & 0x0fu8)])?;
-        }
-        i++;
-    }
-    return .Ok(());
-}
-
-function append_u32_str(out: *collections.String, alloc: mem.Allocator, val: UInt32): result.Result<Void, mem.AllocError> {
-    if (val == 0u32) { _ = out.push_byte(alloc: alloc, b: '0')?; return .Ok(()); }
-    var buf: [16usize]Byte = [16usize]Byte{0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8};
-    var n = 0usize;
-    var v = val;
-    for (v > 0u32) {
-        buf[n] = Byte.truncate(value: (v % 10u32) + 48u32);
-        v = v / 10u32;
-        n++;
-    }
-    for (n > 0usize) {
-        n--;
-        _ = out.push_byte(alloc: alloc, b: buf[n])?;
-    }
-    return .Ok(());
-}
-
-function make_link_name(
-    alloc: mem.Allocator,
-    prog: *const symbols.Program,
-    interner: *const tmz_core.intern.Interner,
-    fdef_id: UInt32,
-    type_args: []const UInt32,
-    impl_type_args: []const UInt32,
-): result.Result<collections.String, mem.AllocError> {
-    const fd = &prog.funcs.as_slice()[USize(value: fdef_id)];
-    if (fd.is_extern) {
-        return collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: fd.extern_sym));
-    }
-    var out = collections.String.init();
-    errdefer out.deinit(alloc: alloc);
-    _ = out.push_str(alloc: alloc, text: "tmznr__")?;
-    const mpath = interner.get(id: prog.modules.as_slice()[USize(value: fd.mod_id)].path);
-    append_sanitized(out: &out, alloc: alloc, text: mpath)?;
-    _ = out.push_str(alloc: alloc, text: "__")?;
-    if (fd.owner_impl != symbols.NO_SYM) {
-        _ = out.push_str(alloc: alloc, text: "impl")?;
-        append_u32_str(out: &out, alloc: alloc, val: fd.owner_impl)?;
-        _ = out.push_str(alloc: alloc, text: "__")?;
-    }
-    append_sanitized(out: &out, alloc: alloc, text: interner.get(id: fd.name))?;
-    var i = 0usize;
-    for (i < len(value: impl_type_args)) {
-        _ = out.push_str(alloc: alloc, text: "__I")?;
-        append_u32_str(out: &out, alloc: alloc, val: impl_type_args[i])?;
-        i++;
-    }
-    i = 0usize;
-    for (i < len(value: type_args)) {
-        _ = out.push_str(alloc: alloc, text: "__T")?;
-        append_u32_str(out: &out, alloc: alloc, val: type_args[i])?;
-        i++;
-    }
-    return .Ok(out);
+type MonoBuildCtx struct {
+    prog: *symbols.Program
+    interner: *tmz_core.intern.Interner
+    unit: *MonoUnit
+    inst_by_key: *collections.HashMap<UInt32, UInt32>
+    vtable_by_key: *collections.HashMap<UInt32, UInt32>
+    worklist: *collections.Vec<UInt32>
 }
 
 public function collect_program(
@@ -223,6 +152,280 @@ public function collect_library(
     return collect_impl(alloc: alloc, prog: prog, interner: interner, is_library: true);
 }
 
+function seed_mono_roots(
+    alloc: mem.Allocator,
+    mctx: *MonoBuildCtx,
+    is_library: Bool,
+): result.Result<Void, mem.AllocError> {
+    const entry_mid = mctx.prog.entry_mod;
+    var empty_u: [0usize]UInt32 = [0usize]UInt32{};
+    if (!is_library) {
+        const main_name = mctx.interner.intern(alloc: alloc, s: "main")?;
+        const escope = mctx.prog.modules.as_slice()[USize(value: entry_mid)].scope_id;
+        if let .Some(msym) = mctx.prog.scope_lookup_local(scope_id: escope, name: main_name) {
+            const sym = mctx.prog.symbols.as_slice()[USize(value: msym)];
+            if (sym.kind is .Func) {
+                mctx.unit.entry = ensure_instance(
+                    alloc: alloc, mctx: mctx, fdef_id: sym.def_id,
+                    type_args: empty_u[0usize:0usize], impl_type_args: empty_u[0usize:0usize],
+                )?;
+            }
+        }
+    } else {
+        const fcount = mctx.prog.modules.as_slice()[USize(value: entry_mid)].funcs.len();
+        var fi = 0usize;
+        for (fi < fcount) {
+            const fdef_id = mctx.prog.modules.as_slice()[USize(value: entry_mid)].funcs.as_slice()[fi];
+            if (mctx.prog.funcs.as_slice()[USize(value: fdef_id)].type_params.count == 0u32) {
+                _ = ensure_instance(
+                    alloc: alloc, mctx: mctx, fdef_id: fdef_id,
+                    type_args: empty_u[0usize:0usize], impl_type_args: empty_u[0usize:0usize],
+                )?;
+            }
+            fi++;
+        }
+    }
+    return .Ok(());
+}
+
+function check_instance_mono_depth(prog: *const symbols.Program, inst: *const MonoInstance): Bool {
+    var t_depth = 0usize;
+    const tas = inst.type_args.as_slice();
+    var i = 0usize;
+    for (i < len(value: tas)) {
+        const d = type_nesting_depth(prog: prog, ty: tas[i], depth: 0usize);
+        if (d > t_depth) { t_depth = d; }
+        i++;
+    }
+    const itas = inst.impl_type_args.as_slice();
+    i = 0usize;
+    for (i < len(value: itas)) {
+        const d = type_nesting_depth(prog: prog, ty: itas[i], depth: 0usize);
+        if (d > t_depth) { t_depth = d; }
+        i++;
+    }
+    return t_depth <= MAX_MONO_DEPTH;
+}
+
+function find_instance_body_stmt(prog: *const symbols.Program, fdef_id: UInt32, midx: USize): UInt32 {
+    const fdef = &prog.funcs.as_slice()[USize(value: fdef_id)];
+    if (fdef.is_extern || !prog.modules.as_slice()[midx].has_ast || fdef.ast_decl_idx == tmz_front.ast.NO_IDX) {
+        return tmz_front.ast.NO_IDX;
+    }
+    if ((fdef.ast_decl_idx & 0x80000000u32) != 0u32) {
+        const ceidx = fdef.ast_decl_idx & 0x7fffffffu32;
+        if (USize(value: ceidx) < prog.modules.as_slice()[midx].ast.exprs.len()) {
+            if let .FuncLit(captures: _, params: _, ret: _, body: bs) = prog.modules.as_slice()[midx].ast.exprs.as_slice()[USize(value: ceidx)].kind {
+                return bs;
+            }
+        }
+        return tmz_front.ast.NO_IDX;
+    }
+    const fdecl = prog.modules.as_slice()[midx].ast.decls.as_slice()[USize(value: fdef.ast_decl_idx)];
+    if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: _, ret_type: _, where_preds: _, body: b) = fdecl.kind {
+        return b;
+    }
+    return tmz_front.ast.NO_IDX;
+}
+
+function subst_pool_range(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    r: tmz_front.ast.IdxRange,
+    p_tp: []const UInt32,
+    p_ta: []const UInt32,
+): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+    var out = collections.vec_empty<UInt32>();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: r))?;
+    var i = 0usize;
+    for (i < out.len()) {
+        const st = prog.types.subst(alloc: alloc, ty: out.as_slice()[i], param_ids: p_tp, arg_ids: p_ta)?;
+        _ = out.set(index: i, value: st);
+        i++;
+    }
+    return .Ok(out);
+}
+
+function append_zipped_type_pairs(
+    alloc: mem.Allocator,
+    params: []const UInt32,
+    args: []const UInt32,
+    out_tp: *collections.Vec<UInt32>,
+    out_ta: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var k = 0usize;
+    for (k < len(value: params) && k < len(value: args)) {
+        _ = out_tp.push(alloc: alloc, value: params[k])?;
+        _ = out_ta.push(alloc: alloc, value: args[k])?;
+        k++;
+    }
+    return .Ok(());
+}
+
+type SubstPairs struct {
+    tp: collections.Vec<UInt32>
+    ta: collections.Vec<UInt32>
+}
+
+implement SubstPairs {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.tp.deinit(alloc: alloc);
+        self.ta.deinit(alloc: alloc);
+    }
+}
+
+function build_instance_subst_pairs(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    fdef_id: UInt32,
+    type_args: []const UInt32,
+    impl_type_args: []const UInt32,
+): result.Result<SubstPairs, mem.AllocError> {
+    var tp = collections.vec_empty<UInt32>();
+    errdefer tp.deinit(alloc: alloc);
+    var ta = collections.vec_empty<UInt32>();
+    errdefer ta.deinit(alloc: alloc);
+    const owner_impl = prog.funcs.as_slice()[USize(value: fdef_id)].owner_impl;
+    if (owner_impl != symbols.NO_SYM) {
+        const itps = prog.types.pool_slice(r: prog.impls.as_slice()[USize(value: owner_impl)].type_params);
+        append_zipped_type_pairs(alloc: alloc, params: itps, args: impl_type_args, out_tp: &tp, out_ta: &ta)?;
+    }
+    const ftps = prog.types.pool_slice(r: prog.funcs.as_slice()[USize(value: fdef_id)].type_params);
+    append_zipped_type_pairs(alloc: alloc, params: ftps, args: type_args, out_tp: &tp, out_ta: &ta)?;
+    return .Ok(SubstPairs(tp: tp, ta: ta));
+}
+
+function visit_instance_call_info(
+    alloc: mem.Allocator,
+    mctx: *MonoBuildCtx,
+    inst_id: UInt32,
+    eidx: UInt32,
+    cinfo: symbols.CallInfo,
+    p_tp: []const UInt32,
+    p_ta: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    var empty_u: [0usize]UInt32 = [0usize]UInt32{};
+    const map_key = (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx);
+    if (cinfo.func_def_id != symbols.NO_SYM && (cinfo.kind is .Func || cinfo.kind is .Method)) {
+        var ta = subst_pool_range(alloc: alloc, prog: mctx.prog, r: cinfo.type_args, p_tp: p_tp, p_ta: p_ta)?;
+        defer ta.deinit(alloc: alloc);
+        var ita = subst_pool_range(alloc: alloc, prog: mctx.prog, r: cinfo.impl_type_args, p_tp: p_tp, p_ta: p_ta)?;
+        defer ita.deinit(alloc: alloc);
+        const callee_inst = ensure_instance(alloc: alloc, mctx: mctx, fdef_id: cinfo.func_def_id, type_args: ta.as_slice(), impl_type_args: ita.as_slice())?;
+        _ = mctx.unit.call_targets.insert(alloc: alloc, key: map_key, value: callee_inst)?;
+    } else if (cinfo.kind is .TraitMethod) {
+        var ta = subst_pool_range(alloc: alloc, prog: mctx.prog, r: cinfo.type_args, p_tp: p_tp, p_ta: p_ta)?;
+        defer ta.deinit(alloc: alloc);
+        const concrete_target = mctx.prog.types.subst(alloc: alloc, ty: cinfo.target_ty, param_ids: p_tp, arg_ids: p_ta)?;
+        var ita = collections.vec_empty<UInt32>();
+        defer ita.deinit(alloc: alloc);
+        const mname = mctx.prog.funcs.as_slice()[USize(value: cinfo.func_def_id)].name;
+        if let .Some(impl_fdef) = resolve_trait_or_inherent_method_with_deref(
+            alloc: alloc, prog: mctx.prog, concrete_ty: concrete_target,
+            trait_def_id: cinfo.trait_def_id, trait_type_args: empty_u[0usize:0usize],
+            method_name: mname, out_ita: &ita,
+        )? {
+            const callee_inst = ensure_instance(alloc: alloc, mctx: mctx, fdef_id: impl_fdef, type_args: ta.as_slice(), impl_type_args: ita.as_slice())?;
+            _ = mctx.unit.call_targets.insert(alloc: alloc, key: map_key, value: callee_inst)?;
+        }
+    } else if (cinfo.kind is .Indirect) {
+        const concrete_callee = mctx.prog.types.subst(alloc: alloc, ty: cinfo.target_ty, param_ids: p_tp, arg_ids: p_ta)?;
+        if let .Struct(def_id: csd, type_args: _) = mctx.prog.types.get(id: concrete_callee) {
+            const cfdef = mctx.prog.structs.as_slice()[USize(value: csd)].closure_func_def;
+            if (cfdef != symbols.NO_SYM) {
+                const callee_inst = ensure_instance(alloc: alloc, mctx: mctx, fdef_id: cfdef, type_args: empty_u[0usize:0usize], impl_type_args: empty_u[0usize:0usize])?;
+                _ = mctx.unit.call_targets.insert(alloc: alloc, key: map_key, value: callee_inst)?;
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function visit_instance_func_val_expr(
+    alloc: mem.Allocator,
+    mctx: *MonoBuildCtx,
+    inst_id: UInt32,
+    midx: USize,
+    eidx: UInt32,
+    p_tp: []const UInt32,
+    p_ta: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    if (USize(value: eidx) >= mctx.prog.modules.as_slice()[midx].expr_syms.len()) { return .Ok(()); }
+    const sym_id = mctx.prog.modules.as_slice()[midx].expr_syms.as_slice()[USize(value: eidx)];
+    if (sym_id == symbols.NO_SYM) { return .Ok(()); }
+    const sym = mctx.prog.symbols.as_slice()[USize(value: sym_id)];
+    if (!(sym.kind is .Func) || sym.def_id == symbols.NO_SYM) { return .Ok(()); }
+    const fdef_v = mctx.prog.funcs.as_slice()[USize(value: sym.def_id)];
+    if (fdef_v.type_params.count != 0u32) { return .Ok(()); }
+
+    var empty_u: [0usize]UInt32 = [0usize]UInt32{};
+    var ita = collections.vec_empty<UInt32>();
+    defer ita.deinit(alloc: alloc);
+    if (fdef_v.owner_impl != symbols.NO_SYM && mctx.prog.impls.as_slice()[USize(value: fdef_v.owner_impl)].type_params.count > 0u32) {
+        const ex = mctx.prog.modules.as_slice()[midx].ast.exprs.as_slice()[USize(value: eidx)];
+        if let .Selector(base: b, member: _, tuple_idx: _) = ex.kind {
+            if (USize(value: b) < mctx.prog.modules.as_slice()[midx].expr_types.len()) {
+                const raw_bty = mctx.prog.modules.as_slice()[midx].expr_types.as_slice()[USize(value: b)];
+                const c_bty = mctx.prog.types.subst(alloc: alloc, ty: raw_bty, param_ids: p_tp, arg_ids: p_ta)?;
+                _ = extract_impl_type_args(alloc: alloc, prog: mctx.prog, imp_id: fdef_v.owner_impl, concrete_ty: c_bty, trait_type_args: empty_u[0usize:0usize], out_ita: &ita)?;
+            }
+        }
+    }
+    const fn_inst = ensure_instance(alloc: alloc, mctx: mctx, fdef_id: sym.def_id, type_args: empty_u[0usize:0usize], impl_type_args: ita.as_slice())?;
+    _ = mctx.unit.func_val_targets.insert(alloc: alloc, key: (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx), value: fn_inst)?;
+    return .Ok(());
+}
+
+function visit_instance_expr(
+    alloc: mem.Allocator,
+    mctx: *MonoBuildCtx,
+    inst_id: UInt32,
+    midx: USize,
+    eidx: UInt32,
+    p_tp: []const UInt32,
+    p_ta: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    if let .Some(cinfo) = mctx.prog.modules.as_slice()[midx].call_infos.get(key: eidx) {
+        visit_instance_call_info(alloc: alloc, mctx: mctx, inst_id: inst_id, eidx: eidx, cinfo: cinfo, p_tp: p_tp, p_ta: p_ta)?;
+    }
+    if let .Some(dc) = mctx.prog.modules.as_slice()[midx].dyn_coercions.get(key: eidx) {
+        var sub_tta = subst_pool_range(alloc: alloc, prog: mctx.prog, r: dc.trait_type_args, p_tp: p_tp, p_ta: p_ta)?;
+        defer sub_tta.deinit(alloc: alloc);
+        const cty = mctx.prog.types.subst(alloc: alloc, ty: dc.concrete_ty, param_ids: p_tp, arg_ids: p_ta)?;
+        const vt_idx = ensure_vtable(alloc: alloc, mctx: mctx, concrete_ty: cty, trait_def_id: dc.trait_def_id, trait_type_args: sub_tta.as_slice())?;
+        _ = mctx.unit.vtable_by_expr.insert(alloc: alloc, key: (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx), value: vt_idx)?;
+    }
+    return visit_instance_func_val_expr(alloc: alloc, mctx: mctx, inst_id: inst_id, midx: midx, eidx: eidx, p_tp: p_tp, p_ta: p_ta);
+}
+
+function collect_mono_globals(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    unit: *MonoUnit,
+): result.Result<Void, mem.AllocError> {
+    var mi = 1usize;
+    for (mi < prog.modules.len()) {
+        const gcount = prog.modules.as_slice()[mi].globals.len();
+        var gi = 0usize;
+        for (gi < gcount) {
+            const gsym_id = prog.modules.as_slice()[mi].globals.as_slice()[gi];
+            const gsym = prog.symbols.as_slice()[USize(value: gsym_id)];
+            const gname = mangle_meta.mangle_global_symbol(alloc: alloc, prog: prog, interner: interner, gsym_id: gsym_id)?;
+            const gidx = UInt32.truncate(value: unit.globals.len());
+            _ = unit.globals.push(alloc: alloc, value: GlobalItem(
+                sym_id: gsym_id, mod_id: UInt32.truncate(value: mi), link_name: gname,
+                ty: gsym.ty, is_mut: gsym.is_mut, is_thread_local: gsym.is_thread_local, is_extern: gsym.is_extern,
+            ))?;
+            _ = unit.global_by_sym.insert(alloc: alloc, key: gsym_id, value: gidx)?;
+            gi++;
+        }
+        mi++;
+    }
+    return .Ok(());
+}
+
 function collect_impl(
     alloc: mem.Allocator,
     prog: *symbols.Program,
@@ -231,54 +434,20 @@ function collect_impl(
 ): result.Result<MonoUnit, mem.AllocError> {
     var unit = MonoUnit.init();
     errdefer unit.deinit(alloc: alloc);
-
-    if (prog.entry_mod == symbols.NO_MOD) {
-        return .Ok(unit);
-    }
+    if (prog.entry_mod == symbols.NO_MOD) { return .Ok(unit); }
 
     var inst_by_key = collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4b45593031u64);
     defer inst_by_key.deinit(alloc: alloc);
+    var vtable_by_key = collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x56544b593031u64);
+    defer vtable_by_key.deinit(alloc: alloc);
     var worklist = collections.vec_empty<UInt32>();
     defer worklist.deinit(alloc: alloc);
 
-    // Seed entry root(s)
-    const entry_mid = prog.entry_mod;
-    if (!is_library) {
-        const main_name = interner.intern(alloc: alloc, s: "main")?;
-        const escope = prog.modules.as_slice()[USize(value: entry_mid)].scope_id;
-        if let .Some(msym) = prog.scopes.as_slice()[USize(value: escope)].lookup_local(name: main_name) {
-            const sym = prog.symbols.as_slice()[USize(value: msym)];
-            if (sym.kind is .Func) {
-                var empty_u: [0usize]UInt32 = [0usize]UInt32{};
-                const eid = ensure_instance(
-                    alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                    inst_by_key: &inst_by_key, worklist: &worklist,
-                    fdef_id: sym.def_id, type_args: empty_u[0usize:0usize], impl_type_args: empty_u[0usize:0usize],
-                )?;
-                unit.entry = eid;
-            }
-        }
-    } else {
-        const fcount = prog.modules.as_slice()[USize(value: entry_mid)].funcs.len();
-        var empty_u: [0usize]UInt32 = [0usize]UInt32{};
-        var fi = 0usize;
-        for (fi < fcount) {
-            const fdef_id = prog.modules.as_slice()[USize(value: entry_mid)].funcs.as_slice()[fi];
-            if (prog.funcs.as_slice()[USize(value: fdef_id)].type_params.count == 0u32) {
-                _ = ensure_instance(
-                    alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                    inst_by_key: &inst_by_key, worklist: &worklist,
-                    fdef_id: fdef_id, type_args: empty_u[0usize:0usize], impl_type_args: empty_u[0usize:0usize],
-                )?;
-            }
-            fi++;
-        }
-    }
-
-    // BFS worklist over reachable calls, dyn coercions, and fn values inside EACH instantiated
-    // function's own AST body (per-function call graph — avoids over-monomorphizing unused generics).
-    var vtable_by_key = collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x56544b593031u64);
-    defer vtable_by_key.deinit(alloc: alloc);
+    var mctx = MonoBuildCtx(
+        prog: prog, interner: interner, unit: &unit,
+        inst_by_key: &inst_by_key, vtable_by_key: &vtable_by_key, worklist: &worklist,
+    );
+    seed_mono_roots(alloc: alloc, mctx: &mctx, is_library: is_library)?;
 
     var fn_exprs = collections.vec_empty<UInt32>();
     defer fn_exprs.deinit(alloc: alloc);
@@ -290,43 +459,14 @@ function collect_impl(
             break;
         }
         const inst_id = worklist.as_slice()[wi];
-        const fdef_id = unit.instances.as_slice()[USize(value: inst_id)].func_def_id;
-        const mod_id = unit.instances.as_slice()[USize(value: inst_id)].mod_id;
-        const midx = USize(value: mod_id);
-        // Check polymorphic recursion depth (type-arg nesting)
-        var t_depth = 0usize;
-        const inst_tas = unit.instances.as_slice()[USize(value: inst_id)].type_args.as_slice();
-        var tdi = 0usize;
-        for (tdi < len(value: inst_tas)) {
-            const d = type_nesting_depth(prog: prog, ty: inst_tas[tdi], depth: 0usize);
-            if (d > t_depth) { t_depth = d; }
-            tdi++;
-        }
-        if (t_depth > MAX_MONO_DEPTH) {
+        if (!check_instance_mono_depth(prog: prog, inst: &unit.instances.as_slice()[USize(value: inst_id)])) {
             unit.depth_exceeded = true;
             wi++;
             continue;
         }
-
-        const fdef = &prog.funcs.as_slice()[USize(value: fdef_id)];
-        if (fdef.is_extern || !prog.modules.as_slice()[midx].has_ast || fdef.ast_decl_idx == tmz_front.ast.NO_IDX) {
-            wi++;
-            continue;
-        }
-        var fbody = tmz_front.ast.NO_IDX;
-        if ((fdef.ast_decl_idx & 0x80000000u32) != 0u32) {
-            const ceidx = fdef.ast_decl_idx & 0x7fffffffu32;
-            if (USize(value: ceidx) < prog.modules.as_slice()[midx].ast.exprs.len()) {
-                if let .FuncLit(captures: _, params: _, ret: _, body: bs) = prog.modules.as_slice()[midx].ast.exprs.as_slice()[USize(value: ceidx)].kind {
-                    fbody = bs;
-                }
-            }
-        } else {
-            const fdecl = prog.modules.as_slice()[midx].ast.decls.as_slice()[USize(value: fdef.ast_decl_idx)];
-            if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: _, ret_type: _, where_preds: _, body: b) = fdecl.kind {
-                fbody = b;
-            }
-        }
+        const fdef_id = unit.instances.as_slice()[USize(value: inst_id)].func_def_id;
+        const midx = USize(value: unit.instances.as_slice()[USize(value: inst_id)].mod_id);
+        const fbody = find_instance_body_stmt(prog: prog, fdef_id: fdef_id, midx: midx);
         if (fbody == tmz_front.ast.NO_IDX) {
             wi++;
             continue;
@@ -335,194 +475,25 @@ function collect_impl(
         fn_exprs.clear();
         collect_stmt_exprs(alloc: alloc, ast: &prog.modules.as_slice()[midx].ast, stmt_idx: fbody, out: &fn_exprs)?;
 
-        // Build parent substitution vectors (impl type params + func type params)
-        var p_tp = collections.vec_empty<UInt32>();
-        var p_ta = collections.vec_empty<UInt32>();
-        defer p_tp.deinit(alloc: alloc);
-        defer p_ta.deinit(alloc: alloc);
-        const owner_impl = prog.funcs.as_slice()[USize(value: fdef_id)].owner_impl;
-        if (owner_impl != symbols.NO_SYM) {
-            const itps = prog.types.pool_slice(r: prog.impls.as_slice()[USize(value: owner_impl)].type_params);
-            const itas = unit.instances.as_slice()[USize(value: inst_id)].impl_type_args.as_slice();
-            var k = 0usize;
-            for (k < len(value: itps) && k < len(value: itas)) {
-                _ = p_tp.push(alloc: alloc, value: itps[k])?;
-                _ = p_ta.push(alloc: alloc, value: itas[k])?;
-                k++;
-            }
-        }
-        const ftps = prog.types.pool_slice(r: prog.funcs.as_slice()[USize(value: fdef_id)].type_params);
-        const ftas = unit.instances.as_slice()[USize(value: inst_id)].type_args.as_slice();
-        var fk = 0usize;
-        for (fk < len(value: ftps) && fk < len(value: ftas)) {
-            _ = p_tp.push(alloc: alloc, value: ftps[fk])?;
-            _ = p_ta.push(alloc: alloc, value: ftas[fk])?;
-            fk++;
-        }
+        var sp = build_instance_subst_pairs(
+            alloc: alloc, prog: prog, fdef_id: fdef_id,
+            type_args: unit.instances.as_slice()[USize(value: inst_id)].type_args.as_slice(),
+            impl_type_args: unit.instances.as_slice()[USize(value: inst_id)].impl_type_args.as_slice(),
+        )?;
+        defer sp.deinit(alloc: alloc);
 
-        var empty_u: [0usize]UInt32 = [0usize]UInt32{};
         var ci = 0usize;
         for (ci < fn_exprs.len()) {
-            const eidx = fn_exprs.as_slice()[ci];
-            if let .Some(cinfo) = prog.modules.as_slice()[midx].call_infos.get(key: eidx) {
-                if (cinfo.func_def_id != symbols.NO_SYM && (cinfo.kind is .Func || cinfo.kind is .Method)) {
-                    var ta = collections.vec_empty<UInt32>();
-                    defer ta.deinit(alloc: alloc);
-                    var ita = collections.vec_empty<UInt32>();
-                    defer ita.deinit(alloc: alloc);
-                    const raw_ta = prog.types.pool_slice(r: cinfo.type_args);
-                    var ti = 0usize;
-                    for (ti < len(value: raw_ta)) {
-                        const st = prog.types.subst(alloc: alloc, ty: raw_ta[ti], param_ids: p_tp.as_slice(), arg_ids: p_ta.as_slice())?;
-                        _ = ta.push(alloc: alloc, value: st)?;
-                        ti++;
-                    }
-                    const raw_ita = prog.types.pool_slice(r: cinfo.impl_type_args);
-                    ti = 0usize;
-                    for (ti < len(value: raw_ita)) {
-                        const st = prog.types.subst(alloc: alloc, ty: raw_ita[ti], param_ids: p_tp.as_slice(), arg_ids: p_ta.as_slice())?;
-                        _ = ita.push(alloc: alloc, value: st)?;
-                        ti++;
-                    }
-                    const callee_inst = ensure_instance(
-                        alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                        inst_by_key: &inst_by_key, worklist: &worklist,
-                        fdef_id: cinfo.func_def_id, type_args: ta.as_slice(), impl_type_args: ita.as_slice(),
-                    )?;
-                    const map_key = (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx);
-                    _ = unit.call_targets.insert(alloc: alloc, key: map_key, value: callee_inst)?;
-                } else if (cinfo.kind is .TraitMethod) {
-                    var concrete_target = prog.types.subst(alloc: alloc, ty: cinfo.target_ty, param_ids: p_tp.as_slice(), arg_ids: p_ta.as_slice())?;
-                    if let .Pointer(elem: pe, is_const: _) = prog.types.get(id: concrete_target) {
-                        concrete_target = pe;
-                    }
-                    const mname = prog.funcs.as_slice()[USize(value: cinfo.func_def_id)].name;
-                    if let .Some(impl_fdef) = find_impl_method(prog: prog, concrete_ty: concrete_target, trait_def_id: cinfo.trait_def_id, trait_type_args: empty_u[0usize:0usize], method_name: mname) {
-                        var ita = collections.vec_empty<UInt32>();
-                        defer ita.deinit(alloc: alloc);
-                        const imp_id = prog.funcs.as_slice()[USize(value: impl_fdef)].owner_impl;
-                        if (imp_id != symbols.NO_SYM && prog.impls.as_slice()[USize(value: imp_id)].type_params.count > 0u32) {
-                            extract_concrete_type_args(alloc: alloc, prog: prog, ty: concrete_target, out: &ita)?;
-                        }
-                        const callee_inst = ensure_instance(
-                            alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                            inst_by_key: &inst_by_key, worklist: &worklist,
-                            fdef_id: impl_fdef, type_args: empty_u[0usize:0usize], impl_type_args: ita.as_slice(),
-                        )?;
-                        const map_key = (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx);
-                        _ = unit.call_targets.insert(alloc: alloc, key: map_key, value: callee_inst)?;
-                    }
-                } else if (cinfo.kind is .Indirect) {
-                    const concrete_callee = prog.types.subst(alloc: alloc, ty: cinfo.target_ty, param_ids: p_tp.as_slice(), arg_ids: p_ta.as_slice())?;
-                    if let .Struct(def_id: csd, type_args: _) = prog.types.get(id: concrete_callee) {
-                        const cfdef = prog.structs.as_slice()[USize(value: csd)].closure_func_def;
-                        if (cfdef != symbols.NO_SYM) {
-                            const callee_inst = ensure_instance(
-                                alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                                inst_by_key: &inst_by_key, worklist: &worklist,
-                                fdef_id: cfdef, type_args: empty_u[0usize:0usize], impl_type_args: empty_u[0usize:0usize],
-                            )?;
-                            const map_key = (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx);
-                            _ = unit.call_targets.insert(alloc: alloc, key: map_key, value: callee_inst)?;
-                        }
-                    }
-                }
-            }
-
-            if let .Some(dc) = prog.modules.as_slice()[midx].dyn_coercions.get(key: eidx) {
-                const cty = prog.types.subst(alloc: alloc, ty: dc.concrete_ty, param_ids: p_tp.as_slice(), arg_ids: p_ta.as_slice())?;
-                var sub_tta = collections.vec_empty<UInt32>();
-                defer sub_tta.deinit(alloc: alloc);
-                const raw_tta = prog.types.pool_slice(r: dc.trait_type_args);
-                var tti = 0usize;
-                for (tti < len(value: raw_tta)) {
-                    const st = prog.types.subst(alloc: alloc, ty: raw_tta[tti], param_ids: p_tp.as_slice(), arg_ids: p_ta.as_slice())?;
-                    _ = sub_tta.push(alloc: alloc, value: st)?;
-                    tti++;
-                }
-                const vt_idx = ensure_vtable(
-                    alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                    inst_by_key: &inst_by_key, worklist: &worklist, vtable_by_key: &vtable_by_key,
-                    concrete_ty: cty, trait_def_id: dc.trait_def_id, trait_type_args: sub_tta.as_slice(),
-                )?;
-                const vmap_key = (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx);
-                _ = unit.vtable_by_expr.insert(alloc: alloc, key: vmap_key, value: vt_idx)?;
-            }
-
-            if (USize(value: eidx) < prog.modules.as_slice()[midx].expr_syms.len()) {
-                const sym_id = prog.modules.as_slice()[midx].expr_syms.as_slice()[USize(value: eidx)];
-                if (sym_id != symbols.NO_SYM) {
-                    const sym = prog.symbols.as_slice()[USize(value: sym_id)];
-                    if (sym.kind is .Func && sym.def_id != symbols.NO_SYM) {
-                        const fdef_v = &prog.funcs.as_slice()[USize(value: sym.def_id)];
-                        if (fdef_v.type_params.count == 0u32 && fdef_v.owner_impl == symbols.NO_SYM) {
-                            const fn_inst = ensure_instance(
-                                alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                                inst_by_key: &inst_by_key, worklist: &worklist,
-                                fdef_id: sym.def_id, type_args: empty_u[0usize:0usize], impl_type_args: empty_u[0usize:0usize],
-                            )?;
-                            const fmap_key = (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx);
-                            _ = unit.func_val_targets.insert(alloc: alloc, key: fmap_key, value: fn_inst)?;
-                        } else if (fdef_v.type_params.count == 0u32 && fdef_v.owner_impl != symbols.NO_SYM) {
-                            // Support generic/concrete associated function references as values (e.g. `SendPacket<T>.run`).
-                            var ita = collections.vec_empty<UInt32>();
-                            defer ita.deinit(alloc: alloc);
-                            const imp_id = fdef_v.owner_impl;
-                            if (prog.impls.as_slice()[USize(value: imp_id)].type_params.count > 0u32) {
-                                const ex = prog.modules.as_slice()[midx].ast.exprs.as_slice()[USize(value: eidx)];
-                                if let .Selector(base: b, member: _, tuple_idx: _) = ex.kind {
-                                    if (USize(value: b) < prog.modules.as_slice()[midx].expr_types.len()) {
-                                        const raw_bty = prog.modules.as_slice()[midx].expr_types.as_slice()[USize(value: b)];
-                                        const c_bty = prog.types.subst(alloc: alloc, ty: raw_bty, param_ids: p_tp.as_slice(), arg_ids: p_ta.as_slice())?;
-                                        extract_concrete_type_args(alloc: alloc, prog: prog, ty: c_bty, out: &ita)?;
-                                    }
-                                }
-                            }
-                            const fn_inst = ensure_instance(
-                                alloc: alloc, prog: prog, interner: interner, unit: &unit,
-                                inst_by_key: &inst_by_key, worklist: &worklist,
-                                fdef_id: sym.def_id, type_args: empty_u[0usize:0usize], impl_type_args: ita.as_slice(),
-                            )?;
-                            const fmap_key = (UInt64(value: inst_id) << 32u64) | UInt64(value: eidx);
-                            _ = unit.func_val_targets.insert(alloc: alloc, key: fmap_key, value: fn_inst)?;
-                        }
-                    }
-                }
-            }
+            visit_instance_expr(
+                alloc: alloc, mctx: &mctx, inst_id: inst_id, midx: midx,
+                eidx: fn_exprs.as_slice()[ci], p_tp: sp.tp.as_slice(), p_ta: sp.ta.as_slice(),
+            )?;
             ci++;
         }
         wi++;
     }
 
-    // Collect all module globals across loaded modules
-    var mi = 1usize;
-    for (mi < prog.modules.len()) {
-        const gcount = prog.modules.as_slice()[mi].globals.len();
-        var gi = 0usize;
-        for (gi < gcount) {
-            const gsym_id = prog.modules.as_slice()[mi].globals.as_slice()[gi];
-            const gsym = prog.symbols.as_slice()[USize(value: gsym_id)];
-            var gname = collections.String.init();
-            errdefer gname.deinit(alloc: alloc);
-            if (gsym.is_extern && gsym.extern_sym != tmz_core.intern.STR_EMPTY) {
-                _ = gname.push_str(alloc: alloc, text: interner.get(id: gsym.extern_sym))?;
-            } else {
-                _ = gname.push_str(alloc: alloc, text: "tmznr__global__")?;
-                append_sanitized(out: &gname, alloc: alloc, text: interner.get(id: prog.modules.as_slice()[mi].path))?;
-                _ = gname.push_str(alloc: alloc, text: "__")?;
-                append_sanitized(out: &gname, alloc: alloc, text: interner.get(id: gsym.name))?;
-            }
-            const gidx = UInt32.truncate(value: unit.globals.len());
-            _ = unit.globals.push(alloc: alloc, value: GlobalItem(
-                sym_id: gsym_id, mod_id: UInt32.truncate(value: mi), link_name: gname,
-                ty: gsym.ty, is_mut: gsym.is_mut, is_thread_local: gsym.is_thread_local, is_extern: gsym.is_extern,
-            ))?;
-            _ = unit.global_by_sym.insert(alloc: alloc, key: gsym_id, value: gidx)?;
-            gi++;
-        }
-        mi++;
-    }
-
+    collect_mono_globals(alloc: alloc, prog: prog, interner: interner, unit: &unit)?;
     return .Ok(unit);
 }
 
@@ -551,17 +522,297 @@ function type_nesting_depth(prog: *const symbols.Program, ty: UInt32, depth: USi
     }
 }
 
-function extract_concrete_type_args(
+// ============================================================================
+// Structural Pattern Unification for `impl_type_args` Extraction (`T17`)
+// ============================================================================
+
+function find_impl_tp_slot(prog: *const symbols.Program, itps: []const UInt32, pat_ty: UInt32): option.Option<USize> {
+    var i = 0usize;
+    for (i < len(value: itps)) {
+        if (itps[i] == pat_ty) { return .Some(i); }
+        i++;
+    }
+    if let .TypeParam(name: pn, index: _, owner: _, is_comptime: _) = prog.types.get(id: pat_ty) {
+        i = 0usize;
+        for (i < len(value: itps)) {
+            if let .TypeParam(name: tn, index: _, owner: _, is_comptime: _) = prog.types.get(id: itps[i]) {
+                if (pn == tn) { return .Some(i); }
+            }
+            i++;
+        }
+    }
+    return .None;
+}
+
+function unify_impl_type_ranges(
+    prog: *const symbols.Program,
+    itps: []const UInt32,
+    bindings: []UInt32,
+    r_pat: tmz_front.ast.IdxRange,
+    r_conc: tmz_front.ast.IdxRange,
+    depth: USize,
+): Bool {
+    if (r_pat.count != r_conc.count) { return false; }
+    const sp = prog.types.pool_slice(r: r_pat);
+    const sc = prog.types.pool_slice(r: r_conc);
+    var i = 0usize;
+    for (i < len(value: sp)) {
+        if (!unify_impl_type_pat(prog: prog, itps: itps, bindings: bindings, pat_ty: sp[i], conc_ty: sc[i], depth: depth + 1usize)) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+function unpack_qualified_elem(k: types.TypeKind): option.Option<(UInt8, Bool, UInt32)> {
+    return switch (k) {
+        case .Pointer(elem: e, is_const: c): .Some((1u8, c, e))
+        case .MultiPointer(elem: e, is_const: c): .Some((2u8, c, e))
+        case .Slice(elem: e, is_const: c): .Some((3u8, c, e))
+        default: .None
+    };
+}
+
+function unpack_nominal_range(k: types.TypeKind): option.Option<(UInt8, UInt32, tmz_front.ast.IdxRange)> {
+    return switch (k) {
+        case .Tuple(elems: r): .Some((1u8, 0u32, r))
+        case .Struct(def_id: d, type_args: r): .Some((2u8, d, r))
+        case .Enum(def_id: d, type_args: r): .Some((3u8, d, r))
+        case .Distinct(def_id: d, underlying: _, type_args: r): .Some((4u8, d, r))
+        case .DynTrait(trait_def: t, type_args: r): .Some((5u8, t, r))
+        default: .None
+    };
+}
+
+function unify_impl_type_pat(
+    prog: *const symbols.Program,
+    itps: []const UInt32,
+    bindings: []UInt32,
+    pat_ty: UInt32,
+    conc_ty: UInt32,
+    depth: USize,
+): Bool {
+    if (depth > 48usize) { return false; }
+    if let .Some(slot) = find_impl_tp_slot(prog: prog, itps: itps, pat_ty: pat_ty) {
+        if (bindings[slot] == types.TY_INVALID) {
+            bindings[slot] = conc_ty;
+            return true;
+        }
+        return bindings[slot] == conc_ty;
+    }
+    if (pat_ty == conc_ty) { return true; }
+
+    const pk = prog.types.get(id: pat_ty);
+    const ck = prog.types.get(id: conc_ty);
+    if let .Some((q1, c1, e1)) = unpack_qualified_elem(k: pk) {
+        if let .Some((q2, c2, e2)) = unpack_qualified_elem(k: ck) {
+            return q1 == q2 && c1 == c2
+                && unify_impl_type_pat(prog: prog, itps: itps, bindings: bindings, pat_ty: e1, conc_ty: e2, depth: depth + 1usize);
+        }
+        return false;
+    }
+    if let .Some((n1, d1, r1)) = unpack_nominal_range(k: pk) {
+        if let .Some((n2, d2, r2)) = unpack_nominal_range(k: ck) {
+            return n1 == n2 && d1 == d2
+                && unify_impl_type_ranges(prog: prog, itps: itps, bindings: bindings, r_pat: r1, r_conc: r2, depth: depth);
+        }
+        return false;
+    }
+    switch (pk) {
+        case .Array(elem: e1, length: l1): {
+            if let .Array(elem: e2, length: l2) = ck {
+                return l1 == l2 && unify_impl_type_pat(prog: prog, itps: itps, bindings: bindings, pat_ty: e1, conc_ty: e2, depth: depth + 1usize);
+            }
+        }
+        case .Func(params: p1, ret: ret1, is_variadic: v1, is_closure: _): {
+            if let .Func(params: p2, ret: ret2, is_variadic: v2, is_closure: _) = ck {
+                return v1 == v2
+                    && unify_impl_type_ranges(prog: prog, itps: itps, bindings: bindings, r_pat: p1, r_conc: p2, depth: depth)
+                    && unify_impl_type_pat(prog: prog, itps: itps, bindings: bindings, pat_ty: ret1, conc_ty: ret2, depth: depth + 1usize);
+            }
+        }
+        default: {}
+    }
+    return false;
+}
+
+function unify_impl_target_inner(
     alloc: mem.Allocator,
     prog: *const symbols.Program,
-    ty: UInt32,
+    imp_id: UInt32,
+    concrete_ty: UInt32,
+    trait_type_args: []const UInt32,
+    allow_ptr_deref: Bool,
+    out_ita: *collections.Vec<UInt32>,
+): result.Result<Bool, mem.AllocError> {
+    out_ita.clear();
+    if (USize(value: imp_id) >= prog.impls.len()) { return .Ok(false); }
+    const imp = &prog.impls.as_slice()[USize(value: imp_id)];
+    const itps = prog.types.pool_slice(r: imp.type_params);
+    var bindings = collections.vec_empty<UInt32>();
+    defer bindings.deinit(alloc: alloc);
+    _ = bindings.resize(alloc: alloc, new_len: len(value: itps), fill: types.TY_INVALID)?;
+
+    var matched = unify_impl_type_pat(
+        prog: prog, itps: itps, bindings: bindings.as_mut_slice(),
+        pat_ty: imp.target_ty, conc_ty: concrete_ty, depth: 0usize,
+    );
+    if (!matched && allow_ptr_deref) {
+        if let .Pointer(elem: pe, is_const: _) = prog.types.get(id: concrete_ty) {
+            var bi = 0usize;
+            for (bi < bindings.len()) { _ = bindings.set(index: bi, value: types.TY_INVALID); bi++; }
+            matched = unify_impl_type_pat(
+                prog: prog, itps: itps, bindings: bindings.as_mut_slice(),
+                pat_ty: imp.target_ty, conc_ty: pe, depth: 0usize,
+            );
+        }
+    }
+    if (!matched) { return .Ok(false); }
+
+    if (imp.is_trait_impl && len(value: trait_type_args) > 0usize) {
+        const imp_tta = prog.u32_slice(r: imp.trait_type_args);
+        if (len(value: imp_tta) != len(value: trait_type_args)) { return .Ok(false); }
+        var ti = 0usize;
+        for (ti < len(value: trait_type_args)) {
+            if (!unify_impl_type_pat(
+                prog: prog, itps: itps, bindings: bindings.as_mut_slice(),
+                pat_ty: imp_tta[ti], conc_ty: trait_type_args[ti], depth: 0usize,
+            )) {
+                return .Ok(false);
+            }
+            ti++;
+        }
+    }
+
+    var k = 0usize;
+    for (k < bindings.len()) {
+        const b = bindings.as_slice()[k];
+        _ = out_ita.push(alloc: alloc, value: if (b != types.TY_INVALID) { b } else { types.TY_VOID })?;
+        k++;
+    }
+    return .Ok(true);
+}
+
+/// Unifies `imp.target_ty` against `concrete_ty` and `imp.trait_type_args` against `trait_type_args`,
+/// populating `out_ita` in `imp.type_params` declaration order when successful.
+public function extract_impl_type_args(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    imp_id: UInt32,
+    concrete_ty: UInt32,
+    trait_type_args: []const UInt32,
+    out_ita: *collections.Vec<UInt32>,
+): result.Result<Bool, mem.AllocError> {
+    return unify_impl_target_inner(
+        alloc: alloc, prog: prog, imp_id: imp_id, concrete_ty: concrete_ty,
+        trait_type_args: trait_type_args, allow_ptr_deref: true, out_ita: out_ita,
+    );
+}
+
+function match_one_impl_for_method(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    imp_idx: USize,
+    pass: UInt8,
+    concrete_ty: UInt32,
+    trait_def_id: UInt32,
+    trait_type_args: []const UInt32,
+    method_name: UInt32,
+    out_ita: *collections.Vec<UInt32>,
+): result.Result<option.Option<UInt32>, mem.AllocError> {
+    const imp = &prog.impls.as_slice()[imp_idx];
+    const trait_ok = pass != 0u8 || trait_def_id == symbols.NO_SYM || imp.trait_def_id == trait_def_id;
+    if (!trait_ok) { return .Ok(.None); }
+    var cand_ita = collections.vec_empty<UInt32>();
+    defer cand_ita.deinit(alloc: alloc);
+    const tta_filter = if (pass == 0u8 && trait_def_id != symbols.NO_SYM) { trait_type_args } else { trait_type_args[0usize:0usize] };
+    const matched = unify_impl_target_inner(
+        alloc: alloc, prog: prog, imp_id: UInt32.truncate(value: imp_idx),
+        concrete_ty: concrete_ty, trait_type_args: tta_filter, allow_ptr_deref: false, out_ita: &cand_ita,
+    )?;
+    if (!matched) { return .Ok(.None); }
+    for (fid in prog.u32_slice(r: imp.methods)) {
+        if (prog.funcs.as_slice()[USize(value: fid)].name == method_name) {
+            out_ita.clear();
+            _ = out_ita.extend_from_slice(alloc: alloc, slice: cand_ita.as_slice())?;
+            return .Ok(.Some(fid));
+        }
+    }
+    return .Ok(.None);
+}
+
+function find_impl_method_unified(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    concrete_ty: UInt32,
+    trait_def_id: UInt32,
+    trait_type_args: []const UInt32,
+    method_name: UInt32,
+    out_ita: *collections.Vec<UInt32>,
+): result.Result<option.Option<UInt32>, mem.AllocError> {
+    var pass = 0u8;
+    for (pass < 2u8) {
+        var i = 0usize;
+        for (i < prog.impls.len()) {
+            if let .Some(fid) = match_one_impl_for_method(
+                alloc: alloc, prog: prog, imp_idx: i, pass: pass, concrete_ty: concrete_ty,
+                trait_def_id: trait_def_id, trait_type_args: trait_type_args,
+                method_name: method_name, out_ita: out_ita,
+            )? {
+                return .Ok(.Some(fid));
+            }
+            i++;
+        }
+        pass++;
+    }
+    return .Ok(.None);
+}
+
+function resolve_trait_or_inherent_method_with_deref(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    concrete_ty: UInt32,
+    trait_def_id: UInt32,
+    trait_type_args: []const UInt32,
+    method_name: UInt32,
+    out_ita: *collections.Vec<UInt32>,
+): result.Result<option.Option<UInt32>, mem.AllocError> {
+    if let .Some(fid) = find_impl_method_unified(
+        alloc: alloc, prog: prog, concrete_ty: concrete_ty,
+        trait_def_id: trait_def_id, trait_type_args: trait_type_args,
+        method_name: method_name, out_ita: out_ita,
+    )? {
+        return .Ok(.Some(fid));
+    }
+    if let .Pointer(elem: pe, is_const: _) = prog.types.get(id: concrete_ty) {
+        return find_impl_method_unified(
+            alloc: alloc, prog: prog, concrete_ty: pe,
+            trait_def_id: trait_def_id, trait_type_args: trait_type_args,
+            method_name: method_name, out_ita: out_ita,
+        );
+    }
+    return .Ok(.None);
+}
+
+function collect_switch_arm_exprs(
+    alloc: mem.Allocator,
+    ast: *const tmz_front.ast.FileAst,
+    cr: tmz_front.ast.IdxRange,
     out: *collections.Vec<UInt32>,
 ): result.Result<Void, mem.AllocError> {
-    switch (prog.types.get(id: ty)) {
-        case .Struct(def_id: _, type_args: r): { _ = out.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: r))?; }
-        case .Enum(def_id: _, type_args: r): { _ = out.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: r))?; }
-        case .Slice(elem: e, is_const: _): { _ = out.push(alloc: alloc, value: e)?; }
-        default: {}
+    var ci = 0usize;
+    for (ci < USize(value: cr.count)) {
+        const arm = ast.cases.as_slice()[USize(value: cr.start) + ci];
+        collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.guard, out: out)?;
+        collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.body_expr, out: out)?;
+        const bs = ast.idx_slice(r: arm.body_stmts);
+        var si = 0usize;
+        for (si < len(value: bs)) {
+            collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: bs[si], out: out)?;
+            si++;
+        }
+        ci++;
     }
     return .Ok(());
 }
@@ -576,19 +827,13 @@ function collect_expr_subexprs(
     _ = out.push(alloc: alloc, value: eidx)?;
     const e = ast.exprs.as_slice()[USize(value: eidx)];
     switch (e.kind) {
-        case .Paren(inner: inn), .Unary(op: _, operand: inn), .Deref(operand: inn), .Try(operand: inn): {
+        case .Paren(inner: inn), .Unary(op: _, operand: inn), .Deref(operand: inn), .Try(operand: inn),
+             .Selector(base: inn, member: _, tuple_idx: _), .TypeInst(base: inn, type_args: _): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: inn, out: out)?;
         }
-        case .Binary(op: _, left: l, right: r): {
+        case .Binary(op: _, left: l, right: r), .Index(base: l, index: r), .IsExpr(expr: l, pat: _, guard: r): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: l, out: out)?;
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: r, out: out)?;
-        }
-        case .Selector(base: b, member: _, tuple_idx: _): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: b, out: out)?;
-        }
-        case .Index(base: b, index: ix): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: b, out: out)?;
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: ix, out: out)?;
         }
         case .Slice(base: b, low: lo, high: hi): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: b, out: out)?;
@@ -603,15 +848,11 @@ function collect_expr_subexprs(
                 i++;
             }
         }
-        case .TypeInst(base: b, type_args: _): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: b, out: out)?;
-        }
         case .Call(callee: c, type_args: _, args: ar): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: c, out: out)?;
             var ai = 0usize;
             for (ai < USize(value: ar.count)) {
-                const ca = ast.args.as_slice()[USize(value: ar.start) + ai];
-                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: ca.value, out: out)?;
+                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: ast.args.as_slice()[USize(value: ar.start) + ai].value, out: out)?;
                 ai++;
             }
         }
@@ -622,29 +863,10 @@ function collect_expr_subexprs(
         }
         case .SwitchExpr(target: tgt, cases: cr): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: tgt, out: out)?;
-            var ci = 0usize;
-            for (ci < USize(value: cr.count)) {
-                const arm = ast.cases.as_slice()[USize(value: cr.start) + ci];
-                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.guard, out: out)?;
-                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.body_expr, out: out)?;
-                const bs = ast.idx_slice(r: arm.body_stmts);
-                var si = 0usize;
-                for (si < len(value: bs)) {
-                    collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: bs[si], out: out)?;
-                    si++;
-                }
-                ci++;
-            }
+            collect_switch_arm_exprs(alloc: alloc, ast: ast, cr: cr, out: out)?;
         }
-        case .LabeledBlock(label: _, body: b): {
+        case .LabeledBlock(label: _, body: b), .LoopExpr(loop_stmt: b): {
             collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: b, out: out)?;
-        }
-        case .LoopExpr(loop_stmt: ls): {
-            collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: ls, out: out)?;
-        }
-        case .IsExpr(expr: ex, pat: _, guard: g): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: ex, out: out)?;
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: g, out: out)?;
         }
         default: {}
     }
@@ -669,13 +891,13 @@ function collect_stmt_exprs(
             }
         }
         case .VarDecl(name: _, pat: _, ty: _, init: ini, is_meta: _),
-             .ConstDecl(name: _, pat: _, ty: _, init: ini, is_meta: _): {
+             .ConstDecl(name: _, pat: _, ty: _, init: ini, is_meta: _),
+             .Return(value: ini), .Break(label: _, explicit_label: _, value: ini),
+             .ExprStmt(expr: ini), .IncDec(is_inc: _, target: ini): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: ini, out: out)?;
         }
-        case .Return(value: v), .Break(label: _, explicit_label: _, value: v), .ExprStmt(expr: v): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: v, out: out)?;
-        }
-        case .If(pat: _, cond: c, then_blk: tb, else_stmt: eb): {
+        case .If(pat: _, cond: c, then_blk: tb, else_stmt: eb),
+             .StaticIf(cond: c, then_blk: tb, else_stmt: eb): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: c, out: out)?;
             collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: tb, out: out)?;
             collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: eb, out: out)?;
@@ -686,308 +908,138 @@ function collect_stmt_exprs(
             collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: p, out: out)?;
             collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: b, out: out)?;
         }
-        case .ForIn(label: _, var_name: _, iter: it, body: b): {
+        case .ForIn(label: _, var_name: _, iter: it, body: b),
+             .WhileLet(label: _, pat: _, expr: it, body: b),
+             .StaticFor(var_name: _, iter: it, body: b): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: it, out: out)?;
-            collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: b, out: out)?;
-        }
-        case .WhileLet(label: _, pat: _, expr: ex, body: b): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: ex, out: out)?;
             collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: b, out: out)?;
         }
         case .Defer(is_err: _, body: b): {
             collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: b, out: out)?;
         }
-        case .Switch(target: tgt, cases: cr): {
+        case .Switch(target: tgt, cases: cr), .StaticSwitch(target: tgt, cases: cr): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: tgt, out: out)?;
-            var ci = 0usize;
-            for (ci < USize(value: cr.count)) {
-                const arm = ast.cases.as_slice()[USize(value: cr.start) + ci];
-                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.guard, out: out)?;
-                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.body_expr, out: out)?;
-                const bs = ast.idx_slice(r: arm.body_stmts);
-                var si = 0usize;
-                for (si < len(value: bs)) {
-                    collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: bs[si], out: out)?;
-                    si++;
-                }
-                ci++;
-            }
+            collect_switch_arm_exprs(alloc: alloc, ast: ast, cr: cr, out: out)?;
         }
         case .Assign(op: _, target: t, value: v): {
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: t, out: out)?;
             collect_expr_subexprs(alloc: alloc, ast: ast, eidx: v, out: out)?;
-        }
-        case .IncDec(is_inc: _, target: t): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: t, out: out)?;
-        }
-        case .StaticIf(cond: c, then_blk: tb, else_stmt: eb): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: c, out: out)?;
-            collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: tb, out: out)?;
-            collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: eb, out: out)?;
-        }
-        case .StaticFor(var_name: _, iter: it, body: b): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: it, out: out)?;
-            collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: b, out: out)?;
-        }
-        case .StaticSwitch(target: tgt, cases: cr): {
-            collect_expr_subexprs(alloc: alloc, ast: ast, eidx: tgt, out: out)?;
-            var ci = 0usize;
-            for (ci < USize(value: cr.count)) {
-                const arm = ast.cases.as_slice()[USize(value: cr.start) + ci];
-                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.guard, out: out)?;
-                collect_expr_subexprs(alloc: alloc, ast: ast, eidx: arm.body_expr, out: out)?;
-                const bs = ast.idx_slice(r: arm.body_stmts);
-                var si = 0usize;
-                for (si < len(value: bs)) {
-                    collect_stmt_exprs(alloc: alloc, ast: ast, stmt_idx: bs[si], out: out)?;
-                    si++;
-                }
-                ci++;
-            }
         }
         default: {}
     }
     return .Ok(());
 }
 
-function find_impl_method(
-    prog: *const symbols.Program,
-    concrete_ty: UInt32,
-    trait_def_id: UInt32,
-    trait_type_args: []const UInt32,
-    method_name: UInt32,
-): option.Option<UInt32> {
-    const tkind = prog.types.get(id: concrete_ty);
-    var pass = 0u8;
-    for (pass < 2u8) {
-        var i = 0usize;
-        for (i < prog.impls.len()) {
-            const imp = &prog.impls.as_slice()[i];
-            if (pass == 0u8 && trait_def_id != symbols.NO_SYM) {
-                if (imp.trait_def_id != trait_def_id) {
-                    i++;
-                    continue;
-                }
-                if (len(value: trait_type_args) > 0usize && imp.trait_type_args.len() == len(value: trait_type_args)) {
-                    var tta_ok = true;
-                    var ti = 0usize;
-                    for (ti < len(value: trait_type_args)) {
-                        if (imp.trait_type_args.as_slice()[ti] != trait_type_args[ti] &&
-                            !(prog.types.get(id: imp.trait_type_args.as_slice()[ti]) is .TypeParam(_, _, _, _))) {
-                            tta_ok = false;
-                            break;
-                        }
-                        ti++;
-                    }
-                    if (!tta_ok) { i++; continue; }
-                }
-            }
-            var matched = imp.target_ty == concrete_ty;
-            if (!matched && imp.type_params.count > 0u32) {
-                const itk = prog.types.get(id: imp.target_ty);
-                if (itk is .TypeParam(_, _, _, _)) {
-                    // Blanket impl `implement<T> Trait for T`
-                    matched = true;
-                } else {
-                    switch (tkind) {
-                        case .Struct(def_id: d1, type_args: _): {
-                            if let .Struct(def_id: d2, type_args: _) = itk { matched = d1 == d2; }
-                        }
-                        case .Enum(def_id: d1, type_args: _): {
-                            if let .Enum(def_id: d2, type_args: _) = itk { matched = d1 == d2; }
-                        }
-                        case .Distinct(def_id: d1, underlying: _, type_args: _): {
-                            if let .Distinct(def_id: d2, underlying: _, type_args: _) = itk { matched = d1 == d2; }
-                        }
-                        case .Slice(elem: e1, is_const: _): {
-                            if let .Slice(elem: e2, is_const: _) = itk {
-                                matched = (e1 == e2) || (prog.types.get(id: e2) is .TypeParam(_, _, _, _));
-                            }
-                        }
-                        case .Pointer(elem: e1, is_const: c1): {
-                            if let .Pointer(elem: e2, is_const: c2) = itk {
-                                matched = (c1 == c2) && ((e1 == e2) || (prog.types.get(id: e2) is .TypeParam(_, _, _, _)));
-                            }
-                        }
-                        case .MultiPointer(elem: e1, is_const: c1): {
-                            if let .MultiPointer(elem: e2, is_const: c2) = itk {
-                                matched = (c1 == c2) && ((e1 == e2) || (prog.types.get(id: e2) is .TypeParam(_, _, _, _)));
-                            }
-                        }
-                        case .Array(elem: e1, length: l1): {
-                            if let .Array(elem: e2, length: l2) = itk {
-                                matched = (l1 == l2) && ((e1 == e2) || (prog.types.get(id: e2) is .TypeParam(_, _, _, _)));
-                            }
-                        }
-                        case .Tuple(elems: r1): {
-                            if let .Tuple(elems: r2) = itk {
-                                matched = r1.count == r2.count;
-                            }
-                        }
-        default: {}
-                    }
-                }
-            }
-            if (matched) {
-                var mi = 0usize;
-                for (mi < imp.methods.len()) {
-                    const fid = imp.methods.as_slice()[mi];
-                    if (prog.funcs.as_slice()[USize(value: fid)].name == method_name) {
-                        return .Some(fid);
-                    }
-                    mi++;
-                }
-            }
-            i++;
-        }
-        pass++;
-    }
-    return .None;
-}
-
 function ensure_vtable(
     alloc: mem.Allocator,
-    prog: *symbols.Program,
-    interner: *tmz_core.intern.Interner,
-    unit: *MonoUnit,
-    inst_by_key: *collections.HashMap<UInt32, UInt32>,
-    worklist: *collections.Vec<UInt32>,
-    vtable_by_key: *collections.HashMap<UInt32, UInt32>,
+    mctx: *MonoBuildCtx,
     concrete_ty: UInt32,
     trait_def_id: UInt32,
     trait_type_args: []const UInt32,
 ): result.Result<UInt32, mem.AllocError> {
-    var vname = collections.String.init();
-    errdefer vname.deinit(alloc: alloc);
-    _ = vname.push_str(alloc: alloc, text: "tmznr__vtable__T")?;
-    append_u32_str(out: &vname, alloc: alloc, val: trait_def_id)?;
-    var tti = 0usize;
-    for (tti < len(value: trait_type_args)) {
-        _ = vname.push_str(alloc: alloc, text: "__A")?;
-        append_u32_str(out: &vname, alloc: alloc, val: trait_type_args[tti])?;
-        tti++;
-    }
-    _ = vname.push_str(alloc: alloc, text: "__C")?;
-    append_u32_str(out: &vname, alloc: alloc, val: concrete_ty)?;
-
-    const key = interner.intern(alloc: alloc, s: vname.as_bytes())?;
-    if let .Some(existing) = vtable_by_key.get(key: key) {
+    var vname = mangle_meta.mangle_vtable_symbol(
+        alloc: alloc, prog: mctx.prog, interner: mctx.interner,
+        trait_def_id: trait_def_id, trait_type_args: trait_type_args, concrete_ty: concrete_ty,
+    )?;
+    const key = mctx.interner.intern(alloc: alloc, s: vname.as_bytes())?;
+    if let .Some(existing) = mctx.vtable_by_key.get(key: key) {
         vname.deinit(alloc: alloc);
         return .Ok(existing);
     }
-    const vidx = UInt32.truncate(value: unit.vtables.len());
+    const vidx = UInt32.truncate(value: mctx.unit.vtables.len());
 
     var methods = collections.vec_empty<UInt32>();
     errdefer methods.deinit(alloc: alloc);
     var tta_copy = collections.vec_empty<UInt32>();
     errdefer tta_copy.deinit(alloc: alloc);
     _ = tta_copy.extend_from_slice(alloc: alloc, slice: trait_type_args)?;
-    var ita = collections.vec_empty<UInt32>();
-    defer ita.deinit(alloc: alloc);
-    extract_concrete_type_args(alloc: alloc, prog: prog, ty: concrete_ty, out: &ita)?;
     var empty_u: [0usize]UInt32 = [0usize]UInt32{};
 
-    const mcount = prog.traits.as_slice()[USize(value: trait_def_id)].methods.len();
+    const mcount = len(value: mctx.prog.trait_methods(def_id: trait_def_id));
     var mi = 0usize;
     for (mi < mcount) {
-        const tm_name = prog.traits.as_slice()[USize(value: trait_def_id)].methods.as_slice()[mi].name;
-        if let .Some(impl_fdef) = find_impl_method(prog: prog, concrete_ty: concrete_ty, trait_def_id: trait_def_id, trait_type_args: trait_type_args, method_name: tm_name) {
-            const imp_id = prog.funcs.as_slice()[USize(value: impl_fdef)].owner_impl;
-            const use_ita = if (imp_id != symbols.NO_SYM && prog.impls.as_slice()[USize(value: imp_id)].type_params.count > 0u32) {
-                ita.as_slice()
-            } else {
-                empty_u[0usize:0usize]
-            };
+        const tm_name = mctx.prog.trait_methods(def_id: trait_def_id)[mi].name;
+        var ita = collections.vec_empty<UInt32>();
+        defer ita.deinit(alloc: alloc);
+        if let .Some(impl_fdef) = resolve_trait_or_inherent_method_with_deref(
+            alloc: alloc, prog: mctx.prog, concrete_ty: concrete_ty,
+            trait_def_id: trait_def_id, trait_type_args: trait_type_args,
+            method_name: tm_name, out_ita: &ita,
+        )? {
             const iid = ensure_instance(
-                alloc: alloc, prog: prog, interner: interner, unit: unit,
-                inst_by_key: inst_by_key, worklist: worklist,
-                fdef_id: impl_fdef, type_args: empty_u[0usize:0usize], impl_type_args: use_ita,
+                alloc: alloc, mctx: mctx, fdef_id: impl_fdef,
+                type_args: empty_u[0usize:0usize], impl_type_args: ita.as_slice(),
             )?;
             _ = methods.push(alloc: alloc, value: iid)?;
         } else {
-            unit.missing_vtable_method = true;
+            mctx.unit.missing_vtable_method = true;
             _ = methods.push(alloc: alloc, value: NO_INSTANCE)?;
         }
         mi++;
     }
 
-    _ = unit.vtables.push(alloc: alloc, value: VTableInfo(
-        symbol_name: vname, concrete_ty: concrete_ty, trait_def_id: trait_def_id, trait_type_args: tta_copy, methods: methods,
+    _ = mctx.unit.vtables.push(alloc: alloc, value: VTableInfo(
+        symbol_name: vname, concrete_ty: concrete_ty, trait_def_id: trait_def_id,
+        trait_type_args: tta_copy, methods: methods,
     ))?;
-    _ = vtable_by_key.insert(alloc: alloc, key: key, value: vidx)?;
+    _ = mctx.vtable_by_key.insert(alloc: alloc, key: key, value: vidx)?;
     return .Ok(vidx);
 }
 
 function ensure_instance(
     alloc: mem.Allocator,
-    prog: *symbols.Program,
-    interner: *tmz_core.intern.Interner,
-    unit: *MonoUnit,
-    inst_by_key: *collections.HashMap<UInt32, UInt32>,
-    worklist: *collections.Vec<UInt32>,
+    mctx: *MonoBuildCtx,
     fdef_id: UInt32,
     type_args: []const UInt32,
     impl_type_args: []const UInt32,
 ): result.Result<UInt32, mem.AllocError> {
-    var link_name = make_link_name(
-        alloc: alloc, prog: prog, interner: interner,
-        fdef_id: fdef_id, type_args: type_args, impl_type_args: impl_type_args,
+    const mod_id = mctx.prog.funcs.as_slice()[USize(value: fdef_id)].mod_id;
+    const pcount = USize(value: mctx.prog.funcs.as_slice()[USize(value: fdef_id)].params.count);
+
+    var sp = build_instance_subst_pairs(
+        alloc: alloc, prog: mctx.prog, fdef_id: fdef_id,
+        type_args: type_args, impl_type_args: impl_type_args,
     )?;
-    const key_id = interner.intern(alloc: alloc, s: link_name.as_bytes())?;
-    if let .Some(existing) = inst_by_key.get(key: key_id) {
-        link_name.deinit(alloc: alloc);
-        return .Ok(existing);
-    }
-
-    const id = UInt32.truncate(value: unit.instances.len());
-    const fd = &prog.funcs.as_slice()[USize(value: fdef_id)];
-    const mod_id = fd.mod_id;
-
-    var ta_copy = collections.vec_empty<UInt32>();
-    _ = ta_copy.extend_from_slice(alloc: alloc, slice: type_args)?;
-    var ita_copy = collections.vec_empty<UInt32>();
-    _ = ita_copy.extend_from_slice(alloc: alloc, slice: impl_type_args)?;
+    defer sp.deinit(alloc: alloc);
 
     var ptys = collections.vec_empty<UInt32>();
     errdefer ptys.deinit(alloc: alloc);
-    var subst_tp = collections.vec_empty<UInt32>();
-    var subst_ta = collections.vec_empty<UInt32>();
-    defer subst_tp.deinit(alloc: alloc);
-    defer subst_ta.deinit(alloc: alloc);
-    if (fd.owner_impl != symbols.NO_SYM) {
-        const itps = prog.types.pool_slice(r: prog.impls.as_slice()[USize(value: fd.owner_impl)].type_params);
-        var k = 0usize;
-        for (k < len(value: itps) && k < len(value: impl_type_args)) {
-            _ = subst_tp.push(alloc: alloc, value: itps[k])?;
-            _ = subst_ta.push(alloc: alloc, value: impl_type_args[k])?;
-            k++;
-        }
-    }
-    const ftps = prog.types.pool_slice(r: fd.type_params);
-    var fk = 0usize;
-    for (fk < len(value: ftps) && fk < len(value: type_args)) {
-        _ = subst_tp.push(alloc: alloc, value: ftps[fk])?;
-        _ = subst_ta.push(alloc: alloc, value: type_args[fk])?;
-        fk++;
-    }
-
     var pi = 0usize;
-    const pcount = fd.params.len();
     for (pi < pcount) {
-        const raw_p = prog.funcs.as_slice()[USize(value: fdef_id)].params.as_slice()[pi].ty;
-        const sub_p = prog.types.subst(alloc: alloc, ty: raw_p, param_ids: subst_tp.as_slice(), arg_ids: subst_ta.as_slice())?;
+        const raw_p = mctx.prog.func_params(def_id: fdef_id)[pi].ty;
+        const sub_p = mctx.prog.types.subst(alloc: alloc, ty: raw_p, param_ids: sp.tp.as_slice(), arg_ids: sp.ta.as_slice())?;
         _ = ptys.push(alloc: alloc, value: sub_p)?;
         pi++;
     }
-    const raw_r = prog.funcs.as_slice()[USize(value: fdef_id)].ret_ty;
-    const rty = prog.types.subst(alloc: alloc, ty: raw_r, param_ids: subst_tp.as_slice(), arg_ids: subst_ta.as_slice())?;
+    const raw_r = mctx.prog.funcs.as_slice()[USize(value: fdef_id)].ret_ty;
+    const rty = mctx.prog.types.subst(alloc: alloc, ty: raw_r, param_ids: sp.tp.as_slice(), arg_ids: sp.ta.as_slice())?;
 
-    _ = unit.instances.push(alloc: alloc, value: MonoInstance(
+    var link_name = mangle_meta.mangle_func_instance(
+        alloc: alloc, prog: mctx.prog, interner: mctx.interner,
+        fdef_id: fdef_id, type_args: type_args, impl_type_args: impl_type_args,
+        param_types: ptys.as_slice(), ret_type: rty,
+    )?;
+    const key_id = mctx.interner.intern(alloc: alloc, s: link_name.as_bytes())?;
+    if let .Some(existing) = mctx.inst_by_key.get(key: key_id) {
+        link_name.deinit(alloc: alloc);
+        ptys.deinit(alloc: alloc);
+        return .Ok(existing);
+    }
+
+    var ta_copy = collections.vec_empty<UInt32>();
+    errdefer ta_copy.deinit(alloc: alloc);
+    _ = ta_copy.extend_from_slice(alloc: alloc, slice: type_args)?;
+    var ita_copy = collections.vec_empty<UInt32>();
+    errdefer ita_copy.deinit(alloc: alloc);
+    _ = ita_copy.extend_from_slice(alloc: alloc, slice: impl_type_args)?;
+
+    const id = UInt32.truncate(value: mctx.unit.instances.len());
+    _ = mctx.unit.instances.push(alloc: alloc, value: MonoInstance(
         id: id, func_def_id: fdef_id, mod_id: mod_id, link_name: link_name,
         type_args: ta_copy, impl_type_args: ita_copy, param_types: ptys, ret_type: rty,
     ))?;
-    _ = inst_by_key.insert(alloc: alloc, key: key_id, value: id)?;
-    _ = worklist.push(alloc: alloc, value: id)?;
+    _ = mctx.inst_by_key.insert(alloc: alloc, key: key_id, value: id)?;
+    _ = mctx.worklist.push(alloc: alloc, value: id)?;
     return .Ok(id);
 }
 
@@ -1009,12 +1061,11 @@ function test_mono_collect_empty_and_library(tc: *testing.TestContext) {
     testing.expect_eq_u64(actual: UInt64(value: u_lib.entry), expected: UInt64(value: NO_INSTANCE), message: "empty lib has NO_INSTANCE entry");
     testing.expect_eq_usize(actual: u_lib.vtables.len(), expected: 0usize, message: "0 vtables");
 
-    // Injective mangling: `a.b` and `a_b` must produce distinct sanitized names
     var s1 = collections.String.init();
     defer s1.deinit(alloc: alloc);
     var s2 = collections.String.init();
     defer s2.deinit(alloc: alloc);
-    append_sanitized(out: &s1, alloc: alloc, text: "a.b").expect(message: "s1");
-    append_sanitized(out: &s2, alloc: alloc, text: "a_b").expect(message: "s2");
+    mangle_meta.append_sanitized(out: &s1, alloc: alloc, text: "a.b").expect(message: "s1");
+    mangle_meta.append_sanitized(out: &s2, alloc: alloc, text: "a_b").expect(message: "s2");
     testing.expect_true(cond: s1.as_bytes() != s2.as_bytes(), message: "a.b and a_b mangle distinctly");
 }

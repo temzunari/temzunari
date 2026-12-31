@@ -1,7 +1,6 @@
-//! Maranget-style recursive switch exhaustiveness (`E0326`) & unreachable arm (`W0301`) checker.
-//! Implements Luc Maranget (2007), "Warnings for pattern matching", JFP 17(3),
-//! supporting nested enums, structs, tuples, booleans, slices, order-preserving 64-bit integer ranges
-//! (including Int64::MIN, UInt64, USize, empty ranges, multi-column & union coverage), distinct types, and guards.
+//! Maranget-style recursive switch exhaustiveness (`E0326`), unreachable arm (`W0301`),
+//! and multi-column recursive Missing-Witness Synthesizer entrypoints (`T16`).
+//! Implements Luc Maranget (2007), "Warnings for pattern matching", JFP 17(3).
 
 import std.collections;
 import std.mem;
@@ -9,11 +8,16 @@ import std.result;
 import std.testing;
 import tmz_core;
 import tmz_front;
+import tmz_sema.exhaust_core;
+import tmz_sema.exhaust_lower;
 import tmz_sema.symbols;
 import tmz_sema.types;
 
+public const MAX_EXHAUST_STEPS: UInt32 = exhaust_lower.MAX_EXHAUST_STEPS;
+
 public type ExhaustResult struct {
     public is_exhaustive: Bool
+    public budget_exceeded: Bool
     public unreachable_arms: collections.Vec<UInt32>
     public missing_witness: collections.String
 }
@@ -25,908 +29,665 @@ implement ExhaustResult {
     }
 }
 
-// Flat pattern representation for recursive Maranget usefulness matrix.
-// IntRange stores order-preserving UInt64 keys (signed types XORed with 0x8000000000000000).
-// Slice constructors encode exact/at-least lengths: tag=k means length==k, tag=0x80000000|k means length>=k.
-type PatNode enum {
-    Wild,
-    BoolVal(val: Bool),
-    IntRange(lo: UInt64, hi: UInt64),
-    Ctor(tag: UInt32, arity: UInt32, sub_start: UInt32), // into PatArena.nodes
-    Opaque,
+function fixed_int_suffix(bits: UInt8, signed: Bool): []const Byte {
+    if (signed) {
+        if (bits == 8u8) { return "i8"; }
+        if (bits == 16u8) { return "i16"; }
+        if (bits == 32u8) { return "i32"; }
+        return "i64";
+    }
+    if (bits == 8u8) { return "u8"; }
+    if (bits == 16u8) { return "u16"; }
+    if (bits == 32u8) { return "u32"; }
+    return "u64";
 }
 
-type PatArena struct {
-    nodes: collections.Vec<PatNode>
-}
-
-implement PatArena {
-    function init(): PatArena {
-        return PatArena(nodes: collections.vec_empty<PatNode>());
-    }
-
-    function deinit(self: *Self, alloc: mem.Allocator) {
-        self.nodes.deinit(alloc: alloc);
-    }
-
-    function push(self: *Self, alloc: mem.Allocator, n: PatNode): result.Result<UInt32, mem.AllocError> {
-        const id = UInt32.truncate(value: self.nodes.len());
-        _ = self.nodes.push(alloc: alloc, value: n)?;
-        return .Ok(id);
-    }
-}
-
-function unwrap_distinct(prog: *const symbols.Program, ty_in: UInt32): UInt32 {
-    var ty = ty_in;
-    var guard = 0usize;
-    for (guard < 32usize) {
-        if let .Distinct(def_id: _, underlying: u, type_args: _) = prog.types.get(id: ty) {
-            ty = u;
-            guard++;
-        } else {
-            break;
-        }
-    }
-    return ty;
-}
-
-// Returns (is_bounded, is_signed, min_key, max_key) in order-preserving UInt64 space.
-function int_type_bounds_u64(prog: *const symbols.Program, ty_in: UInt32): (Bool, Bool, UInt64, UInt64) {
-    const ty = unwrap_distinct(prog: prog, ty_in: ty_in);
+function int_suffix_str(prog: *const symbols.Program, ty_in: UInt32): []const Byte {
+    const ty = exhaust_lower.unwrap_distinct(prog: prog, ty_in: ty_in);
     if let .Int(bits: b, signed: s, is_ptr_sized: ips) = prog.types.get(id: ty) {
-        if (!ips && b == 8u8) {
-            if (s) { return (true, true, UInt64.bit_cast(value: -128i64) ^ 0x8000000000000000u64, UInt64.bit_cast(value: 127i64) ^ 0x8000000000000000u64); }
-            return (true, false, 0u64, 255u64);
-        }
-        if (!ips && b == 16u8) {
-            if (s) { return (true, true, UInt64.bit_cast(value: -32768i64) ^ 0x8000000000000000u64, UInt64.bit_cast(value: 32767i64) ^ 0x8000000000000000u64); }
-            return (true, false, 0u64, 65535u64);
-        }
-        if (!ips && b == 32u8) {
-            if (s) { return (true, true, UInt64.bit_cast(value: -2147483648i64) ^ 0x8000000000000000u64, UInt64.bit_cast(value: 2147483647i64) ^ 0x8000000000000000u64); }
-            return (true, false, 0u64, 4294967295u64);
-        }
-        if (ips || b == 64u8) {
-            return (true, s, 0u64, 0xffffffffffffffffu64);
-        }
+        if (ips) { return if (s) { "isize" } else { "usize" }; }
+        return fixed_int_suffix(bits: b, signed: s);
     }
-    return (false, false, 0u64, 0u64);
+    return "i32";
 }
 
-function ord_key_of(val: UInt64, neg: Bool, is_signed: Bool): UInt64 {
-    if (!is_signed) { return val; }
-    const signed_bits = if (neg) { (0u64).wrapping_sub(other: val) } else { val };
-    return signed_bits ^ 0x8000000000000000u64;
-}
-
-function is_ty_signed_int(prog: *const symbols.Program, ty_in: UInt32): Bool {
-    const ty = unwrap_distinct(prog: prog, ty_in: ty_in);
-    if let .Int(bits: _, signed: s, is_ptr_sized: _) = prog.types.get(id: ty) {
-        return s;
-    }
-    return true;
-}
-
-function subst_field_ty(
+function format_int_witness(
     alloc: mem.Allocator,
-    prog: *symbols.Program,
-    raw_ty: UInt32,
-    tp_r: tmz_front.ast.IdxRange,
-    ta_r: tmz_front.ast.IdxRange,
-): result.Result<UInt32, mem.AllocError> {
-    if (tp_r.count == 0u32 || ta_r.count == 0u32) { return .Ok(raw_ty); }
-    var tp_copy = collections.vec_empty<UInt32>();
-    defer tp_copy.deinit(alloc: alloc);
-    var ta_copy = collections.vec_empty<UInt32>();
-    defer ta_copy.deinit(alloc: alloc);
-    _ = tp_copy.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tp_r))?;
-    _ = ta_copy.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: ta_r))?;
-    return prog.types.subst(alloc: alloc, ty: raw_ty, param_ids: tp_copy.as_slice(), arg_ids: ta_copy.as_slice());
-}
-
-function sort_ranges_u64(ranges: *collections.Vec<(UInt64, UInt64)>) {
-    const rn = ranges.len();
-    if (rn <= 1usize) { return; }
-    var rsl = ranges.as_mut_slice();
-    var hi_i = rn / 2usize;
-    for (hi_i > 0usize) {
-        hi_i--;
-        var root = hi_i;
-        for (true) {
-            const left = root * 2usize + 1usize;
-            if (left >= rn) { break; }
-            var largest = root;
-            if (rsl[left].0 > rsl[largest].0) { largest = left; }
-            const right = left + 1usize;
-            if (right < rn && rsl[right].0 > rsl[largest].0) { largest = right; }
-            if (largest == root) { break; }
-            const tmp = rsl[root];
-            rsl[root] = rsl[largest];
-            rsl[largest] = tmp;
-            root = largest;
-        }
-    }
-    var rend = rn;
-    for (rend > 1usize) {
-        rend--;
-        const tmp0 = rsl[0usize];
-        rsl[0usize] = rsl[rend];
-        rsl[rend] = tmp0;
-        var root = 0usize;
-        for (true) {
-            const left = root * 2usize + 1usize;
-            if (left >= rend) { break; }
-            var largest = root;
-            if (rsl[left].0 > rsl[largest].0) { largest = left; }
-            const right = left + 1usize;
-            if (right < rend && rsl[right].0 > rsl[largest].0) { largest = right; }
-            if (largest == root) { break; }
-            const tmp = rsl[root];
-            rsl[root] = rsl[largest];
-            rsl[largest] = tmp;
-            root = largest;
-        }
-    }
-}
-
-// Returns true if `ranges` (sorted or unsorted) completely covers `[tlo, thi]`.
-function ranges_cover_interval(ranges: *collections.Vec<(UInt64, UInt64)>, tlo: UInt64, thi: UInt64): Bool {
-    if (tlo > thi) { return true; }
-    sort_ranges_u64(ranges: ranges);
-    var covered_to = tlo;
-    var started = false;
-    var ri = 0usize;
-    for (ri < ranges.len()) {
-        const (lo, hi) = ranges.as_slice()[ri];
-        if (hi < tlo || lo > thi || lo > hi) { ri++; continue; }
-        if (!started) {
-            if (lo > tlo) { return false; }
-            covered_to = hi;
-            started = true;
-        } else {
-            if (covered_to < thi && lo > covered_to + 1u64) { return false; }
-            if (hi > covered_to) { covered_to = hi; }
-        }
-        if (covered_to >= thi) { return true; }
-        ri++;
-    }
-    return false;
-}
-
-function lower_ast_pat(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    file_ast: *const tmz_front.ast.FileAst,
-    arena: *PatArena,
-    pat_idx: UInt32,
+    prog: *const symbols.Program,
     ty_in: UInt32,
-): result.Result<UInt32, mem.AllocError> {
-    if (pat_idx == tmz_front.ast.NO_IDX) {
-        return arena.push(alloc: alloc, n: .Wild);
-    }
-    const ty = unwrap_distinct(prog: prog, ty_in: ty_in);
-    const p = file_ast.pats.as_slice()[USize(value: pat_idx)];
-    const tk = prog.types.get(id: ty);
-    switch (p.kind) {
-        case .Wildcard, .Ident(_): { return arena.push(alloc: alloc, n: .Wild); }
-        case .BoolLit(val: b): { return arena.push(alloc: alloc, n: .BoolVal(val: b)); }
-        case .IntLit(val: v, neg: neg, suffix: _): {
-            const is_s = is_ty_signed_int(prog: prog, ty_in: ty);
-            const k = ord_key_of(val: v, neg: neg, is_signed: is_s);
-            return arena.push(alloc: alloc, n: .IntRange(lo: k, hi: k));
-        }
-        case .ByteLit(val: b): {
-            const is_s = is_ty_signed_int(prog: prog, ty_in: ty);
-            const k = ord_key_of(val: UInt64(value: b), neg: false, is_signed: is_s);
-            return arena.push(alloc: alloc, n: .IntRange(lo: k, hi: k));
-        }
-        case .Range(lo: lo, lo_neg: lneg, hi: hi, hi_neg: hneg, inclusive: inc, suffix: _): {
-            const is_s = is_ty_signed_int(prog: prog, ty_in: ty);
-            const lk = ord_key_of(val: lo, neg: lneg, is_signed: is_s);
-            var hk = ord_key_of(val: hi, neg: hneg, is_signed: is_s);
-            if (!inc) {
-                if (hk == 0u64) {
-                    // Empty range (exclusive upper bound below domain min)
-                    return arena.push(alloc: alloc, n: .IntRange(lo: 1u64, hi: 0u64));
-                }
-                hk -= 1u64;
-            }
-            return arena.push(alloc: alloc, n: .IntRange(lo: lk, hi: hk));
-        }
-        case .Tuple(elems: er): {
-            const es = file_ast.idx_slice(r: er);
-            var sub_ids = collections.vec_empty<UInt32>();
-            defer sub_ids.deinit(alloc: alloc);
-            var ter = tmz_front.ast.IdxRange.empty();
-            if let .Tuple(elems: tr) = tk { ter = tr; }
-            var i = 0usize;
-            for (i < len(value: es)) {
-                const ety = if (i < USize(value: ter.count)) { prog.types.type_pool.as_slice()[USize(value: ter.start) + i] } else { types.TY_INVALID };
-                const sid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pat_idx: es[i], ty_in: ety)?;
-                _ = sub_ids.push(alloc: alloc, value: sid)?;
-                i++;
-            }
-            const start = UInt32.truncate(value: arena.nodes.len());
-            i = 0usize;
-            for (i < sub_ids.len()) {
-                const n = arena.nodes.as_slice()[USize(value: sub_ids.as_slice()[i])];
-                _ = arena.nodes.push(alloc: alloc, value: n)?;
-                i++;
-            }
-            return arena.push(alloc: alloc, n: .Ctor(tag: 0u32, arity: UInt32.truncate(value: sub_ids.len()), sub_start: start));
-        }
-        case .Slice(elems: er, rest_pos: rp, rest_name: _): {
-            const es = file_ast.idx_slice(r: er);
-            const ec = len(value: es);
-            if (ec == 0usize && rp != tmz_front.ast.NO_IDX) {
-                return arena.push(alloc: alloc, n: .Wild);
-            }
-            var elem_ty = types.TY_INVALID;
-            if let .Slice(elem: se, is_const: _) = tk { elem_ty = se; }
-            else if let .Array(elem: ae, length: _) = tk { elem_ty = ae; }
-            // Tag encoding: exact length `ec` if no `..`, or `0x80000000 | ec` if `..` present.
-            // Sub-patterns are lowered when all elements precede `..` (prefix or exact match).
-            const all_prefix = (rp == tmz_front.ast.NO_IDX) || (USize(value: rp) == ec);
-            if (!all_prefix) {
-                return arena.push(alloc: alloc, n: .Opaque);
-            }
-            var sub_ids = collections.vec_empty<UInt32>();
-            defer sub_ids.deinit(alloc: alloc);
-            var i = 0usize;
-            for (i < ec) {
-                const sid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pat_idx: es[i], ty_in: elem_ty)?;
-                _ = sub_ids.push(alloc: alloc, value: sid)?;
-                i++;
-            }
-            const start = UInt32.truncate(value: arena.nodes.len());
-            i = 0usize;
-            for (i < sub_ids.len()) {
-                const n = arena.nodes.as_slice()[USize(value: sub_ids.as_slice()[i])];
-                _ = arena.nodes.push(alloc: alloc, value: n)?;
-                i++;
-            }
-            const tag = if (rp == tmz_front.ast.NO_IDX) {
-                UInt32.truncate(value: ec)
-            } else {
-                0x80000000u32 | UInt32.truncate(value: ec)
-            };
-            return arena.push(alloc: alloc, n: .Ctor(tag: tag, arity: UInt32.truncate(value: ec), sub_start: start));
-        }
-        case .Variant(path: pr, type_args: _, leading_dot: _, args: vargs): {
-            if let .Struct(def_id: sdid, type_args: star) = tk {
-                const flen = prog.structs.as_slice()[USize(value: sdid)].fields.len();
-                const tp_r = prog.structs.as_slice()[USize(value: sdid)].type_params;
-                var sub_ids = collections.vec_empty<UInt32>();
-                defer sub_ids.deinit(alloc: alloc);
-                var fi = 0usize;
-                for (fi < flen) {
-                    const fl = prog.structs.as_slice()[USize(value: sdid)].fields.as_slice()[fi];
-                    const fty = subst_field_ty(alloc: alloc, prog: prog, raw_ty: fl.ty, tp_r: tp_r, ta_r: star)?;
-                    var matched_pat = tmz_front.ast.NO_IDX;
-                    var ai = 0usize;
-                    for (ai < USize(value: vargs.count)) {
-                        const va = file_ast.vpat_args.as_slice()[USize(value: vargs.start) + ai];
-                        if (va.label != tmz_core.intern.STR_EMPTY) {
-                            if (va.label == fl.name) { matched_pat = va.pat; break; }
-                        } else if (ai == fi) {
-                            matched_pat = va.pat;
-                            break;
-                        }
-                        ai++;
-                    }
-                    const sid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pat_idx: matched_pat, ty_in: fty)?;
-                    _ = sub_ids.push(alloc: alloc, value: sid)?;
-                    fi++;
-                }
-                const start = UInt32.truncate(value: arena.nodes.len());
-                fi = 0usize;
-                for (fi < sub_ids.len()) {
-                    const n = arena.nodes.as_slice()[USize(value: sub_ids.as_slice()[fi])];
-                    _ = arena.nodes.push(alloc: alloc, value: n)?;
-                    fi++;
-                }
-                return arena.push(alloc: alloc, n: .Ctor(tag: 0u32, arity: UInt32.truncate(value: flen), sub_start: start));
-            }
-            if let .Enum(def_id: edid, type_args: etar) = tk {
-                const segs = file_ast.idx_slice(r: pr);
-                if (len(value: segs) > 0usize) {
-                    const vname = segs[len(value: segs) - 1usize];
-                    const vcount = prog.enums.as_slice()[USize(value: edid)].variants.len();
-                    const tp_r = prog.enums.as_slice()[USize(value: edid)].type_params;
-                    var vi = 0usize;
-                    for (vi < vcount) {
-                        const vdef_name = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].name;
-                        const vdef_tag = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].tag;
-                        if (vdef_name == vname) {
-                            const flen = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].fields.len();
-                            var sub_ids = collections.vec_empty<UInt32>();
-                            defer sub_ids.deinit(alloc: alloc);
-                            var fi = 0usize;
-                            for (fi < flen) {
-                                const fl = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].fields.as_slice()[fi];
-                                const fty = subst_field_ty(alloc: alloc, prog: prog, raw_ty: fl.ty, tp_r: tp_r, ta_r: etar)?;
-                                var matched_pat = tmz_front.ast.NO_IDX;
-                                var ai = 0usize;
-                                for (ai < USize(value: vargs.count)) {
-                                    const va = file_ast.vpat_args.as_slice()[USize(value: vargs.start) + ai];
-                                    if (va.label != tmz_core.intern.STR_EMPTY) {
-                                        if (va.label == fl.name) { matched_pat = va.pat; break; }
-                                    } else if (ai == fi) {
-                                        matched_pat = va.pat;
-                                        break;
-                                    }
-                                    ai++;
-                                }
-                                const sid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pat_idx: matched_pat, ty_in: fty)?;
-                                _ = sub_ids.push(alloc: alloc, value: sid)?;
-                                fi++;
-                            }
-                            const start = UInt32.truncate(value: arena.nodes.len());
-                            fi = 0usize;
-                            for (fi < sub_ids.len()) {
-                                const n = arena.nodes.as_slice()[USize(value: sub_ids.as_slice()[fi])];
-                                _ = arena.nodes.push(alloc: alloc, value: n)?;
-                                fi++;
-                            }
-                            return arena.push(alloc: alloc, n: .Ctor(tag: UInt32(value: vdef_tag), arity: UInt32.truncate(value: flen), sub_start: start));
-                        }
-                        vi++;
-                    }
-                }
-            }
-            return arena.push(alloc: alloc, n: .Opaque);
-        }
-        default: { return arena.push(alloc: alloc, n: .Opaque); }
-    }
-}
-
-function get_col_sub_types(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    ty_in: UInt32,
-    tag: UInt32,
-    arity: UInt32,
-): result.Result<collections.Vec<UInt32>, mem.AllocError> {
-    var out = collections.vec_empty<UInt32>();
-    errdefer out.deinit(alloc: alloc);
-    const ty = unwrap_distinct(prog: prog, ty_in: ty_in);
-    switch (prog.types.get(id: ty)) {
-        case .Tuple(elems: er): {
-            var i = 0usize;
-            for (i < USize(value: er.count)) {
-                _ = out.push(alloc: alloc, value: prog.types.type_pool.as_slice()[USize(value: er.start) + i])?;
-                i++;
-            }
-        }
-        case .Slice(elem: se, is_const: _): {
-            var i = 0usize;
-            for (i < USize(value: arity)) {
-                _ = out.push(alloc: alloc, value: se)?;
-                i++;
-            }
-        }
-        case .Array(elem: ae, length: _): {
-            var i = 0usize;
-            for (i < USize(value: arity)) {
-                _ = out.push(alloc: alloc, value: ae)?;
-                i++;
-            }
-        }
-        case .Struct(def_id: sdid, type_args: star): {
-            const fcount = prog.structs.as_slice()[USize(value: sdid)].fields.len();
-            const tp_r = prog.structs.as_slice()[USize(value: sdid)].type_params;
-            var fi = 0usize;
-            for (fi < fcount) {
-                const raw_f = prog.structs.as_slice()[USize(value: sdid)].fields.as_slice()[fi].ty;
-                const fty = subst_field_ty(alloc: alloc, prog: prog, raw_ty: raw_f, tp_r: tp_r, ta_r: star)?;
-                _ = out.push(alloc: alloc, value: fty)?;
-                fi++;
-            }
-        }
-        case .Enum(def_id: edid, type_args: etar): {
-            const vcount = prog.enums.as_slice()[USize(value: edid)].variants.len();
-            if (USize(value: tag) < vcount) {
-                const fcount = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[USize(value: tag)].fields.len();
-                const tp_r = prog.enums.as_slice()[USize(value: edid)].type_params;
-                var fi = 0usize;
-                for (fi < fcount) {
-                    const raw_f = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[USize(value: tag)].fields.as_slice()[fi].ty;
-                    const fty = subst_field_ty(alloc: alloc, prog: prog, raw_ty: raw_f, tp_r: tp_r, ta_r: etar)?;
-                    _ = out.push(alloc: alloc, value: fty)?;
-                    fi++;
-                }
-            }
-        }
-        default: {
-            var i = 0usize;
-            for (i < USize(value: arity)) {
-                _ = out.push(alloc: alloc, value: types.TY_INVALID)?;
-                i++;
-            }
-        }
-    }
-    return .Ok(out);
-}
-
-function slice_ctor_matches(row_tag: UInt32, target_tag: UInt32): Bool {
-    if (row_tag == target_tag) { return true; }
-    // `row_tag = 0x80000000 | k` matches any slice of length >= k
-    if ((row_tag & 0x80000000u32) != 0u32) {
-        const min_len = row_tag & 0x7fffffffu32;
-        const tgt_len = target_tag & 0x7fffffffu32;
-        if (tgt_len >= min_len) { return true; }
-    }
-    return false;
-}
-
-// Maranget `U(matrix, vec)` usefulness predicate (rows stored flat: row_count * ncols).
-function is_useful(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    arena: *PatArena,
-    matrix: []const UInt32,
-    nrows: USize,
-    col_tys: []const UInt32,
-    vec: []const UInt32,
-    depth: UInt32,
-): result.Result<Bool, mem.AllocError> {
-    const ncols = len(value: col_tys);
-    if (ncols == 0usize) {
-        return .Ok(nrows == 0usize);
-    }
-    if (nrows == 0usize) {
-        return .Ok(true);
-    }
-    if (depth > 64u32) {
-        // Soundness invariant: on depth limit, conservatively report useful (non-exhaustive)
-        // rather than falsely accepting an incomplete match.
-        return .Ok(true);
-    }
-
-    const col0_ty = unwrap_distinct(prog: prog, ty_in: col_tys[0usize]);
-    if (prog.types.get(id: col0_ty) is .Never) {
-        return .Ok(false);
-    }
-    const head_node = arena.nodes.as_slice()[USize(value: vec[0usize])];
-
-    switch (head_node) {
-        case .BoolVal(val: bv): {
-            return specialize_bool(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, target: bv, depth: depth + 1u32);
-        }
-        case .Ctor(tag: tag, arity: arity, sub_start: ss): {
-            const is_sl = prog.types.get(id: col0_ty) is .Slice(_, _);
-            return specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, tag: tag, arity: arity, vec_sub_start: ss, vec_is_wild: false, is_slice: is_sl, depth: depth + 1u32);
-        }
-        case .IntRange(lo: vlo, hi: vhi): {
-            // Empty range (e.g. `5..3`) is immediately unreachable.
-            if (vlo > vhi) {
-                return .Ok(false);
-            }
-            if (ncols == 1usize) {
-                var cov = collections.vec_empty<(UInt64, UInt64)>();
-                defer cov.deinit(alloc: alloc);
-                var r = 0usize;
-                for (r < nrows) {
-                    const pn = arena.nodes.as_slice()[USize(value: matrix[r])];
-                    switch (pn) {
-                        case .Wild: { return .Ok(false); }
-                        case .IntRange(lo: rlo, hi: rhi): {
-                            if (rlo <= rhi) { _ = cov.push(alloc: alloc, value: (rlo, rhi))?; }
-                        }
-                        default: {}
-                    }
-                    r++;
-                }
-                return .Ok(!ranges_cover_interval(ranges: &cov, tlo: vlo, thi: vhi));
-            }
-            // Multi-column integer range: keep rows whose col0 is Wild or overlaps [vlo, vhi].
-            // Check exact single-row/union covering by partitioning [vlo, vhi] at row endpoints.
-            var pts = collections.vec_empty<UInt64>();
-            defer pts.deinit(alloc: alloc);
-            _ = pts.push(alloc: alloc, value: vlo)?;
-            if (vhi < 0xffffffffffffffffu64) { _ = pts.push(alloc: alloc, value: vhi + 1u64)?; }
-            var r = 0usize;
-            for (r < nrows) {
-                if let .IntRange(lo: rlo, hi: rhi) = arena.nodes.as_slice()[USize(value: matrix[r * ncols])] {
-                    if (rlo <= rhi && rhi >= vlo && rlo <= vhi) {
-                        if (rlo > vlo) { _ = pts.push(alloc: alloc, value: rlo)?; }
-                        if (rhi < vhi && rhi < 0xffffffffffffffffu64) { _ = pts.push(alloc: alloc, value: rhi + 1u64)?; }
-                    }
-                }
-                r++;
-            }
-            // Sort & dedup partition points
-            var pi = 1usize;
-            for (pi < pts.len()) {
-                var pj = pi;
-                for (pj > 0usize && pts.as_slice()[pj] < pts.as_slice()[pj - 1usize]) {
-                    const tmp = pts.as_slice()[pj];
-                    _ = pts.set(index: pj, value: pts.as_slice()[pj - 1usize]);
-                    _ = pts.set(index: pj - 1usize, value: tmp);
-                    pj--;
-                }
-                pi++;
-            }
-            var w = 1usize;
-            var rd = 1usize;
-            for (rd < pts.len()) {
-                if (pts.as_slice()[rd] != pts.as_slice()[w - 1usize]) {
-                    _ = pts.set(index: w, value: pts.as_slice()[rd]);
-                    w++;
-                }
-                rd++;
-            }
-            pts.truncate(new_len: w);
-
-            // For each elementary sub-interval, test remaining columns!
-            var si = 0usize;
-            for (si < pts.len()) {
-                const seg_lo = pts.as_slice()[si];
-                if (seg_lo > vhi) { break; }
-                var smat = collections.vec_empty<UInt32>();
-                defer smat.deinit(alloc: alloc);
-                var snrows = 0usize;
-                r = 0usize;
-                for (r < nrows) {
-                    const pn = arena.nodes.as_slice()[USize(value: matrix[r * ncols])];
-                    var matches_seg = false;
-                    switch (pn) {
-                        case .Wild: { matches_seg = true; }
-                        case .IntRange(lo: rlo, hi: rhi): {
-                            if (rlo <= rhi && rlo <= seg_lo && seg_lo <= rhi) { matches_seg = true; }
-                        }
-                        default: {}
-                    }
-                    if (matches_seg) {
-                        var c = 1usize;
-                        for (c < ncols) { _ = smat.push(alloc: alloc, value: matrix[r * ncols + c])?; c++; }
-                        snrows++;
-                    }
-                    r++;
-                }
-                if (is_useful(alloc: alloc, prog: prog, arena: arena, matrix: smat.as_slice(), nrows: snrows, col_tys: col_tys[1usize:ncols], vec: vec[1usize:ncols], depth: depth + 1u32)?) {
-                    return .Ok(true);
-                }
-                if (si + 1usize >= pts.len()) { break; }
-                si++;
-            }
-            return .Ok(false);
-        }
-        default: {}
-    }
-
-    const tk0 = prog.types.get(id: col0_ty);
-    if (col0_ty == types.TY_BOOL) {
-        if (specialize_bool(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, target: true, depth: depth + 1u32)?) {
-            return .Ok(true);
-        }
-        return specialize_bool(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, target: false, depth: depth + 1u32);
-    }
-    if let .Tuple(elems: ter) = tk0 {
-        if (col0_has_ctor(arena: arena, matrix: matrix, nrows: nrows, ncols: ncols)) {
-            return specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, tag: 0u32, arity: ter.count, vec_sub_start: 0u32, vec_is_wild: true, is_slice: false, depth: depth + 1u32);
-        }
-        return specialize_default(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, depth: depth + 1u32);
-    }
-    if let .Struct(def_id: sdid, type_args: _) = tk0 {
-        if (col0_has_ctor(arena: arena, matrix: matrix, nrows: nrows, ncols: ncols)) {
-            const flen = UInt32.truncate(value: prog.structs.as_slice()[USize(value: sdid)].fields.len());
-            return specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, tag: 0u32, arity: flen, vec_sub_start: 0u32, vec_is_wild: true, is_slice: false, depth: depth + 1u32);
-        }
-        return specialize_default(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, depth: depth + 1u32);
-    }
-    if (tk0 is .Slice(_, _)) {
-        // Check empty `[]` and non-empty `[_, ..]` (plus any higher exact lengths seen in matrix)
-        var max_len = 1u32;
-        var r = 0usize;
-        for (r < nrows) {
-            if let .Ctor(tag: rt, arity: _, sub_start: _) = arena.nodes.as_slice()[USize(value: matrix[r * ncols])] {
-                const lval = rt & 0x7fffffffu32;
-                if (lval > max_len) { max_len = lval; }
-            }
-            r++;
-        }
-        var len_i = 0u32;
-        for (len_i <= max_len) {
-            if (specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, tag: len_i, arity: len_i, vec_sub_start: 0u32, vec_is_wild: true, is_slice: true, depth: depth + 1u32)?) {
-                return .Ok(true);
-            }
-            len_i++;
-        }
-        return specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, tag: 0x80000000u32 | (max_len + 1u32), arity: 0u32, vec_sub_start: 0u32, vec_is_wild: true, is_slice: true, depth: depth + 1u32);
-    }
-    if let .Enum(def_id: edid, type_args: _) = tk0 {
-        const vcount = prog.enums.as_slice()[USize(value: edid)].variants.len();
-        var vi = 0usize;
-        for (vi < vcount) {
-            const vtag = UInt32(value: prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].tag);
-            const varity = UInt32.truncate(value: prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].fields.len());
-            if (specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, tag: vtag, arity: varity, vec_sub_start: 0u32, vec_is_wild: true, is_slice: false, depth: depth + 1u32)?) {
-                return .Ok(true);
-            }
-            vi++;
-        }
-        return .Ok(false);
-    }
-
-    const (is_bounded, _, min_v, max_v) = int_type_bounds_u64(prog: prog, ty_in: col0_ty);
-    if (is_bounded && ncols == 1usize) {
-        var ranges = collections.vec_empty<(UInt64, UInt64)>();
-        defer ranges.deinit(alloc: alloc);
-        var r = 0usize;
-        for (r < nrows) {
-            const pn = arena.nodes.as_slice()[USize(value: matrix[r])];
-            switch (pn) {
-                case .Wild: { return .Ok(false); }
-                case .IntRange(lo: lo, hi: hi): {
-                    if (lo <= hi) { _ = ranges.push(alloc: alloc, value: (lo, hi))?; }
-                }
-                default: {}
-            }
-            r++;
-        }
-        return .Ok(!ranges_cover_interval(ranges: &ranges, tlo: min_v, thi: max_v));
-    }
-
-    return specialize_default(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: vec, depth: depth + 1u32);
-}
-
-function col0_has_ctor(
-    arena: *const PatArena,
-    matrix: []const UInt32,
-    nrows: USize,
-    ncols: USize,
-): Bool {
-    var r = 0usize;
-    for (r < nrows) {
-        if (arena.nodes.as_slice()[USize(value: matrix[r * ncols])] is .Ctor(_, _, _)) {
-            return true;
-        }
-        r++;
-    }
-    return false;
-}
-
-function specialize_default(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    arena: *PatArena,
-    matrix: []const UInt32,
-    nrows: USize,
-    col_tys: []const UInt32,
-    vec: []const UInt32,
-    depth: UInt32,
-): result.Result<Bool, mem.AllocError> {
-    const ncols = len(value: col_tys);
-    var smat = collections.vec_empty<UInt32>();
-    defer smat.deinit(alloc: alloc);
-    var snrows = 0usize;
-    var r = 0usize;
-    for (r < nrows) {
-        if (arena.nodes.as_slice()[USize(value: matrix[r * ncols])] is .Wild) {
-            var c = 1usize;
-            for (c < ncols) {
-                _ = smat.push(alloc: alloc, value: matrix[r * ncols + c])?;
-                c++;
-            }
-            snrows++;
-        }
-        r++;
-    }
-    return is_useful(
-        alloc: alloc, prog: prog, arena: arena,
-        matrix: smat.as_slice(), nrows: snrows,
-        col_tys: col_tys[1usize:ncols], vec: vec[1usize:ncols], depth: depth,
-    );
-}
-
-function specialize_bool(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    arena: *PatArena,
-    matrix: []const UInt32,
-    nrows: USize,
-    col_tys: []const UInt32,
-    vec: []const UInt32,
-    target: Bool,
-    depth: UInt32,
-): result.Result<Bool, mem.AllocError> {
-    const ncols = len(value: col_tys);
-    var smat = collections.vec_empty<UInt32>();
-    defer smat.deinit(alloc: alloc);
-    var snrows = 0usize;
-    var r = 0usize;
-    for (r < nrows) {
-        const pn = arena.nodes.as_slice()[USize(value: matrix[r * ncols])];
-        const keep = switch (pn) {
-            case .Wild: true
-            case .BoolVal(val: b): b == target
-            default: false
-        };
-        if (keep) {
-            var c = 1usize;
-            for (c < ncols) {
-                _ = smat.push(alloc: alloc, value: matrix[r * ncols + c])?;
-                c++;
-            }
-            snrows++;
-        }
-        r++;
-    }
-    return is_useful(
-        alloc: alloc, prog: prog, arena: arena,
-        matrix: smat.as_slice(), nrows: snrows,
-        col_tys: col_tys[1usize:ncols], vec: vec[1usize:ncols], depth: depth,
-    );
-}
-
-function specialize_ctor(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    arena: *PatArena,
-    matrix: []const UInt32,
-    nrows: USize,
-    col_tys: []const UInt32,
-    vec: []const UInt32,
-    tag: UInt32,
-    arity: UInt32,
-    vec_sub_start: UInt32,
-    vec_is_wild: Bool,
-    is_slice: Bool,
-    depth: UInt32,
-): result.Result<Bool, mem.AllocError> {
-    const ncols = len(value: col_tys);
-    const wild_id = arena.push(alloc: alloc, n: .Wild)?;
-
-    var sub_tys = get_col_sub_types(alloc: alloc, prog: prog, ty_in: col_tys[0usize], tag: tag, arity: arity)?;
-    defer sub_tys.deinit(alloc: alloc);
-    var new_tys = collections.vec_empty<UInt32>();
-    defer new_tys.deinit(alloc: alloc);
-    _ = new_tys.extend_from_slice(alloc: alloc, slice: sub_tys.as_slice())?;
-    _ = new_tys.extend_from_slice(alloc: alloc, slice: col_tys[1usize:ncols])?;
-
-    var new_vec = collections.vec_empty<UInt32>();
-    defer new_vec.deinit(alloc: alloc);
-    var ai = 0usize;
-    for (ai < USize(value: arity)) {
-        if (vec_is_wild) {
-            _ = new_vec.push(alloc: alloc, value: wild_id)?;
-        } else {
-            _ = new_vec.push(alloc: alloc, value: vec_sub_start + UInt32.truncate(value: ai))?;
-        }
-        ai++;
-    }
-    _ = new_vec.extend_from_slice(alloc: alloc, slice: vec[1usize:ncols])?;
-
-    var smat = collections.vec_empty<UInt32>();
-    defer smat.deinit(alloc: alloc);
-    var snrows = 0usize;
-    var r = 0usize;
-    for (r < nrows) {
-        const pn = arena.nodes.as_slice()[USize(value: matrix[r * ncols])];
-        switch (pn) {
-            case .Wild: {
-                ai = 0usize;
-                for (ai < USize(value: arity)) { _ = smat.push(alloc: alloc, value: wild_id)?; ai++; }
-                var c = 1usize;
-                for (c < ncols) { _ = smat.push(alloc: alloc, value: matrix[r * ncols + c])?; c++; }
-                snrows++;
-            }
-            case .Ctor(tag: rtag, arity: rarity, sub_start: rss): {
-                const matched = if (is_slice) { slice_ctor_matches(row_tag: rtag, target_tag: tag) } else { rtag == tag };
-                if (matched) {
-                    ai = 0usize;
-                    for (ai < USize(value: arity)) {
-                        if (ai < USize(value: rarity)) {
-                            _ = smat.push(alloc: alloc, value: rss + UInt32.truncate(value: ai))?;
-                        } else {
-                            _ = smat.push(alloc: alloc, value: wild_id)?;
-                        }
-                        ai++;
-                    }
-                    var c = 1usize;
-                    for (c < ncols) { _ = smat.push(alloc: alloc, value: matrix[r * ncols + c])?; c++; }
-                    snrows++;
-                }
-            }
-            default: {}
-        }
-        r++;
-    }
-
-    return is_useful(
-        alloc: alloc, prog: prog, arena: arena,
-        matrix: smat.as_slice(), nrows: snrows,
-        col_tys: new_tys.as_slice(), vec: new_vec.as_slice(), depth: depth,
-    );
-}
-
-function build_missing_witness(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    interner: *const tmz_core.intern.Interner,
-    arena: *PatArena,
-    matrix: []const UInt32,
-    nrows: USize,
-    scrutinee_ty_in: UInt32,
-    depth: UInt32,
+    is_signed: Bool,
+    seg_lo: UInt64,
+    seg_hi: UInt64,
 ): result.Result<collections.String, mem.AllocError> {
     var out = collections.String.init();
     errdefer out.deinit(alloc: alloc);
-    if (depth > 8u32) {
-        _ = out.push_str(alloc: alloc, text: "_")?;
-        return .Ok(out);
-    }
-    const scrutinee_ty = unwrap_distinct(prog: prog, ty_in: scrutinee_ty_in);
-    var col_tys: [1usize]UInt32 = [1usize]UInt32{scrutinee_ty};
-    const tk = prog.types.get(id: scrutinee_ty);
-    if (scrutinee_ty == types.TY_BOOL) {
-        const wild = arena.push(alloc: alloc, n: .Wild)?;
-        var v: [1usize]UInt32 = [1usize]UInt32{wild};
-        if (specialize_bool(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys[0usize:1usize], vec: v[0usize:1usize], target: true, depth: depth + 1u32)?) {
-            _ = out.push_str(alloc: alloc, text: "true")?;
-            return .Ok(out);
+    var chosen = seg_lo;
+    if (is_signed) {
+        const zero_k = exhaust_lower.ord_key_of(val: 0u64, neg: false, is_signed: true);
+        if (seg_lo <= zero_k && zero_k <= seg_hi) {
+            chosen = zero_k;
+        } else if (seg_hi < zero_k) {
+            chosen = seg_hi;
         }
-        if (specialize_bool(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys[0usize:1usize], vec: v[0usize:1usize], target: false, depth: depth + 1u32)?) {
-            _ = out.push_str(alloc: alloc, text: "false")?;
-            return .Ok(out);
+        const raw_bits = chosen ^ 0x8000000000000000u64;
+        const sv = Int64.bit_cast(value: raw_bits);
+        if (sv < 0i64) {
+            _ = out.push_byte(alloc: alloc, b: '-')?;
+            const mag = (0u64).wrapping_sub(other: raw_bits);
+            tmz_core.diag.append_u64_dec(out: &out, alloc: alloc, val: mag)?;
+        } else {
+            tmz_core.diag.append_u64_dec(out: &out, alloc: alloc, val: raw_bits)?;
         }
+    } else {
+        tmz_core.diag.append_u64_dec(out: &out, alloc: alloc, val: chosen)?;
     }
-    if let .Enum(def_id: edid, type_args: etar) = tk {
-        const wild = arena.push(alloc: alloc, n: .Wild)?;
-        var v: [1usize]UInt32 = [1usize]UInt32{wild};
-        const vcount = prog.enums.as_slice()[USize(value: edid)].variants.len();
-        const tp_r = prog.enums.as_slice()[USize(value: edid)].type_params;
-        var vi = 0usize;
-        for (vi < vcount) {
-            const vname = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].name;
-            const vtag = UInt32(value: prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].tag);
-            const varity = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].fields.len();
-            if (specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys[0usize:1usize], vec: v[0usize:1usize], tag: vtag, arity: UInt32.truncate(value: varity), vec_sub_start: 0u32, vec_is_wild: true, is_slice: false, depth: depth + 1u32)?) {
-                _ = out.push_byte(alloc: alloc, b: '.')?;
-                _ = out.push_str(alloc: alloc, text: interner.get(id: vname))?;
-                if (varity == 1usize) {
-                    const raw_f0 = prog.enums.as_slice()[USize(value: edid)].variants.as_slice()[vi].fields.as_slice()[0usize].ty;
-                    const f0_ty = subst_field_ty(alloc: alloc, prog: prog, raw_ty: raw_f0, tp_r: tp_r, ta_r: etar)?;
-                    var sub_mat = collections.vec_empty<UInt32>();
-                    defer sub_mat.deinit(alloc: alloc);
-                    var r = 0usize;
-                    for (r < nrows) {
-                        const pn = arena.nodes.as_slice()[USize(value: matrix[r])];
-                        if let .Ctor(tag: rt, arity: ra, sub_start: rss) = pn {
-                            if (rt == vtag && ra >= 1u32) {
-                                _ = sub_mat.push(alloc: alloc, value: rss)?;
-                            }
-                        } else if (pn is .Wild) {
-                            _ = sub_mat.push(alloc: alloc, value: wild)?;
-                        }
-                        r++;
-                    }
-                    var sub_w = build_missing_witness(alloc: alloc, prog: prog, interner: interner, arena: arena, matrix: sub_mat.as_slice(), nrows: sub_mat.len(), scrutinee_ty_in: f0_ty, depth: depth + 1u32)?;
-                    defer sub_w.deinit(alloc: alloc);
-                    _ = out.push_byte(alloc: alloc, b: '(')?;
-                    _ = out.push_str(alloc: alloc, text: sub_w.as_bytes())?;
-                    _ = out.push_byte(alloc: alloc, b: ')')?;
-                } else if (varity > 1usize) {
-                    _ = out.push_str(alloc: alloc, text: "(..)")?;
-                }
-                return .Ok(out);
-            }
-            vi++;
-        }
-    }
-    if (tk is .Slice(_, _)) {
-        const wild = arena.push(alloc: alloc, n: .Wild)?;
-        var v: [1usize]UInt32 = [1usize]UInt32{wild};
-        if (specialize_ctor(alloc: alloc, prog: prog, arena: arena, matrix: matrix, nrows: nrows, col_tys: col_tys[0usize:1usize], vec: v[0usize:1usize], tag: 0u32, arity: 0u32, vec_sub_start: 0u32, vec_is_wild: true, is_slice: true, depth: depth + 1u32)?) {
-            _ = out.push_str(alloc: alloc, text: "[]")?;
-            return .Ok(out);
-        }
-        _ = out.push_str(alloc: alloc, text: "[_, ..]")?;
-        return .Ok(out);
-    }
-    _ = out.push_str(alloc: alloc, text: "_")?;
+    _ = out.push_str(alloc: alloc, text: int_suffix_str(prog: prog, ty_in: ty_in))?;
     return .Ok(out);
+}
+
+function make_wild_vec(alloc: mem.Allocator, arena: *exhaust_lower.PatArena, n: USize): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+    var v = collections.vec_empty<UInt32>();
+    errdefer v.deinit(alloc: alloc);
+    const wid = arena.push(alloc: alloc, n: .Wild)?;
+    var i = 0usize;
+    for (i < n) { _ = v.push(alloc: alloc, value: wid)?; i++; }
+    return .Ok(v);
+}
+
+function deinit_str_vec(alloc: mem.Allocator, v: *collections.Vec<collections.String>) {
+    var i = 0usize;
+    for (i < v.len()) {
+        if let .Some(sp) = v.get_mut_ptr(index: i) { sp.deinit(alloc: alloc); }
+        i++;
+    }
+    v.deinit(alloc: alloc);
+}
+
+function copy_row_tail(
+    alloc: mem.Allocator,
+    out_mat: *collections.Vec<UInt32>,
+    matrix: []const UInt32,
+    roff: USize,
+    start_col: USize,
+    ncols: USize,
+): result.Result<Void, mem.AllocError> {
+    var c = start_col;
+    for (c < ncols) { _ = out_mat.push(alloc: alloc, value: matrix[roff + c])?; c++; }
+    return .Ok(());
+}
+
+function push_ctor_subrow(
+    alloc: mem.Allocator,
+    out_mat: *collections.Vec<UInt32>,
+    pn: exhaust_lower.PatNode,
+    tag: UInt32,
+    arity: USize,
+    wild_id: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    switch (pn) {
+        case .Wild: {
+            var ai = 0usize;
+            for (ai < arity) { _ = out_mat.push(alloc: alloc, value: wild_id)?; ai++; }
+            return .Ok(true);
+        }
+        case .Ctor(tag: rtag, arity: rarity, sub_start: rss): {
+            if (rtag != tag) { return .Ok(false); }
+            var ai = 0usize;
+            for (ai < arity) {
+                const nid = if (ai < USize(value: rarity)) { rss + UInt32.truncate(value: ai) } else { wild_id };
+                _ = out_mat.push(alloc: alloc, value: nid)?;
+                ai++;
+            }
+            return .Ok(true);
+        }
+        default: { return .Ok(false); }
+    }
+}
+
+function specialize_ctor_submatrix(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    matrix: []const UInt32,
+    nrows: USize,
+    ncols: USize,
+    tag: UInt32,
+    arity: UInt32,
+    out_mat: *collections.Vec<UInt32>,
+): result.Result<USize, mem.AllocError> {
+    const wild_id = ctx.arena.push(alloc: alloc, n: .Wild)?;
+    var snrows = 0usize;
+    var r = 0usize;
+    var roff = 0usize;
+    for (r < nrows) {
+        const pn = ctx.arena.nodes.as_slice()[USize(value: matrix[roff])];
+        if (push_ctor_subrow(alloc: alloc, out_mat: out_mat, pn: pn, tag: tag, arity: USize(value: arity), wild_id: wild_id)?) {
+            copy_row_tail(alloc: alloc, out_mat: out_mat, matrix: matrix, roff: roff, start_col: 1usize, ncols: ncols)?;
+            snrows++;
+        }
+        r++;
+        roff += ncols;
+    }
+    return .Ok(snrows);
+}
+
+function pack_head_and_rest(
+    alloc: mem.Allocator,
+    head: collections.String,
+    all_w: *const collections.Vec<collections.String>,
+    skip: USize,
+): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    var out = collections.vec_empty<collections.String>();
+    errdefer deinit_str_vec(alloc: alloc, v: &out);
+    _ = out.push(alloc: alloc, value: head)?;
+    var i = skip;
+    for (i < all_w.len()) {
+        _ = out.push(alloc: alloc, value: collections.String.from_bytes(alloc: alloc, bytes: all_w.as_slice()[i].as_bytes())?)?;
+        i++;
+    }
+    return .Ok(out);
+}
+
+function append_joined_witnesses(
+    out: *collections.String,
+    alloc: mem.Allocator,
+    items: *const collections.Vec<collections.String>,
+    start_idx: USize,
+    count: USize,
+    leading_sep: Bool,
+): result.Result<Void, mem.AllocError> {
+    var k = 0usize;
+    for (k < count && (start_idx + k) < items.len()) {
+        if (leading_sep || k > 0usize) { _ = out.push_str(alloc: alloc, text: ", ")?; }
+        _ = out.push_str(alloc: alloc, text: items.as_slice()[start_idx + k].as_bytes())?;
+        k++;
+    }
+    return .Ok(());
+}
+
+function format_wrapped_witness(
+    alloc: mem.Allocator,
+    prefix: []const Byte,
+    open_ch: Byte,
+    close_ch: Byte,
+    sub_w: *const collections.Vec<collections.String>,
+    count: USize,
+    always_wrap: Bool,
+): result.Result<collections.String, mem.AllocError> {
+    var head = collections.String.from_bytes(alloc: alloc, bytes: prefix)?;
+    errdefer head.deinit(alloc: alloc);
+    if (always_wrap || count > 0usize) {
+        _ = head.push_byte(alloc: alloc, b: open_ch)?;
+        append_joined_witnesses(out: &head, alloc: alloc, items: sub_w, start_idx: 0usize, count: count, leading_sep: false)?;
+        _ = head.push_byte(alloc: alloc, b: close_ch)?;
+    }
+    return .Ok(head);
+}
+
+function synthesize_ctor_children(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    matrix: []const UInt32,
+    nrows: USize,
+    col_tys: []const UInt32,
+    tag: UInt32,
+    arity: UInt32,
+    depth: UInt32,
+): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    const ncols = len(value: col_tys);
+    var new_tys = exhaust_lower.get_col_sub_types(alloc: alloc, prog: ctx.prog, ty_in: col_tys[0usize], tag: tag, arity: arity)?;
+    defer new_tys.deinit(alloc: alloc);
+    if (ncols > 1usize) {
+        _ = new_tys.extend_from_slice(alloc: alloc, slice: col_tys[1usize:ncols])?;
+    }
+
+    var smat = collections.vec_empty<UInt32>();
+    defer smat.deinit(alloc: alloc);
+    const snrows = specialize_ctor_submatrix(ctx: ctx, alloc: alloc, matrix: matrix, nrows: nrows, ncols: ncols, tag: tag, arity: arity, out_mat: &smat)?;
+    return build_witness_vec(ctx: ctx, alloc: alloc, interner: interner, matrix: smat.as_slice(), nrows: snrows, col_tys: new_tys.as_slice(), depth: depth + 1u32);
+}
+
+function synthesize_filtered_scalar_col0(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    matrix: []const UInt32,
+    nrows: USize,
+    col_tys: []const UInt32,
+    match_bool: Bool,
+    bval: Bool,
+    head_bytes: []const Byte,
+    depth: UInt32,
+): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    const ncols = len(value: col_tys);
+    var smat = collections.vec_empty<UInt32>();
+    defer smat.deinit(alloc: alloc);
+    var snrows = 0usize;
+    var r = 0usize;
+    var roff = 0usize;
+    for (r < nrows) {
+        const pn = ctx.arena.nodes.as_slice()[USize(value: matrix[roff])];
+        var keep = pn is .Wild;
+        if (match_bool) {
+            if let .BoolVal(val: b) = pn { keep = b == bval; }
+        }
+        if (keep) {
+            copy_row_tail(alloc: alloc, out_mat: &smat, matrix: matrix, roff: roff, start_col: 1usize, ncols: ncols)?;
+            snrows++;
+        }
+        r++;
+        roff += ncols;
+    }
+    var tail = build_witness_vec(ctx: ctx, alloc: alloc, interner: interner, matrix: smat.as_slice(), nrows: snrows, col_tys: col_tys[1usize:ncols], depth: depth + 1u32)?;
+    defer deinit_str_vec(alloc: alloc, v: &tail);
+    const head = collections.String.from_bytes(alloc: alloc, bytes: head_bytes)?;
+    return pack_head_and_rest(alloc: alloc, head: head, all_w: &tail, skip: 0usize);
+}
+
+function synthesize_wild_fallback(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    matrix: []const UInt32,
+    nrows: USize,
+    col_tys: []const UInt32,
+    depth: UInt32,
+): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    return synthesize_filtered_scalar_col0(ctx: ctx, alloc: alloc, interner: interner, matrix: matrix, nrows: nrows, col_tys: col_tys, match_bool: false, bval: false, head_bytes: "_", depth: depth);
+}
+
+function build_slice_sub_witnesses(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    matrix: []const UInt32,
+    nrows: USize,
+    col_tys: []const UInt32,
+    elem_ty: UInt32,
+    is_open: Bool,
+    a_len: USize,
+    b_len: USize,
+    wild_id: UInt32,
+    depth: UInt32,
+): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    const ncols = len(value: col_tys);
+    const sub_count = if (is_open) { a_len + b_len } else { a_len };
+    var new_tys = collections.vec_empty<UInt32>();
+    defer new_tys.deinit(alloc: alloc);
+    var ti = 0usize;
+    for (ti < sub_count) { _ = new_tys.push(alloc: alloc, value: elem_ty)?; ti++; }
+    _ = new_tys.extend_from_slice(alloc: alloc, slice: col_tys[1usize:ncols])?;
+
+    var smat = collections.vec_empty<UInt32>();
+    defer smat.deinit(alloc: alloc);
+    var snrows = 0usize;
+    var r = 0usize;
+    var roff = 0usize;
+    for (r < nrows) {
+        const mk = smat.len();
+        const pn = ctx.arena.nodes.as_slice()[USize(value: matrix[roff])];
+        const ok = if (is_open) {
+            exhaust_core.push_slice_pat_for_open(alloc: alloc, out: &smat, pn: pn, open_pref: a_len, open_suff: b_len, wild_id: wild_id)?
+        } else {
+            exhaust_core.push_slice_pat_for_exact(alloc: alloc, out: &smat, pn: pn, exact_len: a_len, wild_id: wild_id)?
+        };
+        if (ok) {
+            copy_row_tail(alloc: alloc, out_mat: &smat, matrix: matrix, roff: roff, start_col: 1usize, ncols: ncols)?;
+            snrows++;
+        } else {
+            smat.truncate(new_len: mk);
+        }
+        r++;
+        roff += ncols;
+    }
+    return build_witness_vec(ctx: ctx, alloc: alloc, interner: interner, matrix: smat.as_slice(), nrows: snrows, col_tys: new_tys.as_slice(), depth: depth + 1u32);
+}
+
+function format_open_slice_head(
+    alloc: mem.Allocator,
+    osub: *const collections.Vec<collections.String>,
+    max_pref: USize,
+    max_suff: USize,
+): result.Result<collections.String, mem.AllocError> {
+    if (max_pref == 0usize && max_suff == 0usize) {
+        return collections.String.from_bytes(alloc: alloc, bytes: "[_, ..]");
+    }
+    var ohead = collections.String.from_bytes(alloc: alloc, bytes: "[")?;
+    errdefer ohead.deinit(alloc: alloc);
+    append_joined_witnesses(out: &ohead, alloc: alloc, items: osub, start_idx: 0usize, count: max_pref, leading_sep: false)?;
+    if (max_pref > 0usize) { _ = ohead.push_str(alloc: alloc, text: ", ")?; }
+    _ = ohead.push_str(alloc: alloc, text: "..")?;
+    append_joined_witnesses(out: &ohead, alloc: alloc, items: osub, start_idx: max_pref, count: max_suff, leading_sep: true)?;
+    _ = ohead.push_byte(alloc: alloc, b: ']')?;
+    return .Ok(ohead);
+}
+
+function synthesize_slice_col0(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    matrix: []const UInt32,
+    nrows: USize,
+    col_tys: []const UInt32,
+    elem_ty: UInt32,
+    depth: UInt32,
+): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    const ncols = len(value: col_tys);
+    const (max_fixed, max_pref, max_suff, has_slice_pat) = exhaust_core.slice_matrix_bounds(
+        arena: ctx.arena, matrix: matrix, nrows: nrows, ncols: ncols, extra_node: .Wild,
+    );
+    if (!has_slice_pat) {
+        return synthesize_wild_fallback(ctx: ctx, alloc: alloc, interner: interner, matrix: matrix, nrows: nrows, col_tys: col_tys, depth: depth);
+    }
+    var wild_v = make_wild_vec(alloc: alloc, arena: ctx.arena, n: ncols)?;
+    defer wild_v.deinit(alloc: alloc);
+    const wild_id = wild_v.as_slice()[0usize];
+
+    var len_i = 0usize;
+    for (len_i <= max_fixed) {
+        if (exhaust_core.specialize_exact_slice(ctx: ctx, alloc: alloc, matrix: matrix, nrows: nrows, col_tys: col_tys, vec: wild_v.as_slice(), exact_len: len_i, depth: depth + 1u32)?) {
+            var sub_w = build_slice_sub_witnesses(
+                ctx: ctx, alloc: alloc, interner: interner, matrix: matrix, nrows: nrows, col_tys: col_tys,
+                elem_ty: elem_ty, is_open: false, a_len: len_i, b_len: 0usize, wild_id: wild_id, depth: depth,
+            )?;
+            defer deinit_str_vec(alloc: alloc, v: &sub_w);
+            const head = format_wrapped_witness(alloc: alloc, prefix: "", open_ch: '[', close_ch: ']', sub_w: &sub_w, count: len_i, always_wrap: true)?;
+            return pack_head_and_rest(alloc: alloc, head: head, all_w: &sub_w, skip: len_i);
+        }
+        len_i++;
+    }
+
+    var osub = build_slice_sub_witnesses(
+        ctx: ctx, alloc: alloc, interner: interner, matrix: matrix, nrows: nrows, col_tys: col_tys,
+        elem_ty: elem_ty, is_open: true, a_len: max_pref, b_len: max_suff, wild_id: wild_id, depth: depth,
+    )?;
+    defer deinit_str_vec(alloc: alloc, v: &osub);
+    const ohead = format_open_slice_head(alloc: alloc, osub: &osub, max_pref: max_pref, max_suff: max_suff)?;
+    return pack_head_and_rest(alloc: alloc, head: ohead, all_w: &osub, skip: max_pref + max_suff);
+}
+
+function normalize_witness_rows(
+    alloc: mem.Allocator,
+    arena: *const exhaust_lower.PatArena,
+    matrix: []const UInt32,
+    nrows: USize,
+    ncols: USize,
+    out_mat: *collections.Vec<UInt32>,
+): result.Result<USize, mem.AllocError> {
+    var snrows = 0usize;
+    var r = 0usize;
+    var roff = 0usize;
+    for (r < nrows) {
+        const pn = arena.nodes.as_slice()[USize(value: matrix[roff])];
+        switch (pn) {
+            case .Empty: {}
+            case .Or(start: os, count: oc): {
+                var k = 0usize;
+                for (k < USize(value: oc)) {
+                    const alt_id = arena.or_pool.as_slice()[USize(value: os) + k];
+                    _ = out_mat.push(alloc: alloc, value: alt_id)?;
+                    copy_row_tail(alloc: alloc, out_mat: out_mat, matrix: matrix, roff: roff, start_col: 1usize, ncols: ncols)?;
+                    snrows++;
+                    k++;
+                }
+            }
+            default: {
+                copy_row_tail(alloc: alloc, out_mat: out_mat, matrix: matrix, roff: roff, start_col: 0usize, ncols: ncols)?;
+                snrows++;
+            }
+        }
+        r++;
+        roff += ncols;
+    }
+    return .Ok(snrows);
+}
+
+function synthesize_bool_col0(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    nmat: []const UInt32,
+    nnrows: USize,
+    col_tys: []const UInt32,
+    wild_v: []const UInt32,
+    depth: UInt32,
+): result.Result<(Bool, collections.Vec<collections.String>), mem.AllocError> {
+    var bi = 0u8;
+    for (bi < 2u8) {
+        const bval = bi == 0u8;
+        if (exhaust_core.specialize_bool(ctx: ctx, alloc: alloc, matrix: nmat, nrows: nnrows, col_tys: col_tys, vec: wild_v, target: bval, depth: depth + 1u32)?) {
+            const hb = if (bval) { "true" } else { "false" };
+            const w = synthesize_filtered_scalar_col0(ctx: ctx, alloc: alloc, interner: interner, matrix: nmat, nrows: nnrows, col_tys: col_tys, match_bool: true, bval: bval, head_bytes: hb, depth: depth)?;
+            return .Ok((true, w));
+        }
+        bi++;
+    }
+    return .Ok((false, collections.vec_empty<collections.String>()));
+}
+
+function synthesize_enum_col0(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    edid: UInt32,
+    nmat: []const UInt32,
+    nnrows: USize,
+    col_tys: []const UInt32,
+    wild_v: []const UInt32,
+    depth: UInt32,
+): result.Result<(Bool, collections.Vec<collections.String>), mem.AllocError> {
+    const vs = ctx.prog.enum_variants(def_id: edid);
+    var vi = 0usize;
+    for (vi < len(value: vs)) {
+        const vtag = UInt32(value: vs[vi].tag);
+        const varity = vs[vi].fields.count;
+        if (exhaust_core.specialize_ctor(ctx: ctx, alloc: alloc, matrix: nmat, nrows: nnrows, col_tys: col_tys, vec: wild_v, tag: vtag, arity: varity, vec_sub_start: 0u32, vec_is_wild: true, depth: depth + 1u32)?) {
+            var sub_w = synthesize_ctor_children(ctx: ctx, alloc: alloc, interner: interner, matrix: nmat, nrows: nnrows, col_tys: col_tys, tag: vtag, arity: varity, depth: depth)?;
+            defer deinit_str_vec(alloc: alloc, v: &sub_w);
+            var vpref = collections.String.from_bytes(alloc: alloc, bytes: ".")?;
+            defer vpref.deinit(alloc: alloc);
+            _ = vpref.push_str(alloc: alloc, text: interner.get(id: vs[vi].name))?;
+            const head = format_wrapped_witness(alloc: alloc, prefix: vpref.as_bytes(), open_ch: '(', close_ch: ')', sub_w: &sub_w, count: USize(value: varity), always_wrap: false)?;
+            return .Ok((true, pack_head_and_rest(alloc: alloc, head: head, all_w: &sub_w, skip: USize(value: varity))?));
+        }
+        vi++;
+    }
+    return .Ok((false, collections.vec_empty<collections.String>()));
+}
+
+function format_struct_head(
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    prog: *const symbols.Program,
+    sdid: UInt32,
+    sub_w: *const collections.Vec<collections.String>,
+): result.Result<collections.String, mem.AllocError> {
+    const flds = prog.struct_fields(def_id: sdid);
+    var head = collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: prog.structs.as_slice()[USize(value: sdid)].name))?;
+    errdefer head.deinit(alloc: alloc);
+    _ = head.push_byte(alloc: alloc, b: '(')?;
+    var fi = 0usize;
+    for (fi < len(value: flds) && fi < sub_w.len()) {
+        if (fi > 0usize) { _ = head.push_str(alloc: alloc, text: ", ")?; }
+        _ = head.push_str(alloc: alloc, text: interner.get(id: flds[fi].name))?;
+        _ = head.push_str(alloc: alloc, text: ": ")?;
+        _ = head.push_str(alloc: alloc, text: sub_w.as_slice()[fi].as_bytes())?;
+        fi++;
+    }
+    _ = head.push_byte(alloc: alloc, b: ')')?;
+    return .Ok(head);
+}
+
+function synthesize_product_col0(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    tk0: types.TypeKind,
+    nmat: []const UInt32,
+    nnrows: USize,
+    col_tys: []const UInt32,
+    depth: UInt32,
+): result.Result<(Bool, collections.Vec<collections.String>), mem.AllocError> {
+    if (!exhaust_core.col0_has_ctor(arena: ctx.arena, matrix: nmat, nrows: nnrows, ncols: len(value: col_tys))) {
+        return .Ok((false, collections.vec_empty<collections.String>()));
+    }
+    if let .Tuple(elems: ter) = tk0 {
+        var sub_w = synthesize_ctor_children(ctx: ctx, alloc: alloc, interner: interner, matrix: nmat, nrows: nnrows, col_tys: col_tys, tag: 0u32, arity: ter.count, depth: depth)?;
+        defer deinit_str_vec(alloc: alloc, v: &sub_w);
+        const head = format_wrapped_witness(alloc: alloc, prefix: "", open_ch: '(', close_ch: ')', sub_w: &sub_w, count: USize(value: ter.count), always_wrap: true)?;
+        return .Ok((true, pack_head_and_rest(alloc: alloc, head: head, all_w: &sub_w, skip: USize(value: ter.count))?));
+    }
+    if let .Array(elem: _, length: alen) = tk0 {
+        if (alen <= exhaust_lower.MAX_ARRAY_EXHAUST_LEN) {
+            const ar = UInt32.truncate(value: alen);
+            var sub_w = synthesize_ctor_children(ctx: ctx, alloc: alloc, interner: interner, matrix: nmat, nrows: nnrows, col_tys: col_tys, tag: 0u32, arity: ar, depth: depth)?;
+            defer deinit_str_vec(alloc: alloc, v: &sub_w);
+            const head = format_wrapped_witness(alloc: alloc, prefix: "", open_ch: '[', close_ch: ']', sub_w: &sub_w, count: USize(value: ar), always_wrap: true)?;
+            return .Ok((true, pack_head_and_rest(alloc: alloc, head: head, all_w: &sub_w, skip: USize(value: ar))?));
+        }
+    }
+    if let .Struct(def_id: sdid, type_args: _) = tk0 {
+        const flen = ctx.prog.structs.as_slice()[USize(value: sdid)].fields.count;
+        var sub_w = synthesize_ctor_children(ctx: ctx, alloc: alloc, interner: interner, matrix: nmat, nrows: nnrows, col_tys: col_tys, tag: 0u32, arity: flen, depth: depth)?;
+        defer deinit_str_vec(alloc: alloc, v: &sub_w);
+        const cprog: *const symbols.Program = ctx.prog;
+        const head = format_struct_head(alloc: alloc, interner: interner, prog: cprog, sdid: sdid, sub_w: &sub_w)?;
+        return .Ok((true, pack_head_and_rest(alloc: alloc, head: head, all_w: &sub_w, skip: USize(value: flen))?));
+    }
+    return .Ok((false, collections.vec_empty<collections.String>()));
+}
+
+function synthesize_int_col0(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    ty0: UInt32,
+    is_s: Bool,
+    min_v: UInt64,
+    max_v: UInt64,
+    nmat: []const UInt32,
+    nnrows: USize,
+    col_tys: []const UInt32,
+    wild_v: []const UInt32,
+    depth: UInt32,
+): result.Result<(Bool, collections.Vec<collections.String>), mem.AllocError> {
+    const ncols = len(value: col_tys);
+    var pts = exhaust_core.collect_int_partition_points(alloc: alloc, arena: ctx.arena, matrix: nmat, nrows: nnrows, ncols: ncols, vlo: min_v, vhi: max_v)?;
+    defer pts.deinit(alloc: alloc);
+    var smat = collections.vec_empty<UInt32>();
+    defer smat.deinit(alloc: alloc);
+    var si = 0usize;
+    for (si < pts.len()) {
+        const seg_lo = pts.as_slice()[si];
+        if (seg_lo > max_v) { break; }
+        var seg_hi = max_v;
+        if (si + 1usize < pts.len() && pts.as_slice()[si + 1usize] > 0u64) {
+            const nxt = pts.as_slice()[si + 1usize] - 1u64;
+            if (nxt <= max_v) { seg_hi = nxt; }
+        }
+        smat.clear();
+        const snrows = exhaust_core.specialize_int_point(alloc: alloc, arena: ctx.arena, matrix: nmat, nrows: nnrows, ncols: ncols, seg_lo: seg_lo, out_mat: &smat)?;
+        if (exhaust_core.is_useful_ctx(ctx: ctx, alloc: alloc, matrix: smat.as_slice(), nrows: snrows, col_tys: col_tys[1usize:ncols], vec: wild_v[1usize:ncols], depth: depth + 1u32)?) {
+            var tail = build_witness_vec(ctx: ctx, alloc: alloc, interner: interner, matrix: smat.as_slice(), nrows: snrows, col_tys: col_tys[1usize:ncols], depth: depth + 1u32)?;
+            defer deinit_str_vec(alloc: alloc, v: &tail);
+            const cprog: *const symbols.Program = ctx.prog;
+            const head = format_int_witness(alloc: alloc, prog: cprog, ty_in: ty0, is_signed: is_s, seg_lo: seg_lo, seg_hi: seg_hi)?;
+            return .Ok((true, pack_head_and_rest(alloc: alloc, head: head, all_w: &tail, skip: 0usize)?));
+        }
+        si++;
+    }
+    return .Ok((false, collections.vec_empty<collections.String>()));
+}
+
+function make_wild_witness_vec(alloc: mem.Allocator, ncols: USize): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    var out_fb = collections.vec_empty<collections.String>();
+    errdefer deinit_str_vec(alloc: alloc, v: &out_fb);
+    var i = 0usize;
+    for (i < ncols) { _ = out_fb.push(alloc: alloc, value: collections.String.from_bytes(alloc: alloc, bytes: "_")?)?; i++; }
+    return .Ok(out_fb);
+}
+
+function build_witness_vec(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    interner: *const tmz_core.intern.Interner,
+    matrix: []const UInt32,
+    nrows: USize,
+    col_tys: []const UInt32,
+    depth: UInt32,
+): result.Result<collections.Vec<collections.String>, mem.AllocError> {
+    const ncols = len(value: col_tys);
+    if (ncols == 0usize) {
+        return .Ok(collections.vec_empty<collections.String>());
+    }
+    var nmat = collections.vec_empty<UInt32>();
+    defer nmat.deinit(alloc: alloc);
+    const nnrows = normalize_witness_rows(alloc: alloc, arena: ctx.arena, matrix: matrix, nrows: nrows, ncols: ncols, out_mat: &nmat)?;
+    if (depth > 8u32 || ctx.budget_exceeded) {
+        return make_wild_witness_vec(alloc: alloc, ncols: ncols);
+    }
+
+    const ty0 = exhaust_lower.unwrap_distinct(prog: ctx.prog, ty_in: col_tys[0usize]);
+    const tk0 = ctx.prog.types.get(id: ty0);
+    if let .Slice(elem: se, is_const: _) = tk0 {
+        return synthesize_slice_col0(ctx: ctx, alloc: alloc, interner: interner, matrix: nmat.as_slice(), nrows: nnrows, col_tys: col_tys, elem_ty: se, depth: depth);
+    }
+
+    var wild_v = make_wild_vec(alloc: alloc, arena: ctx.arena, n: ncols)?;
+    defer wild_v.deinit(alloc: alloc);
+
+    if (ty0 == types.TY_BOOL) {
+        const (ok, w) = synthesize_bool_col0(ctx: ctx, alloc: alloc, interner: interner, nmat: nmat.as_slice(), nnrows: nnrows, col_tys: col_tys, wild_v: wild_v.as_slice(), depth: depth)?;
+        if (ok) { return .Ok(w); }
+    }
+    if let .Enum(def_id: edid, type_args: _) = tk0 {
+        const (ok, w) = synthesize_enum_col0(ctx: ctx, alloc: alloc, interner: interner, edid: edid, nmat: nmat.as_slice(), nnrows: nnrows, col_tys: col_tys, wild_v: wild_v.as_slice(), depth: depth)?;
+        if (ok) { return .Ok(w); }
+    }
+    const (pok, pw) = synthesize_product_col0(ctx: ctx, alloc: alloc, interner: interner, tk0: tk0, nmat: nmat.as_slice(), nnrows: nnrows, col_tys: col_tys, depth: depth)?;
+    if (pok) { return .Ok(pw); }
+
+    const (is_b, is_s, min_v, max_v) = exhaust_lower.int_type_bounds_u64(prog: ctx.prog, ty_in: ty0, ptr_width_bytes: ctx.ptr_width_bytes);
+    if (is_b) {
+        const (iok, iw) = synthesize_int_col0(
+            ctx: ctx, alloc: alloc, interner: interner, ty0: ty0, is_s: is_s, min_v: min_v, max_v: max_v,
+            nmat: nmat.as_slice(), nnrows: nnrows, col_tys: col_tys, wild_v: wild_v.as_slice(), depth: depth,
+        )?;
+        if (iok) { return .Ok(iw); }
+    }
+
+    return synthesize_wild_fallback(ctx: ctx, alloc: alloc, interner: interner, matrix: nmat.as_slice(), nrows: nnrows, col_tys: col_tys, depth: depth);
+}
+
+function is_single_pat_useful(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    matrix: []const UInt32,
+    scrutinee_ty: UInt32,
+    pat_node: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    var col_tys: [1usize]UInt32 = [1usize]UInt32{scrutinee_ty};
+    var v: [1usize]UInt32 = [1usize]UInt32{pat_node};
+    return exhaust_core.is_useful_ctx(ctx: ctx, alloc: alloc, matrix: matrix, nrows: len(value: matrix), col_tys: col_tys[0usize:1usize], vec: v[0usize:1usize], depth: 0u32);
+}
+
+function record_arm_node(
+    ctx: *exhaust_lower.ExhaustCtx,
+    alloc: mem.Allocator,
+    matrix: *collections.Vec<UInt32>,
+    unreachable: *collections.Vec<UInt32>,
+    scrutinee_ty: UInt32,
+    arm_idx: USize,
+    guarded: Bool,
+    pat_node: UInt32,
+): result.Result<Void, mem.AllocError> {
+    if (!is_single_pat_useful(ctx: ctx, alloc: alloc, matrix: matrix.as_slice(), scrutinee_ty: scrutinee_ty, pat_node: pat_node)?) {
+        _ = unreachable.push(alloc: alloc, value: UInt32.truncate(value: arm_idx))?;
+    }
+    if (!guarded) {
+        _ = matrix.push(alloc: alloc, value: pat_node)?;
+    }
+    return .Ok(());
 }
 
 public function check_switch_exhaustiveness(
@@ -937,18 +698,33 @@ public function check_switch_exhaustiveness(
     scrutinee_ty: UInt32,
     cases_range: tmz_front.ast.IdxRange,
 ): result.Result<ExhaustResult, mem.AllocError> {
+    return check_switch_exhaustiveness_for_target(
+        alloc: alloc, prog: prog, interner: interner, file_ast: file_ast,
+        scrutinee_ty: scrutinee_ty, cases_range: cases_range, ptr_width_bytes: 8u8,
+    );
+}
+
+public function check_switch_exhaustiveness_for_target(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    interner: *const tmz_core.intern.Interner,
+    file_ast: *const tmz_front.ast.FileAst,
+    scrutinee_ty: UInt32,
+    cases_range: tmz_front.ast.IdxRange,
+    ptr_width_bytes: UInt8,
+): result.Result<ExhaustResult, mem.AllocError> {
     var unreachable = collections.vec_empty<UInt32>();
     errdefer unreachable.deinit(alloc: alloc);
 
     if (scrutinee_ty == types.TY_INVALID) {
-        return .Ok(ExhaustResult(is_exhaustive: true, unreachable_arms: unreachable, missing_witness: collections.String.init()));
+        return .Ok(ExhaustResult(is_exhaustive: true, budget_exceeded: false, unreachable_arms: unreachable, missing_witness: collections.String.init()));
     }
 
-    var arena = PatArena.init();
+    var arena = exhaust_lower.PatArena.init();
     defer arena.deinit(alloc: alloc);
     var matrix = collections.vec_empty<UInt32>();
     defer matrix.deinit(alloc: alloc);
-    var col_tys: [1usize]UInt32 = [1usize]UInt32{scrutinee_ty};
+    var ctx = exhaust_lower.ExhaustCtx(prog: prog, arena: &arena, ptr_width_bytes: ptr_width_bytes, steps: 0u32, budget_exceeded: false);
 
     const cs = file_ast.cases.as_slice();
     const start = USize(value: cases_range.start);
@@ -960,61 +736,56 @@ public function check_switch_exhaustiveness(
         const guarded = arm.guard != tmz_front.ast.NO_IDX;
         if (arm.is_default) {
             const wild = arena.push(alloc: alloc, n: .Wild)?;
-            var v: [1usize]UInt32 = [1usize]UInt32{wild};
-            const useful = is_useful(
-                alloc: alloc, prog: prog, arena: &arena,
-                matrix: matrix.as_slice(), nrows: matrix.len(),
-                col_tys: col_tys[0usize:1usize], vec: v[0usize:1usize], depth: 0u32,
-            )?;
-            if (!useful) {
-                _ = unreachable.push(alloc: alloc, value: UInt32.truncate(value: ci))?;
+            record_arm_node(ctx: &ctx, alloc: alloc, matrix: &matrix, unreachable: &unreachable, scrutinee_ty: scrutinee_ty, arm_idx: ci, guarded: guarded, pat_node: wild)?;
+        } else {
+            const ps = file_ast.idx_slice(r: arm.pats);
+            var arm_alts = collections.vec_empty<UInt32>();
+            defer arm_alts.deinit(alloc: alloc);
+            var pi = 0usize;
+            for (pi < len(value: ps)) {
+                const pid = exhaust_lower.lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: &arena, pat_idx: ps[pi], ty_in: scrutinee_ty, ptr_width_bytes: ptr_width_bytes)?;
+                _ = arm_alts.push(alloc: alloc, value: pid)?;
+                pi++;
             }
-            if (!guarded) {
-                _ = matrix.push(alloc: alloc, value: wild)?;
+            if (arm_alts.len() > 0usize) {
+                const arm_node = arena.push_or(alloc: alloc, alts: arm_alts.as_slice())?;
+                record_arm_node(ctx: &ctx, alloc: alloc, matrix: &matrix, unreachable: &unreachable, scrutinee_ty: scrutinee_ty, arm_idx: ci, guarded: guarded, pat_node: arm_node)?;
             }
-            ci++;
-            continue;
-        }
-
-        const ps = file_ast.idx_slice(r: arm.pats);
-        var arm_useful = false;
-        var pi = 0usize;
-        for (pi < len(value: ps)) {
-            const pid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: &arena, pat_idx: ps[pi], ty_in: scrutinee_ty)?;
-            var v: [1usize]UInt32 = [1usize]UInt32{pid};
-            const useful = is_useful(
-                alloc: alloc, prog: prog, arena: &arena,
-                matrix: matrix.as_slice(), nrows: matrix.len(),
-                col_tys: col_tys[0usize:1usize], vec: v[0usize:1usize], depth: 0u32,
-            )?;
-            if (useful) { arm_useful = true; }
-            if (!guarded) {
-                _ = matrix.push(alloc: alloc, value: pid)?;
-            }
-            pi++;
-        }
-        if (!arm_useful && len(value: ps) > 0usize) {
-            _ = unreachable.push(alloc: alloc, value: UInt32.truncate(value: ci))?;
         }
         ci++;
     }
 
     const wild_end = arena.push(alloc: alloc, n: .Wild)?;
-    var vend: [1usize]UInt32 = [1usize]UInt32{wild_end};
-    const missing_case = is_useful(
-        alloc: alloc, prog: prog, arena: &arena,
-        matrix: matrix.as_slice(), nrows: matrix.len(),
-        col_tys: col_tys[0usize:1usize], vec: vend[0usize:1usize], depth: 0u32,
-    )?;
+    const missing_case = is_single_pat_useful(ctx: &ctx, alloc: alloc, matrix: matrix.as_slice(), scrutinee_ty: scrutinee_ty, pat_node: wild_end)?;
 
     var witness = collections.String.init();
     errdefer witness.deinit(alloc: alloc);
-    if (missing_case) {
+    if (missing_case && !ctx.budget_exceeded) {
         witness.deinit(alloc: alloc);
-        witness = build_missing_witness(alloc: alloc, prog: prog, interner: interner, arena: &arena, matrix: matrix.as_slice(), nrows: matrix.len(), scrutinee_ty_in: scrutinee_ty, depth: 0u32)?;
+        var col_tys: [1usize]UInt32 = [1usize]UInt32{scrutinee_ty};
+        var ws = build_witness_vec(ctx: &ctx, alloc: alloc, interner: interner, matrix: matrix.as_slice(), nrows: matrix.len(), col_tys: col_tys[0usize:1usize], depth: 0u32)?;
+        defer deinit_str_vec(alloc: alloc, v: &ws);
+        const w_bytes = if (ws.len() >= 1usize) { ws.as_slice()[0usize].as_bytes() } else { "_" };
+        witness = collections.String.from_bytes(alloc: alloc, bytes: w_bytes)?;
     }
 
-    return .Ok(ExhaustResult(is_exhaustive: !missing_case, unreachable_arms: unreachable, missing_witness: witness));
+    return .Ok(ExhaustResult(
+        is_exhaustive: !missing_case,
+        budget_exceeded: ctx.budget_exceeded,
+        unreachable_arms: unreachable,
+        missing_witness: witness,
+    ));
+}
+
+function assert_unsigned_int_bounds(
+    prog: *const symbols.Program,
+    ty: UInt32,
+    ptr_w: UInt8,
+    exp_hi: UInt64,
+    msg: []const Byte,
+) {
+    const (ok, s, lo, hi) = exhaust_lower.int_type_bounds_u64(prog: prog, ty_in: ty, ptr_width_bytes: ptr_w);
+    testing.expect_true(cond: ok && !s && lo == 0u64 && hi == exp_hi, message: msg);
 }
 
 @test
@@ -1023,15 +794,13 @@ function test_exhaustiveness_bool_ranges_and_bounds(tc: *testing.TestContext) {
     var prog = symbols.Program.init(alloc: alloc).expect(message: "prog");
     defer prog.deinit(alloc: alloc);
 
-    const (ok_u8, s_u8, lo_u8, hi_u8) = int_type_bounds_u64(prog: &prog, ty_in: types.TY_U8);
-    testing.expect_true(cond: ok_u8 && !s_u8 && lo_u8 == 0u64 && hi_u8 == 255u64, message: "u8 bounds");
-    const (ok_u64, s_u64, lo_u64, hi_u64) = int_type_bounds_u64(prog: &prog, ty_in: types.TY_U64);
-    testing.expect_true(cond: ok_u64 && !s_u64 && lo_u64 == 0u64 && hi_u64 == 0xffffffffffffffffu64, message: "u64 bounds");
-    const (ok_i64, s_i64, lo_i64, hi_i64) = int_type_bounds_u64(prog: &prog, ty_in: types.TY_I64);
-    testing.expect_true(cond: ok_i64 && s_i64 && lo_i64 == 0u64 && hi_i64 == 0xffffffffffffffffu64, message: "i64 bounds");
+    assert_unsigned_int_bounds(prog: &prog, ty: types.TY_U8, ptr_w: 8u8, exp_hi: 255u64, msg: "u8 bounds");
+    assert_unsigned_int_bounds(prog: &prog, ty: types.TY_USIZE, ptr_w: 4u8, exp_hi: 4294967295u64, msg: "32-bit USize bounds");
+    assert_unsigned_int_bounds(prog: &prog, ty: types.TY_USIZE, ptr_w: 8u8, exp_hi: 0xffffffffffffffffu64, msg: "64-bit USize bounds");
 
-    var arena = PatArena.init();
+    var arena = exhaust_lower.PatArena.init();
     defer arena.deinit(alloc: alloc);
+    var ctx = exhaust_lower.ExhaustCtx(prog: &prog, arena: &arena, ptr_width_bytes: 8u8, steps: 0u32, budget_exceeded: false);
     const pt = arena.push(alloc: alloc, n: .BoolVal(val: true)).expect(message: "t");
     const pf = arena.push(alloc: alloc, n: .BoolVal(val: false)).expect(message: "f");
     const pw = arena.push(alloc: alloc, n: .Wild).expect(message: "w");
@@ -1039,29 +808,10 @@ function test_exhaustiveness_bool_ranges_and_bounds(tc: *testing.TestContext) {
     var mat1 = [1usize]UInt32{pt};
     var cols = [1usize]UInt32{types.TY_BOOL};
     var vec_w = [1usize]UInt32{pw};
-    testing.expect_true(cond: is_useful(alloc: alloc, prog: &prog, arena: &arena, matrix: mat1[0usize:1usize], nrows: 1usize, col_tys: cols[0usize:1usize], vec: vec_w[0usize:1usize], depth: 0u32).expect(message: "u1"), message: "bool missing false");
+    testing.expect_true(cond: exhaust_core.is_useful_ctx(ctx: &ctx, alloc: alloc, matrix: mat1[0usize:1usize], nrows: 1usize, col_tys: cols[0usize:1usize], vec: vec_w[0usize:1usize], depth: 0u32).expect(message: "u1"), message: "bool missing false");
 
-    var mat2 = [2usize]UInt32{pt, pf};
-    testing.expect_true(cond: !is_useful(alloc: alloc, prog: &prog, arena: &arena, matrix: mat2[0usize:2usize], nrows: 2usize, col_tys: cols[0usize:1usize], vec: vec_w[0usize:1usize], depth: 0u32).expect(message: "u2"), message: "bool exhaustive");
-
-    // Empty range `5..3` must be unreachable
-    const empty_r = arena.push(alloc: alloc, n: .IntRange(lo: 5u64, hi: 3u64)).expect(message: "er");
-    var empty_vec = [1usize]UInt32{empty_r};
-    var u8_cols = [1usize]UInt32{types.TY_U8};
-    const r_all = arena.push(alloc: alloc, n: .IntRange(lo: 0u64, hi: 255u64)).expect(message: "ra");
-    var rmat = [1usize]UInt32{r_all};
-    testing.expect_true(cond: !is_useful(alloc: alloc, prog: &prog, arena: &arena, matrix: rmat[0usize:1usize], nrows: 1usize, col_tys: u8_cols[0usize:1usize], vec: empty_vec[0usize:1usize], depth: 0u32).expect(message: "ue"), message: "empty range unreachable");
-
-    // Union range coverage: `0..=100` + `101..=255` covers `0..=255` (and depth > 64 conservatively returns true)
-    const r1 = arena.push(alloc: alloc, n: .IntRange(lo: 0u64, hi: 100u64)).expect(message: "r1");
-    const r2 = arena.push(alloc: alloc, n: .IntRange(lo: 101u64, hi: 255u64)).expect(message: "r2");
-    var umat = [2usize]UInt32{r1, r2};
-    testing.expect_true(cond: !is_useful(alloc: alloc, prog: &prog, arena: &arena, matrix: umat[0usize:2usize], nrows: 2usize, col_tys: u8_cols[0usize:1usize], vec: vec_w[0usize:1usize], depth: 0u32).expect(message: "uu"), message: "union covers u8");
-    testing.expect_true(cond: is_useful(alloc: alloc, prog: &prog, arena: &arena, matrix: umat[0usize:2usize], nrows: 2usize, col_tys: u8_cols[0usize:1usize], vec: vec_w[0usize:1usize], depth: 65u32).expect(message: "ud"), message: "depth > 64 conservatively reports non-exhaustive");
-
-    // Distinct<Bool> behaves identically to Bool
-    var dummy: [1usize]UInt32 = [1usize]UInt32{0u32};
-    const db_ty = prog.types.intern_distinct(alloc: alloc, def_id: 99u32, underlying: types.TY_BOOL, type_args: dummy[0usize:0usize]).expect(message: "db");
-    var db_cols = [1usize]UInt32{db_ty};
-    testing.expect_true(cond: !is_useful(alloc: alloc, prog: &prog, arena: &arena, matrix: mat2[0usize:2usize], nrows: 2usize, col_tys: db_cols[0usize:1usize], vec: vec_w[0usize:1usize], depth: 0u32).expect(message: "udb"), message: "Distinct<Bool> exhaustive");
+    var alts = [2usize]UInt32{pt, pf};
+    const por = arena.push_or(alloc: alloc, alts: alts[0usize:2usize]).expect(message: "or");
+    var mat_or = [1usize]UInt32{por};
+    testing.expect_true(cond: !exhaust_core.is_useful_ctx(ctx: &ctx, alloc: alloc, matrix: mat_or[0usize:1usize], nrows: 1usize, col_tys: cols[0usize:1usize], vec: vec_w[0usize:1usize], depth: 0u32).expect(message: "u_or"), message: "Or(true | false) exhaustive");
 }

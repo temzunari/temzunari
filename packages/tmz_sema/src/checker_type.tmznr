@@ -1,0 +1,688 @@
+//! Type expression resolution (`resolve_type_expr`), Sets-of-Scopes `type_origin_mods`
+//! hygiene, const-generic argument checking (`E0318`), `@repr(transparent)` validation,
+//! and comptime identifier usage marking (`T12` / `T13` / `T17`).
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.checker;
+import tmz_sema.checker_traits;
+import tmz_sema.comptime;
+import tmz_sema.symbols;
+import tmz_sema.types;
+
+function mod_ast(chk: *const checker.Checker, mod_id: UInt32): *const tmz_front.ast.FileAst {
+    return &chk.prog.modules.as_slice()[USize(value: mod_id)].ast;
+}
+
+function idx_range_slice(ast: *const tmz_front.ast.FileAst, r: tmz_front.ast.IdxRange): []const UInt32 {
+    const st = USize(value: r.start);
+    return ast.idx_pool.as_slice()[st:st + USize(value: r.count)];
+}
+
+function clone_u32_slice(alloc: mem.Allocator, slice: []const UInt32): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+    var v = collections.vec_empty<UInt32>();
+    errdefer v.deinit(alloc: alloc);
+    _ = v.extend_from_slice(alloc: alloc, slice: slice)?;
+    return .Ok(v);
+}
+
+function mark_decl_range_cond(chk: *checker.Checker, mod_id: UInt32, r: tmz_front.ast.IdxRange) {
+    for (did in idx_range_slice(ast: mod_ast(chk: chk, mod_id: mod_id), r: r)) {
+        mark_decl_cond_rec(chk: chk, mod_id: mod_id, decl_idx: did);
+    }
+}
+
+/// Pre-marks identifiers inside top-level `@when` / `static if` / `static switch` conditions
+/// before `expand_module_top_conditionals` prunes inactive branches, preventing false `E0346`.
+public function mark_top_conditional_idents(chk: *checker.Checker, mod_id: UInt32) {
+    if (USize(value: mod_id) >= chk.prog.modules.len() || !chk.prog.modules.as_slice()[USize(value: mod_id)].has_ast) {
+        return;
+    }
+    mark_decl_range_cond(chk: chk, mod_id: mod_id, r: mod_ast(chk: chk, mod_id: mod_id).top_decls);
+}
+
+function mark_decl_cond_rec(chk: *checker.Checker, mod_id: UInt32, decl_idx: UInt32) {
+    const ast = mod_ast(chk: chk, mod_id: mod_id);
+    if (decl_idx == tmz_front.ast.NO_IDX || USize(value: decl_idx) >= ast.decls.len()) {
+        return;
+    }
+    const decl = ast.decls.as_slice()[USize(value: decl_idx)];
+    const mscope = chk.prog.modules.as_slice()[USize(value: mod_id)].scope_id;
+    var ai = 0usize;
+    for (ai < USize(value: decl.attrs.count)) {
+        const attr = mod_ast(chk: chk, mod_id: mod_id).attrs.as_slice()[USize(value: decl.attrs.start) + ai];
+        if (chk.interner.get(id: attr.name) == "when" && attr.arg != tmz_front.ast.NO_IDX) {
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: mscope, expr_idx: attr.arg);
+        }
+        ai++;
+    }
+    switch (decl.kind) {
+        case .StaticIf(cond: c, then_decls: td, else_decls: ed): {
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: mscope, expr_idx: c);
+            mark_decl_range_cond(chk: chk, mod_id: mod_id, r: td);
+            mark_decl_range_cond(chk: chk, mod_id: mod_id, r: ed);
+        }
+        case .StaticSwitch(target: tgt, cases: cr): {
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: mscope, expr_idx: tgt);
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                const arm = mod_ast(chk: chk, mod_id: mod_id).cases.as_slice()[USize(value: cr.start) + ci];
+                mark_decl_range_cond(chk: chk, mod_id: mod_id, r: arm.body_decls);
+                ci++;
+            }
+        }
+        default: {}
+    }
+}
+
+/// Marks any symbols referenced inside a const-evaluated AST expression (`[N]T`, `ConstArg`, `@when`).
+public function mark_expr_idents_in_scope(chk: *checker.Checker, mod_id: UInt32, scope_id: UInt32, expr_idx: UInt32) {
+    const ast = mod_ast(chk: chk, mod_id: mod_id);
+    if (expr_idx == tmz_front.ast.NO_IDX || USize(value: expr_idx) >= ast.exprs.len()) {
+        return;
+    }
+    const ex = ast.exprs.as_slice()[USize(value: expr_idx)];
+    switch (ex.kind) {
+        case .Ident(name: nm): {
+            if let .Some(sid) = chk.prog.lookup(scope_id: scope_id, name: nm) {
+                chk.mark_sym_used(sym_id: sid);
+            }
+        }
+        case .Paren(inner: a), .Unary(op: _, operand: a), .Deref(operand: a), .Try(operand: a): {
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: a);
+        }
+        case .Binary(op: _, left: a, right: b), .Index(base: a, index: b): {
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: a);
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: b);
+        }
+        case .Selector(base: b, member: m, tuple_idx: _): {
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: b);
+            if let .Ident(name: bnm) = mod_ast(chk: chk, mod_id: mod_id).exprs.as_slice()[USize(value: b)].kind {
+                if let .Some(bsid) = chk.prog.lookup(scope_id: scope_id, name: bnm) {
+                    const bsym = chk.prog.symbols.as_slice()[USize(value: bsid)];
+                    if ((bsym.kind is .Module) && bsym.target_mod != symbols.NO_MOD) {
+                        const tsc = chk.prog.modules.as_slice()[USize(value: bsym.target_mod)].scope_id;
+                        if let .Some(msid) = chk.prog.scope_lookup_local(scope_id: tsc, name: m) {
+                            chk.mark_sym_used(sym_id: msid);
+                        }
+                    }
+                }
+            }
+        }
+        case .Call(callee: ce, type_args: _, args: ar): {
+            mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: ce);
+            var i = 0usize;
+            for (i < USize(value: ar.count)) {
+                const a = mod_ast(chk: chk, mod_id: mod_id).args.as_slice()[USize(value: ar.start) + i];
+                mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: a.value);
+                i++;
+            }
+        }
+        default: {}
+    }
+}
+
+function validate_ret_captures_range(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    fdef_id: UInt32,
+    r: tmz_front.ast.IdxRange,
+): result.Result<Void, mem.AllocError> {
+    for (sub_ty in idx_range_slice(ast: mod_ast(chk: chk, mod_id: mod_id), r: r)) {
+        validate_ret_captures(chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: fdef_id, ty_idx: sub_ty)?;
+    }
+    return .Ok(());
+}
+
+public function validate_ret_captures(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    fdef_id: UInt32,
+    ty_idx: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const ast = mod_ast(chk: chk, mod_id: mod_id);
+    if (ty_idx == tmz_front.ast.NO_IDX || USize(value: ty_idx) >= ast.types.len()) { return .Ok(()); }
+    const te = ast.types.as_slice()[USize(value: ty_idx)];
+    switch (te.kind) {
+        case .Capturing(base: b, caps: cr): {
+            const params = chk.prog.func_params(def_id: fdef_id);
+            for (raw in idx_range_slice(ast: mod_ast(chk: chk, mod_id: mod_id), r: cr)) {
+                const cap_sid = raw & 0x7fffffffu32;
+                var found = chk.interner.get(id: cap_sid) == "cap";
+                var pi = 0usize;
+                for (!found && pi < len(value: params)) {
+                    if (params[pi].name == cap_sid) { found = true; break; }
+                    pi++;
+                }
+                if (!found) {
+                    var msg = collections.String.init();
+                    defer msg.deinit(alloc: alloc);
+                    _ = msg.push_str(alloc: alloc, text: "unknown capture parameter `")?;
+                    _ = msg.push_str(alloc: alloc, text: chk.interner.get(id: cap_sid))?;
+                    _ = msg.push_str(alloc: alloc, text: "` in return type capture set")?;
+                    _ = chk.bag.error(alloc: alloc, code: "E0304", span: te.span, message: msg.as_bytes())?;
+                }
+            }
+            validate_ret_captures(chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: fdef_id, ty_idx: b)?;
+        }
+        case .Named(path: _, type_args: tar, assoc_bindings: _): {
+            validate_ret_captures_range(chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: fdef_id, r: tar)?;
+        }
+        case .Pointer(elem: e, is_const: _), .MultiPointer(elem: e, is_const: _),
+             .Slice(elem: e, is_const: _), .Array(len_expr: _, elem: e): {
+            validate_ret_captures(chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: fdef_id, ty_idx: e)?;
+        }
+        case .Tuple(elems: er): {
+            validate_ret_captures_range(chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: fdef_id, r: er)?;
+        }
+        default: {}
+    }
+    return .Ok(());
+}
+
+function resolve_ptr_or_slice_type(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    ty_idx: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    var elem_idx = tmz_front.ast.NO_IDX;
+    var is_c = false;
+    var mode: UInt8 = 0u8;
+    switch (mod_ast(chk: chk, mod_id: mod_id).types.as_slice()[USize(value: ty_idx)].kind) {
+        case .Pointer(elem: e, is_const: c): { elem_idx = e; is_c = c; mode = 1u8; }
+        case .MultiPointer(elem: e, is_const: c): { elem_idx = e; is_c = c; mode = 2u8; }
+        case .Slice(elem: e, is_const: c): { elem_idx = e; is_c = c; mode = 3u8; }
+        default: { return .Ok(types.TY_INVALID); }
+    }
+    const et = resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: elem_idx)?;
+    if (mode == 1u8) { return chk.prog.types.intern_ptr(alloc: alloc, elem: et, is_const: is_c); }
+    if (mode == 2u8) { return chk.prog.types.intern_multi_ptr(alloc: alloc, elem: et, is_const: is_c); }
+    return chk.prog.types.intern_slice(alloc: alloc, elem: et, is_const: is_c);
+}
+
+function resolve_type_idx_range(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    r: tmz_front.ast.IdxRange,
+    out: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    for (sub in idx_range_slice(ast: mod_ast(chk: chk, mod_id: mod_id), r: r)) {
+        _ = out.push(alloc: alloc, value: resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: sub)?)?;
+    }
+    return .Ok(());
+}
+
+public function resolve_type_expr(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    ty_idx: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    if (ty_idx == tmz_front.ast.NO_IDX) { return .Ok(types.TY_VOID); }
+    const te = mod_ast(chk: chk, mod_id: mod_id).types.as_slice()[USize(value: ty_idx)];
+    switch (te.kind) {
+        case .Capturing(base: b, caps: _): {
+            return resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: b);
+        }
+        case .Pointer(_, _), .MultiPointer(_, _), .Slice(_, _): {
+            return resolve_ptr_or_slice_type(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: ty_idx);
+        }
+        case .ConstArg(expr: ce): {
+            return resolve_const_type_arg(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ce: ce, span: te.span);
+        }
+        case .Array(len_expr: le, elem: e): {
+            return resolve_array_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, le: le, elem_idx: e);
+        }
+        case .Tuple(elems: er): {
+            if (er.count == 0u32) { return .Ok(types.TY_VOID); }
+            var etys = collections.vec_empty<UInt32>();
+            defer etys.deinit(alloc: alloc);
+            resolve_type_idx_range(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, r: er, out: &etys)?;
+            return chk.prog.types.intern_tuple(alloc: alloc, elems: etys.as_slice());
+        }
+        case .Func(params: pr, ret: ret_idx): {
+            var ptys = collections.vec_empty<UInt32>();
+            defer ptys.deinit(alloc: alloc);
+            var i = 0usize;
+            for (i < USize(value: pr.count)) {
+                const pty_idx = mod_ast(chk: chk, mod_id: mod_id).params.as_slice()[USize(value: pr.start) + i].ty;
+                _ = ptys.push(alloc: alloc, value: resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: pty_idx)?)?;
+                i++;
+            }
+            const rt = resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: ret_idx)?;
+            return chk.prog.types.intern_func(alloc: alloc, params: ptys.as_slice(), ret: rt, is_variadic: false, is_closure: false);
+        }
+        case .DynTrait(inner: inner): {
+            const it = resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: inner)?;
+            return finish_dyn_trait_type(chk: chk, alloc: alloc, it: it, span: te.span);
+        }
+        case .Named(path: pr, type_args: tar, assoc_bindings: ab_r): {
+            return resolve_named_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: ty_idx, pr: pr, tar: tar, ab_r: ab_r, span: te.span);
+        }
+        default: { return .Ok(types.TY_INVALID); }
+    }
+}
+
+function try_resolve_const_type_param_ident(chk: *checker.Checker, mod_id: UInt32, scope_id: UInt32, expr_idx: UInt32): UInt32 {
+    mark_expr_idents_in_scope(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx);
+    if (expr_idx == tmz_front.ast.NO_IDX) { return types.TY_INVALID; }
+    if let .Ident(name: nm) = mod_ast(chk: chk, mod_id: mod_id).exprs.as_slice()[USize(value: expr_idx)].kind {
+        if let .Some(lsym) = chk.prog.lookup(scope_id: scope_id, name: nm) {
+            chk.mark_sym_used(sym_id: lsym);
+            const lty = chk.prog.symbols.as_slice()[USize(value: lsym)].ty;
+            if let .TypeParam(owner_sym: _, index: _, name: _, is_const: is_c) = chk.prog.types.get(id: lty) {
+                if (is_c) { return lty; }
+            }
+        }
+    }
+    return types.TY_INVALID;
+}
+
+function resolve_const_type_arg(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    ce: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    const cparam = try_resolve_const_type_param_ident(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: ce);
+    if (cparam != types.TY_INVALID) { return .Ok(cparam); }
+    const (cv, _) = comptime.eval_module_const_expr_checked(
+        alloc: alloc, prog: &chk.prog, lay: &chk.lay,
+        mod_id: mod_id, expr_idx: ce, interner: &chk.interner, bag: &chk.bag,
+    )?;
+    switch (cv) {
+        case .UInt(val: u, ty: t): { return chk.prog.types.intern_const_int(alloc: alloc, val: Int64.bit_cast(value: u), ty: t); }
+        case .Int(val: iv, ty: t): { return chk.prog.types.intern_const_int(alloc: alloc, val: iv, ty: t); }
+        default: {
+            _ = chk.bag.error(alloc: alloc, code: "E0318", span: span, message: "invalid const generic argument type (expected integer constant)")?;
+            return .Ok(types.TY_INVALID);
+        }
+    }
+}
+
+function resolve_array_type_expr(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    le: UInt32,
+    elem_idx: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const et = resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: elem_idx)?;
+    const cparam = try_resolve_const_type_param_ident(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: le);
+    if (cparam != types.TY_INVALID) {
+        return chk.prog.types.intern_array(alloc: alloc, elem: et, length: 0x8000000000000000u64 | UInt64(value: cparam));
+    }
+    const (cv, had_diag) = comptime.eval_module_const_expr_checked(
+        alloc: alloc, prog: &chk.prog, lay: &chk.lay,
+        mod_id: mod_id, expr_idx: le, interner: &chk.interner, bag: &chk.bag,
+    )?;
+    const ast = mod_ast(chk: chk, mod_id: mod_id);
+    const le_sp = if (le != tmz_front.ast.NO_IDX && USize(value: le) < ast.exprs.len()) {
+        ast.exprs.as_slice()[USize(value: le)].span
+    } else {
+        tmz_core.source.Span.empty()
+    };
+    var arr_len: UInt64 = 0u64;
+    switch (cv) {
+        case .UInt(val: u, ty: _): { arr_len = u; }
+        case .Int(val: iv, ty: _): {
+            if (iv >= 0i64) {
+                arr_len = UInt64.bit_cast(value: iv);
+            } else {
+                _ = chk.bag.error(alloc: alloc, code: "E0401", span: le_sp, message: "array length cannot be negative")?;
+            }
+        }
+        default: {
+            if (!had_diag && le != tmz_front.ast.NO_IDX) {
+                _ = chk.bag.error(alloc: alloc, code: "E0401", span: le_sp, message: "array length must evaluate to a non-negative integer constant")?;
+            }
+        }
+    }
+    return chk.prog.types.intern_array(alloc: alloc, elem: et, length: arr_len);
+}
+
+function finish_dyn_trait_type(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    it: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    switch (chk.prog.types.get(id: it)) {
+        case .Trait(def_id: td, type_args: r): {
+            checker_traits.check_dyn_compatible(chk: chk, alloc: alloc, td_id: td, span: span)?;
+            var ta = clone_u32_slice(alloc: alloc, slice: chk.prog.types.pool_slice(r: r))?;
+            defer ta.deinit(alloc: alloc);
+            return chk.prog.types.intern_dyn_trait(alloc: alloc, trait_def: td, type_args: ta.as_slice());
+        }
+        case .DynTrait(trait_def: td, type_args: _): {
+            checker_traits.check_dyn_compatible(chk: chk, alloc: alloc, td_id: td, span: span)?;
+            return .Ok(it);
+        }
+        default: { return .Ok(it); }
+    }
+}
+
+function try_resolve_self_or_assoc_type(chk: *const checker.Checker, scope_id: UInt32, segs: []const UInt32): UInt32 {
+    if (len(value: segs) == 1usize && chk.interner.get(id: segs[0usize]) == "Self" && chk.cur_self_ty != types.TY_INVALID) {
+        return chk.cur_self_ty;
+    }
+    if (len(value: segs) != 2usize) { return types.TY_INVALID; }
+    if (chk.interner.get(id: segs[0usize]) == "Self") {
+        if let .Some(asym) = chk.prog.lookup(scope_id: scope_id, name: segs[1usize]) {
+            const as_ty = chk.prog.symbols.as_slice()[USize(value: asym)].ty;
+            if (as_ty != types.TY_INVALID) { return as_ty; }
+        }
+    }
+    for (ab in chk.cur_assoc_bindings.as_slice()) {
+        if (ab.tp_name == segs[0usize] && ab.assoc_name == segs[1usize]) {
+            return ab.ty;
+        }
+    }
+    return types.TY_INVALID;
+}
+
+function named_type_origin_caller_and_scope(
+    chk: *const checker.Checker,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    ty_idx: UInt32,
+    first_seg: UInt32,
+    scope_out: *UInt32,
+): UInt32 {
+    const tom = chk.prog.modules.as_slice()[USize(value: mod_id)].type_origin_mods.as_slice();
+    var origin_mod = symbols.NO_MOD;
+    if (USize(value: ty_idx) < len(value: tom)) { origin_mod = tom[USize(value: ty_idx)]; }
+    const eff_caller = if (origin_mod != symbols.NO_MOD && USize(value: origin_mod) < chk.prog.modules.len()) { origin_mod } else { mod_id };
+    if (eff_caller != mod_id) {
+        const dscope = chk.prog.modules.as_slice()[USize(value: eff_caller)].scope_id;
+        if (chk.prog.lookup(scope_id: dscope, name: first_seg).is_some()) {
+            scope_out.* = dscope;
+            return eff_caller;
+        }
+    }
+    scope_out.* = scope_id;
+    return eff_caller;
+}
+
+function walk_named_type_path(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    start_scope: UInt32,
+    eff_caller: UInt32,
+    segs: []const UInt32,
+    span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    var cur_scope = start_scope;
+    var cur_mod = symbols.NO_MOD;
+    var si = 0usize;
+    for (si < len(value: segs)) {
+        const seg = segs[si];
+        const found = if (cur_mod != symbols.NO_MOD) {
+            chk.prog.scope_lookup_local(scope_id: cur_scope, name: seg)
+        } else {
+            chk.prog.lookup(scope_id: cur_scope, name: seg)
+        };
+        const sid = switch (found) {
+            case .Some(s): s
+            case .None: {
+                emit_undefined_type(chk: chk, alloc: alloc, scope_id: cur_scope, name_id: seg, span: span)?;
+                return .Ok(symbols.NO_SYM);
+            }
+        };
+        chk.mark_sym_used(sym_id: sid);
+        if (cur_mod != symbols.NO_MOD) {
+            _ = chk.check_module_member_vis(alloc: alloc, target_mid: cur_mod, member_name: seg, sym_id: sid, caller_mod: eff_caller, span: span)?;
+        } else {
+            _ = chk.check_symbol_vis(alloc: alloc, sym_id: sid, caller_mod: eff_caller, span: span)?;
+        }
+        const sym = chk.prog.symbols.as_slice()[USize(value: sid)];
+        if (si + 1usize < len(value: segs) && (sym.kind is .Module) && sym.target_mod != symbols.NO_MOD) {
+            cur_mod = sym.target_mod;
+            cur_scope = chk.prog.modules.as_slice()[USize(value: sym.target_mod)].scope_id;
+        } else {
+            return .Ok(sid);
+        }
+        si++;
+    }
+    return .Ok(symbols.NO_SYM);
+}
+
+function resolve_named_type_expr(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    ty_idx: UInt32,
+    pr: tmz_front.ast.IdxRange,
+    tar: tmz_front.ast.IdxRange,
+    ab_r: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    if (pr.count == 0u32) { return .Ok(types.TY_INVALID); }
+    var segs = clone_u32_slice(alloc: alloc, slice: idx_range_slice(ast: mod_ast(chk: chk, mod_id: mod_id), r: pr))?;
+    defer segs.deinit(alloc: alloc);
+
+    const quick_ty = try_resolve_self_or_assoc_type(chk: chk, scope_id: scope_id, segs: segs.as_slice());
+    if (quick_ty != types.TY_INVALID) { return .Ok(quick_ty); }
+
+    var start_scope = scope_id;
+    const eff_caller = named_type_origin_caller_and_scope(
+        chk: chk, mod_id: mod_id, scope_id: scope_id, ty_idx: ty_idx, first_seg: segs.as_slice()[0usize], scope_out: &start_scope,
+    );
+    const resolved_sym = walk_named_type_path(
+        chk: chk, alloc: alloc, start_scope: start_scope, eff_caller: eff_caller, segs: segs.as_slice(), span: span,
+    )?;
+    if (resolved_sym == symbols.NO_SYM) { return .Ok(types.TY_INVALID); }
+    return instantiate_resolved_type_sym(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, resolved_sym: resolved_sym, tar: tar, ab_r: ab_r, span: span);
+}
+
+function emit_undefined_type(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    scope_id: UInt32,
+    name_id: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const nm = chk.interner.get(id: name_id);
+    var msg = collections.String.init();
+    defer msg.deinit(alloc: alloc);
+    _ = msg.push_str(alloc: alloc, text: "undefined type or module `")?;
+    _ = msg.push_str(alloc: alloc, text: nm)?;
+    _ = msg.push_byte(alloc: alloc, b: '`')?;
+    const didx = chk.bag.error(alloc: alloc, code: "E0304", span: span, message: msg.as_bytes())?;
+    if let .Some(sim) = chk.find_similar_in_scope(scope_id: scope_id, target: nm) {
+        var note = collections.String.from_bytes(alloc: alloc, bytes: "did you mean `")?;
+        defer note.deinit(alloc: alloc);
+        _ = note.push_str(alloc: alloc, text: sim)?;
+        _ = note.push_str(alloc: alloc, text: "`?")?;
+        chk.bag.add_note(alloc: alloc, diag_idx: didx, message: note.as_bytes())?;
+    }
+    return .Ok(());
+}
+
+function instantiate_resolved_type_sym(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    resolved_sym: UInt32,
+    tar: tmz_front.ast.IdxRange,
+    ab_r: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    var ta_ids = collections.vec_empty<UInt32>();
+    defer ta_ids.deinit(alloc: alloc);
+    resolve_type_idx_range(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, r: tar, out: &ta_ids)?;
+
+    const sym = chk.prog.symbols.as_slice()[USize(value: resolved_sym)];
+    if (sym.kind is .Trait) {
+        if (ab_r.count > 0u32) {
+            const td_id = sym.def_id;
+            const anames_r = chk.prog.traits.as_slice()[USize(value: td_id)].assoc_names;
+            var ani = 0usize;
+            for (ani < USize(value: anames_r.count)) {
+                const aname = chk.prog.u32_slice(r: anames_r)[ani];
+                var matched_ty = types.TY_INVALID;
+                var bi = 0usize;
+                for (bi < USize(value: ab_r.count)) {
+                    const ab = mod_ast(chk: chk, mod_id: mod_id).assoc_bindings.as_slice()[USize(value: ab_r.start) + bi];
+                    if (ab.name == aname) {
+                        matched_ty = resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: ab.ty)?;
+                        break;
+                    }
+                    bi++;
+                }
+                _ = ta_ids.push(alloc: alloc, value: matched_ty)?;
+                ani++;
+            }
+        }
+        return chk.prog.types.intern_dyn_trait(alloc: alloc, trait_def: sym.def_id, type_args: ta_ids.as_slice());
+    }
+    if (ta_ids.len() > 0usize) {
+        switch (chk.prog.types.get(id: sym.ty)) {
+            case .Struct(def_id: did, type_args: _): {
+                check_const_generic_args(chk: chk, alloc: alloc, tp_r: chk.prog.structs.as_slice()[USize(value: did)].type_params, ta_ids: ta_ids.as_slice(), span: span)?;
+                fill_struct_default_targs(chk: chk, alloc: alloc, sdef_id: did, ta_ids: &ta_ids)?;
+                return chk.prog.types.intern_struct(alloc: alloc, def_id: did, type_args: ta_ids.as_slice());
+            }
+            case .Enum(def_id: did, type_args: _): {
+                check_const_generic_args(chk: chk, alloc: alloc, tp_r: chk.prog.enums.as_slice()[USize(value: did)].type_params, ta_ids: ta_ids.as_slice(), span: span)?;
+                fill_enum_default_targs(chk: chk, alloc: alloc, edef_id: did, ta_ids: &ta_ids)?;
+                return chk.prog.types.intern_enum(alloc: alloc, def_id: did, type_args: ta_ids.as_slice());
+            }
+            case .Distinct(def_id: did, underlying: uty, type_args: _): {
+                return chk.prog.types.intern_distinct(alloc: alloc, def_id: did, underlying: uty, type_args: ta_ids.as_slice());
+            }
+            default: {}
+        }
+    }
+    return .Ok(sym.ty);
+}
+
+public function check_const_generic_args(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    tp_r: tmz_front.ast.IdxRange,
+    ta_ids: []const UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if (len(value: ta_ids) > USize(value: tp_r.count)) {
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "too many generic type arguments")?;
+        return .Ok(());
+    }
+    var i = 0usize;
+    for (i < USize(value: tp_r.count) && i < len(value: ta_ids)) {
+        const tpid = chk.prog.types.type_pool.as_slice()[USize(value: tp_r.start) + i];
+        if let .TypeParam(owner_sym: _, index: _, name: _, is_const: is_c) = chk.prog.types.get(id: tpid) {
+            if (is_c) {
+                const arg_t = ta_ids[i];
+                const ok_c = (chk.prog.types.get(id: arg_t) is .ConstInt(_, _))
+                    || (chk.prog.types.get(id: arg_t) is .TypeParam(_, _, _, _))
+                    || arg_t == types.TY_INVALID;
+                if (!ok_c) {
+                    _ = chk.bag.error(alloc: alloc, code: "E0318", span: span, message: "expected const generic value argument")?;
+                }
+            } else if (chk.prog.types.get(id: ta_ids[i]) is .ConstInt(_, _)) {
+                _ = chk.bag.error(alloc: alloc, code: "E0318", span: span, message: "unexpected const value for type parameter")?;
+            }
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function fill_default_targs(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    tp_r: tmz_front.ast.IdxRange,
+    defaults_r: tmz_front.ast.IdxRange,
+    ta_ids: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    if (ta_ids.len() >= USize(value: tp_r.count) || defaults_r.count == 0u32) { return .Ok(()); }
+    var tp_copy = clone_u32_slice(alloc: alloc, slice: chk.prog.types.pool_slice(r: tp_r))?;
+    defer tp_copy.deinit(alloc: alloc);
+    var defs_copy = clone_u32_slice(alloc: alloc, slice: chk.prog.u32_slice(r: defaults_r))?;
+    defer defs_copy.deinit(alloc: alloc);
+    var k = ta_ids.len();
+    for (k < USize(value: tp_r.count) && k < defs_copy.len()) {
+        const sub_def = chk.prog.types.subst(alloc: alloc, ty: defs_copy.as_slice()[k], param_ids: tp_copy.as_slice(), arg_ids: ta_ids.as_slice())?;
+        _ = ta_ids.push(alloc: alloc, value: sub_def)?;
+        k++;
+    }
+    return .Ok(());
+}
+
+public function fill_struct_default_targs(chk: *checker.Checker, alloc: mem.Allocator, sdef_id: UInt32, ta_ids: *collections.Vec<UInt32>): result.Result<Void, mem.AllocError> {
+    const sd = chk.prog.structs.as_slice()[USize(value: sdef_id)];
+    return fill_default_targs(chk: chk, alloc: alloc, tp_r: sd.type_params, defaults_r: sd.default_type_args, ta_ids: ta_ids);
+}
+
+public function fill_enum_default_targs(chk: *checker.Checker, alloc: mem.Allocator, edef_id: UInt32, ta_ids: *collections.Vec<UInt32>): result.Result<Void, mem.AllocError> {
+    const ed = chk.prog.enums.as_slice()[USize(value: edef_id)];
+    return fill_default_targs(chk: chk, alloc: alloc, tp_r: ed.type_params, defaults_r: ed.default_type_args, ta_ids: ta_ids);
+}
+
+public function is_known_zst(chk: *const checker.Checker, ty: UInt32, depth: UInt32): Bool {
+    if (depth > 16u32) { return false; }
+    switch (chk.prog.types.get(id: ty)) {
+        case .Void: { return true; }
+        case .Array(elem: e, length: l): {
+            return l == 0u64 || is_known_zst(chk: chk, ty: e, depth: depth + 1u32);
+        }
+        case .Tuple(elems: r): {
+            var i = 0usize;
+            for (i < USize(value: r.count)) {
+                if (!is_known_zst(chk: chk, ty: chk.prog.types.type_pool.as_slice()[USize(value: r.start) + i], depth: depth + 1u32)) {
+                    return false;
+                }
+                i++;
+            }
+            return true;
+        }
+        case .Struct(def_id: d, type_args: _): {
+            const flds = chk.prog.struct_fields(def_id: d);
+            var i = 0usize;
+            for (i < len(value: flds)) {
+                if (!is_known_zst(chk: chk, ty: flds[i].ty, depth: depth + 1u32)) { return false; }
+                i++;
+            }
+            return true;
+        }
+        default: { return false; }
+    }
+}
+
+/// Validates `@repr(transparent)` on structs: must have at most 1 non-zero-sized field (usually exactly 1).
+public function validate_transparent_struct(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    sdef_id: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const flds = chk.prog.struct_fields(def_id: sdef_id);
+    var non_zst = 0usize;
+    var i = 0usize;
+    for (i < len(value: flds)) {
+        if (!is_known_zst(chk: chk, ty: flds[i].ty, depth: 0u32)) {
+            non_zst++;
+        }
+        i++;
+    }
+    if (non_zst != 1usize) {
+        _ = chk.bag.error(alloc: alloc, code: "E0341", span: span, message: "`@repr(transparent)` struct must contain exactly one non-zero-sized field")?;
+    }
+    return .Ok(());
+}

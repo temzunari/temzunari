@@ -1,0 +1,544 @@
+//! Pattern Arena, Target-Aware Integer Domain Bounds, and AST Pattern Lowering
+//! for Maranget (2007) Switch Exhaustiveness Checker v2 (`T16`).
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.symbols;
+import tmz_sema.types;
+
+public const MAX_EXHAUST_STEPS: UInt32 = 100000u32;
+public const MAX_ARRAY_EXHAUST_LEN: UInt64 = 32u64;
+
+package type PatNode enum {
+    Wild,
+    Empty,
+    BoolVal(val: Bool),
+    IntRange(lo: UInt64, hi: UInt64),
+    StrVal(sid: UInt32, byte_len: UInt32),
+    Ctor(tag: UInt32, arity: UInt32, sub_start: UInt32),
+    SlicePat(prefix: UInt16, suffix: UInt16, has_rest: Bool, sub_start: UInt32),
+    Or(start: UInt32, count: UInt32),
+    Opaque,
+}
+
+package type PatArena struct {
+    package nodes: collections.Vec<PatNode>
+    package or_pool: collections.Vec<UInt32>
+    package str_pool: collections.Vec<Byte>
+    package strs: collections.Vec<tmz_front.ast.IdxRange>
+}
+
+implement PatArena {
+    package function init(): PatArena {
+        return PatArena(
+            nodes: collections.vec_empty<PatNode>(),
+            or_pool: collections.vec_empty<UInt32>(),
+            str_pool: collections.vec_empty<Byte>(),
+            strs: collections.vec_empty<tmz_front.ast.IdxRange>(),
+        );
+    }
+
+    package function deinit(self: *Self, alloc: mem.Allocator) {
+        self.nodes.deinit(alloc: alloc);
+        self.or_pool.deinit(alloc: alloc);
+        self.str_pool.deinit(alloc: alloc);
+        self.strs.deinit(alloc: alloc);
+    }
+
+    package function push(self: *Self, alloc: mem.Allocator, n: PatNode): result.Result<UInt32, mem.AllocError> {
+        const id = UInt32.truncate(value: self.nodes.len());
+        _ = self.nodes.push(alloc: alloc, value: n)?;
+        return .Ok(id);
+    }
+
+    package function push_or(self: *Self, alloc: mem.Allocator, alts: []const UInt32): result.Result<UInt32, mem.AllocError> {
+        if (len(value: alts) == 0usize) { return self.push(alloc: alloc, n: .Empty); }
+        if (len(value: alts) == 1usize) { return .Ok(alts[0usize]); }
+        const st = UInt32.truncate(value: self.or_pool.len());
+        _ = self.or_pool.extend_from_slice(alloc: alloc, slice: alts)?;
+        return self.push(alloc: alloc, n: .Or(start: st, count: UInt32.truncate(value: len(value: alts))));
+    }
+
+    package function str_bytes_of(self: *const Self, sid: UInt32): []const Byte {
+        if (USize(value: sid) >= self.strs.len()) { return ""; }
+        const r = self.strs.as_slice()[USize(value: sid)];
+        return self.str_pool.as_slice()[USize(value: r.start) : USize(value: r.start) + USize(value: r.count)];
+    }
+
+    package function intern_str(self: *Self, alloc: mem.Allocator, raw: []const Byte): result.Result<UInt32, mem.AllocError> {
+        var i = 0usize;
+        for (i < self.strs.len()) {
+            if (self.str_bytes_of(sid: UInt32.truncate(value: i)) == raw) {
+                return .Ok(UInt32.truncate(value: i));
+            }
+            i++;
+        }
+        const st = UInt32.truncate(value: self.str_pool.len());
+        _ = self.str_pool.extend_from_slice(alloc: alloc, slice: raw)?;
+        const id = UInt32.truncate(value: self.strs.len());
+        _ = self.strs.push(alloc: alloc, value: tmz_front.ast.IdxRange(start: st, count: UInt32.truncate(value: len(value: raw))))?;
+        return .Ok(id);
+    }
+}
+
+package type ExhaustCtx struct {
+    package prog: *symbols.Program
+    package arena: *PatArena
+    package ptr_width_bytes: UInt8
+    package steps: UInt32
+    package budget_exceeded: Bool
+}
+
+package function unwrap_distinct(prog: *const symbols.Program, ty_in: UInt32): UInt32 {
+    var ty = ty_in;
+    var guard = 0usize;
+    for (guard < 32usize) {
+        if let .Distinct(def_id: _, underlying: u, type_args: _) = prog.types.get(id: ty) {
+            ty = u;
+            guard++;
+        } else {
+            break;
+        }
+    }
+    return ty;
+}
+
+function narrow_int_bounds(s: Bool, neg_min: Int64, pos_max: Int64, umax: UInt64): (Bool, Bool, UInt64, UInt64) {
+    if (s) {
+        const lo = UInt64.bit_cast(value: neg_min) ^ 0x8000000000000000u64;
+        const hi = UInt64.bit_cast(value: pos_max) ^ 0x8000000000000000u64;
+        return (true, true, lo, hi);
+    }
+    return (true, false, 0u64, umax);
+}
+
+/// Returns `(is_bounded, is_signed, min_key, max_key)` in order-preserving `UInt64` space,
+/// honoring 32-bit vs 64-bit `ptr_width_bytes` for `ISize` and `USize`.
+package function int_type_bounds_u64(
+    prog: *const symbols.Program,
+    ty_in: UInt32,
+    ptr_width_bytes: UInt8,
+): (Bool, Bool, UInt64, UInt64) {
+    const ty = unwrap_distinct(prog: prog, ty_in: ty_in);
+    if let .Int(bits: b, signed: s, is_ptr_sized: ips) = prog.types.get(id: ty) {
+        var eff_b: UInt8 = b;
+        if (ips) {
+            eff_b = if (ptr_width_bytes == 4u8) { 32u8 } else { 64u8 };
+        }
+        if (eff_b == 8u8) { return narrow_int_bounds(s: s, neg_min: -128i64, pos_max: 127i64, umax: 255u64); }
+        if (eff_b == 16u8) { return narrow_int_bounds(s: s, neg_min: -32768i64, pos_max: 32767i64, umax: 65535u64); }
+        if (eff_b == 32u8) { return narrow_int_bounds(s: s, neg_min: -2147483648i64, pos_max: 2147483647i64, umax: 4294967295u64); }
+        if (eff_b == 64u8) { return (true, s, 0u64, 0xffffffffffffffffu64); }
+    }
+    return (false, false, 0u64, 0u64);
+}
+
+package function ord_key_of(val: UInt64, neg: Bool, is_signed: Bool): UInt64 {
+    if (!is_signed) { return val; }
+    const signed_bits = if (neg) { (0u64).wrapping_sub(other: val) } else { val };
+    return signed_bits ^ 0x8000000000000000u64;
+}
+
+package function subst_field_ty(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    raw_ty: UInt32,
+    tp_r: tmz_front.ast.IdxRange,
+    ta_r: tmz_front.ast.IdxRange,
+): result.Result<UInt32, mem.AllocError> {
+    if (tp_r.count == 0u32 || ta_r.count == 0u32) { return .Ok(raw_ty); }
+    var tp_copy = collections.vec_empty<UInt32>();
+    defer tp_copy.deinit(alloc: alloc);
+    var ta_copy = collections.vec_empty<UInt32>();
+    defer ta_copy.deinit(alloc: alloc);
+    _ = tp_copy.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tp_r))?;
+    _ = ta_copy.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: ta_r))?;
+    return prog.types.subst(alloc: alloc, ty: raw_ty, param_ids: tp_copy.as_slice(), arg_ids: ta_copy.as_slice());
+}
+
+function pack_contiguous_children(
+    alloc: mem.Allocator,
+    arena: *PatArena,
+    sub_ids: []const UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const start = UInt32.truncate(value: arena.nodes.len());
+    var i = 0usize;
+    for (i < len(value: sub_ids)) {
+        const n = arena.nodes.as_slice()[USize(value: sub_ids[i])];
+        _ = arena.nodes.push(alloc: alloc, value: n)?;
+        i++;
+    }
+    return .Ok(start);
+}
+
+function push_ctor_with_children(
+    alloc: mem.Allocator,
+    arena: *PatArena,
+    tag: UInt32,
+    sub_ids: []const UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const start = pack_contiguous_children(alloc: alloc, arena: arena, sub_ids: sub_ids)?;
+    return arena.push(alloc: alloc, n: .Ctor(tag: tag, arity: UInt32.truncate(value: len(value: sub_ids)), sub_start: start));
+}
+
+function push_lowered_pat_slice(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    file_ast: *const tmz_front.ast.FileAst,
+    arena: *PatArena,
+    pats: []const UInt32,
+    elem_ty: UInt32,
+    ptr_width_bytes: UInt8,
+    out: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < len(value: pats)) {
+        const sid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pat_idx: pats[i], ty_in: elem_ty, ptr_width_bytes: ptr_width_bytes)?;
+        _ = out.push(alloc: alloc, value: sid)?;
+        i++;
+    }
+    return .Ok(());
+}
+
+function lower_slice_or_array_pat(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    file_ast: *const tmz_front.ast.FileAst,
+    arena: *PatArena,
+    er: tmz_front.ast.IdxRange,
+    rp: UInt32,
+    tk: types.TypeKind,
+    ptr_width_bytes: UInt8,
+): result.Result<UInt32, mem.AllocError> {
+    const es = file_ast.idx_slice(r: er);
+    const ec = len(value: es);
+    const has_rest = rp != tmz_front.ast.NO_IDX;
+    if (has_rest && ec == 0usize) {
+        return arena.push(alloc: alloc, n: .Wild);
+    }
+    const pref = if (has_rest && USize(value: rp) <= ec) { USize(value: rp) } else { ec };
+    const suff = ec - pref;
+
+    if let .Array(elem: ae, length: alen) = tk {
+        if (alen > MAX_ARRAY_EXHAUST_LEN) {
+            return arena.push(alloc: alloc, n: .Opaque);
+        }
+        const n = USize.truncate(value: alen);
+        if ((!has_rest && ec != n) || (has_rest && ec > n)) {
+            return arena.push(alloc: alloc, n: .Empty);
+        }
+        const wild_id = arena.push(alloc: alloc, n: .Wild)?;
+        var sub_ids = collections.vec_empty<UInt32>();
+        defer sub_ids.deinit(alloc: alloc);
+        push_lowered_pat_slice(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pats: es[0usize:pref], elem_ty: ae, ptr_width_bytes: ptr_width_bytes, out: &sub_ids)?;
+        var mw = 0usize;
+        for (mw < (n - ec)) {
+            _ = sub_ids.push(alloc: alloc, value: wild_id)?;
+            mw++;
+        }
+        push_lowered_pat_slice(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pats: es[pref:ec], elem_ty: ae, ptr_width_bytes: ptr_width_bytes, out: &sub_ids)?;
+        return push_ctor_with_children(alloc: alloc, arena: arena, tag: 0u32, sub_ids: sub_ids.as_slice());
+    }
+
+    var elem_ty = types.TY_INVALID;
+    if let .Slice(elem: se, is_const: _) = tk { elem_ty = se; }
+    var sub_ids = collections.vec_empty<UInt32>();
+    defer sub_ids.deinit(alloc: alloc);
+    push_lowered_pat_slice(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pats: es, elem_ty: elem_ty, ptr_width_bytes: ptr_width_bytes, out: &sub_ids)?;
+    const start = pack_contiguous_children(alloc: alloc, arena: arena, sub_ids: sub_ids.as_slice())?;
+    return arena.push(alloc: alloc, n: .SlicePat(
+        prefix: UInt16.truncate(value: pref),
+        suffix: UInt16.truncate(value: suff),
+        has_rest: has_rest,
+        sub_start: start,
+    ));
+}
+
+function match_vpat_arg(
+    file_ast: *const tmz_front.ast.FileAst,
+    vargs: tmz_front.ast.IdxRange,
+    fi: USize,
+    fname: UInt32,
+): UInt32 {
+    var ai = 0usize;
+    for (ai < USize(value: vargs.count)) {
+        const va = file_ast.vpat_args.as_slice()[USize(value: vargs.start) + ai];
+        if (va.label != tmz_core.intern.STR_EMPTY) {
+            if (va.label == fname) { return va.pat; }
+        } else if (ai == fi) {
+            return va.pat;
+        }
+        ai++;
+    }
+    return tmz_front.ast.NO_IDX;
+}
+
+function subst_pool_field(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    fields_r: tmz_front.ast.IdxRange,
+    fi: USize,
+    tp_r: tmz_front.ast.IdxRange,
+    ta_r: tmz_front.ast.IdxRange,
+): result.Result<(UInt32, UInt32), mem.AllocError> {
+    const fl = prog.field_pool.as_slice()[USize(value: fields_r.start) + fi];
+    const fty = subst_field_ty(alloc: alloc, prog: prog, raw_ty: fl.ty, tp_r: tp_r, ta_r: ta_r)?;
+    return .Ok((fl.name, fty));
+}
+
+function lower_record_fields_ctor(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    file_ast: *const tmz_front.ast.FileAst,
+    arena: *PatArena,
+    vargs: tmz_front.ast.IdxRange,
+    fields_r: tmz_front.ast.IdxRange,
+    tp_r: tmz_front.ast.IdxRange,
+    ta_r: tmz_front.ast.IdxRange,
+    tag: UInt32,
+    ptr_width_bytes: UInt8,
+): result.Result<UInt32, mem.AllocError> {
+    var sub_ids = collections.vec_empty<UInt32>();
+    defer sub_ids.deinit(alloc: alloc);
+    var fi = 0usize;
+    for (fi < USize(value: fields_r.count)) {
+        const (fname, fty) = subst_pool_field(alloc: alloc, prog: prog, fields_r: fields_r, fi: fi, tp_r: tp_r, ta_r: ta_r)?;
+        const mpat = match_vpat_arg(file_ast: file_ast, vargs: vargs, fi: fi, fname: fname);
+        const sid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pat_idx: mpat, ty_in: fty, ptr_width_bytes: ptr_width_bytes)?;
+        _ = sub_ids.push(alloc: alloc, value: sid)?;
+        fi++;
+    }
+    return push_ctor_with_children(alloc: alloc, arena: arena, tag: tag, sub_ids: sub_ids.as_slice());
+}
+
+function lower_variant_or_struct_pat(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    file_ast: *const tmz_front.ast.FileAst,
+    arena: *PatArena,
+    pr: tmz_front.ast.IdxRange,
+    vargs: tmz_front.ast.IdxRange,
+    tk: types.TypeKind,
+    ptr_width_bytes: UInt8,
+): result.Result<UInt32, mem.AllocError> {
+    if let .Struct(def_id: sdid, type_args: star) = tk {
+        const sdef = prog.structs.as_slice()[USize(value: sdid)];
+        return lower_record_fields_ctor(
+            alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, vargs: vargs,
+            fields_r: sdef.fields, tp_r: sdef.type_params, ta_r: star, tag: 0u32, ptr_width_bytes: ptr_width_bytes,
+        );
+    }
+    if let .Enum(def_id: edid, type_args: etar) = tk {
+        const segs = file_ast.idx_slice(r: pr);
+        if (len(value: segs) > 0usize) {
+            const vname = segs[len(value: segs) - 1usize];
+            const edef = prog.enums.as_slice()[USize(value: edid)];
+            const vcount = len(value: prog.enum_variants(def_id: edid));
+            var vi = 0usize;
+            for (vi < vcount) {
+                const vdef = prog.enum_variants(def_id: edid)[vi];
+                if (vdef.name == vname) {
+                    return lower_record_fields_ctor(
+                        alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, vargs: vargs,
+                        fields_r: vdef.fields, tp_r: edef.type_params, ta_r: etar, tag: UInt32(value: vdef.tag), ptr_width_bytes: ptr_width_bytes,
+                    );
+                }
+                vi++;
+            }
+        }
+    }
+    return arena.push(alloc: alloc, n: .Opaque);
+}
+
+function resolve_int_domain(
+    prog: *const symbols.Program,
+    ty: UInt32,
+    ptr_width_bytes: UInt8,
+    default_signed: Bool,
+): (Bool, Bool, UInt64, UInt64) {
+    const (is_b, is_s, min_v, max_v) = int_type_bounds_u64(prog: prog, ty_in: ty, ptr_width_bytes: ptr_width_bytes);
+    return (is_b, if (is_b) { is_s } else { default_signed }, min_v, max_v);
+}
+
+function lower_point_int_pat(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    arena: *PatArena,
+    ty: UInt32,
+    ptr_width_bytes: UInt8,
+    val: UInt64,
+    neg: Bool,
+    default_signed: Bool,
+): result.Result<UInt32, mem.AllocError> {
+    const (is_b, sgn, min_v, max_v) = resolve_int_domain(prog: prog, ty: ty, ptr_width_bytes: ptr_width_bytes, default_signed: default_signed);
+    if (!sgn && neg && val > 0u64) { return arena.push(alloc: alloc, n: .Empty); }
+    const k = ord_key_of(val: val, neg: neg, is_signed: sgn);
+    if (is_b && (k < min_v || k > max_v)) { return arena.push(alloc: alloc, n: .Empty); }
+    return arena.push(alloc: alloc, n: .IntRange(lo: k, hi: k));
+}
+
+function lower_range_int_pat(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    arena: *PatArena,
+    ty: UInt32,
+    ptr_width_bytes: UInt8,
+    lo: UInt64,
+    lneg: Bool,
+    hi: UInt64,
+    hneg: Bool,
+    inc: Bool,
+): result.Result<UInt32, mem.AllocError> {
+    const (is_b, sgn, min_v, max_v) = resolve_int_domain(prog: prog, ty: ty, ptr_width_bytes: ptr_width_bytes, default_signed: true);
+    if (!sgn && hneg && hi > 0u64) { return arena.push(alloc: alloc, n: .Empty); }
+    var lk = if (!sgn && lneg && lo > 0u64) { 0u64 } else { ord_key_of(val: lo, neg: lneg, is_signed: sgn) };
+    var hk = ord_key_of(val: hi, neg: hneg, is_signed: sgn);
+    if (!inc) {
+        if (hk == 0u64) { return arena.push(alloc: alloc, n: .Empty); }
+        hk -= 1u64;
+    }
+    if (is_b) {
+        if (lk < min_v) { lk = min_v; }
+        if (hk > max_v) { hk = max_v; }
+    }
+    if (lk > hk) { return arena.push(alloc: alloc, n: .Empty); }
+    return arena.push(alloc: alloc, n: .IntRange(lo: lk, hi: hk));
+}
+
+function lower_tuple_pat(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    file_ast: *const tmz_front.ast.FileAst,
+    arena: *PatArena,
+    er: tmz_front.ast.IdxRange,
+    tk: types.TypeKind,
+    ptr_width_bytes: UInt8,
+): result.Result<UInt32, mem.AllocError> {
+    const es = file_ast.idx_slice(r: er);
+    var sub_ids = collections.vec_empty<UInt32>();
+    defer sub_ids.deinit(alloc: alloc);
+    var ter = tmz_front.ast.IdxRange.empty();
+    if let .Tuple(elems: tr) = tk { ter = tr; }
+    var i = 0usize;
+    for (i < len(value: es)) {
+        const ety = if (i < USize(value: ter.count)) { prog.types.type_pool.as_slice()[USize(value: ter.start) + i] } else { types.TY_INVALID };
+        const sid = lower_ast_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pat_idx: es[i], ty_in: ety, ptr_width_bytes: ptr_width_bytes)?;
+        _ = sub_ids.push(alloc: alloc, value: sid)?;
+        i++;
+    }
+    return push_ctor_with_children(alloc: alloc, arena: arena, tag: 0u32, sub_ids: sub_ids.as_slice());
+}
+
+package function lower_ast_pat(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    file_ast: *const tmz_front.ast.FileAst,
+    arena: *PatArena,
+    pat_idx: UInt32,
+    ty_in: UInt32,
+    ptr_width_bytes: UInt8,
+): result.Result<UInt32, mem.AllocError> {
+    if (pat_idx == tmz_front.ast.NO_IDX) {
+        return arena.push(alloc: alloc, n: .Wild);
+    }
+    const ty = unwrap_distinct(prog: prog, ty_in: ty_in);
+    const p = file_ast.pats.as_slice()[USize(value: pat_idx)];
+    const tk = prog.types.get(id: ty);
+    switch (p.kind) {
+        case .Wildcard, .Ident(_): { return arena.push(alloc: alloc, n: .Wild); }
+        case .BoolLit(val: b): { return arena.push(alloc: alloc, n: .BoolVal(val: b)); }
+        case .IntLit(val: v, neg: neg, suffix: _): {
+            return lower_point_int_pat(alloc: alloc, prog: prog, arena: arena, ty: ty, ptr_width_bytes: ptr_width_bytes, val: v, neg: neg, default_signed: true);
+        }
+        case .ByteLit(val: b): {
+            return lower_point_int_pat(alloc: alloc, prog: prog, arena: arena, ty: ty, ptr_width_bytes: ptr_width_bytes, val: UInt64(value: b), neg: false, default_signed: false);
+        }
+        case .Range(lo: lo, lo_neg: lneg, hi: hi, hi_neg: hneg, inclusive: inc, suffix: _): {
+            return lower_range_int_pat(alloc: alloc, prog: prog, arena: arena, ty: ty, ptr_width_bytes: ptr_width_bytes, lo: lo, lneg: lneg, hi: hi, hneg: hneg, inc: inc);
+        }
+        case .StringLit(bytes: br): {
+            const raw = file_ast.str_bytes(r: br);
+            if (len(value: raw) == 0usize && (tk is .Slice(_, _))) {
+                return arena.push(alloc: alloc, n: .SlicePat(prefix: 0u16, suffix: 0u16, has_rest: false, sub_start: 0u32));
+            }
+            const sid = arena.intern_str(alloc: alloc, raw: raw)?;
+            return arena.push(alloc: alloc, n: .StrVal(sid: sid, byte_len: UInt32.truncate(value: len(value: raw))));
+        }
+        case .Tuple(elems: er): {
+            return lower_tuple_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, er: er, tk: tk, ptr_width_bytes: ptr_width_bytes);
+        }
+        case .Slice(elems: er, rest_pos: rp, rest_name: _): {
+            return lower_slice_or_array_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, er: er, rp: rp, tk: tk, ptr_width_bytes: ptr_width_bytes);
+        }
+        case .Variant(path: pr, type_args: _, leading_dot: _, args: vargs): {
+            return lower_variant_or_struct_pat(alloc: alloc, prog: prog, file_ast: file_ast, arena: arena, pr: pr, vargs: vargs, tk: tk, ptr_width_bytes: ptr_width_bytes);
+        }
+        default: { return arena.push(alloc: alloc, n: .Opaque); }
+    }
+}
+
+function push_subst_fields(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    fields_r: tmz_front.ast.IdxRange,
+    tp_r: tmz_front.ast.IdxRange,
+    ta_r: tmz_front.ast.IdxRange,
+    out: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var fi = 0usize;
+    for (fi < USize(value: fields_r.count)) {
+        const (_, fty) = subst_pool_field(alloc: alloc, prog: prog, fields_r: fields_r, fi: fi, tp_r: tp_r, ta_r: ta_r)?;
+        _ = out.push(alloc: alloc, value: fty)?;
+        fi++;
+    }
+    return .Ok(());
+}
+
+package function get_col_sub_types(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    ty_in: UInt32,
+    tag: UInt32,
+    arity: UInt32,
+): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+    var out = collections.vec_empty<UInt32>();
+    errdefer out.deinit(alloc: alloc);
+    const ty = unwrap_distinct(prog: prog, ty_in: ty_in);
+    switch (prog.types.get(id: ty)) {
+        case .Tuple(elems: er): {
+            var i = 0usize;
+            for (i < USize(value: er.count)) {
+                _ = out.push(alloc: alloc, value: prog.types.type_pool.as_slice()[USize(value: er.start) + i])?;
+                i++;
+            }
+        }
+        case .Slice(elem: se, is_const: _), .Array(elem: se, length: _): {
+            var i = 0usize;
+            for (i < USize(value: arity)) { _ = out.push(alloc: alloc, value: se)?; i++; }
+        }
+        case .Struct(def_id: sdid, type_args: star): {
+            const sdef = prog.structs.as_slice()[USize(value: sdid)];
+            push_subst_fields(alloc: alloc, prog: prog, fields_r: sdef.fields, tp_r: sdef.type_params, ta_r: star, out: &out)?;
+        }
+        case .Enum(def_id: edid, type_args: etar): {
+            const edef = prog.enums.as_slice()[USize(value: edid)];
+            const vs = prog.enum_variants(def_id: edid);
+            var vi = 0usize;
+            for (vi < len(value: vs)) {
+                if (UInt32(value: vs[vi].tag) == tag) {
+                    push_subst_fields(alloc: alloc, prog: prog, fields_r: vs[vi].fields, tp_r: edef.type_params, ta_r: etar, out: &out)?;
+                    break;
+                }
+                vi++;
+            }
+        }
+        default: {
+            var i = 0usize;
+            for (i < USize(value: arity)) { _ = out.push(alloc: alloc, value: types.TY_INVALID)?; i++; }
+        }
+    }
+    return .Ok(out);
+}

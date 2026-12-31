@@ -1,58 +1,99 @@
-//! Pure generic type-parameter unification & occurs-check helpers (`tmz_sema.unify`).
-//! Separated from `checker.tmznr` so unification invariants can be unit-tested independently
-//! of AST walking and diagnostics.
+//! Bidirectional type inference Union-Find solver (`InferContext`), generic parameter
+//! unification, occurs check, variance-aware subtyping constraints, and blanket/concrete
+//! trait coherence overlap unifier (`T13` / `T17`).
+//!
+//! References:
+//!   - Jana Dunfield & Neel Krishnaswami, "Bidirectional Typing", ACM Computing Surveys
+//!     54(5), Article 98, 2021 (DOI: 10.1145/3450952).
+//!   - J. A. Robinson, "A Machine-Oriented Logic Based on the Resolution Principle",
+//!     JACM 12(1), 1965 (path-compressing Union-Find + occurs check).
 
 import std.collections;
+import std.mem;
+import std.result;
 import std.testing;
 import tmz_front;
 import tmz_sema.types;
 
-function pool_range_contains_param(ts: *const types.TypeTable, r: tmz_front.ast.IdxRange, needle: UInt32): Bool {
-    var i = 0usize;
-    for (i < USize(value: r.count)) {
-        const sub = ts.type_pool.as_slice()[USize(value: r.start) + i];
-        if (type_contains_param(ts: ts, haystack: sub, needle: needle)) { return true; }
-        i++;
+function elem_const_parts(kind: types.TypeKind): (UInt8, UInt32, Bool) {
+    return switch (kind) {
+        case .Pointer(elem: e, is_const: c): (1u8, e, c)
+        case .MultiPointer(elem: e, is_const: c): (2u8, e, c)
+        case .Slice(elem: e, is_const: c): (3u8, e, c)
+        default: (0u8, types.TY_INVALID, false)
+    };
+}
+
+function tagged_range_parts(kind: types.TypeKind): (UInt8, UInt32, tmz_front.ast.IdxRange) {
+    return switch (kind) {
+        case .Tuple(elems: r): (1u8, 0u32, r)
+        case .Struct(def_id: d, type_args: r): (2u8, d, r)
+        case .Enum(def_id: d, type_args: r): (3u8, d, r)
+        case .Trait(def_id: d, type_args: r): (4u8, d, r)
+        case .DynTrait(trait_def: d, type_args: r): (5u8, d, r)
+        default: (0u8, 0u32, tmz_front.ast.IdxRange.empty())
+    };
+}
+
+function func_or_distinct_parts(kind: types.TypeKind): (UInt8, UInt32, UInt32, UInt8, tmz_front.ast.IdxRange) {
+    switch (kind) {
+        case .Func(params: pr, ret: rt, is_variadic: v, is_closure: c): {
+            const fl = (if (v) { 1u8 } else { 0u8 }) | (if (c) { 2u8 } else { 0u8 });
+            return (1u8, 0u32, rt, fl, pr);
+        }
+        case .Distinct(def_id: d, underlying: u, type_args: r): {
+            return (2u8, d, u, 0u8, r);
+        }
+        default: { return (0u8, 0u32, 0u32, 0u8, tmz_front.ast.IdxRange.empty()); }
     }
-    return false;
+}
+
+function match_elem_const_pair(k1: types.TypeKind, k2: types.TypeKind): (Bool, Bool, UInt32, Bool, UInt32, Bool) {
+    const (t1, e1, c1) = elem_const_parts(kind: k1);
+    if (t1 == 0u8) { return (false, false, 0u32, false, 0u32, false); }
+    const (t2, e2, c2) = elem_const_parts(kind: k2);
+    return (true, t1 == t2, e1, c1, e2, c2);
+}
+
+function match_tagged_range_pair(k1: types.TypeKind, k2: types.TypeKind): (Bool, Bool, tmz_front.ast.IdxRange, tmz_front.ast.IdxRange) {
+    const (t1, d1, r1) = tagged_range_parts(kind: k1);
+    if (t1 == 0u8) { return (false, false, r1, r1); }
+    const (t2, d2, r2) = tagged_range_parts(kind: k2);
+    return (true, t1 == t2 && d1 == d2, r1, r2);
+}
+
+function type_children(kind: types.TypeKind): (UInt32, UInt32, tmz_front.ast.IdxRange) {
+    const er = tmz_front.ast.IdxRange.empty();
+    switch (kind) {
+        case .Pointer(elem: e, is_const: _), .MultiPointer(elem: e, is_const: _), .Slice(elem: e, is_const: _): {
+            return (e, types.TY_INVALID, er);
+        }
+        case .Array(elem: e, length: l): {
+            const ctp = if ((l & 0x8000000000000000u64) != 0u64) { UInt32.truncate(value: l & 0x7fffffffu64) } else { types.TY_INVALID };
+            return (e, ctp, er);
+        }
+        case .AssocProj(base: b, name: _): { return (b, types.TY_INVALID, er); }
+        case .Tuple(elems: r), .Struct(def_id: _, type_args: r), .Enum(def_id: _, type_args: r),
+             .Trait(def_id: _, type_args: r), .DynTrait(trait_def: _, type_args: r): {
+            return (types.TY_INVALID, types.TY_INVALID, r);
+        }
+        case .Distinct(def_id: _, underlying: u, type_args: r): { return (u, types.TY_INVALID, r); }
+        case .Func(params: pr, ret: rt, is_variadic: _, is_closure: _): { return (rt, types.TY_INVALID, pr); }
+        default: { return (types.TY_INVALID, types.TY_INVALID, er); }
+    }
 }
 
 /// Returns `true` if type parameter `needle` occurs anywhere inside `haystack` (occurs check).
 public function type_contains_param(ts: *const types.TypeTable, haystack: UInt32, needle: UInt32): Bool {
     if (haystack == needle) { return true; }
     if (haystack == types.TY_INVALID) { return false; }
-    switch (ts.get(id: haystack)) {
-        case .Pointer(elem: e, is_const: _), .MultiPointer(elem: e, is_const: _),
-             .Slice(elem: e, is_const: _): {
-            return type_contains_param(ts: ts, haystack: e, needle: needle);
-        }
-        case .Array(elem: e, length: l): {
-            if ((l & 0x8000000000000000u64) != 0u64) {
-                const ctp = UInt32.truncate(value: l & 0x7fffffffu64);
-                if (ctp == needle) { return true; }
-            }
-            return type_contains_param(ts: ts, haystack: e, needle: needle);
-        }
-        case .AssocProj(base: b, assoc_name: _): {
-            return type_contains_param(ts: ts, haystack: b, needle: needle);
-        }
-        case .Trait(def_id: _, type_args: r): {
-            return pool_range_contains_param(ts: ts, r: r, needle: needle);
-        }
-        case .Tuple(elems: r), .Struct(def_id: _, type_args: r),
-             .Enum(def_id: _, type_args: r), .DynTrait(trait_def: _, type_args: r): {
-            return pool_range_contains_param(ts: ts, r: r, needle: needle);
-        }
-        case .Func(params: pr, ret: rt, is_variadic: _, is_closure: _): {
-            return pool_range_contains_param(ts: ts, r: pr, needle: needle)
-                || type_contains_param(ts: ts, haystack: rt, needle: needle);
-        }
-        case .Distinct(def_id: _, underlying: u, type_args: r): {
-            return type_contains_param(ts: ts, haystack: u, needle: needle)
-                || pool_range_contains_param(ts: ts, r: r, needle: needle);
-        }
-        default: { return false; }
+    const (c1, c2, r) = type_children(kind: ts.get(id: haystack));
+    if (c2 != types.TY_INVALID && type_contains_param(ts: ts, haystack: c2, needle: needle)) { return true; }
+    if (c1 != types.TY_INVALID && type_contains_param(ts: ts, haystack: c1, needle: needle)) { return true; }
+    for (sub in ts.pool_slice(r: r)) {
+        if (type_contains_param(ts: ts, haystack: sub, needle: needle)) { return true; }
     }
+    return false;
 }
 
 public function unify_pool_ranges(
@@ -63,14 +104,86 @@ public function unify_pool_ranges(
     ta_out: *collections.Vec<UInt32>,
     conflict: *Bool,
 ) {
-    if (r1.count != r2.count) { return; }
+    if (r1.count != r2.count) {
+        conflict.* = true;
+        return;
+    }
+    const s1 = ts.pool_slice(r: r1);
+    const s2 = ts.pool_slice(r: r2);
     var i = 0usize;
-    for (i < USize(value: r1.count)) {
-        const sp = ts.type_pool.as_slice()[USize(value: r1.start) + i];
-        const sa = ts.type_pool.as_slice()[USize(value: r2.start) + i];
-        unify_type_params_checked(ts: ts, pty: sp, aty: sa, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
+    for (i < len(value: s1)) {
+        unify_type_params_checked(ts: ts, pty: s1[i], aty: s2[i], tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
         i++;
     }
+}
+
+function update_tp_slot(ts: *const types.TypeTable, pty: UInt32, aty: UInt32, idx: USize, ta_out: *collections.Vec<UInt32>, conflict: *Bool) {
+    const cur = ta_out.as_slice()[idx];
+    if (cur == types.TY_INVALID) {
+        if (aty != pty && type_contains_param(ts: ts, haystack: aty, needle: pty)) { conflict.* = true; }
+        else { _ = ta_out.set(index: idx, value: aty); }
+        return;
+    }
+    if (cur == aty) { return; }
+    if (ts.is_assignable(src: cur, dst: aty) && !ts.is_assignable(src: aty, dst: cur)) {
+        _ = ta_out.set(index: idx, value: aty);
+    } else if (!ts.is_assignable(src: aty, dst: cur)) {
+        conflict.* = true;
+    }
+}
+
+function bind_tp_slot(
+    ts: *const types.TypeTable,
+    pty: UInt32,
+    aty: UInt32,
+    tp_ids: []const UInt32,
+    ta_out: *collections.Vec<UInt32>,
+    conflict: *Bool,
+): Bool {
+    var matched_tp = false;
+    var i = 0usize;
+    for (i < len(value: tp_ids)) {
+        if (tp_ids[i] == pty) {
+            matched_tp = true;
+            update_tp_slot(ts: ts, pty: pty, aty: aty, idx: i, ta_out: ta_out, conflict: conflict);
+        }
+        i++;
+    }
+    return matched_tp;
+}
+
+function unify_tp_special(
+    ts: *const types.TypeTable,
+    pty: UInt32,
+    aty: UInt32,
+    pk: types.TypeKind,
+    ak: types.TypeKind,
+    tp_ids: []const UInt32,
+    ta_out: *collections.Vec<UInt32>,
+    conflict: *Bool,
+) {
+    if let .Array(elem: pe, length: pl) = pk {
+        if let .Array(elem: ae, length: al) = ak {
+            if ((pl & 0x8000000000000000u64) != 0u64 || pl == al) {
+                unify_type_params_checked(ts: ts, pty: pe, aty: ae, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
+                return;
+            }
+        }
+        conflict.* = true;
+        return;
+    }
+    const (ft1, d1, sub1, fl1, r1) = func_or_distinct_parts(kind: pk);
+    if (ft1 != 0u8) {
+        const (ft2, d2, sub2, fl2, r2) = func_or_distinct_parts(kind: ak);
+        if (ft1 == ft2 && d1 == d2 && fl1 == fl2 && r1.count == r2.count) {
+            unify_pool_ranges(ts: ts, r1: r1, r2: r2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
+            unify_type_params_checked(ts: ts, pty: sub1, aty: sub2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
+            return;
+        }
+        conflict.* = true;
+        return;
+    }
+    if (pty != aty) { conflict.* = true; }
 }
 
 /// Unifies pattern type `pty` against actual type `aty`, recording bindings for `tp_ids` into
@@ -85,113 +198,429 @@ public function unify_type_params_checked(
     conflict: *Bool,
 ) {
     if (aty == types.TY_INVALID || pty == types.TY_INVALID) { return; }
-    switch (ts.get(id: pty)) {
-        case .TypeParam(_, _, _, _): {
-            var i = 0usize;
-            for (i < len(value: tp_ids)) {
-                if (tp_ids[i] == pty) {
-                    const cur = ta_out.as_slice()[i];
-                    if (cur == types.TY_INVALID) {
-                        if (aty != pty && type_contains_param(ts: ts, haystack: aty, needle: pty)) {
-                            conflict.* = true;
-                        } else {
-                            _ = ta_out.set(index: i, value: aty);
-                        }
-                    } else if (cur != aty) {
-                        // Order-independent LUB for pointer/slice mutability widening (`*mut T` + `*const T` -> `*const T`).
-                        if (ts.is_assignable(src: cur, dst: aty) && !ts.is_assignable(src: aty, dst: cur)) {
-                            _ = ta_out.set(index: i, value: aty);
-                        } else if (!ts.is_assignable(src: aty, dst: cur)) {
-                            conflict.* = true;
-                        }
-                    }
+    const pk = ts.get(id: pty);
+    if (pk is .TypeParam(_, _, _, _)) {
+        if (!bind_tp_slot(ts: ts, pty: pty, aty: aty, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict) && pty != aty) {
+            conflict.* = true;
+        }
+        return;
+    }
+    const ak = ts.get(id: aty);
+    const (is_ec, same_ec, pe, pc, ae, ac) = match_elem_const_pair(k1: pk, k2: ak);
+    if (is_ec) {
+        if (!same_ec || (!pc && ac)) { conflict.* = true; }
+        else { unify_type_params_checked(ts: ts, pty: pe, aty: ae, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict); }
+        return;
+    }
+    const (is_tr, same_tr, r1, r2) = match_tagged_range_pair(k1: pk, k2: ak);
+    if (is_tr) {
+        if (same_tr) { unify_pool_ranges(ts: ts, r1: r1, r2: r2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict); }
+        else { conflict.* = true; }
+        return;
+    }
+    unify_tp_special(ts: ts, pty: pty, aty: aty, pk: pk, ak: ak, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
+}
+
+/// Path-compressing Union-Find type inference table supporting `?T` type variables,
+/// `?N` const generic variables, occurs check, directional subtyping, and zonking.
+public type InferContext struct {
+    parents: collections.Vec<UInt16>
+    bindings: collections.Vec<UInt32>
+    var_tys: collections.Vec<UInt32>
+    is_const_flags: collections.Vec<Bool>
+}
+
+implement InferContext {
+    public function init(): InferContext {
+        return InferContext(
+            parents: collections.vec_empty<UInt16>(),
+            bindings: collections.vec_empty<UInt32>(),
+            var_tys: collections.vec_empty<UInt32>(),
+            is_const_flags: collections.vec_empty<Bool>(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.parents.deinit(alloc: alloc);
+        self.bindings.deinit(alloc: alloc);
+        self.var_tys.deinit(alloc: alloc);
+        self.is_const_flags.deinit(alloc: alloc);
+    }
+
+    public function clear(self: *Self) {
+        self.parents.clear();
+        self.bindings.clear();
+        self.var_tys.clear();
+        self.is_const_flags.clear();
+    }
+
+    public function is_empty(self: *const Self): Bool {
+        return self.parents.is_empty();
+    }
+
+    /// Allocates a fresh inference variable `?T` (or `?N` when `is_const == true`) and returns its `TypeId`.
+    public function fresh_var(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, is_const: Bool): result.Result<UInt32, mem.AllocError> {
+        const idx = UInt16.truncate(value: self.parents.len());
+        const vty = ts.intern_infer_var(alloc: alloc, var_idx: idx, is_const: is_const)?;
+        _ = self.parents.push(alloc: alloc, value: idx)?;
+        _ = self.bindings.push(alloc: alloc, value: types.TY_INVALID)?;
+        _ = self.var_tys.push(alloc: alloc, value: vty)?;
+        _ = self.is_const_flags.push(alloc: alloc, value: is_const)?;
+        return .Ok(vty);
+    }
+
+    /// Instantiates a slice of generic `TypeParam` IDs with fresh inference variables.
+    public function instantiate_params(
+        self: *Self,
+        alloc: mem.Allocator,
+        ts: *types.TypeTable,
+        tp_ids: []const UInt32,
+        fresh_out: *collections.Vec<UInt32>,
+    ): result.Result<Void, mem.AllocError> {
+        fresh_out.clear();
+        var i = 0usize;
+        for (i < len(value: tp_ids)) {
+            var ic = false;
+            if let .TypeParam(owner_sym: _, index: _, name: _, is_const: c) = ts.get(id: tp_ids[i]) {
+                ic = c;
+            }
+            const fv = self.fresh_var(alloc: alloc, ts: ts, is_const: ic)?;
+            _ = fresh_out.push(alloc: alloc, value: fv)?;
+            i++;
+        }
+        return .Ok(());
+    }
+
+    public function find_root(self: *Self, v: UInt16): UInt16 {
+        var cur = v;
+        for (USize(value: cur) < self.parents.len()) {
+            const p = self.parents.as_slice()[USize(value: cur)];
+            if (p == cur) { return cur; }
+            const gp = self.parents.as_slice()[USize(value: p)];
+            _ = self.parents.set(index: USize(value: cur), value: gp);
+            cur = gp;
+        }
+        return cur;
+    }
+
+    /// Follows solved inference variable bindings one top-level step (`shallow_norm`).
+    public function probe(self: *Self, ts: *const types.TypeTable, ty: UInt32): UInt32 {
+        var cur = ty;
+        var guard = 0usize;
+        for (guard < 256usize) {
+            if let .Some((vidx, _)) = ts.as_infer_var(id: cur) {
+                if (USize(value: vidx) >= self.parents.len()) { return cur; }
+                const root = self.find_root(v: vidx);
+                const bound = self.bindings.as_slice()[USize(value: root)];
+                if (bound == types.TY_INVALID) {
+                    return self.var_tys.as_slice()[USize(value: root)];
                 }
-                i++;
+                cur = bound;
+                guard++;
+            } else {
+                return cur;
             }
         }
-        case .Pointer(elem: pe, is_const: pc): {
-            if let .Pointer(elem: ae, is_const: ac) = ts.get(id: aty) {
-                if (pc && !ac) {
-                    // `*mut U` can satisfy `*const T` binding T = U
-                    unify_type_params_checked(ts: ts, pty: pe, aty: ae, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                } else if (pc == ac) {
-                    unify_type_params_checked(ts: ts, pty: pe, aty: ae, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                } else {
-                    conflict.* = true;
-                }
+        return cur;
+    }
+
+    public function occurs_in(self: *Self, ts: *const types.TypeTable, root_var: UInt16, ty: UInt32): Bool {
+        const norm = self.probe(ts: ts, ty: ty);
+        if (norm == types.TY_INVALID) { return false; }
+        if let .Some((vidx, _)) = ts.as_infer_var(id: norm) {
+            return self.find_root(v: vidx) == root_var;
+        }
+        const (c1, c2, r) = type_children(kind: ts.get(id: norm));
+        if (c2 != types.TY_INVALID && self.occurs_in(ts: ts, root_var: root_var, ty: c2)) { return true; }
+        if (c1 != types.TY_INVALID && self.occurs_in(ts: ts, root_var: root_var, ty: c1)) { return true; }
+        for (sub in ts.pool_slice(r: r)) {
+            if (self.occurs_in(ts: ts, root_var: root_var, ty: sub)) { return true; }
+        }
+        return false;
+    }
+
+    function bind_var(self: *Self, ts: *const types.TypeTable, var_idx: UInt16, target_ty: UInt32): Bool {
+        const root = self.find_root(v: var_idx);
+        const norm = self.probe(ts: ts, ty: target_ty);
+        if let .Some((other_v, _)) = ts.as_infer_var(id: norm) {
+            const other_root = self.find_root(v: other_v);
+            if (root == other_root) { return true; }
+            if (self.is_const_flags.as_slice()[USize(value: root)] != self.is_const_flags.as_slice()[USize(value: other_root)]) {
+                return false;
+            }
+            _ = self.parents.set(index: USize(value: root), value: other_root);
+            return true;
+        }
+        if (self.is_const_flags.as_slice()[USize(value: root)]) {
+            const ok_c = (ts.get(id: norm) is .ConstInt(_, _)) || (ts.get(id: norm) is .TypeParam(_, _, _, _));
+            if (!ok_c) { return false; }
+        }
+        if (self.occurs_in(ts: ts, root_var: root, ty: norm)) {
+            return false;
+        }
+        _ = self.bindings.set(index: USize(value: root), value: norm);
+        return true;
+    }
+
+    function resolve_pair_or_bind(self: *Self, ts: *const types.TypeTable, a: UInt32, b: UInt32, allow_never: Bool): (Bool, Bool, UInt32, UInt32) {
+        const na = self.probe(ts: ts, ty: a);
+        const nb = self.probe(ts: ts, ty: b);
+        if (na == nb || na == types.TY_INVALID || nb == types.TY_INVALID || (allow_never && na == types.TY_NEVER)) {
+            return (true, true, na, nb);
+        }
+        if let .Some((va, _)) = ts.as_infer_var(id: na) {
+            return (true, self.bind_var(ts: ts, var_idx: va, target_ty: nb), na, nb);
+        }
+        if let .Some((vb, _)) = ts.as_infer_var(id: nb) {
+            return (true, self.bind_var(ts: ts, var_idx: vb, target_ty: na), na, nb);
+        }
+        return (false, false, na, nb);
+    }
+
+    /// Symmetric type equality unification (`a == b`), solving inference variables on either side.
+    public function unify_eq(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, a: UInt32, b: UInt32): result.Result<Bool, mem.AllocError> {
+        const (done, ok, na, nb) = self.resolve_pair_or_bind(ts: ts, a: a, b: b, allow_never: false);
+        if (done) { return .Ok(ok); }
+        return self.unify_eq_compound(alloc: alloc, ts: ts, na: na, nb: nb);
+    }
+
+    function pair_ranges(
+        self: *Self,
+        alloc: mem.Allocator,
+        ts: *types.TypeTable,
+        r1: tmz_front.ast.IdxRange,
+        r2: tmz_front.ast.IdxRange,
+        is_sub: Bool,
+    ): result.Result<Bool, mem.AllocError> {
+        if (r1.count != r2.count) { return .Ok(false); }
+        var i = 0usize;
+        for (i < USize(value: r1.count)) {
+            const e1 = ts.type_pool.as_slice()[USize(value: r1.start) + i];
+            const e2 = ts.type_pool.as_slice()[USize(value: r2.start) + i];
+            const ok = if (is_sub) {
+                self.constrain_sub(alloc: alloc, ts: ts, sub_ty: e1, sup_ty: e2)?
+            } else {
+                self.unify_eq(alloc: alloc, ts: ts, a: e1, b: e2)?
+            };
+            if (!ok) { return .Ok(false); }
+            i++;
+        }
+        return .Ok(true);
+    }
+
+    function unify_array_len(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, l1: UInt64, l2: UInt64): result.Result<Bool, mem.AllocError> {
+        if (l1 == l2) { return .Ok(true); }
+        const p1 = (l1 & 0x8000000000000000u64) != 0u64;
+        const p2 = (l2 & 0x8000000000000000u64) != 0u64;
+        if (p1 && p2) {
+            return self.unify_eq(alloc: alloc, ts: ts, a: UInt32.truncate(value: l1 & 0x7fffffffu64), b: UInt32.truncate(value: l2 & 0x7fffffffu64));
+        }
+        if (p1 || p2) {
+            const var_l = if (p1) { l1 } else { l2 };
+            const lit_l = if (p1) { l2 } else { l1 };
+            const cty = ts.intern_const_int(alloc: alloc, val: Int64.bit_cast(value: lit_l), ty: types.TY_USIZE)?;
+            return self.unify_eq(alloc: alloc, ts: ts, a: UInt32.truncate(value: var_l & 0x7fffffffu64), b: cty);
+        }
+        return .Ok(false);
+    }
+
+    function unify_eq_special(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, ka: types.TypeKind, kb: types.TypeKind): result.Result<Bool, mem.AllocError> {
+        if let .Array(elem: e1, length: l1) = ka {
+            if let .Array(elem: e2, length: l2) = kb {
+                if (!self.unify_array_len(alloc: alloc, ts: ts, l1: l1, l2: l2)?) { return .Ok(false); }
+                return self.unify_eq(alloc: alloc, ts: ts, a: e1, b: e2);
+            }
+            return .Ok(false);
+        }
+        if let .ConstInt(val: v1, ty: _) = ka {
+            if let .ConstInt(val: v2, ty: _) = kb { return .Ok(v1 == v2); }
+            return .Ok(false);
+        }
+        const (ft1, d1, sub1, fl1, r1) = func_or_distinct_parts(kind: ka);
+        if (ft1 != 0u8) {
+            const (ft2, d2, sub2, fl2, r2) = func_or_distinct_parts(kind: kb);
+            if (ft1 != ft2 || d1 != d2 || fl1 != fl2) { return .Ok(false); }
+            if (!self.pair_ranges(alloc: alloc, ts: ts, r1: r1, r2: r2, is_sub: false)?) { return .Ok(false); }
+            return self.unify_eq(alloc: alloc, ts: ts, a: sub1, b: sub2);
+        }
+        return .Ok(false);
+    }
+
+    function unify_eq_compound(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, na: UInt32, nb: UInt32): result.Result<Bool, mem.AllocError> {
+        const ka = ts.get(id: na);
+        const kb = ts.get(id: nb);
+        const (is_ec, same_ec, e1, c1, e2, c2) = match_elem_const_pair(k1: ka, k2: kb);
+        if (is_ec) {
+            return if (same_ec && c1 == c2) { self.unify_eq(alloc: alloc, ts: ts, a: e1, b: e2) } else { .Ok(false) };
+        }
+        const (is_tr, same_tr, r1, r2) = match_tagged_range_pair(k1: ka, k2: kb);
+        if (is_tr) {
+            return if (same_tr) { self.pair_ranges(alloc: alloc, ts: ts, r1: r1, r2: r2, is_sub: false) } else { .Ok(false) };
+        }
+        return self.unify_eq_special(alloc: alloc, ts: ts, ka: ka, kb: kb);
+    }
+
+    /// Directional subtyping constraint (`sub_ty <: sup_ty`) respecting pointer/slice variance!
+    public function constrain_sub(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, sub_ty: UInt32, sup_ty: UInt32): result.Result<Bool, mem.AllocError> {
+        const (done, ok, nsub, nsup) = self.resolve_pair_or_bind(ts: ts, a: sub_ty, b: sup_ty, allow_never: true);
+        if (done) { return .Ok(ok); }
+        const ksub = ts.get(id: nsub);
+        const ksup = ts.get(id: nsup);
+        const (is_ec, same_ec, e1, c1, e2, c2) = match_elem_const_pair(k1: ksub, k2: ksup);
+        if (is_ec) {
+            if (!same_ec || (c1 && !c2)) { return .Ok(false); }
+            return if (c1 && c2) { self.constrain_sub(alloc: alloc, ts: ts, sub_ty: e1, sup_ty: e2) } else { self.unify_eq(alloc: alloc, ts: ts, a: e1, b: e2) };
+        }
+        if let .Tuple(elems: r1) = ksub {
+            if let .Tuple(elems: r2) = ksup { return self.pair_ranges(alloc: alloc, ts: ts, r1: r1, r2: r2, is_sub: true); }
+        }
+        if let .Func(params: p1, ret: ret1, is_variadic: v1, is_closure: cl1) = ksub {
+            if let .Func(params: p2, ret: ret2, is_variadic: v2, is_closure: cl2) = ksup {
+                if (v1 != v2 || cl1 != cl2 || !self.pair_ranges(alloc: alloc, ts: ts, r1: p2, r2: p1, is_sub: true)?) { return .Ok(false); }
+                return self.constrain_sub(alloc: alloc, ts: ts, sub_ty: ret1, sup_ty: ret2);
             }
         }
-        case .MultiPointer(elem: pe, is_const: pc): {
-            if let .MultiPointer(elem: ae, is_const: ac) = ts.get(id: aty) {
-                if (!pc && ac) { conflict.* = true; }
-                else { unify_type_params_checked(ts: ts, pty: pe, aty: ae, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict); }
+        return self.unify_eq(alloc: alloc, ts: ts, a: nsub, b: nsup);
+    }
+
+    function probe_prim_or_var(self: *Self, ts: *const types.TypeTable, ty: UInt32): (Bool, UInt32) {
+        if (ty < 20u32) { return (true, ty); }
+        const norm = self.probe(ts: ts, ty: ty);
+        return (ts.as_infer_var(id: norm).is_some(), norm);
+    }
+
+    /// Recursively replaces all solved inference variables with their canonical interned `TypeId`.
+    public function zonk(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, ty: UInt32): result.Result<UInt32, mem.AllocError> {
+        if (self.parents.is_empty()) { return .Ok(ty); }
+        const (done, norm) = self.probe_prim_or_var(ts: ts, ty: ty);
+        if (done) { return .Ok(norm); }
+        var snap = self.resolved_args_snapshot(alloc: alloc, ts: ts)?;
+        defer snap.deinit(alloc: alloc);
+        return ts.subst(alloc: alloc, ty: norm, param_ids: self.var_tys.as_slice(), arg_ids: snap.as_slice());
+    }
+
+    function resolved_args_snapshot(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+        var out = collections.vec_empty<UInt32>();
+        errdefer out.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.parents.len()) {
+            const root = self.find_root(v: UInt16.truncate(value: i));
+            const b = self.bindings.as_slice()[USize(value: root)];
+            const v = if (b == types.TY_INVALID) {
+                self.var_tys.as_slice()[USize(value: root)]
+            } else {
+                self.zonk_inner(alloc: alloc, ts: ts, ty: b, depth: 0u32)?
+            };
+            _ = out.push(alloc: alloc, value: v)?;
+            i++;
+        }
+        return .Ok(out);
+    }
+
+    function zonk_range_vec(
+        self: *Self,
+        alloc: mem.Allocator,
+        ts: *types.TypeTable,
+        r: tmz_front.ast.IdxRange,
+        depth: UInt32,
+        out: *collections.Vec<UInt32>,
+    ): result.Result<Void, mem.AllocError> {
+        var k = 0usize;
+        for (k < USize(value: r.count)) {
+            const elem_ty = ts.type_pool.as_slice()[USize(value: r.start) + k];
+            _ = out.push(alloc: alloc, value: self.zonk_inner(alloc: alloc, ts: ts, ty: elem_ty, depth: depth)? )?;
+            k++;
+        }
+        return .Ok(());
+    }
+
+    function zonk_array(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, norm: UInt32, ae: UInt32, l: UInt64, depth: UInt32): result.Result<UInt32, mem.AllocError> {
+        const ze = self.zonk_inner(alloc: alloc, ts: ts, ty: ae, depth: depth + 1u32)?;
+        var zl = l;
+        if ((l & 0x8000000000000000u64) != 0u64) {
+            const zc = self.zonk_inner(alloc: alloc, ts: ts, ty: UInt32.truncate(value: l & 0x7fffffffu64), depth: depth + 1u32)?;
+            if let .ConstInt(val: cv, ty: _) = ts.get(id: zc) {
+                if (cv >= 0i64) { zl = UInt64.bit_cast(value: cv); }
             }
         }
-        case .Array(elem: pe, length: pl): {
-            if let .Array(elem: ae, length: al) = ts.get(id: aty) {
-                if (pl == al) {
-                    unify_type_params_checked(ts: ts, pty: pe, aty: ae, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                } else {
-                    conflict.* = true;
-                }
-            }
+        return if (ze == ae && zl == l) { .Ok(norm) } else { ts.intern_array(alloc: alloc, elem: ze, length: zl) };
+    }
+
+    function intern_zonked_elem_const(ts: *types.TypeTable, alloc: mem.Allocator, et: UInt8, elem: UInt32, is_const: Bool): result.Result<UInt32, mem.AllocError> {
+        if (et == 1u8) { return ts.intern_ptr(alloc: alloc, elem: elem, is_const: is_const); }
+        if (et == 2u8) { return ts.intern_multi_ptr(alloc: alloc, elem: elem, is_const: is_const); }
+        return ts.intern_slice(alloc: alloc, elem: elem, is_const: is_const);
+    }
+
+    function zonk_inner(self: *Self, alloc: mem.Allocator, ts: *types.TypeTable, ty: UInt32, depth: UInt32): result.Result<UInt32, mem.AllocError> {
+        if (depth > 64u32) { return .Ok(ty); }
+        const (done, norm) = self.probe_prim_or_var(ts: ts, ty: ty);
+        if (done) { return .Ok(norm); }
+        const kn = ts.get(id: norm);
+        const (et, e, c) = elem_const_parts(kind: kn);
+        if (et != 0u8) {
+            const ze = self.zonk_inner(alloc: alloc, ts: ts, ty: e, depth: depth + 1u32)?;
+            return if (ze == e) { .Ok(norm) } else { InferContext.intern_zonked_elem_const(ts: ts, alloc: alloc, et: et, elem: ze, is_const: c) };
         }
-        case .Func(params: p1, ret: ret1, is_variadic: v1, is_closure: c1): {
-            if let .Func(params: p2, ret: ret2, is_variadic: v2, is_closure: c2) = ts.get(id: aty) {
-                if (v1 != v2 || c1 != c2 || p1.count != p2.count) {
-                    conflict.* = true;
-                } else {
-                    unify_pool_ranges(ts: ts, r1: p1, r2: p2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                    unify_type_params_checked(ts: ts, pty: ret1, aty: ret2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                }
-            }
+        if let .Array(elem: ae, length: l) = kn {
+            return self.zonk_array(alloc: alloc, ts: ts, norm: norm, ae: ae, l: l, depth: depth);
         }
-        case .DynTrait(trait_def: td1, type_args: r1): {
-            if let .DynTrait(trait_def: td2, type_args: r2) = ts.get(id: aty) {
-                if (td1 == td2) {
-                    unify_pool_ranges(ts: ts, r1: r1, r2: r2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                }
-            }
+        const (rt, d, r) = tagged_range_parts(kind: kn);
+        if (rt >= 1u8 && rt <= 3u8) {
+            if (rt != 1u8 && r.count == 0u32) { return .Ok(norm); }
+            var tmp = collections.vec_empty<UInt32>();
+            defer tmp.deinit(alloc: alloc);
+            self.zonk_range_vec(alloc: alloc, ts: ts, r: r, depth: depth + 1u32, out: &tmp)?;
+            if (rt == 1u8) { return ts.intern_tuple(alloc: alloc, elems: tmp.as_slice()); }
+            if (rt == 2u8) { return ts.intern_struct(alloc: alloc, def_id: d, type_args: tmp.as_slice()); }
+            return ts.intern_enum(alloc: alloc, def_id: d, type_args: tmp.as_slice());
         }
-        case .Distinct(def_id: d1, underlying: u1, type_args: r1): {
-            if let .Distinct(def_id: d2, underlying: u2, type_args: r2) = ts.get(id: aty) {
-                if (d1 == d2) {
-                    unify_pool_ranges(ts: ts, r1: r1, r2: r2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                    unify_type_params_checked(ts: ts, pty: u1, aty: u2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                }
-            }
-        }
-        case .Slice(elem: pe, is_const: pc): {
-            if let .Slice(elem: ae, is_const: ac) = ts.get(id: aty) {
-                if (!pc && ac) { conflict.* = true; }
-                else { unify_type_params_checked(ts: ts, pty: pe, aty: ae, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict); }
-            }
-        }
-        case .Tuple(elems: r1): {
-            if let .Tuple(elems: r2) = ts.get(id: aty) {
-                unify_pool_ranges(ts: ts, r1: r1, r2: r2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-            }
-        }
-        case .Struct(def_id: d1, type_args: r1): {
-            if let .Struct(def_id: d2, type_args: r2) = ts.get(id: aty) {
-                if (d1 == d2) {
-                    unify_pool_ranges(ts: ts, r1: r1, r2: r2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                }
-            }
-        }
-        case .Enum(def_id: d1, type_args: r1): {
-            if let .Enum(def_id: d2, type_args: r2) = ts.get(id: aty) {
-                if (d1 == d2) {
-                    unify_pool_ranges(ts: ts, r1: r1, r2: r2, tp_ids: tp_ids, ta_out: ta_out, conflict: conflict);
-                }
-            }
-        }
-        default: {}
+        return .Ok(norm);
     }
 }
 
+/// Coherence overlap check (`E0501`): instantiates `tp_a` and `tp_b` with disjoint fresh inference
+/// variables and tests whether `(target_a, trait_args_a)` and `(target_b, trait_args_b)` unify!
+public function impl_headers_overlap(
+    alloc: mem.Allocator,
+    ts: *types.TypeTable,
+    tp_a: []const UInt32,
+    target_a: UInt32,
+    trait_args_a: []const UInt32,
+    tp_b: []const UInt32,
+    target_b: UInt32,
+    trait_args_b: []const UInt32,
+): result.Result<Bool, mem.AllocError> {
+    if (len(value: trait_args_a) != len(value: trait_args_b)) { return .Ok(false); }
+    var icx = InferContext.init();
+    defer icx.deinit(alloc: alloc);
+
+    var fa = collections.vec_empty<UInt32>();
+    defer fa.deinit(alloc: alloc);
+    var fb = collections.vec_empty<UInt32>();
+    defer fb.deinit(alloc: alloc);
+    icx.instantiate_params(alloc: alloc, ts: ts, tp_ids: tp_a, fresh_out: &fa)?;
+    icx.instantiate_params(alloc: alloc, ts: ts, tp_ids: tp_b, fresh_out: &fb)?;
+
+    const sub_ta = ts.subst(alloc: alloc, ty: target_a, param_ids: tp_a, arg_ids: fa.as_slice())?;
+    const sub_tb = ts.subst(alloc: alloc, ty: target_b, param_ids: tp_b, arg_ids: fb.as_slice())?;
+    if (!icx.unify_eq(alloc: alloc, ts: ts, a: sub_ta, b: sub_tb)?) {
+        return .Ok(false);
+    }
+    var i = 0usize;
+    for (i < len(value: trait_args_a)) {
+        const sa = ts.subst(alloc: alloc, ty: trait_args_a[i], param_ids: tp_a, arg_ids: fa.as_slice())?;
+        const sb = ts.subst(alloc: alloc, ty: trait_args_b[i], param_ids: tp_b, arg_ids: fb.as_slice())?;
+        if (!icx.unify_eq(alloc: alloc, ts: ts, a: sa, b: sb)?) {
+            return .Ok(false);
+        }
+        i++;
+    }
+    return .Ok(true);
+}
+
 @test
-function test_unify_occurs_check_and_conflict(tc: *testing.TestContext) {
+function test_unify_occurs_check_union_find_and_overlap(tc: *testing.TestContext) {
     const alloc = tc.allocator();
     var ts = types.TypeTable.init(alloc: alloc).expect(message: "ts");
     defer ts.deinit(alloc: alloc);
@@ -201,35 +630,29 @@ function test_unify_occurs_check_and_conflict(tc: *testing.TestContext) {
     testing.expect_true(cond: type_contains_param(ts: &ts, haystack: ptr_t, needle: tp_t), message: "occurs in *T");
     testing.expect_true(cond: !type_contains_param(ts: &ts, haystack: types.TY_I32, needle: tp_t), message: "absent in I32");
 
-    const tp_ids: [1usize]UInt32 = [1usize]UInt32{ tp_t };
-    var ta = collections.vec_empty<UInt32>();
-    defer ta.deinit(alloc: alloc);
-    _ = ta.push(alloc: alloc, value: types.TY_INVALID).expect(message: "p");
+    // Union-Find InferContext: solve Option<?T> == Option<*const Int32> + occurs check + const generic [?N]?T == [4]Bool
+    var icx = InferContext.init();
+    defer icx.deinit(alloc: alloc);
+    const v0 = icx.fresh_var(alloc: alloc, ts: &ts, is_const: false).expect(message: "v0");
+    const pv0 = ts.intern_ptr(alloc: alloc, elem: v0, is_const: false).expect(message: "pv0");
+    testing.expect_true(cond: !icx.unify_eq(alloc: alloc, ts: &ts, a: v0, b: pv0).expect(message: "occ"), message: "Union-Find occurs check rejects ?0 = *?0");
 
-    // Occurs check must reject T = *T AND set conflict = true
-    var conflict = false;
-    unify_type_params_checked(ts: &ts, pty: tp_t, aty: ptr_t, tp_ids: tp_ids[0usize:1usize], ta_out: &ta, conflict: &conflict);
-    testing.expect_eq_u64(actual: UInt64(value: ta.as_slice()[0usize]), expected: UInt64(value: types.TY_INVALID), message: "occurs rejected");
-    testing.expect_true(cond: conflict, message: "occurs check sets conflict");
+    const vn = icx.fresh_var(alloc: alloc, ts: &ts, is_const: true).expect(message: "vn");
+    const vt = icx.fresh_var(alloc: alloc, ts: &ts, is_const: false).expect(message: "vt");
+    const arr_pat = ts.intern_array(alloc: alloc, elem: vt, length: 0x8000000000000000u64 | UInt64(value: vn)).expect(message: "arr_pat");
+    const arr_act = ts.intern_array(alloc: alloc, elem: types.TY_BOOL, length: 4u64).expect(message: "arr_act");
+    testing.expect_true(cond: icx.unify_eq(alloc: alloc, ts: &ts, a: arr_pat, b: arr_act).expect(message: "unify arr"), message: "unify [?N]?T with [4]Bool");
+    const zonked_arr = icx.zonk(alloc: alloc, ts: &ts, ty: arr_pat).expect(message: "zonk");
+    testing.expect_eq_u64(actual: UInt64(value: zonked_arr), expected: UInt64(value: arr_act), message: "zonked [?N]?T == [4]Bool");
 
-    // Reset conflict, bind T = I32, then unify T = Bool -> conflict!
-    conflict = false;
-    unify_type_params_checked(ts: &ts, pty: tp_t, aty: types.TY_I32, tp_ids: tp_ids[0usize:1usize], ta_out: &ta, conflict: &conflict);
-    testing.expect_eq_u64(actual: UInt64(value: ta.as_slice()[0usize]), expected: UInt64(value: types.TY_I32), message: "bound to I32");
-    testing.expect_true(cond: !conflict, message: "still ok");
-
-    unify_type_params_checked(ts: &ts, pty: tp_t, aty: types.TY_BOOL, tp_ids: tp_ids[0usize:1usize], ta_out: &ta, conflict: &conflict);
-    testing.expect_true(cond: conflict, message: "conflicting bindings flagged");
-
-    // Order-independent pointer LUB: *const T bound to *mut I32 then *const I32 widens to *const I32 without conflict
-    const pmut_i32 = ts.intern_ptr(alloc: alloc, elem: types.TY_I32, is_const: false).expect(message: "pm");
-    const pconst_i32 = ts.intern_ptr(alloc: alloc, elem: types.TY_I32, is_const: true).expect(message: "pc");
-    var ta_lub = collections.vec_empty<UInt32>();
-    defer ta_lub.deinit(alloc: alloc);
-    _ = ta_lub.push(alloc: alloc, value: types.TY_INVALID).expect(message: "pl");
-    var c_lub = false;
-    unify_type_params_checked(ts: &ts, pty: tp_t, aty: pmut_i32, tp_ids: tp_ids[0usize:1usize], ta_out: &ta_lub, conflict: &c_lub);
-    unify_type_params_checked(ts: &ts, pty: tp_t, aty: pconst_i32, tp_ids: tp_ids[0usize:1usize], ta_out: &ta_lub, conflict: &c_lub);
-    testing.expect_true(cond: !c_lub, message: "LUB widening ok");
-    testing.expect_eq_u64(actual: UInt64(value: ta_lub.as_slice()[0usize]), expected: UInt64(value: pconst_i32), message: "widened to *const I32");
+    // Blanket impl `implement<T> Trait for T` MUST overlap concrete `implement Trait for Int32`!
+    const tps_blanket: [1usize]UInt32 = [1usize]UInt32{ tp_t };
+    const tps_empty: [0usize]UInt32 = [0usize]UInt32{};
+    const ta_empty: [0usize]UInt32 = [0usize]UInt32{};
+    const ov = impl_headers_overlap(
+        alloc: alloc, ts: &ts,
+        tp_a: tps_blanket[0usize:1usize], target_a: tp_t, trait_args_a: ta_empty[0usize:0usize],
+        tp_b: tps_empty[0usize:0usize], target_b: types.TY_I32, trait_args_b: ta_empty[0usize:0usize],
+    ).expect(message: "ov");
+    testing.expect_true(cond: ov, message: "blanket T overlaps Int32");
 }

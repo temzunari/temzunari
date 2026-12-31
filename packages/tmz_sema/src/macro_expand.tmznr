@@ -1,19 +1,21 @@
-//! Full hygienic macro expander and interpreter (`macro name!(...)` / `quote` / `$var` /
-//! variadic named args / trailing binder + block / Sets of Scopes definition-module hygiene).
-//!
-//! Expands both top-level declaration macros (`DeclKind.MacroCall`) and expression/statement
-//! macros (`ExprKind.MacroCall`) directly into each module's `FileAst` before type checking,
-//! preserving caller AST nodes for user arguments verbatim (zero span drift, true hygiene).
+//! Hygienic Macro Expansion Driver Powered by the Unified Bytecode VM (`vm_exec`)
+//! and Flatt (POPL 2016) Parsed-AST Sets-of-Scopes (`macro_hygiene`), with 3-Tier
+//! `private`/`package`/`public` Visibility (`E0321`) and Complete Repeated-Arg Cloning (`T15`).
 
 import std.collections;
 import std.mem;
-import std.option;
 import std.result;
 import std.testing;
 import tmz_core;
 import tmz_front;
+import tmz_sema.comptime;
+import tmz_sema.layout;
+import tmz_sema.macro_hygiene;
+import tmz_sema.macro_merge;
 import tmz_sema.symbols;
-import tmz_sema.types;
+import tmz_sema.vm_bytecode;
+import tmz_sema.vm_compile;
+import tmz_sema.vm_exec;
 
 type MacroDefEntry struct {
     mod_id: UInt32
@@ -22,2312 +24,10 @@ type MacroDefEntry struct {
     vis: tmz_front.ast.Visibility
 }
 
-type MacroNamedArg struct {
-    label: collections.String
-    placeholder: collections.String
-    orig_expr: UInt32
-}
-
-implement MacroNamedArg {
-    function deinit(self: *Self, alloc: mem.Allocator) {
-        self.label.deinit(alloc: alloc);
-        self.placeholder.deinit(alloc: alloc);
-    }
-
-    function clone(self: *const Self, alloc: mem.Allocator): result.Result<MacroNamedArg, mem.AllocError> {
-        var l = collections.String.from_bytes(alloc: alloc, bytes: self.label.as_bytes())?;
-        errdefer l.deinit(alloc: alloc);
-        var p = collections.String.from_bytes(alloc: alloc, bytes: self.placeholder.as_bytes())?;
-        return .Ok(MacroNamedArg(label: l, placeholder: p, orig_expr: self.orig_expr));
-    }
-}
-
-type MacroVal enum {
-    Invalid,
-    Str(s: collections.String),
-    Int(v: Int64),
-    UInt(v: UInt64),
-    Bool(v: Bool),
-    ByteVal(v: Byte),
-    Ident(s: collections.String),
-    SrcExpr(src: collections.String, orig_expr: UInt32, value_bind_idx: Int32),
-    SrcStmt(src: collections.String),
-    SrcDecl(src: collections.String),
-    SrcBlock(src: collections.String, orig_stmt: UInt32),
-    StmtList(items: collections.Vec<collections.String>),
-    ArgList(items: collections.Vec<MacroNamedArg>),
-    NamedArg(arg: MacroNamedArg),
-}
-
-implement MacroVal {
-    function deinit(self: *Self, alloc: mem.Allocator) {
-        switch (self.*) {
-            case .Str(s: sp): { var tmp = sp; tmp.deinit(alloc: alloc); }
-            case .Ident(s: sp): { var tmp = sp; tmp.deinit(alloc: alloc); }
-            case .SrcExpr(src: sp, orig_expr: _, value_bind_idx: _): { var tmp = sp; tmp.deinit(alloc: alloc); }
-            case .SrcStmt(src: sp): { var tmp = sp; tmp.deinit(alloc: alloc); }
-            case .SrcDecl(src: sp): { var tmp = sp; tmp.deinit(alloc: alloc); }
-            case .SrcBlock(src: sp, orig_stmt: _): { var tmp = sp; tmp.deinit(alloc: alloc); }
-            case .StmtList(items: vp): {
-                var tmp = vp;
-                var i = 0usize;
-                for (i < tmp.len()) {
-                    if let .Some(ep) = tmp.get_mut_ptr(index: i) { ep.deinit(alloc: alloc); }
-                    i++;
-                }
-                tmp.deinit(alloc: alloc);
-            }
-            case .ArgList(items: vp): {
-                var tmp = vp;
-                var i = 0usize;
-                for (i < tmp.len()) {
-                    if let .Some(ep) = tmp.get_mut_ptr(index: i) { ep.deinit(alloc: alloc); }
-                    i++;
-                }
-                tmp.deinit(alloc: alloc);
-            }
-            case .NamedArg(arg: ap): { var tmp = ap; tmp.deinit(alloc: alloc); }
-            default: {}
-        }
-        self.* = .Invalid;
-    }
-
-    function clone(self: *const Self, alloc: mem.Allocator): result.Result<MacroVal, mem.AllocError> {
-        switch (self.*) {
-            case .Invalid: { return .Ok(.Invalid); }
-            case .Str(s: sp): { return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes())?)); }
-            case .Int(v: vp): { return .Ok(.Int(v: vp)); }
-            case .UInt(v: vp): { return .Ok(.UInt(v: vp)); }
-            case .Bool(v: vp): { return .Ok(.Bool(v: vp)); }
-            case .ByteVal(v: vp): { return .Ok(.ByteVal(v: vp)); }
-            case .Ident(s: sp): { return .Ok(.Ident(s: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes())?)); }
-            case .SrcExpr(src: sp, orig_expr: oe, value_bind_idx: vbi): {
-                return .Ok(.SrcExpr(src: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes())?, orig_expr: oe, value_bind_idx: vbi));
-            }
-            case .SrcStmt(src: sp): { return .Ok(.SrcStmt(src: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes())?)); }
-            case .SrcDecl(src: sp): { return .Ok(.SrcDecl(src: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes())?)); }
-            case .SrcBlock(src: sp, orig_stmt: os): {
-                return .Ok(.SrcBlock(src: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes())?, orig_stmt: os));
-            }
-            case .StmtList(items: vp): {
-                var out = collections.vec_empty<collections.String>();
-                errdefer {
-                    var k = 0usize;
-                    for (k < out.len()) {
-                        if let .Some(ep) = out.get_mut_ptr(index: k) { ep.deinit(alloc: alloc); }
-                        k++;
-                    }
-                    out.deinit(alloc: alloc);
-                }
-                var i = 0usize;
-                for (i < vp.len()) {
-                    _ = out.push(alloc: alloc, value: collections.String.from_bytes(alloc: alloc, bytes: vp.as_slice()[i].as_bytes())?)?;
-                    i++;
-                }
-                return .Ok(.StmtList(items: out));
-            }
-            case .ArgList(items: vp): {
-                var out = collections.vec_empty<MacroNamedArg>();
-                errdefer {
-                    var k = 0usize;
-                    for (k < out.len()) {
-                        if let .Some(ep) = out.get_mut_ptr(index: k) { ep.deinit(alloc: alloc); }
-                        k++;
-                    }
-                    out.deinit(alloc: alloc);
-                }
-                var i = 0usize;
-                for (i < vp.len()) {
-                    _ = out.push(alloc: alloc, value: vp.as_slice()[i].clone(alloc: alloc)?)?;
-                    i++;
-                }
-                return .Ok(.ArgList(items: out));
-            }
-            case .NamedArg(arg: ap): { return .Ok(.NamedArg(arg: ap.clone(alloc: alloc)?)); }
-        }
-    }
-}
-
-type EnvVar struct {
-    name: UInt32 // StrId
-    val: MacroVal
-}
-
-type ValueBind struct {
-    hyg_name: collections.String
-    placeholder: collections.String
-    used_in_quote: Bool
-}
-
-implement ValueBind {
-    function deinit(self: *Self, alloc: mem.Allocator) {
-        self.hyg_name.deinit(alloc: alloc);
-        self.placeholder.deinit(alloc: alloc);
-    }
-}
-
-type UserArgSub struct {
-    placeholder_str_id: UInt32
-    orig_expr: UInt32
-}
-
-type UserBlkSub struct {
-    placeholder_str_id: UInt32
-    orig_stmt: UInt32
-}
-
-type EvalFlow enum {
-    Normal,
-    Break,
-    Continue,
-    Return,
-    Error,
-}
-
-type MacroEvalCtx struct {
-    prog: *const symbols.Program
-    interner: *tmz_core.intern.Interner
-    bag: *tmz_core.diag.Bag
-    caller_mod: UInt32
-    def_mod: UInt32
-    call_span: tmz_core.source.Span
-    hyg_counter: *UInt64
-    intro_scope: UInt32
-    env: collections.Vec<EnvVar>
-    val_binds: collections.Vec<ValueBind>
-    hyg_name_ids: collections.Vec<UInt32>
-    ret_val: MacroVal
-    flow: EvalFlow
-    steps: UInt32
-}
-
-implement MacroEvalCtx {
-    function deinit(self: *Self, alloc: mem.Allocator) {
-        var i = 0usize;
-        for (i < self.env.len()) {
-            if let .Some(e) = self.env.get_mut_ptr(index: i) { e.val.deinit(alloc: alloc); }
-            i++;
-        }
-        self.env.deinit(alloc: alloc);
-        i = 0usize;
-        for (i < self.val_binds.len()) {
-            if let .Some(vb) = self.val_binds.get_mut_ptr(index: i) { vb.deinit(alloc: alloc); }
-            i++;
-        }
-        self.val_binds.deinit(alloc: alloc);
-        self.hyg_name_ids.deinit(alloc: alloc);
-        self.ret_val.deinit(alloc: alloc);
-    }
-
-    function next_hyg_str(self: *Self, alloc: mem.Allocator, prefix: []const Byte): result.Result<collections.String, mem.AllocError> {
-        var out = collections.String.init();
-        errdefer out.deinit(alloc: alloc);
-        _ = out.push_str(alloc: alloc, text: "__tmz_hyg_")?;
-        var v = self.hyg_counter.*;
-        self.hyg_counter.* = v + 1u64;
-        append_u64(out: &out, alloc: alloc, v: v)?;
-        _ = out.push_byte(alloc: alloc, b: '_')?;
-        _ = out.push_str(alloc: alloc, text: prefix)?;
-        return .Ok(out);
-    }
-
-    function set_var(self: *Self, alloc: mem.Allocator, name: UInt32, val: MacroVal): result.Result<Void, mem.AllocError> {
-        var i = self.env.len();
-        for (i > 0usize) {
-            i--;
-            if (self.env.as_slice()[i].name == name) {
-                if let .Some(ep) = self.env.get_mut_ptr(index: i) {
-                    ep.val.deinit(alloc: alloc);
-                    ep.val = val;
-                }
-                return .Ok(());
-            }
-        }
-        _ = self.env.push(alloc: alloc, value: EnvVar(name: name, val: val))?;
-        return .Ok(());
-    }
-
-    function push_var(self: *Self, alloc: mem.Allocator, name: UInt32, val: MacroVal): result.Result<Void, mem.AllocError> {
-        _ = self.env.push(alloc: alloc, value: EnvVar(name: name, val: val))?;
-        return .Ok(());
-    }
-
-    function get_var_ptr(self: *Self, name: UInt32): option.Option<*MacroVal> {
-        var i = self.env.len();
-        for (i > 0usize) {
-            i--;
-            if (self.env.as_slice()[i].name == name) {
-                if let .Some(ep) = self.env.get_mut_ptr(index: i) {
-                    return .Some(&ep.val);
-                }
-            }
-        }
-        return .None;
-    }
-
-    function truncate_env(self: *Self, alloc: mem.Allocator, mark: USize) {
-        for (self.env.len() > mark) {
-            if let .Some(ep) = self.env.get_mut_ptr(index: self.env.len() - 1usize) {
-                ep.val.deinit(alloc: alloc);
-            }
-            _ = self.env.pop();
-        }
-    }
-
-    function eval_stmt(self: *Self, alloc: mem.Allocator, stmt_idx: UInt32): result.Result<Void, mem.AllocError> {
-        if (stmt_idx == tmz_front.ast.NO_IDX || !(self.flow is .Normal)) { return .Ok(()); }
-        self.steps++;
-        if (self.steps > 200000u32) {
-            _ = self.bag.error(alloc: alloc, code: "E0401", span: self.call_span, message: "macro evaluation exceeded step limit")?;
-            self.flow = .Error;
-            return .Ok(());
-        }
-        const st = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.stmts.as_slice()[USize(value: stmt_idx)];
-        switch (st.kind) {
-            case .Block(stmts: sr): {
-                const mark = self.env.len();
-                var i = 0usize;
-                for (i < USize(value: sr.count)) {
-                    const sub = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.idx_slice(r: sr)[i];
-                    self.eval_stmt(alloc: alloc, stmt_idx: sub)?;
-                    if (!(self.flow is .Normal)) { break; }
-                    i++;
-                }
-                self.truncate_env(alloc: alloc, mark: mark);
-            }
-            case .VarDecl(name: nm, pat: _, ty: _, init: init_e, is_meta: _),
-                 .ConstDecl(name: nm, pat: _, ty: _, init: init_e, is_meta: _): {
-                const v = if (init_e != tmz_front.ast.NO_IDX) {
-                    self.eval_expr(alloc: alloc, expr_idx: init_e)?
-                } else {
-                    MacroVal.Invalid
-                };
-                if (self.flow is .Normal) {
-                    self.push_var(alloc: alloc, name: nm, val: v)?;
-                } else {
-                    var dv = v;
-                    dv.deinit(alloc: alloc);
-                }
-            }
-            case .Return(value: rv): {
-                const v = if (rv != tmz_front.ast.NO_IDX) {
-                    self.eval_expr(alloc: alloc, expr_idx: rv)?
-                } else {
-                    MacroVal.Invalid
-                };
-                if (self.flow is .Normal) {
-                    self.ret_val.deinit(alloc: alloc);
-                    self.ret_val = v;
-                    self.flow = .Return;
-                } else {
-                    var dv = v;
-                    dv.deinit(alloc: alloc);
-                }
-            }
-            case .Break(label: _, explicit_label: _, value: _): { self.flow = .Break; }
-            case .Continue(label: _): { self.flow = .Continue; }
-            case .If(pat: _, cond: c, then_blk: tb, else_stmt: eb): {
-                var cv = self.eval_expr(alloc: alloc, expr_idx: c)?;
-                defer cv.deinit(alloc: alloc);
-                if (!(self.flow is .Normal)) { return .Ok(()); }
-                const cond_ok = switch (cv) {
-                    case .Bool(v: b): b
-                    default: false
-                };
-                if (cond_ok) {
-                    self.eval_stmt(alloc: alloc, stmt_idx: tb)?;
-                } else if (eb != tmz_front.ast.NO_IDX) {
-                    self.eval_stmt(alloc: alloc, stmt_idx: eb)?;
-                }
-            }
-            case .For(label: _, init: init_s, cond: cond_e, post: post_s, body: body_s): {
-                const mark = self.env.len();
-                if (init_s != tmz_front.ast.NO_IDX) {
-                    self.eval_stmt(alloc: alloc, stmt_idx: init_s)?;
-                }
-                for (self.flow is .Normal) {
-                    if (cond_e != tmz_front.ast.NO_IDX) {
-                        var cv = self.eval_expr(alloc: alloc, expr_idx: cond_e)?;
-                        const ok = switch (cv) { case .Bool(v: b): b default: false };
-                        cv.deinit(alloc: alloc);
-                        if (!(self.flow is .Normal) || !ok) { break; }
-                    }
-                    self.eval_stmt(alloc: alloc, stmt_idx: body_s)?;
-                    if (self.flow is .Break) { self.flow = .Normal; break; }
-                    if (self.flow is .Continue) { self.flow = .Normal; }
-                    if (!(self.flow is .Normal)) { break; }
-                    if (post_s != tmz_front.ast.NO_IDX) {
-                        self.eval_stmt(alloc: alloc, stmt_idx: post_s)?;
-                    }
-                }
-                self.truncate_env(alloc: alloc, mark: mark);
-            }
-            case .ForIn(label: _, var_name: vname, iter: iter_e, body: body_s): {
-                var iv = self.eval_expr(alloc: alloc, expr_idx: iter_e)?;
-                defer iv.deinit(alloc: alloc);
-                if (!(self.flow is .Normal)) { return .Ok(()); }
-                switch (iv) {
-                    case .ArgList(items: args): {
-                        var ai = 0usize;
-                        for (ai < args.len()) {
-                            const mark = self.env.len();
-                            const ac = args.as_slice()[ai].clone(alloc: alloc)?;
-                            self.push_var(alloc: alloc, name: vname, val: .NamedArg(arg: ac))?;
-                            self.eval_stmt(alloc: alloc, stmt_idx: body_s)?;
-                            self.truncate_env(alloc: alloc, mark: mark);
-                            if (self.flow is .Break) { self.flow = .Normal; break; }
-                            if (self.flow is .Continue) { self.flow = .Normal; }
-                            if (!(self.flow is .Normal)) { break; }
-                            ai++;
-                        }
-                    }
-                    default: {}
-                }
-            }
-            case .Assign(op: op, target: tgt, value: val_e): {
-                var rhs = self.eval_expr(alloc: alloc, expr_idx: val_e)?;
-                if (!(self.flow is .Normal)) { rhs.deinit(alloc: alloc); return .Ok(()); }
-                const te = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.exprs.as_slice()[USize(value: tgt)];
-                if let .Ident(name: vname) = te.kind {
-                    if (op is .Assign) {
-                        self.set_var(alloc: alloc, name: vname, val: rhs)?;
-                    } else if let .Some(vp) = self.get_var_ptr(name: vname) {
-                        var lhs_c = vp.clone(alloc: alloc)?;
-                        const nv = eval_binary_val(alloc: alloc, op: assign_to_bin(op: op), lhs: &lhs_c, rhs: &rhs)?;
-                        lhs_c.deinit(alloc: alloc);
-                        rhs.deinit(alloc: alloc);
-                        self.set_var(alloc: alloc, name: vname, val: nv)?;
-                    } else {
-                        rhs.deinit(alloc: alloc);
-                    }
-                } else {
-                    rhs.deinit(alloc: alloc);
-                }
-            }
-            case .IncDec(is_inc: is_inc, target: tgt): {
-                const te = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.exprs.as_slice()[USize(value: tgt)];
-                if let .Ident(name: vname) = te.kind {
-                    if let .Some(vp) = self.get_var_ptr(name: vname) {
-                        switch (vp.*) {
-                            case .UInt(v: u): { vp.* = .UInt(v: if (is_inc) { u.wrapping_add(other: 1u64) } else { u.wrapping_sub(other: 1u64) }); }
-                            case .Int(v: iv): { vp.* = .Int(v: if (is_inc) { iv.wrapping_add(other: 1i64) } else { iv.wrapping_sub(other: 1i64) }); }
-                            default: {}
-                        }
-                    }
-                }
-            }
-            case .ExprStmt(expr: e): {
-                var v = self.eval_expr(alloc: alloc, expr_idx: e)?;
-                v.deinit(alloc: alloc);
-            }
-            default: {}
-        }
-        return .Ok(());
-    }
-
-    function eval_expr(self: *Self, alloc: mem.Allocator, expr_idx: UInt32): result.Result<MacroVal, mem.AllocError> {
-        if (expr_idx == tmz_front.ast.NO_IDX || !(self.flow is .Normal)) { return .Ok(.Invalid); }
-        self.steps++;
-        if (self.steps > 200000u32) {
-            _ = self.bag.error(alloc: alloc, code: "E0401", span: self.call_span, message: "macro evaluation exceeded step limit")?;
-            self.flow = .Error;
-            return .Ok(.Invalid);
-        }
-        const expr = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.exprs.as_slice()[USize(value: expr_idx)];
-        switch (expr.kind) {
-            case .IntLit(val: v, suffix: suf): {
-                if (suf is .I8 || suf is .I16 || suf is .I32 || suf is .I64 || suf is .ISize) {
-                    return .Ok(.Int(v: Int64.bit_cast(value: v)));
-                }
-                return .Ok(.UInt(v: v));
-            }
-            case .ByteLit(val: b): { return .Ok(.ByteVal(v: b)); }
-            case .BoolLit(val: b): { return .Ok(.Bool(v: b)); }
-            case .StringLit(bytes: sr): {
-                const raw = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.str_bytes(r: sr);
-                return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: raw)?));
-            }
-            case .Paren(inner: inner): { return self.eval_expr(alloc: alloc, expr_idx: inner); }
-            case .Ident(name: nm), .MetaVar(name: nm): {
-                if let .Some(vp) = self.get_var_ptr(name: nm) {
-                    return vp.clone(alloc: alloc);
-                }
-                return .Ok(.Invalid);
-            }
-            case .Unary(op: op, operand: op_e): {
-                var v = self.eval_expr(alloc: alloc, expr_idx: op_e)?;
-                defer v.deinit(alloc: alloc);
-                switch (op) {
-                    case .Not: {
-                        if let .Bool(v: b) = v { return .Ok(.Bool(v: !b)); }
-                    }
-                    case .Neg: {
-                        if let .Int(v: iv) = v { return .Ok(.Int(v: 0i64.wrapping_sub(other: iv))); }
-                        if let .UInt(v: uv) = v { return .Ok(.Int(v: 0i64.wrapping_sub(other: Int64.bit_cast(value: uv)))); }
-                    }
-                    default: {}
-                }
-                return .Ok(.Invalid);
-            }
-            case .Binary(op: op, left: l_e, right: r_e): {
-                if (op is .LogAnd) {
-                    var lv = self.eval_expr(alloc: alloc, expr_idx: l_e)?;
-                    const lb = switch (lv) { case .Bool(v: b): b default: false };
-                    lv.deinit(alloc: alloc);
-                    if (!lb || !(self.flow is .Normal)) { return .Ok(.Bool(v: false)); }
-                    return self.eval_expr(alloc: alloc, expr_idx: r_e);
-                }
-                if (op is .LogOr) {
-                    var lv = self.eval_expr(alloc: alloc, expr_idx: l_e)?;
-                    const lb = switch (lv) { case .Bool(v: b): b default: false };
-                    lv.deinit(alloc: alloc);
-                    if (lb || !(self.flow is .Normal)) { return .Ok(.Bool(v: true)); }
-                    return self.eval_expr(alloc: alloc, expr_idx: r_e);
-                }
-                var lv = self.eval_expr(alloc: alloc, expr_idx: l_e)?;
-                defer lv.deinit(alloc: alloc);
-                if (!(self.flow is .Normal)) { return .Ok(.Invalid); }
-                var rv = self.eval_expr(alloc: alloc, expr_idx: r_e)?;
-                defer rv.deinit(alloc: alloc);
-                if (!(self.flow is .Normal)) { return .Ok(.Invalid); }
-                return eval_binary_val(alloc: alloc, op: op, lhs: &lv, rhs: &rv);
-            }
-            case .Index(base: b_e, index: i_e): {
-                var bv = self.eval_expr(alloc: alloc, expr_idx: b_e)?;
-                defer bv.deinit(alloc: alloc);
-                var iv = self.eval_expr(alloc: alloc, expr_idx: i_e)?;
-                defer iv.deinit(alloc: alloc);
-                const idx = val_as_usize(v: &iv);
-                if let .Str(s: sp) = bv {
-                    if (idx < sp.len()) { return .Ok(.ByteVal(v: sp.as_bytes()[idx])); }
-                }
-                return .Ok(.ByteVal(v: 0u8));
-            }
-            case .Slice(base: b_e, low: lo_e, high: hi_e): {
-                var bv = self.eval_expr(alloc: alloc, expr_idx: b_e)?;
-                defer bv.deinit(alloc: alloc);
-                if let .Str(s: sp) = bv {
-                    var lo = 0usize;
-                    var hi = sp.len();
-                    if (lo_e != tmz_front.ast.NO_IDX) {
-                        var lv = self.eval_expr(alloc: alloc, expr_idx: lo_e)?;
-                        lo = val_as_usize(v: &lv);
-                        lv.deinit(alloc: alloc);
-                    }
-                    if (hi_e != tmz_front.ast.NO_IDX) {
-                        var hv = self.eval_expr(alloc: alloc, expr_idx: hi_e)?;
-                        hi = val_as_usize(v: &hv);
-                        hv.deinit(alloc: alloc);
-                    }
-                    if (lo > sp.len()) { lo = sp.len(); }
-                    if (hi > sp.len()) { hi = sp.len(); }
-                    if (lo > hi) { lo = hi; }
-                    return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes()[lo:hi])?));
-                }
-                return .Ok(.Str(s: collections.String.init()));
-            }
-            case .Selector(base: b_e, member: m, tuple_idx: _): {
-                var bv = self.eval_expr(alloc: alloc, expr_idx: b_e)?;
-                defer bv.deinit(alloc: alloc);
-                const mname = self.interner.get(id: m);
-                if let .NamedArg(arg: ap) = bv {
-                    if (mname == "label") {
-                        return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: ap.label.as_bytes())?));
-                    }
-                    if (mname == "expr") {
-                        return .Ok(.SrcExpr(
-                            src: collections.String.from_bytes(alloc: alloc, bytes: ap.placeholder.as_bytes())?,
-                            orig_expr: ap.orig_expr,
-                            value_bind_idx: -1i32,
-                        ));
-                    }
-                }
-                return .Ok(.Invalid);
-            }
-            case .Call(callee: c_e, type_args: _, args: args_r): {
-                return self.eval_call(alloc: alloc, callee_idx: c_e, args_r: args_r);
-            }
-            case .Quote(kind_name: qk, raw_bytes: raw_r): {
-                return self.eval_quote(alloc: alloc, kind_name: qk, raw_r: raw_r);
-            }
-            default: { return .Ok(.Invalid); }
-        }
-    }
-
-    function eval_call(self: *Self, alloc: mem.Allocator, callee_idx: UInt32, args_r: tmz_front.ast.IdxRange): result.Result<MacroVal, mem.AllocError> {
-        const ce = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.exprs.as_slice()[USize(value: callee_idx)];
-        const args = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.args.as_slice()[USize(value: args_r.start):USize(value: args_r.start) + USize(value: args_r.count)];
-
-        // Builtin `len(value: s)`
-        if let .Ident(name: fn_id) = ce.kind {
-            if (self.interner.get(id: fn_id) == "len" && len(value: args) >= 1usize) {
-                var av = self.eval_expr(alloc: alloc, expr_idx: args[0usize].value)?;
-                defer av.deinit(alloc: alloc);
-                switch (av) {
-                    case .Str(s: sp): { return .Ok(.UInt(v: UInt64(value: sp.len()))); }
-                    case .ArgList(items: vp): { return .Ok(.UInt(v: UInt64(value: vp.len()))); }
-                    case .StmtList(items: vp): { return .Ok(.UInt(v: UInt64(value: vp.len()))); }
-                    default: { return .Ok(.UInt(v: 0u64)); }
-                }
-            }
-            return .Ok(.Invalid);
-        }
-
-        if let .Selector(base: b_e, member: m_id, tuple_idx: _) = ce.kind {
-            const mname = self.interner.get(id: m_id);
-            const be = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.exprs.as_slice()[USize(value: b_e)];
-
-            // `macro.StmtList.empty()`
-            if (mname == "empty") {
-                return .Ok(.StmtList(items: collections.vec_empty<collections.String>()));
-            }
-            // `stmts.push(stmt: s)` / `stmts.into_block()`
-            if let .Ident(name: recv_id) = be.kind {
-                const rname = self.interner.get(id: recv_id);
-                if (rname == "macro") {
-                    if (mname == "fresh_ident") {
-                        var pref: []const Byte = "v";
-                        var pv = MacroVal.Invalid;
-                        defer pv.deinit(alloc: alloc);
-                        if (len(value: args) >= 1usize) {
-                            pv = self.eval_expr(alloc: alloc, expr_idx: args[0usize].value)?;
-                            if let .Str(s: sp) = pv { pref = sp.as_bytes(); }
-                        }
-                        return .Ok(.Ident(s: self.next_hyg_str(alloc: alloc, prefix: pref)?));
-                    }
-                    if (mname == "as_string") {
-                        if (len(value: args) >= 1usize) {
-                            var av = self.eval_expr(alloc: alloc, expr_idx: args[0usize].value)?;
-                            defer av.deinit(alloc: alloc);
-                            switch (av) {
-                                case .Str(s: sp): {
-                                    return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: sp.as_bytes())?));
-                                }
-                                case .SrcExpr(src: _, orig_expr: oe, value_bind_idx: _): {
-                                    if (oe != tmz_front.ast.NO_IDX) {
-                                        const cexpr = self.prog.modules.as_slice()[USize(value: self.caller_mod)].ast.exprs.as_slice()[USize(value: oe)];
-                                        if let .StringLit(bytes: sr) = cexpr.kind {
-                                            const raw = self.prog.modules.as_slice()[USize(value: self.caller_mod)].ast.str_bytes(r: sr);
-                                            return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: raw)?));
-                                        }
-                                    }
-                                    _ = self.bag.error(alloc: alloc, code: "E0401", span: self.call_span, message: "macro.as_string expects a string literal")?;
-                                    self.flow = .Error;
-                                    return .Ok(.Invalid);
-                                }
-                                default: {
-                                    _ = self.bag.error(alloc: alloc, code: "E0401", span: self.call_span, message: "macro.as_string expects a string literal")?;
-                                    self.flow = .Error;
-                                    return .Ok(.Invalid);
-                                }
-                            }
-                        }
-                        return .Ok(.Invalid);
-                    }
-                    if (mname == "string_lit") {
-                        var out = collections.String.init();
-                        errdefer out.deinit(alloc: alloc);
-                        if (len(value: args) >= 1usize) {
-                            var av = self.eval_expr(alloc: alloc, expr_idx: args[0usize].value)?;
-                            defer av.deinit(alloc: alloc);
-                            if let .Str(s: sp) = av {
-                                append_escaped_string_lit(out: &out, alloc: alloc, raw: sp.as_bytes())?;
-                            } else {
-                                _ = out.push_str(alloc: alloc, text: "\"\"")?;
-                            }
-                        }
-                        return .Ok(.SrcExpr(src: out, orig_expr: tmz_front.ast.NO_IDX, value_bind_idx: -1i32));
-                    }
-                    if (mname == "byte_to_str") {
-                        var out = collections.String.init();
-                        errdefer out.deinit(alloc: alloc);
-                        if (len(value: args) >= 1usize) {
-                            var av = self.eval_expr(alloc: alloc, expr_idx: args[0usize].value)?;
-                            defer av.deinit(alloc: alloc);
-                            switch (av) {
-                                case .ByteVal(v: b): { _ = out.push_byte(alloc: alloc, b: b)?; }
-                                case .UInt(v: u): { _ = out.push_byte(alloc: alloc, b: Byte.truncate(value: u))?; }
-                                default: {}
-                            }
-                        }
-                        return .Ok(.Str(s: out));
-                    }
-                    if (mname == "error") {
-                        var msg = collections.String.init();
-                        defer msg.deinit(alloc: alloc);
-                        if (len(value: args) >= 1usize) {
-                            var av = self.eval_expr(alloc: alloc, expr_idx: args[0usize].value)?;
-                            defer av.deinit(alloc: alloc);
-                            if let .Str(s: sp) = av {
-                                _ = msg.push_str(alloc: alloc, text: sp.as_bytes())?;
-                            }
-                        }
-                        if (msg.is_empty()) { _ = msg.push_str(alloc: alloc, text: "macro expansion error")?; }
-                        _ = self.bag.error(alloc: alloc, code: "E0401", span: self.call_span, message: msg.as_bytes())?;
-                        self.flow = .Error;
-                        return .Ok(.Invalid);
-                    }
-                }
-
-                if (mname == "push" && len(value: args) >= 1usize) {
-                    var sv = self.eval_expr(alloc: alloc, expr_idx: args[0usize].value)?;
-                    defer sv.deinit(alloc: alloc);
-                    if (!(self.flow is .Normal)) { return .Ok(.Invalid); }
-                    var piece = collections.String.init();
-                    errdefer piece.deinit(alloc: alloc);
-                    switch (sv) {
-                        case .SrcStmt(src: sp): { _ = piece.push_str(alloc: alloc, text: sp.as_bytes())?; }
-                        case .SrcBlock(src: sp, orig_stmt: _): { _ = piece.push_str(alloc: alloc, text: sp.as_bytes())?; }
-                        case .SrcExpr(src: sp, orig_expr: _, value_bind_idx: _): {
-                            _ = piece.push_str(alloc: alloc, text: sp.as_bytes())?;
-                            _ = piece.push_byte(alloc: alloc, b: ';')?;
-                        }
-                        default: {}
-                    }
-                    if let .Some(rv) = self.get_var_ptr(name: recv_id) {
-                        if let .StmtList(items: vp) = rv.* {
-                            var vmut = vp;
-                            _ = vmut.push(alloc: alloc, value: piece)?;
-                            rv.* = .StmtList(items: vmut);
-                            return .Ok(.Invalid);
-                        }
-                    }
-                    piece.deinit(alloc: alloc);
-                    return .Ok(.Invalid);
-                }
-                if (mname == "into_block") {
-                    var out = collections.String.init();
-                    errdefer out.deinit(alloc: alloc);
-                    _ = out.push_str(alloc: alloc, text: "{\n")?;
-                    if let .Some(rv) = self.get_var_ptr(name: recv_id) {
-                        if let .StmtList(items: vp) = rv.* {
-                            var i = 0usize;
-                            for (i < vp.len()) {
-                                _ = out.push_str(alloc: alloc, text: vp.as_slice()[i].as_bytes())?;
-                                _ = out.push_byte(alloc: alloc, b: '\n')?;
-                                i++;
-                            }
-                        }
-                    }
-                    _ = out.push_byte(alloc: alloc, b: '}')?;
-                    return .Ok(.SrcStmt(src: out));
-                }
-            }
-        }
-        return .Ok(.Invalid);
-    }
-
-    function eval_quote(self: *Self, alloc: mem.Allocator, kind_name: UInt32, raw_r: tmz_front.ast.IdxRange): result.Result<MacroVal, mem.AllocError> {
-        const raw = self.prog.modules.as_slice()[USize(value: self.def_mod)].ast.str_bytes(r: raw_r);
-        const qk = if (kind_name == tmz_core.intern.STR_EMPTY) { "stmt" } else { self.interner.get(id: kind_name) };
-        const is_decl = qk == "decl";
-        const is_expr = qk == "expr";
-
-        // Tokenize quoted template using the real lossless Temzunari lexer (handles nested `/* */`,
-        // raw/multiline strings, char literals, escapes, and exact token kinds with zero byte-scan bugs).
-        var lex_bag = tmz_core.diag.Bag.init();
-        defer lex_bag.deinit(alloc: alloc);
-        var toks = tmz_front.lexer.tokenize(alloc: alloc, file_id: 0u32, src: raw, bag: &lex_bag)?;
-        defer toks.deinit(alloc: alloc);
-
-        // Pass 1: Assign lexical ScopeSets to local bindings (Flatt POPL 2016) sharing `self.intro_scope`
-        // across all `quote` blocks in this macro invocation.
-        const base_scope = self.intro_scope;
-        const quote_scope_start = UInt32.truncate(value: self.hyg_counter.* & 0xffffffffu64);
-        var next_scope_pass1 = quote_scope_start;
-        var bindings = collections.vec_empty<ScopeBinding>();
-        defer {
-            var k = 0usize;
-            for (k < bindings.len()) {
-                if let .Some(bp) = bindings.get_mut_ptr(index: k) { bp.deinit(alloc: alloc); }
-                k++;
-            }
-            bindings.deinit(alloc: alloc);
-        }
-        if (!is_decl) {
-            collect_quote_scope_bindings(
-                alloc: alloc, raw: raw, toks: &toks,
-                base_scope: base_scope, next_scope: &next_scope_pass1,
-                hyg_counter: self.hyg_counter, bindings: &bindings,
-            )?;
-            var bi_h = 0usize;
-            for (bi_h < bindings.len()) {
-                const hid = self.interner.intern(alloc: alloc, s: bindings.as_slice()[bi_h].hyg_name.as_bytes())?;
-                _ = self.hyg_name_ids.push(alloc: alloc, value: hid)?;
-                bi_h++;
-            }
-        }
-        if (UInt64(value: next_scope_pass1) >= self.hyg_counter.*) {
-            self.hyg_counter.* = UInt64(value: next_scope_pass1) + 1u64;
-        }
-
-        // Pass 2: Substitute `$metavar` and resolve identifiers via Flatt ScopeSet maximal subset
-        var out = collections.String.init();
-        errdefer out.deinit(alloc: alloc);
-        var scope_stack = collections.vec_empty<UInt32>();
-        defer scope_stack.deinit(alloc: alloc);
-        _ = scope_stack.push(alloc: alloc, value: base_scope)?;
-        var next_scope_pass2 = quote_scope_start;
-        var prev_kind = tmz_front.token.TokenKind.EOF;
-        var prev_prev_kind = tmz_front.token.TokenKind.EOF;
-
-        var ti = 0usize;
-        const tlen = toks.len();
-        for (ti < tlen) {
-            const tkind = toks.kind(idx: ti);
-            if (tkind is .EOF) { break; }
-            if (tkind.is_trivia()) {
-                _ = out.push_str(alloc: alloc, text: tok_list_slice(raw: raw, toks: &toks, idx: ti))?;
-                ti++;
-                continue;
-            }
-            if (tkind is .LBrace) {
-                const sid = next_scope_pass2;
-                next_scope_pass2++;
-                _ = scope_stack.push(alloc: alloc, value: sid)?;
-                _ = out.push_str(alloc: alloc, text: tok_list_slice(raw: raw, toks: &toks, idx: ti))?;
-                prev_prev_kind = prev_kind;
-                prev_kind = tkind;
-                ti++;
-                continue;
-            }
-            if (tkind is .RBrace) {
-                if (scope_stack.len() > 1usize) { _ = scope_stack.pop(); }
-                _ = out.push_str(alloc: alloc, text: tok_list_slice(raw: raw, toks: &toks, idx: ti))?;
-                prev_prev_kind = prev_kind;
-                prev_kind = tkind;
-                ti++;
-                continue;
-            }
-            if (tkind is .Dollar) {
-                const ni = ti + 1usize;
-                if (ni < tlen && (toks.kind(idx: ni) is .Ident)) {
-                    const mname = tok_list_slice(raw: raw, toks: &toks, idx: ni);
-                    const mid = self.interner.intern(alloc: alloc, s: mname)?;
-                    var spliced_stmt_or_block = false;
-                    if let .Some(vp) = self.get_var_ptr(name: mid) {
-                        switch (vp.*) {
-                            case .Ident(s: sp): { _ = out.push_str(alloc: alloc, text: sp.as_bytes())?; }
-                            case .SrcExpr(src: sp, orig_expr: _, value_bind_idx: vbi): {
-                                const idx = vbi;
-                                if (!is_decl && idx >= 0i32 && USize.truncate(value: idx) < self.val_binds.len()) {
-                                    if let .Some(vbp) = self.val_binds.get_mut_ptr(index: USize.truncate(value: idx)) {
-                                        vbp.used_in_quote = true;
-                                        _ = out.push_str(alloc: alloc, text: vbp.hyg_name.as_bytes())?;
-                                    }
-                                } else {
-                                    _ = out.push_str(alloc: alloc, text: sp.as_bytes())?;
-                                }
-                            }
-                            case .SrcStmt(src: sp): {
-                                _ = out.push_str(alloc: alloc, text: sp.as_bytes())?;
-                                spliced_stmt_or_block = true;
-                            }
-                            case .SrcDecl(src: sp): {
-                                _ = out.push_str(alloc: alloc, text: sp.as_bytes())?;
-                                spliced_stmt_or_block = true;
-                            }
-                            case .SrcBlock(src: sp, orig_stmt: _): {
-                                _ = out.push_str(alloc: alloc, text: sp.as_bytes())?;
-                                spliced_stmt_or_block = true;
-                            }
-                            case .Str(s: sp): {
-                                append_escaped_string_lit(out: &out, alloc: alloc, raw: sp.as_bytes())?;
-                            }
-                            case .Int(v: iv): { append_i64(out: &out, alloc: alloc, v: iv)?; }
-                            case .UInt(v: uv): { append_u64(out: &out, alloc: alloc, v: uv)?; }
-                            case .Bool(v: bv): { _ = out.push_str(alloc: alloc, text: if (bv) { "true" } else { "false" })?; }
-                            default: {}
-                        }
-                    } else {
-                        _ = out.push_str(alloc: alloc, text: tok_list_slice(raw: raw, toks: &toks, idx: ti))?;
-                        _ = out.push_str(alloc: alloc, text: mname)?;
-                    }
-                    ti = ni + 1usize;
-                    if (spliced_stmt_or_block) {
-                        var ki = ti;
-                        for (ki < tlen && (toks.kind(idx: ki) is .Whitespace)) { ki++; }
-                        if (ki < tlen && (toks.kind(idx: ki) is .Semicolon)) { ti = ki + 1usize; }
-                    }
-                    prev_prev_kind = prev_kind;
-                    prev_kind = .RParen;
-                    continue;
-                }
-            }
-            if (tkind is .Ident) {
-                const word = tok_list_slice(raw: raw, toks: &toks, idx: ti);
-                const ni = next_sig_tok_idx(toks: &toks, start: ti + 1usize);
-                const next_is_colon = ni < tlen && (toks.kind(idx: ni) is .Colon);
-                // Do NOT rename field/method accesses (after `.`), named-arg / struct-field labels
-                // (`(` / `,` / `{` + `ident:`), or `:label` block/loop labels (`break :lbl`, `continue :lbl`,
-                // `for :lbl`, `:lbl { ... }`). Never mistake named-arg values `init(buf: x)` for labels!
-                const is_label_after_colon = (prev_kind is .Colon) && (
-                    (prev_prev_kind is .KwBreak)
-                    || (prev_prev_kind is .KwContinue)
-                    || (prev_prev_kind is .KwFor)
-                    || (ni < tlen && (toks.kind(idx: ni) is .LBrace) && !(prev_prev_kind is .Ident))
-                );
-                const is_field_or_label = (prev_kind is .Dot)
-                    || is_label_after_colon
-                    || (((prev_kind is .LParen) || (prev_kind is .Comma) || (prev_kind is .LBrace)) && next_is_colon);
-                if (!is_field_or_label && bindings.len() > 0usize) {
-                    var cur_ss = ScopeSet.from_slice(alloc: alloc, vals: scope_stack.as_slice())?;
-                    defer cur_ss.deinit(alloc: alloc);
-                    switch (resolve_scoped_binding_checked(bindings: bindings.as_slice(), name: word, use_scopes: &cur_ss, use_pos: ti)) {
-                        case .Found(name: rep): {
-                            _ = out.push_str(alloc: alloc, text: rep)?;
-                            prev_prev_kind = prev_kind;
-                            prev_kind = tkind;
-                            ti++;
-                            continue;
-                        }
-                        case .Ambiguous: {
-                            _ = self.bag.error(alloc: alloc, code: "E0401", span: self.call_span, message: "ambiguous hygienic macro identifier (incomparable scope sets)")?;
-                            self.flow = .Error;
-                            return .Ok(.Invalid);
-                        }
-                        case .None: {}
-                    }
-                }
-                _ = out.push_str(alloc: alloc, text: word)?;
-                prev_prev_kind = prev_kind;
-                prev_kind = tkind;
-                ti++;
-                continue;
-            }
-            _ = out.push_str(alloc: alloc, text: tok_list_slice(raw: raw, toks: &toks, idx: ti))?;
-            prev_prev_kind = prev_kind;
-            prev_kind = tkind;
-            ti++;
-        }
-
-        if (is_decl) { return .Ok(.SrcDecl(src: out)); }
-        if (is_expr) { return .Ok(.SrcExpr(src: out, orig_expr: tmz_front.ast.NO_IDX, value_bind_idx: -1i32)); }
-        return .Ok(.SrcStmt(src: out));
-    }
-}
-
-/// Flatt (POPL 2016) "Binding as Sets of Scopes": sorted unique set of lexical/expansion scope IDs.
-type ScopeSet struct {
-    ids: collections.Vec<UInt32>
-}
-
-implement ScopeSet {
-    function init(): ScopeSet {
-        return ScopeSet(ids: collections.vec_empty<UInt32>());
-    }
-
-    function deinit(self: *Self, alloc: mem.Allocator) {
-        self.ids.deinit(alloc: alloc);
-    }
-
-    function from_slice(alloc: mem.Allocator, vals: []const UInt32): result.Result<ScopeSet, mem.AllocError> {
-        var ss = ScopeSet.init();
-        errdefer ss.deinit(alloc: alloc);
-        var i = 0usize;
-        for (i < len(value: vals)) {
-            ss.add(alloc: alloc, scope_id: vals[i])?;
-            i++;
-        }
-        return .Ok(ss);
-    }
-
-    function add(self: *Self, alloc: mem.Allocator, scope_id: UInt32): result.Result<Void, mem.AllocError> {
-        var i = 0usize;
-        for (i < self.ids.len()) {
-            const cur = self.ids.as_slice()[i];
-            if (cur == scope_id) { return .Ok(()); }
-            if (cur > scope_id) { break; }
-            i++;
-        }
-        _ = self.ids.push(alloc: alloc, value: scope_id)?;
-        var j = self.ids.len() - 1usize;
-        for (j > i) {
-            const prev = self.ids.as_slice()[j - 1usize];
-            _ = self.ids.set(index: j, value: prev);
-            j--;
-        }
-        _ = self.ids.set(index: i, value: scope_id);
-        return .Ok(());
-    }
-
-    /// Returns `true` iff every scope in `self` is also contained in `other` (`self ⊆ other`).
-    function is_subset(self: *const Self, other: *const ScopeSet): Bool {
-        const a = self.ids.as_slice();
-        const b = other.ids.as_slice();
-        var i = 0usize;
-        var j = 0usize;
-        for (i < len(value: a)) {
-            for (j < len(value: b) && b[j] < a[i]) { j++; }
-            if (j >= len(value: b) || b[j] != a[i]) { return false; }
-            i++;
-            j++;
-        }
-        return true;
-    }
-
-    function flip(self: *Self, alloc: mem.Allocator, scope_id: UInt32): result.Result<Void, mem.AllocError> {
-        var i = 0usize;
-        for (i < self.ids.len()) {
-            if (self.ids.as_slice()[i] == scope_id) {
-                var j = i;
-                for (j + 1usize < self.ids.len()) {
-                    const nxt = self.ids.as_slice()[j + 1usize];
-                    _ = self.ids.set(index: j, value: nxt);
-                    j++;
-                }
-                _ = self.ids.pop();
-                return .Ok(());
-            }
-            i++;
-        }
-        return self.add(alloc: alloc, scope_id: scope_id);
-    }
-
-    function cardinality(self: *const Self): USize {
-        return self.ids.len();
-    }
-}
-
-type ScopeBinding struct {
-    name: collections.String
-    scopes: ScopeSet
-    hyg_name: collections.String
-    decl_pos: USize
-}
-
-implement ScopeBinding {
-    function deinit(self: *Self, alloc: mem.Allocator) {
-        self.name.deinit(alloc: alloc);
-        self.scopes.deinit(alloc: alloc);
-        self.hyg_name.deinit(alloc: alloc);
-    }
-}
-
-type ResolveStatus enum {
-    None,
-    Found(name: []const Byte),
-    Ambiguous,
-}
-
-/// Flatt (POPL 2016) binding resolution: among all bindings of `name` whose scope set is a
-/// subset of `use_scopes` (and declared at or before `use_pos`), return the unique maximal
-/// binding, or `.Ambiguous` if two maximal bindings have incomparable scope sets.
-function resolve_scoped_binding_checked(
-    bindings: []const ScopeBinding,
-    name: []const Byte,
-    use_scopes: *const ScopeSet,
-    use_pos: USize,
-): ResolveStatus {
-    var best_idx = len(value: bindings);
-    var ambiguous = false;
-    var i = 0usize;
-    for (i < len(value: bindings)) {
-        const b = &bindings[i];
-        if (b.name.as_bytes() == name && b.decl_pos <= use_pos && b.scopes.is_subset(other: use_scopes)) {
-            if (best_idx == len(value: bindings)) {
-                best_idx = i;
-                ambiguous = false;
-            } else {
-                const prev = &bindings[best_idx];
-                const b_sup_prev = prev.scopes.is_subset(other: &b.scopes);
-                const prev_sup_b = b.scopes.is_subset(other: &prev.scopes);
-                if (b_sup_prev && prev_sup_b) {
-                    // Same scope set: inner/later declaration shadows earlier one
-                    best_idx = i;
-                    ambiguous = false;
-                } else if (b_sup_prev) {
-                    // Strictly larger scope set supersedes previous
-                    best_idx = i;
-                    ambiguous = false;
-                } else if (!prev_sup_b) {
-                    // Incomparable maximal scope sets -> ambiguity error per Flatt (2016)!
-                    if (b.scopes.cardinality() == prev.scopes.cardinality()) {
-                        ambiguous = true;
-                    } else if (b.scopes.cardinality() > prev.scopes.cardinality()) {
-                        best_idx = i;
-                        ambiguous = false;
-                    }
-                }
-            }
-        }
-        i++;
-    }
-    if (ambiguous) { return .Ambiguous; }
-    if (best_idx < len(value: bindings)) {
-        return .Found(name: bindings[best_idx].hyg_name.as_bytes());
-    }
-    return .None;
-}
-
-function resolve_scoped_binding(
-    bindings: []const ScopeBinding,
-    name: []const Byte,
-    use_scopes: *const ScopeSet,
-): option.Option<[]const Byte> {
-    switch (resolve_scoped_binding_checked(bindings: bindings, name: name, use_scopes: use_scopes, use_pos: 0xffffffffffffffffusize)) {
-        case .Found(name: nm): { return .Some(nm); }
-        default: { return .None; }
-    }
-}
-
-function next_sig_tok_idx(toks: *const tmz_front.token.TokenList, start: USize): USize {
-    var i = start;
-    const n = toks.len();
-    for (i < n && toks.kind(idx: i).is_trivia()) { i++; }
-    return i;
-}
-
-function tok_list_slice(raw: []const Byte, toks: *const tmz_front.token.TokenList, idx: USize): []const Byte {
-    const lo = USize(value: toks.start(idx: idx));
-    const hi = USize(value: toks.end(idx: idx));
-    if (lo <= hi && hi <= len(value: raw)) { return raw[lo:hi]; }
-    return "";
-}
-
-function collect_quote_scope_bindings(
-    alloc: mem.Allocator,
-    raw: []const Byte,
-    toks: *const tmz_front.token.TokenList,
-    base_scope: UInt32,
-    next_scope: *UInt32,
-    hyg_counter: *UInt64,
-    bindings: *collections.Vec<ScopeBinding>,
-): result.Result<Void, mem.AllocError> {
-    var scope_stack = collections.vec_empty<UInt32>();
-    defer scope_stack.deinit(alloc: alloc);
-    _ = scope_stack.push(alloc: alloc, value: base_scope)?;
-    var prev_kind = tmz_front.token.TokenKind.EOF;
-
-    var ti = 0usize;
-    const tlen = toks.len();
-    for (ti < tlen) {
-        const tkind = toks.kind(idx: ti);
-        if (tkind is .EOF) { break; }
-        if (tkind.is_trivia()) { ti++; continue; }
-        if (tkind is .LBrace) {
-            const sid = next_scope.*;
-            next_scope.* += 1u32;
-            _ = scope_stack.push(alloc: alloc, value: sid)?;
-            prev_kind = tkind;
-            ti++;
-            continue;
-        }
-        if (tkind is .RBrace) {
-            if (scope_stack.len() > 1usize) { _ = scope_stack.pop(); }
-            prev_kind = tkind;
-            ti++;
-            continue;
-        }
-        // Never treat `*const T` or `[]const T` type qualifiers as local variable declarations!
-        const is_decl_kw = (tkind is .KwVar)
-            || ((tkind is .KwConst) && !(prev_kind is .Star) && !(prev_kind is .RBracket));
-        if (is_decl_kw) {
-            const ni = next_sig_tok_idx(toks: toks, start: ti + 1usize);
-            if (ni < tlen && (toks.kind(idx: ni) is .Ident)) {
-                const lname = tok_list_slice(raw: raw, toks: toks, idx: ni);
-                if (lname != "_") {
-                    var nm = collections.String.from_bytes(alloc: alloc, bytes: lname)?;
-                    errdefer nm.deinit(alloc: alloc);
-                    var ss = ScopeSet.from_slice(alloc: alloc, vals: scope_stack.as_slice())?;
-                    errdefer ss.deinit(alloc: alloc);
-                    const id = hyg_counter.*;
-                    hyg_counter.* += 1u64;
-                    var hn = collections.String.init();
-                    errdefer hn.deinit(alloc: alloc);
-                    _ = hn.push_str(alloc: alloc, text: "__tmz_hyg_")?;
-                    append_u64(out: &hn, alloc: alloc, v: id)?;
-                    _ = hn.push_byte(alloc: alloc, b: '_')?;
-                    _ = hn.push_str(alloc: alloc, text: lname)?;
-                    _ = bindings.push(alloc: alloc, value: ScopeBinding(name: nm, scopes: ss, hyg_name: hn, decl_pos: ti))?;
-                }
-            }
-        }
-        // Also collect `if let .Variant(x)` / `while let .Variant(x)` pattern binder names inside `(...)`
-        if ((tkind is .Ident) && tok_list_slice(raw: raw, toks: toks, idx: ti) == "let") {
-            var pi = next_sig_tok_idx(toks: toks, start: ti + 1usize);
-            var pdepth = 0usize;
-            for (pi < tlen) {
-                const pk = toks.kind(idx: pi);
-                if (pk is .LParen) { pdepth++; pi++; continue; }
-                if (pk is .RParen) {
-                    if (pdepth == 0usize) { break; }
-                    pdepth--; pi++; continue;
-                }
-                if (pk is .Equal || pk is .LBrace || pk is .Semicolon) { break; }
-                if (pk is .Ident && pdepth > 0usize) {
-                    const pni = next_sig_tok_idx(toks: toks, start: pi + 1usize);
-                    const next_colon = pni < tlen && (toks.kind(idx: pni) is .Colon);
-                    const bname = tok_list_slice(raw: raw, toks: toks, idx: pi);
-                    if (!next_colon && bname != "_") {
-                        var nm = collections.String.from_bytes(alloc: alloc, bytes: bname)?;
-                        errdefer nm.deinit(alloc: alloc);
-                        var ss = ScopeSet.from_slice(alloc: alloc, vals: scope_stack.as_slice())?;
-                        errdefer ss.deinit(alloc: alloc);
-                        const id = hyg_counter.*;
-                        hyg_counter.* += 1u64;
-                        var hn = collections.String.init();
-                        errdefer hn.deinit(alloc: alloc);
-                        _ = hn.push_str(alloc: alloc, text: "__tmz_hyg_")?;
-                        append_u64(out: &hn, alloc: alloc, v: id)?;
-                        _ = hn.push_byte(alloc: alloc, b: '_')?;
-                        _ = hn.push_str(alloc: alloc, text: bname)?;
-                        _ = bindings.push(alloc: alloc, value: ScopeBinding(name: nm, scopes: ss, hyg_name: hn, decl_pos: pi))?;
-                    }
-                }
-                pi++;
-            }
-        }
-        prev_kind = tkind;
-        ti++;
-    }
-    return .Ok(());
-}
-
-function is_ws(b: Byte): Bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r'; }
-function is_ident_start(b: Byte): Bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'; }
-function is_ident_cont(b: Byte): Bool { return is_ident_start(b: b) || (b >= '0' && b <= '9'); }
-
-function skip_block_comment(raw: []const Byte, start: USize): USize {
-    const n = len(value: raw);
-    var i = start + 2usize;
-    var depth = 1usize;
-    for (i < n && depth > 0usize) {
-        if (raw[i] == '/' && i + 1usize < n && raw[i + 1usize] == '*') {
-            depth++;
-            i += 2usize;
-        } else if (raw[i] == '*' && i + 1usize < n && raw[i + 1usize] == '/') {
-            depth--;
-            i += 2usize;
-        } else {
-            i++;
-        }
-    }
-    return i;
-}
-
-function append_u64(out: *collections.String, alloc: mem.Allocator, v: UInt64): result.Result<Void, mem.AllocError> {
-    if (v == 0u64) { _ = out.push_byte(alloc: alloc, b: '0')?; return .Ok(()); }
-    var digits: [24usize]Byte;
-    var n = 0usize;
-    var x = v;
-    for (x > 0u64) {
-        digits[n] = Byte.truncate(value: (x % 10u64) + 48u64);
-        x = x / 10u64;
-        n++;
-    }
-    for (n > 0usize) {
-        n--;
-        _ = out.push_byte(alloc: alloc, b: digits[n])?;
-    }
-    return .Ok(());
-}
-
-function append_i64(out: *collections.String, alloc: mem.Allocator, v: Int64): result.Result<Void, mem.AllocError> {
-    if (v < 0i64) {
-        _ = out.push_byte(alloc: alloc, b: '-')?;
-        return append_u64(out: out, alloc: alloc, v: 0u64.wrapping_sub(other: UInt64.bit_cast(value: v)));
-    }
-    return append_u64(out: out, alloc: alloc, v: UInt64.bit_cast(value: v));
-}
-
-function append_escaped_string_lit(out: *collections.String, alloc: mem.Allocator, raw: []const Byte): result.Result<Void, mem.AllocError> {
-    _ = out.push_byte(alloc: alloc, b: '"')?;
-    var i = 0usize;
-    for (i < len(value: raw)) {
-        const b = raw[i];
-        if (b == '\\') { _ = out.push_str(alloc: alloc, text: "\\\\")?; }
-        else if (b == '"') { _ = out.push_str(alloc: alloc, text: "\\\"")?; }
-        else if (b == '\n') { _ = out.push_str(alloc: alloc, text: "\\n")?; }
-        else if (b == '\r') { _ = out.push_str(alloc: alloc, text: "\\r")?; }
-        else if (b == '\t') { _ = out.push_str(alloc: alloc, text: "\\t")?; }
-        else if (b == 0u8) { _ = out.push_str(alloc: alloc, text: "\\0")?; }
-        else { _ = out.push_byte(alloc: alloc, b: b)?; }
-        i++;
-    }
-    _ = out.push_byte(alloc: alloc, b: '"')?;
-    return .Ok(());
-}
-
-function assign_to_bin(op: tmz_front.ast.AssignOp): tmz_front.ast.BinaryOp {
-    switch (op) {
-        case .AddAssign: { return .Add; }
-        case .SubAssign: { return .Sub; }
-        case .MulAssign: { return .Mul; }
-        case .DivAssign: { return .Div; }
-        case .RemAssign: { return .Rem; }
-        default: { return .Add; }
-    }
-}
-
-function val_as_usize(v: *const MacroVal): USize {
-    switch (v.*) {
-        case .UInt(v: u): { return USize.truncate(value: u); }
-        case .Int(v: iv): { return if (iv >= 0i64) { USize.truncate(value: UInt64.bit_cast(value: iv)) } else { 0usize }; }
-        case .ByteVal(v: b): { return USize(value: b); }
-        default: { return 0usize; }
-    }
-}
-
-function eval_binary_val(
-    alloc: mem.Allocator,
-    op: tmz_front.ast.BinaryOp,
-    lhs: *const MacroVal,
-    rhs: *const MacroVal,
-): result.Result<MacroVal, mem.AllocError> {
-    switch (lhs.*) {
-        case .Str(s: ls): {
-            if let .Str(s: rs) = rhs.* {
-                switch (op) {
-                    case .Add: {
-                        if (ls.len() + rs.len() > 1048576usize) {
-                            return .Ok(.Invalid);
-                        }
-                        var out = collections.String.from_bytes(alloc: alloc, bytes: ls.as_bytes())?;
-                        errdefer out.deinit(alloc: alloc);
-                        _ = out.push_str(alloc: alloc, text: rs.as_bytes())?;
-                        return .Ok(.Str(s: out));
-                    }
-                    case .Eq: { return .Ok(.Bool(v: ls.as_bytes() == rs.as_bytes())); }
-                    case .Ne: { return .Ok(.Bool(v: ls.as_bytes() != rs.as_bytes())); }
-                    default: {}
-                }
-            }
-            return .Ok(.Invalid);
-        }
-        case .ByteVal(v: lb): {
-            const rb = switch (rhs.*) {
-                case .ByteVal(v: b): b
-                case .UInt(v: u): Byte.truncate(value: u)
-                case .Int(v: iv): Byte.truncate(value: UInt64.bit_cast(value: iv))
-                default: 0u8
-            };
-            switch (op) {
-                case .Eq: { return .Ok(.Bool(v: lb == rb)); }
-                case .Ne: { return .Ok(.Bool(v: lb != rb)); }
-                case .Lt: { return .Ok(.Bool(v: lb < rb)); }
-                case .Le: { return .Ok(.Bool(v: lb <= rb)); }
-                case .Gt: { return .Ok(.Bool(v: lb > rb)); }
-                case .Ge: { return .Ok(.Bool(v: lb >= rb)); }
-                default: { return .Ok(.Invalid); }
-            }
-        }
-        case .UInt(v: lu): {
-            const ru = UInt64(value: val_as_usize(v: rhs));
-            switch (op) {
-                case .Add: { return .Ok(.UInt(v: lu + ru)); }
-                case .Sub: { return .Ok(.UInt(v: lu - ru)); }
-                case .Mul: { return .Ok(.UInt(v: lu * ru)); }
-                case .Div: { return .Ok(.UInt(v: if (ru != 0u64) { lu / ru } else { 0u64 })); }
-                case .Rem: { return .Ok(.UInt(v: if (ru != 0u64) { lu % ru } else { 0u64 })); }
-                case .Eq: { return .Ok(.Bool(v: lu == ru)); }
-                case .Ne: { return .Ok(.Bool(v: lu != ru)); }
-                case .Lt: { return .Ok(.Bool(v: lu < ru)); }
-                case .Le: { return .Ok(.Bool(v: lu <= ru)); }
-                case .Gt: { return .Ok(.Bool(v: lu > ru)); }
-                case .Ge: { return .Ok(.Bool(v: lu >= ru)); }
-                default: { return .Ok(.Invalid); }
-            }
-        }
-        case .Int(v: li): {
-            const ri = switch (rhs.*) {
-                case .Int(v: x): x
-                case .UInt(v: u): Int64.bit_cast(value: u)
-                default: 0i64
-            };
-            switch (op) {
-                case .Add: { return .Ok(.Int(v: li.wrapping_add(other: ri))); }
-                case .Sub: { return .Ok(.Int(v: li.wrapping_sub(other: ri))); }
-                case .Mul: { return .Ok(.Int(v: li.wrapping_mul(other: ri))); }
-                case .Div: {
-                    if (ri == 0i64 || (li == (-9223372036854775807i64 - 1i64) && ri == -1i64)) { return .Ok(.Int(v: 0i64)); }
-                    return .Ok(.Int(v: li / ri));
-                }
-                case .Rem: {
-                    if (ri == 0i64 || (li == (-9223372036854775807i64 - 1i64) && ri == -1i64)) { return .Ok(.Int(v: 0i64)); }
-                    return .Ok(.Int(v: li % ri));
-                }
-                case .Eq: { return .Ok(.Bool(v: li == ri)); }
-                case .Ne: { return .Ok(.Bool(v: li != ri)); }
-                case .Lt: { return .Ok(.Bool(v: li < ri)); }
-                case .Le: { return .Ok(.Bool(v: li <= ri)); }
-                case .Gt: { return .Ok(.Bool(v: li > ri)); }
-                case .Ge: { return .Ok(.Bool(v: li >= ri)); }
-                default: { return .Ok(.Invalid); }
-            }
-        }
-        case .Bool(v: lb): {
-            const rb = switch (rhs.*) { case .Bool(v: b): b default: false };
-            switch (op) {
-                case .Eq: { return .Ok(.Bool(v: lb == rb)); }
-                case .Ne: { return .Ok(.Bool(v: lb != rb)); }
-                default: { return .Ok(.Invalid); }
-            }
-        }
-        default: { return .Ok(.Invalid); }
-    }
-}
-
-// =============================================================================
-// AST Merger: splices a freshly parsed `FileAst` into a target module's `FileAst`
-// with exact index shifting, caller-arg placeholder substitution, and hygiene tags.
-// =============================================================================
-
-type MergeOffsets struct {
-    decl_off: UInt32
-    stmt_off: UInt32
-    expr_off: UInt32
-    type_off: UInt32
-    pat_off: UInt32
-    param_off: UInt32
-    tparam_off: UInt32
-    field_off: UInt32
-    var_off: UInt32
-    arg_off: UInt32
-    case_off: UInt32
-    attr_off: UInt32
-    where_off: UInt32
-    bound_off: UInt32
-    assoc_off: UInt32
-    imp_off: UInt32
-    asm_off: UInt32
-    cap_off: UInt32
-    vpat_off: UInt32
-    mparam_off: UInt32
-    str_off: UInt32
-}
-
-function sh_idx(v: UInt32, off: UInt32): UInt32 {
-    if (v == tmz_front.ast.NO_IDX) { return tmz_front.ast.NO_IDX; }
-    return v + off;
-}
-
-function sh_range(r: tmz_front.ast.IdxRange, off: UInt32): tmz_front.ast.IdxRange {
-    if (r.count == 0u32) { return tmz_front.ast.IdxRange.empty(); }
-    return tmz_front.ast.IdxRange(start: r.start + off, count: r.count);
-}
-
-function copy_idx_pool_shifted(
-    alloc: mem.Allocator,
-    dst: *tmz_front.ast.FileAst,
-    src: *const tmz_front.ast.FileAst,
-    r: tmz_front.ast.IdxRange,
-    elem_off: UInt32,
-): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
-    if (r.count == 0u32) { return .Ok(tmz_front.ast.IdxRange.empty()); }
-    const start = UInt32.truncate(value: dst.idx_pool.len());
-    const sl = src.idx_slice(r: r);
-    var i = 0usize;
-    for (i < len(value: sl)) {
-        const v = sl[i];
-        const nv = if (elem_off == 0u32 || v == tmz_front.ast.NO_IDX) { v } else { v + elem_off };
-        _ = dst.idx_pool.push(alloc: alloc, value: nv)?;
-        i++;
-    }
-    return .Ok(tmz_front.ast.IdxRange(start: start, count: r.count));
-}
-
-function lookup_uarg(subs: []const UserArgSub, name: UInt32): option.Option<UInt32> {
-    var i = 0usize;
-    for (i < len(value: subs)) {
-        if (subs[i].placeholder_str_id == name) { return .Some(subs[i].orig_expr); }
-        i++;
-    }
-    return .None;
-}
-
-function lookup_ublk(subs: []const UserBlkSub, name: UInt32): option.Option<UInt32> {
-    var i = 0usize;
-    for (i < len(value: subs)) {
-        if (subs[i].placeholder_str_id == name) { return .Some(subs[i].orig_stmt); }
-        i++;
-    }
-    return .None;
-}
-
-function lookup_is_hyg(hyg_names: []const UInt32, name: UInt32): Bool {
-    var i = 0usize;
-    for (i < len(value: hyg_names)) {
-        if (hyg_names[i] == name) { return true; }
-        i++;
-    }
-    return false;
-}
-
-function remap_stmt_or_ublk(
-    src: *const tmz_front.ast.FileAst,
-    sid: UInt32,
-    stmt_off: UInt32,
-    ublks: []const UserBlkSub,
-): UInt32 {
-    if (sid == tmz_front.ast.NO_IDX) { return tmz_front.ast.NO_IDX; }
-    if (USize(value: sid) < src.stmts.len()) {
-        if let .ExprStmt(expr: ex) = src.stmts.as_slice()[USize(value: sid)].kind {
-            if (ex != tmz_front.ast.NO_IDX && USize(value: ex) < src.exprs.len()) {
-                if let .Ident(name: nm) = src.exprs.as_slice()[USize(value: ex)].kind {
-                    if let .Some(orig_blk) = lookup_ublk(subs: ublks, name: nm) {
-                        return orig_blk;
-                    }
-                }
-            }
-        }
-        // Also unwrap single-statement `{ $blk }` placeholder if emitted inside `if (c) $blk`
-        if let .Block(stmts: sr) = src.stmts.as_slice()[USize(value: sid)].kind {
-            if (sr.count == 1u32) {
-                const inner = src.idx_slice(r: sr)[0usize];
-                if (inner != tmz_front.ast.NO_IDX && USize(value: inner) < src.stmts.len()) {
-                    if let .ExprStmt(expr: ex) = src.stmts.as_slice()[USize(value: inner)].kind {
-                        if (ex != tmz_front.ast.NO_IDX && USize(value: ex) < src.exprs.len()) {
-                            if let .Ident(name: nm) = src.exprs.as_slice()[USize(value: ex)].kind {
-                                if let .Some(orig_blk) = lookup_ublk(subs: ublks, name: nm) {
-                                    return orig_blk;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return sid + stmt_off;
-}
-
-function stamp_expn_span(sp: tmz_core.source.Span, expn_id: UInt32, fallback: tmz_core.source.Span): tmz_core.source.Span {
-    if (expn_id != tmz_core.source.NO_EXPANSION) {
-        return tmz_core.source.Span.expanded(expn_id: expn_id, start: sp.start(), end: sp.end());
-    }
-    return fallback;
-}
-
-function merge_file_ast(
-    alloc: mem.Allocator,
-    dst: *tmz_front.ast.FileAst,
-    origin_mods: *collections.Vec<UInt32>,
-    is_hyg_locals: *collections.Vec<Bool>,
-    type_origin_mods: *collections.Vec<UInt32>,
-    pat_origin_mods: *collections.Vec<UInt32>,
-    stmt_origin_mods: *collections.Vec<UInt32>,
-    hyg_names: []const UInt32,
-    src: *const tmz_front.ast.FileAst,
-    def_mod: UInt32,
-    expn_id: UInt32,
-    call_span: tmz_core.source.Span,
-    uargs: []const UserArgSub,
-    ublks: []const UserBlkSub,
-): result.Result<MergeOffsets, mem.AllocError> {
-    const off = MergeOffsets(
-        decl_off: UInt32.truncate(value: dst.decls.len()),
-        stmt_off: UInt32.truncate(value: dst.stmts.len()),
-        expr_off: UInt32.truncate(value: dst.exprs.len()),
-        type_off: UInt32.truncate(value: dst.types.len()),
-        pat_off: UInt32.truncate(value: dst.pats.len()),
-        param_off: UInt32.truncate(value: dst.params.len()),
-        tparam_off: UInt32.truncate(value: dst.type_params.len()),
-        field_off: UInt32.truncate(value: dst.fields.len()),
-        var_off: UInt32.truncate(value: dst.variants.len()),
-        arg_off: UInt32.truncate(value: dst.args.len()),
-        case_off: UInt32.truncate(value: dst.cases.len()),
-        attr_off: UInt32.truncate(value: dst.attrs.len()),
-        where_off: UInt32.truncate(value: dst.where_preds.len()),
-        bound_off: UInt32.truncate(value: dst.trait_bounds.len()),
-        assoc_off: UInt32.truncate(value: dst.assoc_bindings.len()),
-        imp_off: UInt32.truncate(value: dst.import_items.len()),
-        asm_off: UInt32.truncate(value: dst.asm_items.len()),
-        cap_off: UInt32.truncate(value: dst.captures.len()),
-        vpat_off: UInt32.truncate(value: dst.vpat_args.len()),
-        mparam_off: UInt32.truncate(value: dst.macro_params.len()),
-        str_off: UInt32.truncate(value: dst.str_pool.len()),
-    );
-
-    // 1. str_pool
-    _ = dst.str_pool.extend_from_slice(alloc: alloc, slice: src.str_pool.as_slice())?;
-
-    // 2. Simple auxiliary tables
-    var i = 0usize;
-    for (i < src.params.len()) {
-        var p = src.params.as_slice()[i]; p.span = stamp_expn_span(sp: p.span, expn_id: expn_id, fallback: call_span);
-        p.ty = sh_idx(v: p.ty, off: off.type_off); _ = dst.params.push(alloc: alloc, value: p)?; i++;
-    }
-    for (i = 0usize; i < src.type_params.len(); i++) {
-        var tp = src.type_params.as_slice()[i]; tp.span = stamp_expn_span(sp: tp.span, expn_id: expn_id, fallback: call_span);
-        tp.const_type = sh_idx(v: tp.const_type, off: off.type_off); tp.default_ty = sh_idx(v: tp.default_ty, off: off.type_off);
-        tp.bounds = sh_range(r: tp.bounds, off: off.bound_off); _ = dst.type_params.push(alloc: alloc, value: tp)?;
-    }
-    for (i = 0usize; i < src.fields.len(); i++) {
-        var f = src.fields.as_slice()[i]; f.span = stamp_expn_span(sp: f.span, expn_id: expn_id, fallback: call_span);
-        f.ty = sh_idx(v: f.ty, off: off.type_off); _ = dst.fields.push(alloc: alloc, value: f)?;
-    }
-    for (i = 0usize; i < src.variants.len(); i++) {
-        var v = src.variants.as_slice()[i]; v.span = stamp_expn_span(sp: v.span, expn_id: expn_id, fallback: call_span);
-        v.params = sh_range(r: v.params, off: off.param_off); _ = dst.variants.push(alloc: alloc, value: v)?;
-    }
-    for (i = 0usize; i < src.args.len(); i++) {
-        var a = src.args.as_slice()[i]; a.span = stamp_expn_span(sp: a.span, expn_id: expn_id, fallback: call_span);
-        a.value = remap_expr_or_uarg(src: src, eidx: a.value, expr_off: off.expr_off, uargs: uargs); _ = dst.args.push(alloc: alloc, value: a)?;
-    }
-    for (i = 0usize; i < src.attrs.len(); i++) {
-        var a = src.attrs.as_slice()[i]; a.span = stamp_expn_span(sp: a.span, expn_id: expn_id, fallback: call_span);
-        a.arg = remap_expr_or_uarg(src: src, eidx: a.arg, expr_off: off.expr_off, uargs: uargs); _ = dst.attrs.push(alloc: alloc, value: a)?;
-    }
-    for (i = 0usize; i < src.where_preds.len(); i++) {
-        var w = src.where_preds.as_slice()[i]; w.span = stamp_expn_span(sp: w.span, expn_id: expn_id, fallback: call_span);
-        w.bounds = sh_range(r: w.bounds, off: off.bound_off); _ = dst.where_preds.push(alloc: alloc, value: w)?;
-    }
-    for (i = 0usize; i < src.trait_bounds.len(); i++) {
-        var b = src.trait_bounds.as_slice()[i];
-        b.span = stamp_expn_span(sp: b.span, expn_id: expn_id, fallback: call_span);
-        b.ty = sh_idx(v: b.ty, off: off.type_off);
-        _ = dst.trait_bounds.push(alloc: alloc, value: b)?;
-    }
-    for (i = 0usize; i < src.assoc_bindings.len(); i++) {
-        var ab = src.assoc_bindings.as_slice()[i];
-        ab.span = stamp_expn_span(sp: ab.span, expn_id: expn_id, fallback: call_span);
-        ab.ty = sh_idx(v: ab.ty, off: off.type_off);
-        _ = dst.assoc_bindings.push(alloc: alloc, value: ab)?;
-    }
-    for (i = 0usize; i < src.import_items.len(); i++) {
-        var ii = src.import_items.as_slice()[i];
-        ii.span = stamp_expn_span(sp: ii.span, expn_id: expn_id, fallback: call_span);
-        _ = dst.import_items.push(alloc: alloc, value: ii)?;
-    }
-    for (i = 0usize; i < src.asm_items.len(); i++) {
-        var ai = src.asm_items.as_slice()[i];
-        ai.span = stamp_expn_span(sp: ai.span, expn_id: expn_id, fallback: call_span);
-        ai.params = sh_range(r: ai.params, off: off.param_off);
-        ai.ret_type = sh_idx(v: ai.ret_type, off: off.type_off);
-        _ = dst.asm_items.push(alloc: alloc, value: ai)?;
-    }
-    for (i = 0usize; i < src.captures.len(); i++) {
-        var c = src.captures.as_slice()[i];
-        c.span = stamp_expn_span(sp: c.span, expn_id: expn_id, fallback: call_span);
-        _ = dst.captures.push(alloc: alloc, value: c)?;
-    }
-    for (i = 0usize; i < src.vpat_args.len(); i++) {
-        var vp = src.vpat_args.as_slice()[i];
-        vp.span = stamp_expn_span(sp: vp.span, expn_id: expn_id, fallback: call_span);
-        vp.pat = sh_idx(v: vp.pat, off: off.pat_off);
-        _ = dst.vpat_args.push(alloc: alloc, value: vp)?;
-    }
-    _ = dst.macro_params.extend_from_slice(alloc: alloc, slice: src.macro_params.as_slice())?;
-
-    // 3. SwitchCases
-    i = 0usize;
-    for (i < src.cases.len()) {
-        var c = src.cases.as_slice()[i];
-        c.span = stamp_expn_span(sp: c.span, expn_id: expn_id, fallback: call_span);
-        c.pats = copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: c.pats, elem_off: off.pat_off)?;
-        c.guard = remap_expr_or_uarg(src: src, eidx: c.guard, expr_off: off.expr_off, uargs: uargs);
-        c.body_stmts = copy_stmt_idx_pool(alloc: alloc, dst: dst, src: src, r: c.body_stmts, stmt_off: off.stmt_off, ublks: ublks)?;
-        c.body_expr = remap_expr_or_uarg(src: src, eidx: c.body_expr, expr_off: off.expr_off, uargs: uargs);
-        c.body_decls = copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: c.body_decls, elem_off: off.decl_off)?;
-        _ = dst.cases.push(alloc: alloc, value: c)?;
-        i++;
-    }
-
-    // 4. Patterns
-    i = 0usize;
-    for (i < src.pats.len()) {
-        const p = src.pats.as_slice()[i];
-        const nk: tmz_front.ast.PatKind = switch (p.kind) {
-            case .StringLit(bytes: sr): .StringLit(bytes: sh_range(r: sr, off: off.str_off))
-            case .Variant(path: pr, type_args: tar, leading_dot: ld, args: ar): .Variant(
-                path: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: pr, elem_off: 0u32)?,
-                type_args: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: tar, elem_off: off.type_off)?,
-                leading_dot: ld,
-                args: sh_range(r: ar, off: off.vpat_off),
-            )
-            case .Tuple(elems: er): .Tuple(elems: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: er, elem_off: off.pat_off)?)
-            case .Slice(elems: er, rest_pos: rp, rest_name: rn): .Slice(
-                elems: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: er, elem_off: off.pat_off)?,
-                rest_pos: rp, rest_name: rn,
-            )
-            default: p.kind
-        };
-        _ = dst.pats.push(alloc: alloc, value: tmz_front.ast.Pat(span: stamp_expn_span(sp: p.span, expn_id: expn_id, fallback: call_span), kind: nk))?;
-        _ = pat_origin_mods.push(alloc: alloc, value: def_mod)?;
-        i++;
-    }
-
-    // 5. TypeExprs
-    i = 0usize;
-    for (i < src.types.len()) {
-        const t = src.types.as_slice()[i];
-        const nk: tmz_front.ast.TypeExprKind = switch (t.kind) {
-            case .Named(path: pr, type_args: tar, assoc_bindings: abr): .Named(
-                path: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: pr, elem_off: 0u32)?,
-                type_args: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: tar, elem_off: off.type_off)?,
-                assoc_bindings: sh_range(r: abr, off: off.assoc_off),
-            )
-            case .Slice(elem: e, is_const: ic): .Slice(elem: sh_idx(v: e, off: off.type_off), is_const: ic)
-            case .Array(len_expr: le, elem: e): .Array(len_expr: remap_expr_or_uarg(src: src, eidx: le, expr_off: off.expr_off, uargs: uargs), elem: sh_idx(v: e, off: off.type_off))
-            case .Pointer(elem: e, is_const: ic): .Pointer(elem: sh_idx(v: e, off: off.type_off), is_const: ic)
-            case .MultiPointer(elem: e, is_const: ic): .MultiPointer(elem: sh_idx(v: e, off: off.type_off), is_const: ic)
-            case .DynTrait(inner: inn): .DynTrait(inner: sh_idx(v: inn, off: off.type_off))
-            case .Func(params: pr, ret: r): .Func(params: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: pr, elem_off: off.type_off)?, ret: sh_idx(v: r, off: off.type_off))
-            case .Tuple(elems: er): .Tuple(elems: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: er, elem_off: off.type_off)?)
-            case .Struct(fields: fr): .Struct(fields: sh_range(r: fr, off: off.field_off))
-            case .Enum(variants: vr): .Enum(variants: sh_range(r: vr, off: off.var_off))
-            case .Capturing(base: b, caps: cr): .Capturing(base: sh_idx(v: b, off: off.type_off), caps: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: cr, elem_off: 0u32)?)
-            case .ConstArg(expr: e): .ConstArg(expr: remap_expr_or_uarg(src: src, eidx: e, expr_off: off.expr_off, uargs: uargs))
-            case .Bad: .Bad
-        };
-        _ = dst.types.push(alloc: alloc, value: tmz_front.ast.TypeExpr(span: stamp_expn_span(sp: t.span, expn_id: expn_id, fallback: call_span), kind: nk))?;
-        _ = type_origin_mods.push(alloc: alloc, value: def_mod)?;
-        i++;
-    }
-
-    // 6. Exprs (also populate `origin_mods` with `def_mod`!)
-    i = 0usize;
-    for (i < src.exprs.len()) {
-        const e = src.exprs.as_slice()[i];
-        const nk: tmz_front.ast.ExprKind = switch (e.kind) {
-            case .StringLit(bytes: sr): .StringLit(bytes: sh_range(r: sr, off: off.str_off))
-            case .Paren(inner: inn): .Paren(inner: remap_expr_or_uarg(src: src, eidx: inn, expr_off: off.expr_off, uargs: uargs))
-            case .Tuple(elems: er): .Tuple(elems: copy_expr_idx_pool(alloc: alloc, dst: dst, src: src, r: er, expr_off: off.expr_off, uargs: uargs)?)
-            case .Unary(op: op, operand: opnd): .Unary(op: op, operand: remap_expr_or_uarg(src: src, eidx: opnd, expr_off: off.expr_off, uargs: uargs))
-            case .Binary(op: op, left: l, right: r): .Binary(op: op, left: remap_expr_or_uarg(src: src, eidx: l, expr_off: off.expr_off, uargs: uargs), right: remap_expr_or_uarg(src: src, eidx: r, expr_off: off.expr_off, uargs: uargs))
-            case .Selector(base: b, member: m, tuple_idx: ti): .Selector(base: remap_expr_or_uarg(src: src, eidx: b, expr_off: off.expr_off, uargs: uargs), member: m, tuple_idx: ti)
-            case .Deref(operand: opnd): .Deref(operand: remap_expr_or_uarg(src: src, eidx: opnd, expr_off: off.expr_off, uargs: uargs))
-            case .Try(operand: opnd): .Try(operand: remap_expr_or_uarg(src: src, eidx: opnd, expr_off: off.expr_off, uargs: uargs))
-            case .Index(base: b, index: idx): .Index(base: remap_expr_or_uarg(src: src, eidx: b, expr_off: off.expr_off, uargs: uargs), index: remap_expr_or_uarg(src: src, eidx: idx, expr_off: off.expr_off, uargs: uargs))
-            case .Slice(base: b, low: lo, high: hi): .Slice(base: remap_expr_or_uarg(src: src, eidx: b, expr_off: off.expr_off, uargs: uargs), low: remap_expr_or_uarg(src: src, eidx: lo, expr_off: off.expr_off, uargs: uargs), high: remap_expr_or_uarg(src: src, eidx: hi, expr_off: off.expr_off, uargs: uargs))
-            case .TypeInst(base: b, type_args: tar): .TypeInst(base: remap_expr_or_uarg(src: src, eidx: b, expr_off: off.expr_off, uargs: uargs), type_args: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: tar, elem_off: off.type_off)?)
-            case .Call(callee: c, type_args: tar, args: ar): .Call(callee: remap_expr_or_uarg(src: src, eidx: c, expr_off: off.expr_off, uargs: uargs), type_args: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: tar, elem_off: off.type_off)?, args: sh_range(r: ar, off: off.arg_off))
-            case .ArrayLit(arr_ty: at, elems: er): .ArrayLit(arr_ty: sh_idx(v: at, off: off.type_off), elems: copy_expr_idx_pool(alloc: alloc, dst: dst, src: src, r: er, expr_off: off.expr_off, uargs: uargs)?)
-            case .FuncLit(captures: cr, params: pr, ret: r, body: b): .FuncLit(captures: sh_range(r: cr, off: off.cap_off), params: sh_range(r: pr, off: off.param_off), ret: sh_idx(v: r, off: off.type_off), body: sh_idx(v: b, off: off.stmt_off))
-            case .IfExpr(pat: pt, cond: c, then_blk: tb, else_expr: ee): .IfExpr(pat: sh_idx(v: pt, off: off.pat_off), cond: remap_expr_or_uarg(src: src, eidx: c, expr_off: off.expr_off, uargs: uargs), then_blk: sh_idx(v: tb, off: off.stmt_off), else_expr: remap_expr_or_uarg(src: src, eidx: ee, expr_off: off.expr_off, uargs: uargs))
-            case .SwitchExpr(target: t, cases: cr): .SwitchExpr(target: remap_expr_or_uarg(src: src, eidx: t, expr_off: off.expr_off, uargs: uargs), cases: sh_range(r: cr, off: off.case_off))
-            case .LabeledBlock(label: l, body: b): .LabeledBlock(label: l, body: sh_idx(v: b, off: off.stmt_off))
-            case .LoopExpr(loop_stmt: ls): .LoopExpr(loop_stmt: sh_idx(v: ls, off: off.stmt_off))
-            case .IsExpr(expr: ex, pat: pt, guard: g): .IsExpr(expr: remap_expr_or_uarg(src: src, eidx: ex, expr_off: off.expr_off, uargs: uargs), pat: sh_idx(v: pt, off: off.pat_off), guard: remap_expr_or_uarg(src: src, eidx: g, expr_off: off.expr_off, uargs: uargs))
-            case .MacroCall(callee: c, args: ar, binders: br, body: b): .MacroCall(callee: remap_expr_or_uarg(src: src, eidx: c, expr_off: off.expr_off, uargs: uargs), args: sh_range(r: ar, off: off.arg_off), binders: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: br, elem_off: 0u32)?, body: sh_idx(v: b, off: off.stmt_off))
-            case .Quote(kind_name: qk, raw_bytes: rb): .Quote(kind_name: qk, raw_bytes: sh_range(r: rb, off: off.str_off))
-            default: e.kind
-        };
-        _ = dst.exprs.push(alloc: alloc, value: tmz_front.ast.Expr(span: stamp_expn_span(sp: e.span, expn_id: expn_id, fallback: call_span), kind: nk))?;
-        _ = origin_mods.push(alloc: alloc, value: def_mod)?;
-        const is_hl = switch (nk) {
-            case .Ident(name: nm): lookup_is_hyg(hyg_names: hyg_names, name: nm)
-            default: false
-        };
-        _ = is_hyg_locals.push(alloc: alloc, value: is_hl)?;
-        i++;
-    }
-
-    // 7. Stmts
-    i = 0usize;
-    for (i < src.stmts.len()) {
-        const s = src.stmts.as_slice()[i];
-        const nk: tmz_front.ast.StmtKind = switch (s.kind) {
-            case .Block(stmts: sr): .Block(stmts: copy_stmt_idx_pool(alloc: alloc, dst: dst, src: src, r: sr, stmt_off: off.stmt_off, ublks: ublks)?)
-            case .VarDecl(name: nm, pat: pt, ty: ty, init: ini, is_meta: im): .VarDecl(name: nm, pat: sh_idx(v: pt, off: off.pat_off), ty: sh_idx(v: ty, off: off.type_off), init: remap_expr_or_uarg(src: src, eidx: ini, expr_off: off.expr_off, uargs: uargs), is_meta: im)
-            case .ConstDecl(name: nm, pat: pt, ty: ty, init: ini, is_meta: im): .ConstDecl(name: nm, pat: sh_idx(v: pt, off: off.pat_off), ty: sh_idx(v: ty, off: off.type_off), init: remap_expr_or_uarg(src: src, eidx: ini, expr_off: off.expr_off, uargs: uargs), is_meta: im)
-            case .Return(value: v): .Return(value: remap_expr_or_uarg(src: src, eidx: v, expr_off: off.expr_off, uargs: uargs))
-            case .If(pat: pt, cond: c, then_blk: tb, else_stmt: eb): .If(pat: sh_idx(v: pt, off: off.pat_off), cond: remap_expr_or_uarg(src: src, eidx: c, expr_off: off.expr_off, uargs: uargs), then_blk: remap_stmt_or_ublk(src: src, sid: tb, stmt_off: off.stmt_off, ublks: ublks), else_stmt: remap_stmt_or_ublk(src: src, sid: eb, stmt_off: off.stmt_off, ublks: ublks))
-            case .For(label: l, init: ini, cond: c, post: p, body: b): .For(label: l, init: sh_idx(v: ini, off: off.stmt_off), cond: remap_expr_or_uarg(src: src, eidx: c, expr_off: off.expr_off, uargs: uargs), post: sh_idx(v: p, off: off.stmt_off), body: remap_stmt_or_ublk(src: src, sid: b, stmt_off: off.stmt_off, ublks: ublks))
-            case .ForIn(label: l, var_name: vn, iter: it, body: b): .ForIn(label: l, var_name: vn, iter: remap_expr_or_uarg(src: src, eidx: it, expr_off: off.expr_off, uargs: uargs), body: remap_stmt_or_ublk(src: src, sid: b, stmt_off: off.stmt_off, ublks: ublks))
-            case .WhileLet(label: l, pat: pt, expr: ex, body: b): .WhileLet(label: l, pat: sh_idx(v: pt, off: off.pat_off), expr: remap_expr_or_uarg(src: src, eidx: ex, expr_off: off.expr_off, uargs: uargs), body: remap_stmt_or_ublk(src: src, sid: b, stmt_off: off.stmt_off, ublks: ublks))
-            case .Break(label: l, explicit_label: el, value: v): .Break(label: l, explicit_label: el, value: remap_expr_or_uarg(src: src, eidx: v, expr_off: off.expr_off, uargs: uargs))
-            case .Continue(label: l): .Continue(label: l)
-            case .Defer(is_err: ie, body: b): .Defer(is_err: ie, body: remap_stmt_or_ublk(src: src, sid: b, stmt_off: off.stmt_off, ublks: ublks))
-            case .Switch(target: t, cases: cr): .Switch(target: remap_expr_or_uarg(src: src, eidx: t, expr_off: off.expr_off, uargs: uargs), cases: sh_range(r: cr, off: off.case_off))
-            case .Assign(op: op, target: t, value: v): .Assign(op: op, target: remap_expr_or_uarg(src: src, eidx: t, expr_off: off.expr_off, uargs: uargs), value: remap_expr_or_uarg(src: src, eidx: v, expr_off: off.expr_off, uargs: uargs))
-            case .IncDec(is_inc: ii, target: t): .IncDec(is_inc: ii, target: remap_expr_or_uarg(src: src, eidx: t, expr_off: off.expr_off, uargs: uargs))
-            case .ExprStmt(expr: ex): .ExprStmt(expr: remap_expr_or_uarg(src: src, eidx: ex, expr_off: off.expr_off, uargs: uargs))
-            case .StaticIf(cond: c, then_blk: tb, else_stmt: eb): .StaticIf(cond: remap_expr_or_uarg(src: src, eidx: c, expr_off: off.expr_off, uargs: uargs), then_blk: sh_idx(v: tb, off: off.stmt_off), else_stmt: sh_idx(v: eb, off: off.stmt_off))
-            case .StaticFor(var_name: vn, iter: it, body: b): .StaticFor(var_name: vn, iter: remap_expr_or_uarg(src: src, eidx: it, expr_off: off.expr_off, uargs: uargs), body: sh_idx(v: b, off: off.stmt_off))
-            case .StaticSwitch(target: t, cases: cr): .StaticSwitch(target: remap_expr_or_uarg(src: src, eidx: t, expr_off: off.expr_off, uargs: uargs), cases: sh_range(r: cr, off: off.case_off))
-            default: s.kind
-        };
-        _ = dst.stmts.push(alloc: alloc, value: tmz_front.ast.Stmt(span: stamp_expn_span(sp: s.span, expn_id: expn_id, fallback: call_span), kind: nk))?;
-        _ = stmt_origin_mods.push(alloc: alloc, value: def_mod)?;
-        i++;
-    }
-
-    // 8. Decls
-    i = 0usize;
-    for (i < src.decls.len()) {
-        const d = src.decls.as_slice()[i];
-        const nk: tmz_front.ast.DeclKind = switch (d.kind) {
-            case .Import(vis: v, path: pr, alias: al, items: ir): .Import(vis: v, path: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: pr, elem_off: 0u32)?, alias: al, items: sh_range(r: ir, off: off.imp_off))
-            case .ImportAsm(path_bytes: pb, alias: al, items: ir): .ImportAsm(path_bytes: sh_range(r: pb, off: off.str_off), alias: al, items: sh_range(r: ir, off: off.asm_off))
-            case .Function(vis: v, is_const: ic, extern_abi: ea, is_variadic: iv, name: nm, type_params: tpr, params: pr, ret_type: rt, where_preds: wp, body: b): .Function(
-                vis: v, is_const: ic, extern_abi: ea, is_variadic: iv, name: nm,
-                type_params: sh_range(r: tpr, off: off.tparam_off), params: sh_range(r: pr, off: off.param_off),
-                ret_type: sh_idx(v: rt, off: off.type_off), where_preds: sh_range(r: wp, off: off.where_off), body: sh_idx(v: b, off: off.stmt_off),
-            )
-            case .TypeDecl(vis: v, name: nm, type_params: tpr, body: b): .TypeDecl(vis: v, name: nm, type_params: sh_range(r: tpr, off: off.tparam_off), body: sh_idx(v: b, off: off.type_off))
-            case .TraitDecl(vis: v, name: nm, type_params: tpr, supers: sr, where_preds: wp, items: ir): .TraitDecl(vis: v, name: nm, type_params: sh_range(r: tpr, off: off.tparam_off), supers: sh_range(r: sr, off: off.bound_off), where_preds: sh_range(r: wp, off: off.where_off), items: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: ir, elem_off: off.decl_off)?)
-            case .AssocType(name: nm, target_ty: tt): .AssocType(name: nm, target_ty: sh_idx(v: tt, off: off.type_off))
-            case .Implement(type_params: tpr, target_a: ta, target_b: tb, where_preds: wp, items: ir): .Implement(type_params: sh_range(r: tpr, off: off.tparam_off), target_a: sh_idx(v: ta, off: off.type_off), target_b: sh_idx(v: tb, off: off.type_off), where_preds: sh_range(r: wp, off: off.where_off), items: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: ir, elem_off: off.decl_off)?)
-            case .Var(vis: v, name: nm, ty: ty, init: ini): .Var(vis: v, name: nm, ty: sh_idx(v: ty, off: off.type_off), init: remap_expr_or_uarg(src: src, eidx: ini, expr_off: off.expr_off, uargs: uargs))
-            case .Const(vis: v, name: nm, ty: ty, init: ini): .Const(vis: v, name: nm, ty: sh_idx(v: ty, off: off.type_off), init: remap_expr_or_uarg(src: src, eidx: ini, expr_off: off.expr_off, uargs: uargs))
-            case .StaticIf(cond: c, then_decls: td, else_decls: ed): .StaticIf(cond: remap_expr_or_uarg(src: src, eidx: c, expr_off: off.expr_off, uargs: uargs), then_decls: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: td, elem_off: off.decl_off)?, else_decls: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: ed, elem_off: off.decl_off)?)
-            case .StaticFor(var_name: vn, iter: it, body_decls: bd): .StaticFor(var_name: vn, iter: remap_expr_or_uarg(src: src, eidx: it, expr_off: off.expr_off, uargs: uargs), body_decls: copy_idx_pool_shifted(alloc: alloc, dst: dst, src: src, r: bd, elem_off: off.decl_off)?)
-            case .StaticSwitch(target: t, cases: cr): .StaticSwitch(target: remap_expr_or_uarg(src: src, eidx: t, expr_off: off.expr_off, uargs: uargs), cases: sh_range(r: cr, off: off.case_off))
-            case .Macro(vis: v, name: nm, params: pr, binder_params: bpr, block_param: bp, body: b): .Macro(vis: v, name: nm, params: sh_range(r: pr, off: off.mparam_off), binder_params: sh_range(r: bpr, off: off.mparam_off), block_param: sh_idx(v: bp, off: off.mparam_off), body: sh_idx(v: b, off: off.stmt_off))
-            case .MacroCall(expr: ex): .MacroCall(expr: remap_expr_or_uarg(src: src, eidx: ex, expr_off: off.expr_off, uargs: uargs))
-            case .Bad: .Bad
-        };
-        _ = dst.decls.push(alloc: alloc, value: tmz_front.ast.Decl(span: stamp_expn_span(sp: d.span, expn_id: expn_id, fallback: call_span), attrs: sh_range(r: d.attrs, off: off.attr_off), kind: nk))?;
-        i++;
-    }
-
-    // 9. Deep-clone repeated `$arg` expression references so merged AST remains a strict tree (no DAG aliasing).
-    if (len(value: uargs) > 0usize) {
-        var seen_uarg = collections.vec_empty<Bool>();
-        defer seen_uarg.deinit(alloc: alloc);
-        _ = seen_uarg.resize(alloc: alloc, new_len: len(value: uargs), fill: false)?;
-        const end_expr = dst.exprs.len();
-        var ei = USize(value: off.expr_off);
-        for (ei < end_expr) {
-            const ek = dst.exprs.as_slice()[ei].kind;
-            switch (ek) {
-                case .Binary(op: op, left: l, right: r): {
-                    const nl = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: l)?;
-                    const nr = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: r)?;
-                    if (nl != l || nr != r) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Binary(op: op, left: nl, right: nr); }
-                    }
-                }
-                case .Unary(op: op, operand: opnd): {
-                    const no = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: opnd)?;
-                    if (no != opnd) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Unary(op: op, operand: no); }
-                    }
-                }
-                case .Paren(inner: inn): {
-                    const ni = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: inn)?;
-                    if (ni != inn) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Paren(inner: ni); }
-                    }
-                }
-                case .Deref(operand: opnd): {
-                    const no = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: opnd)?;
-                    if (no != opnd) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Deref(operand: no); }
-                    }
-                }
-                case .Selector(base: b, member: m, tuple_idx: ti): {
-                    const nb = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: b)?;
-                    if (nb != b) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Selector(base: nb, member: m, tuple_idx: ti); }
-                    }
-                }
-                case .Index(base: b, index: ix): {
-                    const nb = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: b)?;
-                    const nix = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: ix)?;
-                    if (nb != b || nix != ix) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Index(base: nb, index: nix); }
-                    }
-                }
-                case .IfExpr(pat: pt, cond: c, then_blk: tb, else_expr: ee): {
-                    const nc = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: c)?;
-                    const nee = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: ee)?;
-                    if (nc != c || nee != ee) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .IfExpr(pat: pt, cond: nc, then_blk: tb, else_expr: nee); }
-                    }
-                }
-                case .Slice(base: b, low: lo, high: hi): {
-                    const nb = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: b)?;
-                    const nlo = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: lo)?;
-                    const nhi = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: hi)?;
-                    if (nb != b || nlo != lo || nhi != hi) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Slice(base: nb, low: nlo, high: nhi); }
-                    }
-                }
-                case .Try(operand: opnd): {
-                    const no = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: opnd)?;
-                    if (no != opnd) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .Try(operand: no); }
-                    }
-                }
-                case .IsExpr(expr: ex, pat: pt, guard: g): {
-                    const nex = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: ex)?;
-                    const ng = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: g)?;
-                    if (nex != ex || ng != g) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .IsExpr(expr: nex, pat: pt, guard: ng); }
-                    }
-                }
-                case .SwitchExpr(target: tgt, cases: cr): {
-                    const nt = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: tgt)?;
-                    if (nt != tgt) {
-                        if let .Some(ep) = dst.exprs.get_mut_ptr(index: ei) { ep.kind = .SwitchExpr(target: nt, cases: cr); }
-                    }
-                }
-                case .Tuple(elems: er): {
-                    var ki = 0usize;
-                    for (ki < USize(value: er.count)) {
-                        const p_idx = USize(value: er.start) + ki;
-                        const old_e = dst.idx_pool.as_slice()[p_idx];
-                        const new_e = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: old_e)?;
-                        if (new_e != old_e) { _ = dst.idx_pool.set(index: p_idx, value: new_e); }
-                        ki++;
-                    }
-                }
-                case .ArrayLit(arr_ty: _, elems: er): {
-                    var ki = 0usize;
-                    for (ki < USize(value: er.count)) {
-                        const p_idx = USize(value: er.start) + ki;
-                        const old_e = dst.idx_pool.as_slice()[p_idx];
-                        const new_e = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: old_e)?;
-                        if (new_e != old_e) { _ = dst.idx_pool.set(index: p_idx, value: new_e); }
-                        ki++;
-                    }
-                }
-                default: {}
-            }
-            ei++;
-        }
-        const end_arg = dst.args.len();
-        var ai = USize(value: off.arg_off);
-        for (ai < end_arg) {
-            const av = dst.args.as_slice()[ai].value;
-            const nav = maybe_clone_repeated_uarg(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, uargs: uargs, seen: seen_uarg.as_mut_slice(), eidx: av)?;
-            if (nav != av) {
-                if let .Some(ap) = dst.args.get_mut_ptr(index: ai) { ap.value = nav; }
-            }
-            ai++;
-        }
-    }
-
-    return .Ok(off);
-}
-
-function maybe_clone_repeated_uarg(
-    alloc: mem.Allocator,
-    dst: *tmz_front.ast.FileAst,
-    origin_mods: *collections.Vec<UInt32>,
-    is_hyg_locals: *collections.Vec<Bool>,
-    uargs: []const UserArgSub,
-    seen: []Bool,
-    eidx: UInt32,
-): result.Result<UInt32, mem.AllocError> {
-    if (eidx == tmz_front.ast.NO_IDX) { return .Ok(eidx); }
-    var i = 0usize;
-    for (i < len(value: uargs)) {
-        if (uargs[i].orig_expr == eidx) {
-            if (!seen[i]) {
-                seen[i] = true;
-                return .Ok(eidx);
-            }
-            return clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: eidx);
-        }
-        i++;
-    }
-    return .Ok(eidx);
-}
-
-function clone_expr_tree(
-    alloc: mem.Allocator,
-    dst: *tmz_front.ast.FileAst,
-    origin_mods: *collections.Vec<UInt32>,
-    is_hyg_locals: *collections.Vec<Bool>,
-    eidx: UInt32,
-): result.Result<UInt32, mem.AllocError> {
-    if (eidx == tmz_front.ast.NO_IDX || USize(value: eidx) >= dst.exprs.len()) { return .Ok(eidx); }
-    const orig = dst.exprs.as_slice()[USize(value: eidx)];
-    const om = if (USize(value: eidx) < origin_mods.len()) { origin_mods.as_slice()[USize(value: eidx)] } else { symbols.NO_MOD };
-    const ihl = if (USize(value: eidx) < is_hyg_locals.len()) { is_hyg_locals.as_slice()[USize(value: eidx)] } else { false };
-    const nk: tmz_front.ast.ExprKind = switch (orig.kind) {
-        case .Paren(inner: inn): .Paren(inner: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: inn)?)
-        case .Unary(op: op, operand: opnd): .Unary(op: op, operand: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: opnd)?)
-        case .Binary(op: op, left: l, right: r): .Binary(op: op, left: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: l)?, right: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: r)?)
-        case .Selector(base: b, member: m, tuple_idx: ti): .Selector(base: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: b)?, member: m, tuple_idx: ti)
-        case .Deref(operand: opnd): .Deref(operand: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: opnd)?)
-        case .Try(operand: opnd): .Try(operand: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: opnd)?)
-        case .Index(base: b, index: ix): .Index(base: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: b)?, index: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: ix)?)
-        case .Slice(base: b, low: lo, high: hi): .Slice(base: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: b)?, low: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: lo)?, high: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: hi)?)
-        case .Tuple(elems: er): {
-            var elems = collections.vec_empty<UInt32>();
-            defer elems.deinit(alloc: alloc);
-            var ki = 0usize;
-            for (ki < USize(value: er.count)) {
-                const sub = dst.idx_pool.as_slice()[USize(value: er.start) + ki];
-                _ = elems.push(alloc: alloc, value: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: sub)?)?;
-                ki++;
-            }
-            const ps = UInt32.truncate(value: dst.idx_pool.len());
-            _ = dst.idx_pool.extend_from_slice(alloc: alloc, slice: elems.as_slice())?;
-            .Tuple(elems: tmz_front.ast.IdxRange(start: ps, count: UInt32.truncate(value: elems.len())))
-        }
-        case .ArrayLit(arr_ty: aty, elems: er): {
-            var elems = collections.vec_empty<UInt32>();
-            defer elems.deinit(alloc: alloc);
-            var ki = 0usize;
-            for (ki < USize(value: er.count)) {
-                const sub = dst.idx_pool.as_slice()[USize(value: er.start) + ki];
-                _ = elems.push(alloc: alloc, value: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: sub)?)?;
-                ki++;
-            }
-            const ps = UInt32.truncate(value: dst.idx_pool.len());
-            _ = dst.idx_pool.extend_from_slice(alloc: alloc, slice: elems.as_slice())?;
-            .ArrayLit(arr_ty: aty, elems: tmz_front.ast.IdxRange(start: ps, count: UInt32.truncate(value: elems.len())))
-        }
-        case .TypeInst(base: b, type_args: tar): .TypeInst(base: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: b)?, type_args: tar)
-        case .IsExpr(expr: ex, pat: pt, guard: g): .IsExpr(expr: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: ex)?, pat: pt, guard: clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: g)?)
-        case .Call(callee: c, type_args: tar, args: ar): {
-            const nc = clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: c)?;
-            var new_args = collections.vec_empty<tmz_front.ast.CallArg>();
-            defer new_args.deinit(alloc: alloc);
-            var ai = 0usize;
-            for (ai < USize(value: ar.count)) {
-                var ca = dst.args.as_slice()[USize(value: ar.start) + ai];
-                ca.value = clone_expr_tree(alloc: alloc, dst: dst, origin_mods: origin_mods, is_hyg_locals: is_hyg_locals, eidx: ca.value)?;
-                _ = new_args.push(alloc: alloc, value: ca)?;
-                ai++;
-            }
-            const astart = UInt32.truncate(value: dst.args.len());
-            _ = dst.args.extend_from_slice(alloc: alloc, slice: new_args.as_slice())?;
-            .Call(callee: nc, type_args: tar, args: tmz_front.ast.IdxRange(start: astart, count: UInt32.truncate(value: new_args.len())))
-        }
-        default: orig.kind
-    };
-    const new_idx = UInt32.truncate(value: dst.exprs.len());
-    _ = dst.exprs.push(alloc: alloc, value: tmz_front.ast.Expr(span: orig.span, kind: nk))?;
-    for (origin_mods.len() < USize(value: new_idx)) {
-        _ = origin_mods.push(alloc: alloc, value: symbols.NO_MOD)?;
-    }
-    _ = origin_mods.push(alloc: alloc, value: om)?;
-    for (is_hyg_locals.len() < USize(value: new_idx)) {
-        _ = is_hyg_locals.push(alloc: alloc, value: false)?;
-    }
-    _ = is_hyg_locals.push(alloc: alloc, value: ihl)?;
-    return .Ok(new_idx);
-}
-
-function remap_expr_or_uarg(
-    src: *const tmz_front.ast.FileAst,
-    eidx: UInt32,
-    expr_off: UInt32,
-    uargs: []const UserArgSub,
-): UInt32 {
-    if (eidx == tmz_front.ast.NO_IDX) { return tmz_front.ast.NO_IDX; }
-    if (USize(value: eidx) < src.exprs.len()) {
-        if let .Ident(name: nm) = src.exprs.as_slice()[USize(value: eidx)].kind {
-            if let .Some(orig) = lookup_uarg(subs: uargs, name: nm) {
-                return orig;
-            }
-        }
-    }
-    return eidx + expr_off;
-}
-
-function copy_expr_idx_pool(
-    alloc: mem.Allocator,
-    dst: *tmz_front.ast.FileAst,
-    src: *const tmz_front.ast.FileAst,
-    r: tmz_front.ast.IdxRange,
-    expr_off: UInt32,
-    uargs: []const UserArgSub,
-): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
-    if (r.count == 0u32) { return .Ok(tmz_front.ast.IdxRange.empty()); }
-    const start = UInt32.truncate(value: dst.idx_pool.len());
-    const sl = src.idx_slice(r: r);
-    var i = 0usize;
-    for (i < len(value: sl)) {
-        _ = dst.idx_pool.push(alloc: alloc, value: remap_expr_or_uarg(src: src, eidx: sl[i], expr_off: expr_off, uargs: uargs))?;
-        i++;
-    }
-    return .Ok(tmz_front.ast.IdxRange(start: start, count: r.count));
-}
-
-function copy_stmt_idx_pool(
-    alloc: mem.Allocator,
-    dst: *tmz_front.ast.FileAst,
-    src: *const tmz_front.ast.FileAst,
-    r: tmz_front.ast.IdxRange,
-    stmt_off: UInt32,
-    ublks: []const UserBlkSub,
-): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
-    if (r.count == 0u32) { return .Ok(tmz_front.ast.IdxRange.empty()); }
-    const start = UInt32.truncate(value: dst.idx_pool.len());
-    const sl = src.idx_slice(r: r);
-    var i = 0usize;
-    for (i < len(value: sl)) {
-        const sid = sl[i];
-        var mapped = sh_idx(v: sid, off: stmt_off);
-        if (sid != tmz_front.ast.NO_IDX && USize(value: sid) < src.stmts.len()) {
-            if let .ExprStmt(expr: ex) = src.stmts.as_slice()[USize(value: sid)].kind {
-                if (ex != tmz_front.ast.NO_IDX && USize(value: ex) < src.exprs.len()) {
-                    if let .Ident(name: nm) = src.exprs.as_slice()[USize(value: ex)].kind {
-                        if let .Some(orig_blk) = lookup_ublk(subs: ublks, name: nm) {
-                            mapped = orig_blk;
-                        }
-                    }
-                }
-            }
-        }
-        _ = dst.idx_pool.push(alloc: alloc, value: mapped)?;
-        i++;
-    }
-    return .Ok(tmz_front.ast.IdxRange(start: start, count: r.count));
-}
-
-// =============================================================================
-// Top-level Program Macro Expansion Driver
-// =============================================================================
-
-public function expand_program_macros(
-    alloc: mem.Allocator,
-    prog: *symbols.Program,
-    sm: *tmz_core.source.SourceMap,
-    mod_by_path: *const collections.HashMap<UInt32, UInt32>,
-    interner: *tmz_core.intern.Interner,
-    bag: *tmz_core.diag.Bag,
-): result.Result<Void, mem.AllocError> {
-    // 1. Collect all `DeclKind.Macro` definitions across all modules
-    var defs = collections.vec_empty<MacroDefEntry>();
-    defer defs.deinit(alloc: alloc);
-    var mi = 1usize;
-    for (mi < prog.modules.len()) {
-        const m = &prog.modules.as_slice()[mi];
-        if (m.has_ast) {
-            const tds = m.ast.idx_slice(r: m.ast.top_decls);
-            var di = 0usize;
-            for (di < len(value: tds)) {
-                const d = m.ast.decls.as_slice()[USize(value: tds[di])];
-                if let .Macro(vis: v, name: nm, params: _, binder_params: _, block_param: _, body: _) = d.kind {
-                    _ = defs.push(alloc: alloc, value: MacroDefEntry(
-                        mod_id: UInt32.truncate(value: mi), decl_idx: tds[di], name: nm, vis: v,
-                    ))?;
-                }
-                di++;
-            }
-        }
-        mi++;
-    }
-
-    if (defs.is_empty()) { return .Ok(()); }
-
-    var hyg_counter: UInt64 = 1u64;
-
-    // 2. Expand macros in every module (up to 4 rounds for nested macro calls)
-    mi = 1usize;
-    for (mi < prog.modules.len()) {
-        const caller_mod = UInt32.truncate(value: mi);
-        if (!prog.modules.as_slice()[mi].has_ast) { mi++; continue; }
-
-        // Build per-module import alias table: alias StrId -> target ModId, and direct imported items
-        var mod_aliases = collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4d414c533031u64);
-        defer mod_aliases.deinit(alloc: alloc);
-        var item_imports_mod = collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4d49544d3031u64);
-        defer item_imports_mod.deinit(alloc: alloc);
-        var item_imports_orig = collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4d4f52473031u64);
-        defer item_imports_orig.deinit(alloc: alloc);
-
-        build_module_import_maps(
-            alloc: alloc, prog: prog, mod_id: caller_mod, mod_by_path: mod_by_path, interner: interner,
-            mod_aliases: &mod_aliases, item_imports_mod: &item_imports_mod, item_imports_orig: &item_imports_orig,
-        )?;
-
-        var round = 0usize;
-        const max_rounds = 64usize;
-        for (round < max_rounds) {
-            var changed = false;
-
-            // 2a. Expand top-level `DeclKind.MacroCall`
-            var new_top = collections.vec_empty<UInt32>();
-            defer new_top.deinit(alloc: alloc);
-            const cur_top_r = prog.modules.as_slice()[mi].ast.top_decls;
-            var orig_top = collections.vec_empty<UInt32>();
-            defer orig_top.deinit(alloc: alloc);
-            _ = orig_top.extend_from_slice(alloc: alloc, slice: prog.modules.as_slice()[mi].ast.idx_slice(r: cur_top_r))?;
-
-            var ti = 0usize;
-            for (ti < orig_top.len()) {
-                const didx = orig_top.as_slice()[ti];
-                const d = prog.modules.as_slice()[mi].ast.decls.as_slice()[USize(value: didx)];
-                if let .MacroCall(expr: mcexpr) = d.kind {
-                    changed = true;
-                    const expanded_r = expand_macro_call_as_decls(
-                        alloc: alloc, prog: prog, sm: sm, defs: defs.as_slice(),
-                        caller_mod: caller_mod, call_expr: mcexpr,
-                        mod_aliases: &mod_aliases, item_imports_mod: &item_imports_mod, item_imports_orig: &item_imports_orig,
-                        interner: interner, bag: bag, hyg_counter: &hyg_counter,
-                    )?;
-                    if let .Some(mp) = prog.modules.get_mut_ptr(index: mi) {
-                        if (USize(value: mcexpr) < mp.ast.exprs.len()) {
-                            if let .Some(ep) = mp.ast.exprs.get_mut_ptr(index: USize(value: mcexpr)) {
-                                ep.kind = .Bad;
-                            }
-                        }
-                    }
-                    var ei = 0usize;
-                    for (ei < USize(value: expanded_r.count)) {
-                        const ed = prog.modules.as_slice()[mi].ast.idx_slice(r: expanded_r)[ei];
-                        const ed_decl = prog.modules.as_slice()[mi].ast.decls.as_slice()[USize(value: ed)];
-                        if let .Macro(vis: mv, name: mnm, params: _, binder_params: _, block_param: _, body: _) = ed_decl.kind {
-                            _ = defs.push(alloc: alloc, value: MacroDefEntry(
-                                mod_id: caller_mod, decl_idx: ed, name: mnm, vis: mv,
-                            ))?;
-                        }
-                        _ = new_top.push(alloc: alloc, value: ed)?;
-                        ei++;
-                    }
-                } else {
-                    _ = new_top.push(alloc: alloc, value: didx)?;
-                }
-                ti++;
-            }
-            if (changed) {
-                if let .Some(mp) = prog.modules.get_mut_ptr(index: mi) {
-                    const pstart = UInt32.truncate(value: mp.ast.idx_pool.len());
-                    _ = mp.ast.idx_pool.extend_from_slice(alloc: alloc, slice: new_top.as_slice())?;
-                    mp.ast.top_decls = tmz_front.ast.IdxRange(start: pstart, count: UInt32.truncate(value: new_top.len()));
-                }
-            }
-
-            // 2b. Expand all `ExprKind.MacroCall` inside this module (snapshot count before mutating)
-            const n_exprs = prog.modules.as_slice()[mi].ast.exprs.len();
-            var ei = 0usize;
-            for (ei < n_exprs) {
-                const ex = prog.modules.as_slice()[mi].ast.exprs.as_slice()[ei];
-                if (ex.kind is .MacroCall(_, _, _, _)) {
-                    const did_exp = expand_macro_call_expr_inplace(
-                        alloc: alloc, prog: prog, sm: sm, defs: defs.as_slice(),
-                        caller_mod: caller_mod, call_expr: UInt32.truncate(value: ei),
-                        mod_aliases: &mod_aliases, item_imports_mod: &item_imports_mod, item_imports_orig: &item_imports_orig,
-                        interner: interner, bag: bag, hyg_counter: &hyg_counter,
-                    )?;
-                    if (did_exp) { changed = true; }
-                }
-                ei++;
-            }
-
-            // Resize side tables to match expanded AST lengths
-            if let .Some(mp) = prog.modules.get_mut_ptr(index: mi) {
-                const new_n = mp.ast.exprs.len();
-                if (mp.expr_types.len() < new_n) {
-                    _ = mp.expr_types.resize(alloc: alloc, new_len: new_n, fill: types.TY_INVALID)?;
-                }
-                if (mp.expr_syms.len() < new_n) {
-                    _ = mp.expr_syms.resize(alloc: alloc, new_len: new_n, fill: symbols.NO_SYM)?;
-                }
-                if (mp.expr_origin_mods.len() < new_n) {
-                    _ = mp.expr_origin_mods.resize(alloc: alloc, new_len: new_n, fill: symbols.NO_MOD)?;
-                }
-                if (mp.expr_is_hyg_local.len() < new_n) {
-                    _ = mp.expr_is_hyg_local.resize(alloc: alloc, new_len: new_n, fill: false)?;
-                }
-                if (mp.type_origin_mods.len() < mp.ast.types.len()) {
-                    _ = mp.type_origin_mods.resize(alloc: alloc, new_len: mp.ast.types.len(), fill: symbols.NO_MOD)?;
-                }
-                if (mp.pat_origin_mods.len() < mp.ast.pats.len()) {
-                    _ = mp.pat_origin_mods.resize(alloc: alloc, new_len: mp.ast.pats.len(), fill: symbols.NO_MOD)?;
-                }
-                if (mp.stmt_origin_mods.len() < mp.ast.stmts.len()) {
-                    _ = mp.stmt_origin_mods.resize(alloc: alloc, new_len: mp.ast.stmts.len(), fill: symbols.NO_MOD)?;
-                }
-            }
-
-            if (!changed) { break; }
-            round++;
-        }
-        if (round == max_rounds) {
-            _ = bag.error(alloc: alloc, code: "E0304", span: tmz_core.source.Span.empty(), message: "macro expansion exceeded maximum recursion depth (64)")?;
-        }
-        mi++;
-    }
-
-    return .Ok(());
-}
-
-function build_module_import_maps(
-    alloc: mem.Allocator,
-    prog: *const symbols.Program,
-    mod_id: UInt32,
-    mod_by_path: *const collections.HashMap<UInt32, UInt32>,
-    interner: *tmz_core.intern.Interner,
-    mod_aliases: *collections.HashMap<UInt32, UInt32>,
-    item_imports_mod: *collections.HashMap<UInt32, UInt32>,
-    item_imports_orig: *collections.HashMap<UInt32, UInt32>,
-): result.Result<Void, mem.AllocError> {
-    const m = &prog.modules.as_slice()[USize(value: mod_id)];
-    const tds = m.ast.idx_slice(r: m.ast.top_decls);
-    var di = 0usize;
-    for (di < len(value: tds)) {
-        const d = m.ast.decls.as_slice()[USize(value: tds[di])];
-        if let .Import(vis: _, path: pr, alias: al, items: ir) = d.kind {
-            const segs = m.ast.idx_slice(r: pr);
-            if (len(value: segs) == 0usize) { di++; continue; }
-            var full = collections.String.init();
-            defer full.deinit(alloc: alloc);
-            var si = 0usize;
-            for (si < len(value: segs)) {
-                if (si > 0usize) { _ = full.push_byte(alloc: alloc, b: '.')?; }
-                _ = full.push_str(alloc: alloc, text: interner.get(id: segs[si]))?;
-                si++;
-            }
-            const fpath_id = interner.intern(alloc: alloc, s: full.as_bytes())?;
-            if let .Some(tmid) = mod_by_path.get(key: fpath_id) {
-                if (ir.count > 0u32) {
-                    const items = m.ast.import_items.as_slice()[USize(value: ir.start):USize(value: ir.start) + USize(value: ir.count)];
-                    var ii = 0usize;
-                    for (ii < len(value: items)) {
-                        const local_nm = if (items[ii].alias != tmz_core.intern.STR_EMPTY) { items[ii].alias } else { items[ii].name };
-                        _ = item_imports_mod.insert(alloc: alloc, key: local_nm, value: tmid)?;
-                        _ = item_imports_orig.insert(alloc: alloc, key: local_nm, value: items[ii].name)?;
-                        ii++;
-                    }
-                } else {
-                    const bind_nm = if (al != tmz_core.intern.STR_EMPTY) { al } else { segs[len(value: segs) - 1usize] };
-                    _ = mod_aliases.insert(alloc: alloc, key: bind_nm, value: tmid)?;
-                }
-            }
-        }
-        di++;
-    }
-    return .Ok(());
-}
-
-function resolve_macro_callee(
-    prog: *const symbols.Program,
-    defs: []const MacroDefEntry,
-    caller_mod: UInt32,
-    callee_expr: UInt32,
-    mod_aliases: *const collections.HashMap<UInt32, UInt32>,
-    item_imports_mod: *const collections.HashMap<UInt32, UInt32>,
-    item_imports_orig: *const collections.HashMap<UInt32, UInt32>,
-): option.Option<MacroDefEntry> {
-    if (callee_expr == tmz_front.ast.NO_IDX) { return .None; }
-    const ce = prog.modules.as_slice()[USize(value: caller_mod)].ast.exprs.as_slice()[USize(value: callee_expr)];
-    var target_mod = caller_mod;
-    var target_name = tmz_core.intern.STR_EMPTY;
-    switch (ce.kind) {
-        case .Ident(name: nm): {
-            target_name = nm;
-            if let .Some(im) = item_imports_mod.get(key: nm) {
-                target_mod = im;
-                if let .Some(orig) = item_imports_orig.get(key: nm) { target_name = orig; }
-            }
-        }
-        case .Selector(base: b, member: m, tuple_idx: _): {
-            const be = prog.modules.as_slice()[USize(value: caller_mod)].ast.exprs.as_slice()[USize(value: b)];
-            if let .Ident(name: alias_nm) = be.kind {
-                if let .Some(tmid) = mod_aliases.get(key: alias_nm) {
-                    target_mod = tmid;
-                    target_name = m;
-                } else {
-                    return .None;
-                }
-            } else {
-                return .None;
-            }
-        }
-        default: { return .None; }
-    }
-    var i = 0usize;
-    for (i < len(value: defs)) {
-        if (defs[i].mod_id == target_mod && defs[i].name == target_name) {
-            if (target_mod != caller_mod && (defs[i].vis is .Private)) {
-                return .None;
-            }
-            return .Some(defs[i]);
-        }
-        i++;
-    }
-    return .None;
+type MacroResolve enum {
+    Found(def: MacroDefEntry),
+    Inaccessible(def: MacroDefEntry),
+    NotFound,
 }
 
 type ExpandedMacroOut struct {
@@ -2335,91 +35,542 @@ type ExpandedMacroOut struct {
     is_expr: Bool
     is_decl: Bool
     src: collections.String
-    uargs: collections.Vec<UserArgSub>
-    ublks: collections.Vec<UserBlkSub>
+    splices: collections.Vec<vm_bytecode.SpliceSpan>
+    uargs: collections.Vec<macro_merge.UserArgSub>
+    ublks: collections.Vec<macro_merge.UserBlkSub>
     hyg_names: collections.Vec<UInt32>
+    intro_scope: UInt32
     def_mod: UInt32
     def_span: tmz_core.source.Span
     macro_name: UInt32
 }
 
 implement ExpandedMacroOut {
+    function empty(): ExpandedMacroOut {
+        return ExpandedMacroOut(
+            ok: false, is_expr: false, is_decl: false,
+            src: collections.String.init(),
+            splices: collections.vec_empty<vm_bytecode.SpliceSpan>(),
+            uargs: collections.vec_empty<macro_merge.UserArgSub>(),
+            ublks: collections.vec_empty<macro_merge.UserBlkSub>(),
+            hyg_names: collections.vec_empty<UInt32>(),
+            intro_scope: 0u32, def_mod: symbols.NO_MOD,
+            def_span: tmz_core.source.Span.empty(), macro_name: tmz_core.intern.STR_EMPTY,
+        );
+    }
+
     function deinit(self: *Self, alloc: mem.Allocator) {
         self.src.deinit(alloc: alloc);
+        self.splices.deinit(alloc: alloc);
         self.uargs.deinit(alloc: alloc);
         self.ublks.deinit(alloc: alloc);
         self.hyg_names.deinit(alloc: alloc);
     }
 }
 
-function invoke_macro_eval(
+type ModExpandEnv struct {
+    prog: *symbols.Program
+    lay: *layout.LayoutEngine
+    sm: *tmz_core.source.SourceMap
+    defs: *collections.Vec<MacroDefEntry>
+    caller_mod: UInt32
+    mod_aliases: collections.HashMap<UInt32, UInt32>
+    item_imports_mod: collections.HashMap<UInt32, UInt32>
+    item_imports_orig: collections.HashMap<UInt32, UInt32>
+    interner: *tmz_core.intern.Interner
+    bag: *tmz_core.diag.Bag
+    hyg_counter: *UInt64
+}
+
+implement ModExpandEnv {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.mod_aliases.deinit(alloc: alloc);
+        self.item_imports_mod.deinit(alloc: alloc);
+        self.item_imports_orig.deinit(alloc: alloc);
+    }
+}
+
+function mod_ast(prog: *const symbols.Program, mod_id: UInt32): *const tmz_front.ast.FileAst {
+    return &prog.modules.as_slice()[USize(value: mod_id)].ast;
+}
+
+function mod_expr(prog: *const symbols.Program, mod_id: UInt32, eidx: UInt32): tmz_front.ast.Expr {
+    return mod_ast(prog: prog, mod_id: mod_id).exprs.as_slice()[USize(value: eidx)];
+}
+
+function macro_param_slice(ast: *const tmz_front.ast.FileAst, r: tmz_front.ast.IdxRange): []const tmz_front.ast.MacroParam {
+    return ast.macro_params.as_slice()[USize(value: r.start):USize(value: r.start) + USize(value: r.count)];
+}
+
+function try_push_macro_def(
+    alloc: mem.Allocator,
+    defs: *collections.Vec<MacroDefEntry>,
+    mod_id: UInt32,
+    decl_idx: UInt32,
+    d: tmz_front.ast.Decl,
+): result.Result<Void, mem.AllocError> {
+    if let .Macro(vis: v, name: nm, params: _, binder_params: _, block_param: _, body: _) = d.kind {
+        _ = defs.push(alloc: alloc, value: MacroDefEntry(mod_id: mod_id, decl_idx: decl_idx, name: nm, vis: v))?;
+    }
+    return .Ok(());
+}
+
+function collect_program_macro_defs(
     alloc: mem.Allocator,
     prog: *const symbols.Program,
-    defs: []const MacroDefEntry,
+    defs: *collections.Vec<MacroDefEntry>,
+): result.Result<Void, mem.AllocError> {
+    var mi = 1usize;
+    for (mi < prog.modules.len()) {
+        const m = &prog.modules.as_slice()[mi];
+        if (m.has_ast) {
+            const mid = UInt32.truncate(value: mi);
+            for (didx in m.ast.idx_slice(r: m.ast.top_decls)) {
+                try_push_macro_def(alloc: alloc, defs: defs, mod_id: mid, decl_idx: didx, d: m.ast.decls.as_slice()[USize(value: didx)])?;
+            }
+        }
+        mi++;
+    }
+    return .Ok(());
+}
+
+public function expand_program_macros(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lay: *layout.LayoutEngine,
+    sm: *tmz_core.source.SourceMap,
+    mod_by_path: *const collections.HashMap<UInt32, UInt32>,
+    interner: *tmz_core.intern.Interner,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Void, mem.AllocError> {
+    var defs = collections.vec_empty<MacroDefEntry>();
+    defer defs.deinit(alloc: alloc);
+    collect_program_macro_defs(alloc: alloc, prog: prog, defs: &defs)?;
+
+    var hyg_counter: UInt64 = 1u64;
+    var mi = 1usize;
+    for (mi < prog.modules.len()) {
+        const caller_mod = UInt32.truncate(value: mi);
+        if (prog.modules.as_slice()[mi].has_ast && module_has_any_macro_call(ast: &prog.modules.as_slice()[mi].ast)) {
+            expand_one_module_macros(
+                alloc: alloc, prog: prog, lay: lay, sm: sm, caller_mod: caller_mod,
+                defs: &defs, mod_by_path: mod_by_path, interner: interner, bag: bag, hyg_counter: &hyg_counter,
+            )?;
+        }
+        mi++;
+    }
+    return .Ok(());
+}
+
+function module_has_any_macro_call(ast: *const tmz_front.ast.FileAst): Bool {
+    for (didx in ast.idx_slice(r: ast.top_decls)) {
+        if (ast.decls.as_slice()[USize(value: didx)].kind is .MacroCall(_)) { return true; }
+    }
+    for (ex in ast.exprs.as_slice()) {
+        if (ex.kind is .MacroCall(_, _, _, _)) { return true; }
+    }
+    return false;
+}
+
+function expand_module_top_decls_round(alloc: mem.Allocator, env: *ModExpandEnv): result.Result<Bool, mem.AllocError> {
+    const mi = USize(value: env.caller_mod);
+    var changed = false;
+    var new_top = collections.vec_empty<UInt32>();
+    defer new_top.deinit(alloc: alloc);
+    var orig_top = collections.vec_empty<UInt32>();
+    defer orig_top.deinit(alloc: alloc);
+    _ = orig_top.extend_from_slice(alloc: alloc, slice: env.prog.modules.as_slice()[mi].ast.idx_slice(r: env.prog.modules.as_slice()[mi].ast.top_decls))?;
+
+    for (didx in orig_top.as_slice()) {
+        const d = env.prog.modules.as_slice()[mi].ast.decls.as_slice()[USize(value: didx)];
+        if let .MacroCall(expr: mcexpr) = d.kind {
+            changed = true;
+            const expanded_r = expand_macro_call_as_decls(alloc: alloc, env: env, call_expr: mcexpr)?;
+            const mp = &env.prog.modules.as_mut_slice()[mi];
+            if (USize(value: mcexpr) < mp.ast.exprs.len()) {
+                mp.ast.exprs.as_mut_slice()[USize(value: mcexpr)].kind = .Bad;
+            }
+            for (ed in mp.ast.idx_slice(r: expanded_r)) {
+                try_push_macro_def(alloc: alloc, defs: env.defs, mod_id: env.caller_mod, decl_idx: ed, d: mp.ast.decls.as_slice()[USize(value: ed)])?;
+                _ = new_top.push(alloc: alloc, value: ed)?;
+            }
+        } else {
+            _ = new_top.push(alloc: alloc, value: didx)?;
+        }
+    }
+    if (changed) {
+        const mp = &env.prog.modules.as_mut_slice()[mi];
+        const pstart = UInt32.truncate(value: mp.ast.idx_pool.len());
+        _ = mp.ast.idx_pool.extend_from_slice(alloc: alloc, slice: new_top.as_slice())?;
+        mp.ast.top_decls = tmz_front.ast.IdxRange(start: pstart, count: UInt32.truncate(value: new_top.len()));
+    }
+    return .Ok(changed);
+}
+
+function expand_module_exprs_round(alloc: mem.Allocator, env: *ModExpandEnv): result.Result<Bool, mem.AllocError> {
+    const mi = USize(value: env.caller_mod);
+    const n_exprs = env.prog.modules.as_slice()[mi].ast.exprs.len();
+    var changed = false;
+    var ei = 0usize;
+    for (ei < n_exprs) {
+        if (env.prog.modules.as_slice()[mi].ast.exprs.as_slice()[ei].kind is .MacroCall(_, _, _, _)) {
+            if (expand_macro_call_expr_inplace(alloc: alloc, env: env, call_expr: UInt32.truncate(value: ei))?) {
+                changed = true;
+            }
+        }
+        ei++;
+    }
+    return .Ok(changed);
+}
+
+function expand_one_module_macros(
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lay: *layout.LayoutEngine,
+    sm: *tmz_core.source.SourceMap,
     caller_mod: UInt32,
-    call_expr: UInt32,
-    mod_aliases: *const collections.HashMap<UInt32, UInt32>,
-    item_imports_mod: *const collections.HashMap<UInt32, UInt32>,
-    item_imports_orig: *const collections.HashMap<UInt32, UInt32>,
+    defs: *collections.Vec<MacroDefEntry>,
+    mod_by_path: *const collections.HashMap<UInt32, UInt32>,
     interner: *tmz_core.intern.Interner,
     bag: *tmz_core.diag.Bag,
     hyg_counter: *UInt64,
-): result.Result<ExpandedMacroOut, mem.AllocError> {
-    var empty_out = ExpandedMacroOut(
-        ok: false, is_expr: false, is_decl: false, src: collections.String.init(),
-        uargs: collections.vec_empty<UserArgSub>(), ublks: collections.vec_empty<UserBlkSub>(),
-        hyg_names: collections.vec_empty<UInt32>(), def_mod: symbols.NO_MOD,
-        def_span: tmz_core.source.Span.empty(), macro_name: tmz_core.intern.STR_EMPTY,
+): result.Result<Void, mem.AllocError> {
+    var env = ModExpandEnv(
+        prog: prog, lay: lay, sm: sm, defs: defs, caller_mod: caller_mod,
+        mod_aliases: collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4d414c533031u64),
+        item_imports_mod: collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4d49544d3031u64),
+        item_imports_orig: collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4d4f52473031u64),
+        interner: interner, bag: bag, hyg_counter: hyg_counter,
     );
-    const mce = prog.modules.as_slice()[USize(value: caller_mod)].ast.exprs.as_slice()[USize(value: call_expr)];
-    var callee = tmz_front.ast.NO_IDX;
-    var args_r = tmz_front.ast.IdxRange.empty();
-    var binders_r = tmz_front.ast.IdxRange.empty();
-    var body_stmt = tmz_front.ast.NO_IDX;
-    if let .MacroCall(callee: c, args: ar, binders: br, body: bs) = mce.kind {
-        callee = c; args_r = ar; binders_r = br; body_stmt = bs;
-    } else {
-        return .Ok(empty_out);
-    }
+    defer env.deinit(alloc: alloc);
 
-    const mdef = switch (resolve_macro_callee(
-        prog: prog, defs: defs, caller_mod: caller_mod, callee_expr: callee,
-        mod_aliases: mod_aliases, item_imports_mod: item_imports_mod, item_imports_orig: item_imports_orig,
-    )) {
-        case .Some(v): v
-        case .None: {
-            _ = bag.error(alloc: alloc, code: "E0401", span: mce.span, message: "undefined macro")?;
-            return .Ok(empty_out);
+    build_module_import_maps(alloc: alloc, env: &env, mod_by_path: mod_by_path)?;
+
+    var round = 0usize;
+    const max_rounds = 64usize;
+    for (round < max_rounds) {
+        var changed = expand_module_top_decls_round(alloc: alloc, env: &env)?;
+        if (expand_module_exprs_round(alloc: alloc, env: &env)?) { changed = true; }
+        comptime.sync_module_ast_side_tables(alloc: alloc, prog: prog, mod_id: caller_mod)?;
+        if (!changed) { break; }
+        round++;
+    }
+    if (round == max_rounds) {
+        _ = bag.error(alloc: alloc, code: "E0304", span: tmz_core.source.Span.empty(), message: "macro expansion exceeded maximum recursion depth (64)")?;
+    }
+    return .Ok(());
+}
+
+function intern_dotted_import_path(
+    alloc: mem.Allocator,
+    segs: []const UInt32,
+    interner: *tmz_core.intern.Interner,
+): result.Result<UInt32, mem.AllocError> {
+    var full = collections.String.init();
+    defer full.deinit(alloc: alloc);
+    var si = 0usize;
+    for (si < len(value: segs)) {
+        if (si > 0usize) { _ = full.push_byte(alloc: alloc, b: '.')?; }
+        _ = full.push_str(alloc: alloc, text: interner.get(id: segs[si]))?;
+        si++;
+    }
+    return interner.intern(alloc: alloc, s: full.as_bytes());
+}
+
+function record_import_target(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    ast: *const tmz_front.ast.FileAst,
+    segs: []const UInt32,
+    al: UInt32,
+    ir: tmz_front.ast.IdxRange,
+    tmid: UInt32,
+): result.Result<Void, mem.AllocError> {
+    if (ir.count == 0u32) {
+        const bind_nm = if (al != tmz_core.intern.STR_EMPTY) { al } else { segs[len(value: segs) - 1usize] };
+        _ = env.mod_aliases.insert(alloc: alloc, key: bind_nm, value: tmid)?;
+        return .Ok(());
+    }
+    const items = ast.import_items.as_slice()[USize(value: ir.start):USize(value: ir.start) + USize(value: ir.count)];
+    for (item in items) {
+        const local_nm = if (item.alias != tmz_core.intern.STR_EMPTY) { item.alias } else { item.name };
+        _ = env.item_imports_mod.insert(alloc: alloc, key: local_nm, value: tmid)?;
+        _ = env.item_imports_orig.insert(alloc: alloc, key: local_nm, value: item.name)?;
+    }
+    return .Ok(());
+}
+
+function build_module_import_maps(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    mod_by_path: *const collections.HashMap<UInt32, UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const ast = mod_ast(prog: env.prog, mod_id: env.caller_mod);
+    for (didx in ast.idx_slice(r: ast.top_decls)) {
+        if let .Import(vis: _, path: pr, alias: al, items: ir) = ast.decls.as_slice()[USize(value: didx)].kind {
+            const segs = ast.idx_slice(r: pr);
+            if (len(value: segs) > 0usize) {
+                const fpath_id = intern_dotted_import_path(alloc: alloc, segs: segs, interner: env.interner)?;
+                if let .Some(tmid) = mod_by_path.get(key: fpath_id) {
+                    record_import_target(alloc: alloc, env: env, ast: ast, segs: segs, al: al, ir: ir, tmid: tmid)?;
+                }
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function same_package_mods(prog: *const symbols.Program, mod_a: UInt32, mod_b: UInt32): Bool {
+    if (mod_a == mod_b) { return true; }
+    if (USize(value: mod_a) >= prog.modules.len() || USize(value: mod_b) >= prog.modules.len()) { return false; }
+    const pa = prog.modules.as_slice()[USize(value: mod_a)].package_name_id;
+    const pb = prog.modules.as_slice()[USize(value: mod_b)].package_name_id;
+    return pa != tmz_core.intern.STR_EMPTY && pa == pb;
+}
+
+function can_call_macro_vis(prog: *const symbols.Program, vis: tmz_front.ast.Visibility, def_mod: UInt32, caller_mod: UInt32): Bool {
+    if (def_mod == caller_mod) { return true; }
+    switch (vis) {
+        case .Public: { return true; }
+        case .Package: { return same_package_mods(prog: prog, mod_a: caller_mod, mod_b: def_mod); }
+        case .Private: { return false; }
+    }
+}
+
+function resolve_macro_callee(env: *const ModExpandEnv, callee_expr: UInt32): MacroResolve {
+    if (callee_expr == tmz_front.ast.NO_IDX) { return .NotFound; }
+    const ce = mod_expr(prog: env.prog, mod_id: env.caller_mod, eidx: callee_expr);
+    var target_mod = env.caller_mod;
+    var target_name = tmz_core.intern.STR_EMPTY;
+    switch (ce.kind) {
+        case .Ident(name: nm): {
+            target_name = nm;
+            if let .Some(im) = env.item_imports_mod.get(key: nm) {
+                target_mod = im;
+                if let .Some(orig) = env.item_imports_orig.get(key: nm) { target_name = orig; }
+            }
+        }
+        case .Selector(base: b, member: m, tuple_idx: _): {
+            const be = mod_expr(prog: env.prog, mod_id: env.caller_mod, eidx: b);
+            if let .Ident(name: alias_nm) = be.kind {
+                if let .Some(tmid) = env.mod_aliases.get(key: alias_nm) {
+                    target_mod = tmid;
+                    target_name = m;
+                } else {
+                    return .NotFound;
+                }
+            } else {
+                return .NotFound;
+            }
+        }
+        default: { return .NotFound; }
+    }
+    for (def in env.defs.as_slice()) {
+        if (def.mod_id == target_mod && def.name == target_name) {
+            if (!can_call_macro_vis(prog: env.prog, vis: def.vis, def_mod: target_mod, caller_mod: env.caller_mod)) {
+                return .Inaccessible(def: def);
+            }
+            return .Found(def: def);
+        }
+    }
+    return .NotFound;
+}
+
+function unpack_macro_decl(d: tmz_front.ast.Decl): (Bool, tmz_front.ast.IdxRange, tmz_front.ast.IdxRange, UInt32, UInt32) {
+    if let .Macro(vis: _, name: _, params: pr, binder_params: bpr, block_param: bp, body: mb) = d.kind {
+        return (true, pr, bpr, bp, mb);
+    }
+    return (false, tmz_front.ast.IdxRange.empty(), tmz_front.ast.IdxRange.empty(), tmz_front.ast.NO_IDX, tmz_front.ast.NO_IDX);
+}
+
+function invoke_macro_eval(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    call_expr: UInt32,
+): result.Result<ExpandedMacroOut, mem.AllocError> {
+    var out = ExpandedMacroOut.empty();
+    errdefer out.deinit(alloc: alloc);
+
+    const mce = mod_expr(prog: env.prog, mod_id: env.caller_mod, eidx: call_expr);
+    const (callee, args_r, binders_r, body_stmt) = switch (mce.kind) {
+        case .MacroCall(callee: c, args: ar, binders: br, body: bs): (c, ar, br, bs)
+        default: { return .Ok(out); }
+    };
+
+    const mdef = switch (resolve_macro_callee(env: env, callee_expr: callee)) {
+        case .Found(def: v): v
+        case .Inaccessible(def: v): {
+            const msg = if (v.vis is .Private) { "cannot invoke private macro outside defining module" } else { "cannot invoke package-visible macro from external package" };
+            _ = env.bag.error(alloc: alloc, code: "E0321", span: mce.span, message: msg)?;
+            return .Ok(out);
+        }
+        case .NotFound: {
+            _ = env.bag.error(alloc: alloc, code: "E0401", span: mce.span, message: "undefined macro")?;
+            return .Ok(out);
         }
     };
 
-    const ddecl = prog.modules.as_slice()[USize(value: mdef.mod_id)].ast.decls.as_slice()[USize(value: mdef.decl_idx)];
-    var mparams_r = tmz_front.ast.IdxRange.empty();
-    var mbinders_r = tmz_front.ast.IdxRange.empty();
-    var mblock_p = tmz_front.ast.NO_IDX;
-    var mbody = tmz_front.ast.NO_IDX;
-    if let .Macro(vis: _, name: _, params: pr, binder_params: bpr, block_param: bp, body: mb) = ddecl.kind {
-        mparams_r = pr; mbinders_r = bpr; mblock_p = bp; mbody = mb;
-    } else {
-        return .Ok(empty_out);
+    const ddecl = mod_ast(prog: env.prog, mod_id: mdef.mod_id).decls.as_slice()[USize(value: mdef.decl_idx)];
+    const (is_m, mparams_r, mbinders_r, mblock_p, mbody) = unpack_macro_decl(d: ddecl);
+    if (!is_m || mbody == tmz_front.ast.NO_IDX || USize(value: mbody) >= mod_ast(prog: env.prog, mod_id: mdef.mod_id).stmts.len()) { return .Ok(out); }
+
+    const intro_id = env.hyg_counter.*;
+    env.hyg_counter.* = intro_id + 1u64;
+    const intro_scope = UInt32.truncate(value: intro_id & 0xffffffffu64);
+    var vm = vm_exec.VmMachine.init_macro(
+        prog: env.prog, lay: env.lay, interner: env.interner, bag: env.bag,
+        caller_mod: env.caller_mod, call_span: mce.span, hyg_counter: env.hyg_counter, intro_scope: intro_scope,
+    );
+    defer vm.deinit(alloc: alloc);
+
+    bind_macro_call_inputs(
+        alloc: alloc, prog: env.prog, vm: &vm, out: &out, mdef_mod: mdef.mod_id, caller_mod: env.caller_mod,
+        intro_id: intro_id, args_r: args_r, binders_r: binders_r, body_stmt: body_stmt,
+        mparams_r: mparams_r, mbinders_r: mbinders_r, mblock_p: mblock_p, interner: env.interner,
+    )?;
+
+    var body_chunk = vm_compile.compile_stmt_chunk(alloc: alloc, prog: env.prog, mod_id: mdef.mod_id, stmt_idx: mbody)?;
+    defer body_chunk.deinit(alloc: alloc);
+    var ret_val = vm.exec_chunk_with_base(alloc: alloc, chunk: &body_chunk, frame_env_base: 0usize)?;
+    defer ret_val.deinit(alloc: alloc);
+    if (vm.had_diag) { return .Ok(out); }
+
+    if (!assemble_macro_final_source(alloc: alloc, vm: &vm, ret_val: &ret_val, out: &out, interner: env.interner)?) {
+        return .Ok(out);
     }
 
-    const intro_id = hyg_counter.*;
-    hyg_counter.* += 1u64;
-    var ectx = MacroEvalCtx(
-        prog: prog, interner: interner, bag: bag,
-        caller_mod: caller_mod, def_mod: mdef.mod_id, call_span: mce.span,
-        hyg_counter: hyg_counter,
-        intro_scope: UInt32.truncate(value: intro_id & 0xffffffffu64),
-        env: collections.vec_empty<EnvVar>(),
-        val_binds: collections.vec_empty<ValueBind>(),
-        hyg_name_ids: collections.vec_empty<UInt32>(),
-        ret_val: .Invalid, flow: .Normal, steps: 0u32,
-    );
-    defer ectx.deinit(alloc: alloc);
+    out.ok = true;
+    out.intro_scope = intro_scope;
+    out.def_mod = mdef.mod_id;
+    out.def_span = ddecl.span;
+    out.macro_name = mdef.name;
+    return .Ok(out);
+}
 
-    // Prepare unique caller argument placeholders `__tmz_uarg_<intro_id>_<k>`
-    const call_args = prog.modules.as_slice()[USize(value: caller_mod)].ast.args.as_slice()[USize(value: args_r.start):USize(value: args_r.start) + USize(value: args_r.count)];
+function build_call_arg_placeholders(
+    alloc: mem.Allocator,
+    call_args: []const tmz_front.ast.CallArg,
+    intro_id: UInt64,
+    out: *ExpandedMacroOut,
+    arg_ph: *collections.Vec<collections.String>,
+    interner: *tmz_core.intern.Interner,
+): result.Result<Void, mem.AllocError> {
+    var ai = 0usize;
+    for (ai < len(value: call_args)) {
+        var ph = collections.String.init();
+        errdefer ph.deinit(alloc: alloc);
+        _ = ph.push_str(alloc: alloc, text: "__tmz_uarg_")?;
+        vm_bytecode.append_u64_dec(out: &ph, alloc: alloc, v: intro_id)?;
+        _ = ph.push_byte(alloc: alloc, b: '_')?;
+        vm_bytecode.append_u64_dec(out: &ph, alloc: alloc, v: UInt64(value: ai))?;
+        const ph_id = interner.intern(alloc: alloc, s: ph.as_bytes())?;
+        _ = out.uargs.push(alloc: alloc, value: macro_merge.UserArgSub(placeholder_str_id: ph_id, orig_expr: call_args[ai].value))?;
+        _ = arg_ph.push(alloc: alloc, value: ph)?;
+        ai++;
+    }
+    return .Ok(());
+}
+
+function collect_variadic_macro_args(
+    alloc: mem.Allocator,
+    call_args: []const tmz_front.ast.CallArg,
+    arg_ph: []const collections.String,
+    arg_used: []Bool,
+    interner: *const tmz_core.intern.Interner,
+): result.Result<collections.Vec<vm_bytecode.VmNamedArg>, mem.AllocError> {
+    var vlist = collections.vec_empty<vm_bytecode.VmNamedArg>();
+    var k = 0usize;
+    for (k < len(value: call_args)) {
+        if (!arg_used[k]) {
+            const lbl = if (call_args[k].label != tmz_core.intern.STR_EMPTY) { interner.get(id: call_args[k].label) } else { "" };
+            var ls = collections.String.from_bytes(alloc: alloc, bytes: lbl)?;
+            errdefer ls.deinit(alloc: alloc);
+            var ps = collections.String.from_bytes(alloc: alloc, bytes: arg_ph[k].as_bytes())?;
+            _ = vlist.push(alloc: alloc, value: vm_bytecode.VmNamedArg(label: ls, placeholder: ps, orig_expr: call_args[k].value))?;
+            arg_used[k] = true;
+        }
+        k++;
+    }
+    return .Ok(vlist);
+}
+
+function find_matching_call_arg(call_args: []const tmz_front.ast.CallArg, arg_used: []const Bool, param_name: UInt32): USize {
+    var k = 0usize;
+    for (k < len(value: call_args)) {
+        if (!arg_used[k] && call_args[k].label == param_name) { return k; }
+        k++;
+    }
+    k = 0usize;
+    for (k < len(value: call_args)) {
+        if (!arg_used[k]) { return k; }
+        k++;
+    }
+    return len(value: call_args);
+}
+
+function bind_macro_binders_and_block(
+    alloc: mem.Allocator,
+    def_ast: *const tmz_front.ast.FileAst,
+    caller_ast: *const tmz_front.ast.FileAst,
+    vm: *vm_exec.VmMachine,
+    out: *ExpandedMacroOut,
+    intro_id: UInt64,
+    binders_r: tmz_front.ast.IdxRange,
+    body_stmt: UInt32,
+    mbinders_r: tmz_front.ast.IdxRange,
+    mblock_p: UInt32,
+    interner: *tmz_core.intern.Interner,
+): result.Result<Void, mem.AllocError> {
+    const mbinders = macro_param_slice(ast: def_ast, r: mbinders_r);
+    const call_binders = caller_ast.idx_slice(r: binders_r);
+    var bi = 0usize;
+    for (bi < len(value: mbinders) && bi < len(value: call_binders)) {
+        vm.push_var(alloc: alloc, name: mbinders[bi].name, val: .Ident(
+            s: collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: call_binders[bi]))?,
+            is_caller: true,
+        ))?;
+        bi++;
+    }
+
+    if (mblock_p != tmz_front.ast.NO_IDX && body_stmt != tmz_front.ast.NO_IDX) {
+        const bp = def_ast.macro_params.as_slice()[USize(value: mblock_p)];
+        var bph = collections.String.init();
+        defer bph.deinit(alloc: alloc);
+        _ = bph.push_str(alloc: alloc, text: "__tmz_ublk_")?;
+        vm_bytecode.append_u64_dec(out: &bph, alloc: alloc, v: intro_id)?;
+        const bph_id = interner.intern(alloc: alloc, s: bph.as_bytes())?;
+        _ = out.ublks.push(alloc: alloc, value: macro_merge.UserBlkSub(placeholder_str_id: bph_id, orig_stmt: body_stmt))?;
+        var bsrc = collections.String.from_bytes(alloc: alloc, bytes: bph.as_bytes())?;
+        _ = bsrc.push_byte(alloc: alloc, b: ';')?;
+        var bfrag = vm_bytecode.VmQuoteFrag(
+            src: bsrc, splices: collections.vec_empty<vm_bytecode.SpliceSpan>(),
+            orig_expr: tmz_front.ast.NO_IDX, orig_stmt: body_stmt, value_bind_idx: -1i32, quote_scope: 0u32,
+        );
+        _ = bfrag.splices.push(alloc: alloc, value: vm_bytecode.SpliceSpan(start: 0u32, end: UInt32.truncate(value: bfrag.src.len()), scope_tag: vm_bytecode.CALLER_SCOPE))?;
+        vm.push_var(alloc: alloc, name: bp.name, val: .FragBlock(frag: bfrag))?;
+    }
+    return .Ok(());
+}
+
+function bind_macro_call_inputs(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    vm: *vm_exec.VmMachine,
+    out: *ExpandedMacroOut,
+    mdef_mod: UInt32,
+    caller_mod: UInt32,
+    intro_id: UInt64,
+    args_r: tmz_front.ast.IdxRange,
+    binders_r: tmz_front.ast.IdxRange,
+    body_stmt: UInt32,
+    mparams_r: tmz_front.ast.IdxRange,
+    mbinders_r: tmz_front.ast.IdxRange,
+    mblock_p: UInt32,
+    interner: *tmz_core.intern.Interner,
+): result.Result<Void, mem.AllocError> {
+    const caller_ast = mod_ast(prog: prog, mod_id: caller_mod);
+    const def_ast = mod_ast(prog: prog, mod_id: mdef_mod);
+    const call_args = caller_ast.args.as_slice()[USize(value: args_r.start):USize(value: args_r.start) + USize(value: args_r.count)];
     var arg_used = collections.vec_empty<Bool>();
     defer arg_used.deinit(alloc: alloc);
     _ = arg_used.resize(alloc: alloc, new_len: len(value: call_args), fill: false)?;
@@ -2427,208 +578,199 @@ function invoke_macro_eval(
     var arg_ph = collections.vec_empty<collections.String>();
     defer {
         var k = 0usize;
-        for (k < arg_ph.len()) {
-            if let .Some(p) = arg_ph.get_mut_ptr(index: k) { p.deinit(alloc: alloc); }
-            k++;
-        }
+        for (k < arg_ph.len()) { arg_ph.as_mut_slice()[k].deinit(alloc: alloc); k++; }
         arg_ph.deinit(alloc: alloc);
     }
-    var ai = 0usize;
-    for (ai < len(value: call_args)) {
-        var ph = collections.String.init();
-        errdefer ph.deinit(alloc: alloc);
-        _ = ph.push_str(alloc: alloc, text: "__tmz_uarg_")?;
-        append_u64(out: &ph, alloc: alloc, v: intro_id)?;
-        _ = ph.push_byte(alloc: alloc, b: '_')?;
-        append_u64(out: &ph, alloc: alloc, v: UInt64(value: ai))?;
-        const ph_id = interner.intern(alloc: alloc, s: ph.as_bytes())?;
-        _ = empty_out.uargs.push(alloc: alloc, value: UserArgSub(placeholder_str_id: ph_id, orig_expr: call_args[ai].value))?;
-        _ = arg_ph.push(alloc: alloc, value: ph)?;
-        ai++;
-    }
+    build_call_arg_placeholders(alloc: alloc, call_args: call_args, intro_id: intro_id, out: out, arg_ph: &arg_ph, interner: interner)?;
 
-    // Bind macro parameters
-    const mparams = prog.modules.as_slice()[USize(value: mdef.mod_id)].ast.macro_params.as_slice()[USize(value: mparams_r.start):USize(value: mparams_r.start) + USize(value: mparams_r.count)];
-    var pi = 0usize;
-    for (pi < len(value: mparams)) {
-        const mp = mparams[pi];
+    for (mp in macro_param_slice(ast: def_ast, r: mparams_r)) {
         if (mp.is_variadic) {
-            var vlist = collections.vec_empty<MacroNamedArg>();
-            var k = 0usize;
-            for (k < len(value: call_args)) {
-                if (!arg_used.as_slice()[k]) {
-                    const lbl = if (call_args[k].label != tmz_core.intern.STR_EMPTY) { interner.get(id: call_args[k].label) } else { "" };
-                    var ls = collections.String.from_bytes(alloc: alloc, bytes: lbl)?;
-                    errdefer ls.deinit(alloc: alloc);
-                    var ps = collections.String.from_bytes(alloc: alloc, bytes: arg_ph.as_slice()[k].as_bytes())?;
-                    _ = vlist.push(alloc: alloc, value: MacroNamedArg(label: ls, placeholder: ps, orig_expr: call_args[k].value))?;
-                    _ = arg_used.set(index: k, value: true);
-                }
-                k++;
-            }
-            ectx.push_var(alloc: alloc, name: mp.name, val: .ArgList(items: vlist))?;
+            const vlist = collect_variadic_macro_args(alloc: alloc, call_args: call_args, arg_ph: arg_ph.as_slice(), arg_used: arg_used.as_mut_slice(), interner: interner)?;
+            vm.push_var(alloc: alloc, name: mp.name, val: .ArgList(items: vlist))?;
         } else {
-            // Find matching argument by label first, then first unused positional
-            var match_idx = len(value: call_args);
-            var k = 0usize;
-            for (k < len(value: call_args)) {
-                if (!arg_used.as_slice()[k] && call_args[k].label == mp.name) { match_idx = k; break; }
-                k++;
-            }
-            if (match_idx == len(value: call_args)) {
-                k = 0usize;
-                for (k < len(value: call_args)) {
-                    if (!arg_used.as_slice()[k]) { match_idx = k; break; }
-                    k++;
-                }
-            }
+            const match_idx = find_matching_call_arg(call_args: call_args, arg_used: arg_used.as_slice(), param_name: mp.name);
             if (match_idx < len(value: call_args)) {
-                _ = arg_used.set(index: match_idx, value: true);
-                const kname = interner.get(id: mp.kind_name);
-                const orig_e = call_args[match_idx].value;
-                if (kname == "ident") {
-                    const ce2 = prog.modules.as_slice()[USize(value: caller_mod)].ast.exprs.as_slice()[USize(value: orig_e)];
-                    if let .Ident(name: iname) = ce2.kind {
-                        ectx.push_var(alloc: alloc, name: mp.name, val: .Ident(s: collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: iname))?))?;
-                    } else {
-                        ectx.push_var(alloc: alloc, name: mp.name, val: .Ident(s: collections.String.from_bytes(alloc: alloc, bytes: arg_ph.as_slice()[match_idx].as_bytes())?))?;
-                    }
-                } else {
-                    var vbi: Int32 = -1i32;
-                    if (kname == "value") {
-                        vbi = Int32.truncate(value: ectx.val_binds.len());
-                        var hn = ectx.next_hyg_str(alloc: alloc, prefix: interner.get(id: mp.name))?;
-                        errdefer hn.deinit(alloc: alloc);
-                        var phc = collections.String.from_bytes(alloc: alloc, bytes: arg_ph.as_slice()[match_idx].as_bytes())?;
-                        _ = ectx.val_binds.push(alloc: alloc, value: ValueBind(hyg_name: hn, placeholder: phc, used_in_quote: false))?;
-                    }
-                    ectx.push_var(alloc: alloc, name: mp.name, val: .SrcExpr(
-                        src: collections.String.from_bytes(alloc: alloc, bytes: arg_ph.as_slice()[match_idx].as_bytes())?,
-                        orig_expr: orig_e,
-                        value_bind_idx: vbi,
-                    ))?;
-                }
+                arg_used.as_mut_slice()[match_idx] = true;
+                bind_one_positional_macro_arg(
+                    alloc: alloc, prog: prog, vm: vm, caller_mod: caller_mod, mp: mp,
+                    orig_e: call_args[match_idx].value, ph_bytes: arg_ph.as_slice()[match_idx].as_bytes(), interner: interner,
+                )?;
             }
         }
-        pi++;
     }
 
-    // Bind `|binder|` params
-    const mbinders = prog.modules.as_slice()[USize(value: mdef.mod_id)].ast.macro_params.as_slice()[USize(value: mbinders_r.start):USize(value: mbinders_r.start) + USize(value: mbinders_r.count)];
-    const call_binders = prog.modules.as_slice()[USize(value: caller_mod)].ast.idx_slice(r: binders_r);
-    var bi = 0usize;
-    for (bi < len(value: mbinders) && bi < len(value: call_binders)) {
-        ectx.push_var(alloc: alloc, name: mbinders[bi].name, val: .Ident(s: collections.String.from_bytes(alloc: alloc, bytes: interner.get(id: call_binders[bi]))?))?;
-        bi++;
+    return bind_macro_binders_and_block(
+        alloc: alloc, def_ast: def_ast, caller_ast: caller_ast, vm: vm, out: out,
+        intro_id: intro_id, binders_r: binders_r, body_stmt: body_stmt,
+        mbinders_r: mbinders_r, mblock_p: mblock_p, interner: interner,
+    );
+}
+
+function bind_one_positional_macro_arg(
+    alloc: mem.Allocator,
+    prog: *const symbols.Program,
+    vm: *vm_exec.VmMachine,
+    caller_mod: UInt32,
+    mp: tmz_front.ast.MacroParam,
+    orig_e: UInt32,
+    ph_bytes: []const Byte,
+    interner: *const tmz_core.intern.Interner,
+): result.Result<Void, mem.AllocError> {
+    const kname = interner.get(id: mp.kind_name);
+    if (kname == "ident") {
+        const ce2 = mod_expr(prog: prog, mod_id: caller_mod, eidx: orig_e);
+        const ident_bytes = if let .Ident(name: iname) = ce2.kind { interner.get(id: iname) } else { ph_bytes };
+        return vm.push_var(alloc: alloc, name: mp.name, val: .Ident(
+            s: collections.String.from_bytes(alloc: alloc, bytes: ident_bytes)?, is_caller: true,
+        ));
     }
-
-    // Bind trailing `$body: block` with unique placeholder
-    if (mblock_p != tmz_front.ast.NO_IDX && body_stmt != tmz_front.ast.NO_IDX) {
-        const bp = prog.modules.as_slice()[USize(value: mdef.mod_id)].ast.macro_params.as_slice()[USize(value: mblock_p)];
-        var bph = collections.String.init();
-        defer bph.deinit(alloc: alloc);
-        _ = bph.push_str(alloc: alloc, text: "__tmz_ublk_")?;
-        append_u64(out: &bph, alloc: alloc, v: intro_id)?;
-        const bph_id = interner.intern(alloc: alloc, s: bph.as_bytes())?;
-        _ = empty_out.ublks.push(alloc: alloc, value: UserBlkSub(placeholder_str_id: bph_id, orig_stmt: body_stmt))?;
-        var bsrc = collections.String.from_bytes(alloc: alloc, bytes: bph.as_bytes())?;
-        _ = bsrc.push_byte(alloc: alloc, b: ';')?;
-        ectx.push_var(alloc: alloc, name: bp.name, val: .SrcBlock(src: bsrc, orig_stmt: body_stmt))?;
+    var vbi: Int32 = -1i32;
+    if (kname == "value") {
+        vbi = Int32.truncate(value: vm.val_binds.len());
+        var hn = vm.next_hyg_str(alloc: alloc, prefix: interner.get(id: mp.name))?;
+        errdefer hn.deinit(alloc: alloc);
+        var phc = collections.String.from_bytes(alloc: alloc, bytes: ph_bytes)?;
+        _ = vm.val_binds.push(alloc: alloc, value: vm_exec.ValueBind(hyg_name: hn, placeholder: phc, used_in_quote: false))?;
     }
+    var frag = vm_bytecode.VmQuoteFrag.from_text(alloc: alloc, bytes: ph_bytes, orig_expr: orig_e, orig_stmt: tmz_front.ast.NO_IDX, vbi: vbi)?;
+    _ = frag.splices.push(alloc: alloc, value: vm_bytecode.SpliceSpan(start: 0u32, end: UInt32.truncate(value: frag.src.len()), scope_tag: vm_bytecode.CALLER_SCOPE))?;
+    return vm.push_var(alloc: alloc, name: mp.name, val: .FragExpr(frag: frag));
+}
 
-    // Evaluate macro body!
-    ectx.eval_stmt(alloc: alloc, stmt_idx: mbody)?;
-    if (ectx.flow is .Error) { return .Ok(empty_out); }
+function is_ws_byte(b: Byte): Bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r';
+}
 
-    // Build final output source with single-evaluation `value<T>` bindings prepended (for non-decl)
-    var final_src = collections.String.init();
-    errdefer final_src.deinit(alloc: alloc);
-    var is_expr = false;
-    var is_decl = false;
-    var has_val_binds = false;
-    var vi = 0usize;
-    for (vi < ectx.val_binds.len()) {
-        if (ectx.val_binds.as_slice()[vi].used_in_quote) { has_val_binds = true; break; }
-        vi++;
+function check_outer_braced_expr(raw_sp: []const Byte): (USize, USize, Bool) {
+    var s_lo = 0usize;
+    var s_hi = len(value: raw_sp);
+    for (s_lo < s_hi && is_ws_byte(b: raw_sp[s_lo])) { s_lo++; }
+    for (s_hi > s_lo && is_ws_byte(b: raw_sp[s_hi - 1usize])) { s_hi--; }
+    if (s_hi < s_lo + 2usize || raw_sp[s_lo] != '{' || raw_sp[s_hi - 1usize] != '}') {
+        return (s_lo, s_hi, false);
     }
-
-    switch (ectx.ret_val) {
-        case .SrcDecl(src: sp): {
-            is_decl = true;
-            _ = final_src.push_str(alloc: alloc, text: sp.as_bytes())?;
+    var bdepth = 0usize;
+    var bi_s = s_lo;
+    for (bi_s < s_hi - 1usize) {
+        if (raw_sp[bi_s] == '{') { bdepth++; }
+        else if (raw_sp[bi_s] == '}') {
+            if (bdepth <= 1usize) { return (s_lo, s_hi, false); }
+            bdepth--;
         }
-        case .SrcExpr(src: sp, orig_expr: _, value_bind_idx: _): {
-            is_expr = true;
-            if (has_val_binds) {
-                const raw_sp = sp.as_bytes();
-                var s_lo = 0usize;
-                var s_hi = len(value: raw_sp);
-                for (s_lo < s_hi && is_ws(b: raw_sp[s_lo])) { s_lo++; }
-                for (s_hi > s_lo && is_ws(b: raw_sp[s_hi - 1usize])) { s_hi--; }
-                var is_braced = (s_hi >= s_lo + 2usize) && raw_sp[s_lo] == '{' && raw_sp[s_hi - 1usize] == '}';
-                if (is_braced) {
-                    // Verify the opening `{` matches the closing `}` at `s_hi - 1` so `{ a } + { b }` is NOT stripped!
-                    var bdepth = 0usize;
-                    var bi_s = s_lo;
-                    for (bi_s < s_hi - 1usize) {
-                        if (raw_sp[bi_s] == '{') { bdepth++; }
-                        else if (raw_sp[bi_s] == '}') {
-                            if (bdepth <= 1usize) { is_braced = false; break; }
-                            bdepth--;
-                        }
-                        bi_s++;
-                    }
-                }
-                _ = final_src.push_str(alloc: alloc, text: "{\n")?;
-                append_val_bind_decls(alloc: alloc, final_src: &final_src, val_binds: ectx.val_binds.as_slice())?;
-                if (is_braced) {
-                    _ = final_src.push_str(alloc: alloc, text: raw_sp[s_lo + 1usize:s_hi - 1usize])?;
-                } else {
-                    _ = final_src.push_byte(alloc: alloc, b: '(')?;
-                    _ = final_src.push_str(alloc: alloc, text: raw_sp)?;
-                    _ = final_src.push_byte(alloc: alloc, b: ')')?;
-                }
-                _ = final_src.push_str(alloc: alloc, text: "\n}")?;
+        bi_s++;
+    }
+    return (s_lo, s_hi, true);
+}
+
+function emit_wrapped_val_bind_frag(
+    alloc: mem.Allocator,
+    out: *ExpandedMacroOut,
+    val_binds: []const vm_exec.ValueBind,
+    fp: *const vm_bytecode.VmQuoteFrag,
+    is_expr_frag: Bool,
+): result.Result<Void, mem.AllocError> {
+    const raw_sp = fp.src.as_bytes();
+    var s_lo = 0usize;
+    var s_hi = len(value: raw_sp);
+    var is_braced = false;
+    if (is_expr_frag) {
+        const (lo, hi, br) = check_outer_braced_expr(raw_sp: raw_sp);
+        s_lo = lo; s_hi = hi; is_braced = br;
+    }
+    const wrap_parens = is_expr_frag && !is_braced;
+
+    _ = out.src.push_str(alloc: alloc, text: "{\n")?;
+    append_val_bind_decls(alloc: alloc, final_src: &out.src, val_binds: val_binds)?;
+    if (wrap_parens) { _ = out.src.push_byte(alloc: alloc, b: '(')?; }
+    const pref_end = UInt32.truncate(value: out.src.len());
+    _ = out.splices.push(alloc: alloc, value: vm_bytecode.SpliceSpan(start: 0u32, end: pref_end, scope_tag: vm_bytecode.CALLER_SCOPE))?;
+
+    if (is_braced) {
+        const trim_l = UInt32.truncate(value: s_lo + 1usize);
+        const trim_r = UInt32.truncate(value: s_hi - 1usize);
+        _ = out.src.push_str(alloc: alloc, text: raw_sp[s_lo + 1usize:s_hi - 1usize])?;
+        append_shifted_splices(dst: &out.splices, alloc: alloc, src: fp.splices.as_slice(), trim_l: trim_l, trim_r: trim_r, add_off: pref_end)?;
+    } else {
+        _ = out.src.push_str(alloc: alloc, text: raw_sp)?;
+        append_shifted_splices(dst: &out.splices, alloc: alloc, src: fp.splices.as_slice(), trim_l: 0u32, trim_r: UInt32.truncate(value: len(value: raw_sp)), add_off: pref_end)?;
+        if (wrap_parens) { _ = out.src.push_byte(alloc: alloc, b: ')')?; }
+    }
+    _ = out.src.push_str(alloc: alloc, text: "\n}")?;
+    return .Ok(());
+}
+
+function has_any_used_val_bind(val_binds: []const vm_exec.ValueBind): Bool {
+    for (vb in val_binds) { if (vb.used_in_quote) { return true; } }
+    return false;
+}
+
+function copy_direct_frag(alloc: mem.Allocator, out: *ExpandedMacroOut, fp: *const vm_bytecode.VmQuoteFrag): result.Result<Void, mem.AllocError> {
+    _ = out.src.push_str(alloc: alloc, text: fp.src.as_bytes())?;
+    _ = out.splices.extend_from_slice(alloc: alloc, slice: fp.splices.as_slice())?;
+    return .Ok(());
+}
+
+function assemble_macro_final_source(
+    alloc: mem.Allocator,
+    vm: *const vm_exec.VmMachine,
+    ret_val: *const vm_bytecode.VmVal,
+    out: *ExpandedMacroOut,
+    interner: *tmz_core.intern.Interner,
+): result.Result<Bool, mem.AllocError> {
+    const val_binds = vm.val_binds.as_slice();
+    switch (ret_val.*) {
+        case .FragDecl(frag: fp): {
+            out.is_decl = true;
+            copy_direct_frag(alloc: alloc, out: out, fp: &fp)?;
+        }
+        case .FragExpr(frag: fp): {
+            out.is_expr = true;
+            if (has_any_used_val_bind(val_binds: val_binds)) {
+                emit_wrapped_val_bind_frag(alloc: alloc, out: out, val_binds: val_binds, fp: &fp, is_expr_frag: true)?;
             } else {
-                _ = final_src.push_str(alloc: alloc, text: sp.as_bytes())?;
+                copy_direct_frag(alloc: alloc, out: out, fp: &fp)?;
             }
         }
-        case .SrcStmt(src: sp): {
-            _ = final_src.push_str(alloc: alloc, text: "{\n")?;
-            append_val_bind_decls(alloc: alloc, final_src: &final_src, val_binds: ectx.val_binds.as_slice())?;
-            _ = final_src.push_str(alloc: alloc, text: sp.as_bytes())?;
-            _ = final_src.push_str(alloc: alloc, text: "\n}")?;
+        case .FragStmt(frag: fp): {
+            emit_wrapped_val_bind_frag(alloc: alloc, out: out, val_binds: val_binds, fp: &fp, is_expr_frag: false)?;
         }
-        default: { return .Ok(empty_out); }
+        default: { return .Ok(false); }
     }
 
-    // Record all fresh hygienic local StrIds (including value_bind temporaries)
-    var hbi = 0usize;
-    for (hbi < ectx.val_binds.len()) {
-        const hid = interner.intern(alloc: alloc, s: ectx.val_binds.as_slice()[hbi].hyg_name.as_bytes())?;
-        _ = empty_out.hyg_names.push(alloc: alloc, value: hid)?;
-        hbi++;
+    for (vb in val_binds) {
+        const hid = interner.intern(alloc: alloc, s: vb.hyg_name.as_bytes())?;
+        _ = out.hyg_names.push(alloc: alloc, value: hid)?;
     }
-    _ = empty_out.hyg_names.extend_from_slice(alloc: alloc, slice: ectx.hyg_name_ids.as_slice())?;
+    return .Ok(true);
+}
 
-    empty_out.ok = true;
-    empty_out.is_expr = is_expr;
-    empty_out.is_decl = is_decl;
-    empty_out.src = final_src;
-    empty_out.def_mod = mdef.mod_id;
-    empty_out.def_span = ddecl.span;
-    empty_out.macro_name = mdef.name;
-    return .Ok(empty_out);
+function append_shifted_splices(
+    dst: *collections.Vec<vm_bytecode.SpliceSpan>,
+    alloc: mem.Allocator,
+    src: []const vm_bytecode.SpliceSpan,
+    trim_l: UInt32,
+    trim_r: UInt32,
+    add_off: UInt32,
+): result.Result<Void, mem.AllocError> {
+    for (s in src) {
+        if (s.end > trim_l && s.start < trim_r) {
+            const lo = if (s.start > trim_l) { s.start - trim_l } else { 0u32 };
+            const hi_clamped = if (s.end < trim_r) { s.end } else { trim_r };
+            const hi = hi_clamped - trim_l;
+            if (hi > lo) {
+                _ = dst.push(alloc: alloc, value: vm_bytecode.SpliceSpan(start: lo + add_off, end: hi + add_off, scope_tag: s.scope_tag))?;
+            }
+        }
+    }
+    return .Ok(());
 }
 
 function append_val_bind_decls(
     alloc: mem.Allocator,
     final_src: *collections.String,
-    val_binds: []const ValueBind,
+    val_binds: []const vm_exec.ValueBind,
 ): result.Result<Void, mem.AllocError> {
-    var vi = 0usize;
-    for (vi < len(value: val_binds)) {
-        const vb = &val_binds[vi];
+    for (vb in val_binds) {
         if (vb.used_in_quote) {
             _ = final_src.push_str(alloc: alloc, text: "const ")?;
             _ = final_src.push_str(alloc: alloc, text: vb.hyg_name.as_bytes())?;
@@ -2636,7 +778,6 @@ function append_val_bind_decls(
             _ = final_src.push_str(alloc: alloc, text: vb.placeholder.as_bytes())?;
             _ = final_src.push_str(alloc: alloc, text: ";\n")?;
         }
-        vi++;
     }
     return .Ok(());
 }
@@ -2649,8 +790,6 @@ function parse_expanded_macro_ast(
     interner: *tmz_core.intern.Interner,
     bag: *tmz_core.diag.Bag,
 ): result.Result<tmz_front.ast.FileAst, mem.AllocError> {
-    // Parse expanded source into an isolated diagnostic bag so internal macro byte offsets
-    // never corrupt caller source lines/columns; re-anchor any error to `call_span`.
     var sub_bag = tmz_core.diag.Bag.init();
     defer sub_bag.deinit(alloc: alloc);
     var tree = tmz_front.parser.parse(alloc: alloc, file_id: fid, src: src, bag: &sub_bag)?;
@@ -2687,72 +826,118 @@ function register_macro_expansion_buf(
     return .Ok((vfid, expn_id));
 }
 
-function expand_macro_call_as_decls(
-    alloc: mem.Allocator, prog: *symbols.Program, sm: *tmz_core.source.SourceMap, defs: []const MacroDefEntry,
-    caller_mod: UInt32, call_expr: UInt32, mod_aliases: *const collections.HashMap<UInt32, UInt32>,
-    item_imports_mod: *const collections.HashMap<UInt32, UInt32>, item_imports_orig: *const collections.HashMap<UInt32, UInt32>,
-    interner: *tmz_core.intern.Interner, bag: *tmz_core.diag.Bag, hyg_counter: *UInt64,
-): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
-    var out = invoke_macro_eval(
-        alloc: alloc, prog: prog, defs: defs, caller_mod: caller_mod, call_expr: call_expr,
-        mod_aliases: mod_aliases, item_imports_mod: item_imports_mod, item_imports_orig: item_imports_orig,
-        interner: interner, bag: bag, hyg_counter: hyg_counter,
-    )?;
-    defer out.deinit(alloc: alloc);
-    if (!out.ok) { return .Ok(tmz_front.ast.IdxRange.empty()); }
-
-    const call_span = prog.modules.as_slice()[USize(value: caller_mod)].ast.exprs.as_slice()[USize(value: call_expr)].span;
-    const (vfid, expn_id) = register_macro_expansion_buf(alloc: alloc, sm: sm, interner: interner, out: &out, call_span: call_span, src_bytes: out.src.as_bytes())?;
-    var sub = parse_expanded_macro_ast(alloc: alloc, fid: vfid, src: out.src.as_bytes(), call_span: call_span, interner: interner, bag: bag)?;
-    defer sub.deinit(alloc: alloc);
-
-    if let .Some(mp) = prog.modules.get_mut_ptr(index: USize(value: caller_mod)) {
-        const off = merge_file_ast(
-            alloc: alloc, dst: &mp.ast,
-            origin_mods: &mp.expr_origin_mods, is_hyg_locals: &mp.expr_is_hyg_local,
-            type_origin_mods: &mp.type_origin_mods, pat_origin_mods: &mp.pat_origin_mods, stmt_origin_mods: &mp.stmt_origin_mods,
-            hyg_names: out.hyg_names.as_slice(),
-            src: &sub, def_mod: out.def_mod, expn_id: expn_id, call_span: call_span,
-            uargs: out.uargs.as_slice(), ublks: out.ublks.as_slice(),
-        )?;
-        return copy_idx_pool_shifted(alloc: alloc, dst: &mp.ast, src: &sub, r: sub.top_decls, elem_off: off.decl_off);
-    }
-    return .Ok(tmz_front.ast.IdxRange.empty());
-}
-
 function trim_sub_span(sp: tmz_core.source.Span, trim: UInt32, max_len: UInt32): tmz_core.source.Span {
     const s0 = if (sp.start() > trim) { sp.start() - trim } else { 0u32 };
     const e0 = if (sp.end() > trim) { sp.end() - trim } else { 0u32 };
     const s = if (s0 > max_len) { max_len } else { s0 };
-    const e = if (e0 > max_len) { max_len } else if (e0 < s) { s } else { e0 };
+    const e_cap = if (e0 > max_len) { max_len } else { e0 };
+    const e = if (e_cap < s) { s } else { e_cap };
     return sp.with_offsets(start: s, end: e);
 }
 
-function unshift_wrapped_macro_ast(sub: *tmz_front.ast.FileAst, trim: UInt32, max_len: UInt32) {
-    var i = 0usize;
-    for (i < sub.exprs.len()) { if let .Some(p) = sub.exprs.get_mut_ptr(index: i) { p.span = trim_sub_span(sp: p.span, trim: trim, max_len: max_len); } i++; }
-    for (i = 0usize; i < sub.stmts.len(); i++) { if let .Some(p) = sub.stmts.get_mut_ptr(index: i) { p.span = trim_sub_span(sp: p.span, trim: trim, max_len: max_len); } }
-    for (i = 0usize; i < sub.types.len(); i++) { if let .Some(p) = sub.types.get_mut_ptr(index: i) { p.span = trim_sub_span(sp: p.span, trim: trim, max_len: max_len); } }
-    for (i = 0usize; i < sub.pats.len(); i++) { if let .Some(p) = sub.pats.get_mut_ptr(index: i) { p.span = trim_sub_span(sp: p.span, trim: trim, max_len: max_len); } }
-    for (i = 0usize; i < sub.args.len(); i++) { if let .Some(p) = sub.args.get_mut_ptr(index: i) { p.span = trim_sub_span(sp: p.span, trim: trim, max_len: max_len); } }
+type SpanTrimmer struct {
+    trim: UInt32
+    max_len: UInt32
 }
 
-function expand_macro_call_expr_inplace(
-    alloc: mem.Allocator, prog: *symbols.Program, sm: *tmz_core.source.SourceMap, defs: []const MacroDefEntry,
-    caller_mod: UInt32, call_expr: UInt32, mod_aliases: *const collections.HashMap<UInt32, UInt32>,
-    item_imports_mod: *const collections.HashMap<UInt32, UInt32>, item_imports_orig: *const collections.HashMap<UInt32, UInt32>,
-    interner: *tmz_core.intern.Interner, bag: *tmz_core.diag.Bag, hyg_counter: *UInt64,
-): result.Result<Bool, mem.AllocError> {
-    var out = invoke_macro_eval(
-        alloc: alloc, prog: prog, defs: defs, caller_mod: caller_mod, call_expr: call_expr,
-        mod_aliases: mod_aliases, item_imports_mod: item_imports_mod, item_imports_orig: item_imports_orig,
-        interner: interner, bag: bag, hyg_counter: hyg_counter,
-    )?;
-    defer out.deinit(alloc: alloc);
-    if (!out.ok) { return .Ok(false); }
+implement SpanTrimmer {
+    function fix(self: *const Self, sp: *tmz_core.source.Span) {
+        sp.* = trim_sub_span(sp: sp.*, trim: self.trim, max_len: self.max_len);
+    }
+}
 
+function unshift_wrapped_macro_ast(sub: *tmz_front.ast.FileAst, trim: UInt32, max_len: UInt32) {
+    const t = SpanTrimmer(trim: trim, max_len: max_len);
+    var i = 0usize;
+    for (i < sub.exprs.len()) { t.fix(sp: &sub.exprs.as_mut_slice()[i].span); i++; }
+    for (i = 0usize; i < sub.stmts.len(); i++) { t.fix(sp: &sub.stmts.as_mut_slice()[i].span); }
+    for (i = 0usize; i < sub.types.len(); i++) { t.fix(sp: &sub.types.as_mut_slice()[i].span); }
+    for (i = 0usize; i < sub.pats.len(); i++) { t.fix(sp: &sub.pats.as_mut_slice()[i].span); }
+    for (i = 0usize; i < sub.args.len(); i++) { t.fix(sp: &sub.args.as_mut_slice()[i].span); }
+    for (i = 0usize; i < sub.params.len(); i++) { t.fix(sp: &sub.params.as_mut_slice()[i].span); }
+    for (i = 0usize; i < sub.captures.len(); i++) { t.fix(sp: &sub.captures.as_mut_slice()[i].span); }
+    for (i = 0usize; i < sub.cases.len(); i++) { t.fix(sp: &sub.cases.as_mut_slice()[i].span); }
+    for (i = 0usize; i < sub.vpat_args.len(); i++) { t.fix(sp: &sub.vpat_args.as_mut_slice()[i].span); }
+}
+
+function prepare_expanded_sub_ast(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    out: *ExpandedMacroOut,
+    call_span: tmz_core.source.Span,
+    parse_bytes: []const Byte,
+    trim: UInt32,
+    is_decl: Bool,
+): result.Result<(UInt32, tmz_front.ast.FileAst, macro_hygiene.AstHygieneResult), mem.AllocError> {
+    const raw_bytes = out.src.as_bytes();
+    const (vfid, expn_id) = register_macro_expansion_buf(alloc: alloc, sm: env.sm, interner: env.interner, out: out, call_span: call_span, src_bytes: raw_bytes)?;
+    var sub = parse_expanded_macro_ast(alloc: alloc, fid: vfid, src: parse_bytes, call_span: call_span, interner: env.interner, bag: env.bag)?;
+    errdefer sub.deinit(alloc: alloc);
+    if (trim > 0u32) {
+        unshift_wrapped_macro_ast(sub: &sub, trim: trim, max_len: UInt32.truncate(value: len(value: raw_bytes)));
+    }
+    const hyg_res = macro_hygiene.apply_ast_sets_of_scopes(
+        alloc: alloc, sub: &sub, raw_src: raw_bytes, is_decl: is_decl,
+        caller_mod: env.caller_mod, def_mod: out.def_mod, intro_scope: out.intro_scope,
+        splices: out.splices.as_slice(), hyg_counter: env.hyg_counter, interner: env.interner,
+        bag: env.bag, call_span: call_span, out_hyg_names: &out.hyg_names,
+    )?;
+    return .Ok((expn_id, sub, hyg_res));
+}
+
+function merge_expanded_into_caller(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    out: *const ExpandedMacroOut,
+    sub: *const tmz_front.ast.FileAst,
+    hyg_res: *const macro_hygiene.AstHygieneResult,
+    expn_id: UInt32,
+    call_span: tmz_core.source.Span,
+    wrapper_ret_stmt: UInt32,
+): result.Result<macro_merge.MergeOffsets, mem.AllocError> {
+    const mp = &env.prog.modules.as_mut_slice()[USize(value: env.caller_mod)];
+    return macro_merge.merge_file_ast(
+        alloc: alloc, mp: mp, hyg_res: hyg_res, hyg_names: out.hyg_names.as_slice(),
+        src: sub, def_mod: out.def_mod, expn_id: expn_id, call_span: call_span,
+        uargs: out.uargs.as_slice(), ublks: out.ublks.as_slice(), wrapper_ret_stmt: wrapper_ret_stmt,
+    );
+}
+
+function finish_decl_macro_expand(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    out: *ExpandedMacroOut,
+    call_expr: UInt32,
+): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    const call_span = mod_expr(prog: env.prog, mod_id: env.caller_mod, eidx: call_expr).span;
+    var (expn_id, sub, hyg_res) = prepare_expanded_sub_ast(
+        alloc: alloc, env: env, out: out, call_span: call_span,
+        parse_bytes: out.src.as_bytes(), trim: 0u32, is_decl: true,
+    )?;
+    defer sub.deinit(alloc: alloc);
+    defer hyg_res.deinit(alloc: alloc);
+
+    const off = merge_expanded_into_caller(
+        alloc: alloc, env: env, out: out, sub: &sub, hyg_res: &hyg_res,
+        expn_id: expn_id, call_span: call_span, wrapper_ret_stmt: tmz_front.ast.NO_IDX,
+    )?;
+    const dst = &env.prog.modules.as_mut_slice()[USize(value: env.caller_mod)].ast;
+    return macro_merge.copy_idx_pool_shifted(alloc: alloc, dst: dst, src: &sub, r: sub.top_decls, elem_off: off.decl_off);
+}
+
+function expand_macro_call_as_decls(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    call_expr: UInt32,
+): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    var out = invoke_macro_eval(alloc: alloc, env: env, call_expr: call_expr)?;
+    defer out.deinit(alloc: alloc);
+    return if (out.ok) { finish_decl_macro_expand(alloc: alloc, env: env, out: &out, call_expr: call_expr) } else { .Ok(tmz_front.ast.IdxRange.empty()) };
+}
+
+function wrap_macro_expr_or_stmt_src(alloc: mem.Allocator, out: *const ExpandedMacroOut): result.Result<collections.String, mem.AllocError> {
     var wrapped = collections.String.init();
-    defer wrapped.deinit(alloc: alloc);
+    errdefer wrapped.deinit(alloc: alloc);
     if (out.is_expr) {
         _ = wrapped.push_str(alloc: alloc, text: "function __tmz_m() { return ")?;
         _ = wrapped.push_str(alloc: alloc, text: out.src.as_bytes())?;
@@ -2762,188 +947,115 @@ function expand_macro_call_expr_inplace(
         _ = wrapped.push_str(alloc: alloc, text: out.src.as_bytes())?;
         _ = wrapped.push_byte(alloc: alloc, b: '\n')?;
     }
+    return .Ok(wrapped);
+}
 
-    const call_span = prog.modules.as_slice()[USize(value: caller_mod)].ast.exprs.as_slice()[USize(value: call_expr)].span;
-    const raw_exp_bytes = out.src.as_bytes();
-    const (vfid, expn_id) = register_macro_expansion_buf(alloc: alloc, sm: sm, interner: interner, out: &out, call_span: call_span, src_bytes: raw_exp_bytes)?;
-    var sub = parse_expanded_macro_ast(alloc: alloc, fid: vfid, src: wrapped.as_bytes(), call_span: call_span, interner: interner, bag: bag)?;
-    defer sub.deinit(alloc: alloc);
-    unshift_wrapped_macro_ast(sub: &sub, trim: if (out.is_expr) { 28u32 } else { 19u32 }, max_len: UInt32.truncate(value: len(value: raw_exp_bytes)));
-
+function extract_wrapped_fn_body_and_ret(sub: *const tmz_front.ast.FileAst, is_expr: Bool): (UInt32, UInt32) {
     const tds = sub.idx_slice(r: sub.top_decls);
-    if (len(value: tds) == 0usize) { return .Ok(false); }
+    if (len(value: tds) == 0usize) { return (tmz_front.ast.NO_IDX, tmz_front.ast.NO_IDX); }
     const fd = sub.decls.as_slice()[USize(value: tds[0usize])];
     var body_idx = tmz_front.ast.NO_IDX;
     if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: _, ret_type: _, where_preds: _, body: b) = fd.kind {
         body_idx = b;
     } else {
-        return .Ok(false);
+        return (tmz_front.ast.NO_IDX, tmz_front.ast.NO_IDX);
     }
-
-    if let .Some(mp) = prog.modules.get_mut_ptr(index: USize(value: caller_mod)) {
-        const off = merge_file_ast(
-            alloc: alloc, dst: &mp.ast,
-            origin_mods: &mp.expr_origin_mods, is_hyg_locals: &mp.expr_is_hyg_local,
-            type_origin_mods: &mp.type_origin_mods, pat_origin_mods: &mp.pat_origin_mods, stmt_origin_mods: &mp.stmt_origin_mods,
-            hyg_names: out.hyg_names.as_slice(),
-            src: &sub, def_mod: out.def_mod, expn_id: expn_id, call_span: call_span,
-            uargs: out.uargs.as_slice(), ublks: out.ublks.as_slice(),
-        )?;
-        if (out.is_expr) {
-            if let .Block(stmts: sr) = sub.stmts.as_slice()[USize(value: body_idx)].kind {
-                if (sr.count >= 1u32) {
-                    const st0 = sub.idx_slice(r: sr)[0usize];
-                    if let .Return(value: rv) = sub.stmts.as_slice()[USize(value: st0)].kind {
-                        const mapped_rv = remap_expr_or_uarg(src: &sub, eidx: rv, expr_off: off.expr_off, uargs: out.uargs.as_slice());
-                        const rep_node = mp.ast.exprs.as_slice()[USize(value: mapped_rv)];
-                        const mapped_om = if (USize(value: mapped_rv) < mp.expr_origin_mods.len()) { mp.expr_origin_mods.as_slice()[USize(value: mapped_rv)] } else { out.def_mod };
-                        const mapped_hl = if (USize(value: mapped_rv) < mp.expr_is_hyg_local.len()) { mp.expr_is_hyg_local.as_slice()[USize(value: mapped_rv)] } else { false };
-                        if let .Some(ep) = mp.ast.exprs.get_mut_ptr(index: USize(value: call_expr)) {
-                            ep.kind = rep_node.kind;
-                            ep.span = rep_node.span;
-                        }
-                        if (USize(value: call_expr) < mp.expr_origin_mods.len()) {
-                            _ = mp.expr_origin_mods.set(index: USize(value: call_expr), value: mapped_om);
-                        }
-                        if (USize(value: call_expr) < mp.expr_is_hyg_local.len()) {
-                            _ = mp.expr_is_hyg_local.set(index: USize(value: call_expr), value: mapped_hl);
-                        }
-                        return .Ok(true);
-                    }
-                }
-            }
-        } else {
-            const mapped_blk = sh_idx(v: body_idx, off: off.stmt_off);
-            const blk_sp = mp.ast.stmts.as_slice()[USize(value: mapped_blk)].span;
-            if let .Some(ep) = mp.ast.exprs.get_mut_ptr(index: USize(value: call_expr)) {
-                ep.kind = .LabeledBlock(label: tmz_core.intern.STR_EMPTY, body: mapped_blk);
-                ep.span = blk_sp;
-            }
-            if (USize(value: call_expr) < mp.expr_origin_mods.len()) {
-                _ = mp.expr_origin_mods.set(index: USize(value: call_expr), value: out.def_mod);
-            }
-            return .Ok(true);
+    if (is_expr && body_idx != tmz_front.ast.NO_IDX) {
+        if let .Block(stmts: sr) = sub.stmts.as_slice()[USize(value: body_idx)].kind {
+            if (sr.count >= 1u32) { return (body_idx, sub.idx_slice(r: sr)[0usize]); }
         }
     }
-    return .Ok(false);
+    return (body_idx, tmz_front.ast.NO_IDX);
+}
+
+function replace_call_expr_with_merged(
+    mp: *symbols.Module,
+    sub: *const tmz_front.ast.FileAst,
+    out: *const ExpandedMacroOut,
+    off: *const macro_merge.MergeOffsets,
+    call_expr: UInt32,
+    body_idx: UInt32,
+    wrapper_ret: UInt32,
+): Bool {
+    const ce_idx = USize(value: call_expr);
+    if (out.is_expr) {
+        if (wrapper_ret == tmz_front.ast.NO_IDX) { return false; }
+        if let .Return(value: rv) = sub.stmts.as_slice()[USize(value: wrapper_ret)].kind {
+            const mapped_rv = macro_merge.remap_expr_or_uarg(src: sub, eidx: rv, expr_off: off.expr_off, uargs: out.uargs.as_slice());
+            const m_idx = USize(value: mapped_rv);
+            const rep_node = mp.ast.exprs.as_slice()[m_idx];
+            const mapped_om = if (m_idx < mp.expr_origin_mods.len()) { mp.expr_origin_mods.as_slice()[m_idx] } else { out.def_mod };
+            const mapped_hl = if (m_idx < mp.expr_is_hyg_local.len()) { mp.expr_is_hyg_local.as_slice()[m_idx] } else { false };
+            const mapped_uns = mp.ast.is_expr_unsafe(idx: mapped_rv);
+            mp.ast.exprs.as_mut_slice()[ce_idx] = rep_node;
+            if (ce_idx < mp.ast.unsafe_exprs.len()) { _ = mp.ast.unsafe_exprs.set(index: ce_idx, value: mapped_uns); }
+            if (ce_idx < mp.expr_origin_mods.len()) { _ = mp.expr_origin_mods.set(index: ce_idx, value: mapped_om); }
+            if (ce_idx < mp.expr_is_hyg_local.len()) { _ = mp.expr_is_hyg_local.set(index: ce_idx, value: mapped_hl); }
+            return true;
+        }
+        return false;
+    }
+    const mapped_blk = macro_merge.sh_idx(v: body_idx, off: off.stmt_off);
+    const blk_sp = mp.ast.stmts.as_slice()[USize(value: mapped_blk)].span;
+    mp.ast.exprs.as_mut_slice()[ce_idx] = tmz_front.ast.Expr(span: blk_sp, kind: .LabeledBlock(label: tmz_core.intern.STR_EMPTY, body: mapped_blk));
+    if (ce_idx < mp.expr_origin_mods.len()) { _ = mp.expr_origin_mods.set(index: ce_idx, value: out.def_mod); }
+    return true;
+}
+
+function expand_macro_call_expr_inplace(
+    alloc: mem.Allocator,
+    env: *ModExpandEnv,
+    call_expr: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    var out = invoke_macro_eval(alloc: alloc, env: env, call_expr: call_expr)?;
+    defer out.deinit(alloc: alloc);
+    if (!out.ok) { return .Ok(false); }
+
+    var wrapped = wrap_macro_expr_or_stmt_src(alloc: alloc, out: &out)?;
+    defer wrapped.deinit(alloc: alloc);
+
+    const call_span = mod_expr(prog: env.prog, mod_id: env.caller_mod, eidx: call_expr).span;
+    const trim = if (out.is_expr) { 28u32 } else { 19u32 };
+    var (expn_id, sub, hyg_res) = prepare_expanded_sub_ast(
+        alloc: alloc, env: env, out: &out, call_span: call_span,
+        parse_bytes: wrapped.as_bytes(), trim: trim, is_decl: false,
+    )?;
+    defer sub.deinit(alloc: alloc);
+    defer hyg_res.deinit(alloc: alloc);
+
+    const (body_idx, wrapper_ret) = extract_wrapped_fn_body_and_ret(sub: &sub, is_expr: out.is_expr);
+    if (body_idx == tmz_front.ast.NO_IDX) { return .Ok(false); }
+
+    const off = merge_expanded_into_caller(
+        alloc: alloc, env: env, out: &out, sub: &sub, hyg_res: &hyg_res,
+        expn_id: expn_id, call_span: call_span, wrapper_ret_stmt: wrapper_ret,
+    )?;
+    return .Ok(replace_call_expr_with_merged(
+        mp: &env.prog.modules.as_mut_slice()[USize(value: env.caller_mod)],
+        sub: &sub, out: &out, off: &off,
+        call_expr: call_expr, body_idx: body_idx, wrapper_ret: wrapper_ret,
+    ));
 }
 
 @test
-function test_macro_expand_empty_and_skip_block_comment(tc: *testing.TestContext) {
+function test_macro_expand_empty_program(tc: *testing.TestContext) {
     const alloc = tc.allocator();
     var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
     defer interner.deinit(alloc: alloc);
     var prog = symbols.Program.init(alloc: alloc).expect(message: "prog");
     defer prog.deinit(alloc: alloc);
+    var lay = layout.LayoutEngine.linux_amd64();
+    defer lay.deinit(alloc: alloc);
     var bag = tmz_core.diag.Bag.init();
     defer bag.deinit(alloc: alloc);
     var mod_by_path = collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x1234u64);
     defer mod_by_path.deinit(alloc: alloc);
-
     var sm = tmz_core.source.SourceMap.init();
     defer sm.deinit(alloc: alloc);
-    expand_program_macros(alloc: alloc, prog: &prog, sm: &sm, mod_by_path: &mod_by_path, interner: &interner, bag: &bag).expect(message: "expand empty");
+
+    expand_program_macros(
+        alloc: alloc, prog: &prog, lay: &lay, sm: &sm,
+        mod_by_path: &mod_by_path, interner: &interner, bag: &bag,
+    ).expect(message: "expand empty");
     testing.expect_true(cond: !bag.has_errors(), message: "empty program expands cleanly");
-    testing.expect_eq_usize(actual: skip_block_comment(raw: "/* outer /* inner */ end */x", start: 0usize), expected: 27usize, message: "nested block comment skipped");
-}
-
-@test
-function test_macro_flatt_scopeset_and_const_ptr_quote(tc: *testing.TestContext) {
-    const alloc = tc.allocator();
-    var s_outer = ScopeSet.init();
-    defer s_outer.deinit(alloc: alloc);
-    s_outer.add(alloc: alloc, scope_id: 1u32).expect(message: "s1");
-
-    var s_inner = ScopeSet.init();
-    defer s_inner.deinit(alloc: alloc);
-    s_inner.add(alloc: alloc, scope_id: 2u32).expect(message: "s2");
-    s_inner.add(alloc: alloc, scope_id: 1u32).expect(message: "s1 again");
-    s_inner.add(alloc: alloc, scope_id: 1u32).expect(message: "dedup");
-
-    testing.expect_eq_usize(actual: s_inner.cardinality(), expected: 2usize, message: "deduped sorted scopes");
-    testing.expect_true(cond: s_outer.is_subset(other: &s_inner), message: "{1} ⊆ {1, 2}");
-    testing.expect_true(cond: !s_inner.is_subset(other: &s_outer), message: "{1, 2} ⊄ {1}");
-
-    // Maximal subset binding resolution (inner shadows outer, outer still resolves outside)
-    var bindings = collections.vec_empty<ScopeBinding>();
-    defer {
-        var k = 0usize;
-        for (k < bindings.len()) {
-            if let .Some(bp) = bindings.get_mut_ptr(index: k) { bp.deinit(alloc: alloc); }
-            k++;
-        }
-        bindings.deinit(alloc: alloc);
-    }
-    var n1 = collections.String.from_bytes(alloc: alloc, bytes: "x").expect(message: "n1");
-    var ss1 = ScopeSet.from_slice(alloc: alloc, vals: s_outer.ids.as_slice()).expect(message: "ss1");
-    var h1 = collections.String.from_bytes(alloc: alloc, bytes: "__hyg_outer_x").expect(message: "h1");
-    _ = bindings.push(alloc: alloc, value: ScopeBinding(name: n1, scopes: ss1, hyg_name: h1, decl_pos: 0usize)).expect(message: "p1");
-
-    var n2 = collections.String.from_bytes(alloc: alloc, bytes: "x").expect(message: "n2");
-    var ss2 = ScopeSet.from_slice(alloc: alloc, vals: s_inner.ids.as_slice()).expect(message: "ss2");
-    var h2 = collections.String.from_bytes(alloc: alloc, bytes: "__hyg_inner_x").expect(message: "h2");
-    _ = bindings.push(alloc: alloc, value: ScopeBinding(name: n2, scopes: ss2, hyg_name: h2, decl_pos: 5usize)).expect(message: "p2");
-
-    const r_outer = resolve_scoped_binding(bindings: bindings.as_slice(), name: "x", use_scopes: &s_outer).expect(message: "outer");
-    const r_inner = resolve_scoped_binding(bindings: bindings.as_slice(), name: "x", use_scopes: &s_inner).expect(message: "inner");
-    testing.expect_true(cond: r_outer == "__hyg_outer_x", message: "outer sees outer binding");
-    testing.expect_true(cond: r_inner == "__hyg_inner_x", message: "inner shadows outer binding");
-
-    // Pre-declaration reference must NOT resolve to a later binding in the same block!
-    const r_pre = resolve_scoped_binding_checked(bindings: bindings.as_slice(), name: "x", use_scopes: &s_inner, use_pos: 2usize);
-    if let .Found(name: pre_nm) = r_pre {
-        testing.expect_true(cond: pre_nm == "__hyg_outer_x", message: "pre-decl ref sees outer, not later inner");
-    } else {
-        testing.expect_true(cond: false, message: "expected outer binding before inner decl");
-    }
-
-    // Incomparable maximal scope sets ({1, 2} vs {1, 3}) must report Ambiguous per Flatt (2016)!
-    var s_alt = ScopeSet.init();
-    defer s_alt.deinit(alloc: alloc);
-    s_alt.add(alloc: alloc, scope_id: 1u32).expect(message: "a1");
-    s_alt.add(alloc: alloc, scope_id: 3u32).expect(message: "a3");
-    var s_both = ScopeSet.init();
-    defer s_both.deinit(alloc: alloc);
-    s_both.add(alloc: alloc, scope_id: 1u32).expect(message: "b1");
-    s_both.add(alloc: alloc, scope_id: 2u32).expect(message: "b2");
-    s_both.add(alloc: alloc, scope_id: 3u32).expect(message: "b3");
-    var n3 = collections.String.from_bytes(alloc: alloc, bytes: "x").expect(message: "n3");
-    var ss3 = ScopeSet.from_slice(alloc: alloc, vals: s_alt.ids.as_slice()).expect(message: "ss3");
-    var h3 = collections.String.from_bytes(alloc: alloc, bytes: "__hyg_alt_x").expect(message: "h3");
-    _ = bindings.push(alloc: alloc, value: ScopeBinding(name: n3, scopes: ss3, hyg_name: h3, decl_pos: 6usize)).expect(message: "p3");
-    const r_amb = resolve_scoped_binding_checked(bindings: bindings.as_slice(), name: "x", use_scopes: &s_both, use_pos: 10usize);
-    testing.expect_true(cond: r_amb is .Ambiguous, message: "incomparable maximal scope sets are ambiguous");
-
-    // Token-based binder collector ignores `*const MyType`, `[]const Byte`, strings, and nested comments,
-    // while giving inner-block `var tmp` a strictly larger ScopeSet than outer `var tmp`.
-    const sample = "{ var tmp = 1i32; const p: *const MyType = 0; const s: []const Byte = \"var ghost = 2\"; /* /* var c = 3 */ */ { var tmp = 4i32; } }";
-    var lbag = tmz_core.diag.Bag.init();
-    defer lbag.deinit(alloc: alloc);
-    var toks = tmz_front.lexer.tokenize(alloc: alloc, file_id: 0u32, src: sample, bag: &lbag).expect(message: "lex");
-    defer toks.deinit(alloc: alloc);
-
-    var collected = collections.vec_empty<ScopeBinding>();
-    defer {
-        var k = 0usize;
-        for (k < collected.len()) {
-            if let .Some(bp) = collected.get_mut_ptr(index: k) { bp.deinit(alloc: alloc); }
-            k++;
-        }
-        collected.deinit(alloc: alloc);
-    }
-    var nscope: UInt32 = 10u32;
-    var hcnt: UInt64 = 100u64;
-    collect_quote_scope_bindings(alloc: alloc, raw: sample, toks: &toks, base_scope: 9u32, next_scope: &nscope, hyg_counter: &hcnt, bindings: &collected).expect(message: "collect");
-
-    var found_tmp = 0usize;
-    var found_bad = false;
-    var bi = 0usize;
-    for (bi < collected.len()) {
-        const nm = collected.as_slice()[bi].name.as_bytes();
-        if (nm == "tmp") { found_tmp++; }
-        if (nm == "MyType" || nm == "Byte" || nm == "ghost" || nm == "c") { found_bad = true; }
-        bi++;
-    }
-    testing.expect_eq_usize(actual: found_tmp, expected: 2usize, message: "both outer and inner tmp bindings collected");
-    testing.expect_true(cond: !found_bad, message: "const ptr/slice types, strings, and nested comments never treated as binders");
 }

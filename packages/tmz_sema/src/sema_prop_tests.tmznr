@@ -1,0 +1,584 @@
+//! Deterministic Property-Based Testing suite for `tmz_sema` (`T18`):
+//!   1. `InferContext` Union-Find unification reflexivity, symmetry, `zonk` idempotence,
+//!      substitution soundness, and occurs-check infinite-type rejection across 300+ PRNG type trees.
+//!   2. Variance-aware subtyping (`constrain_sub` & `TypeTable.is_assignable`) reflexivity and
+//!      transitivity ($\tau_1 <: \tau_2 \land \tau_2 <: \tau_3 \implies \tau_1 <: \tau_3$) across 512 triples.
+//!   3. OOPSLA 2025 System Capless subcapturing lattice laws ($\emptyset <: C <: \{\texttt{cap}\}$,
+//!      union LUB, transitivity, and `(SC-Reach)` expansion) across 400 generated environments.
+//!   4. Maranget (2007) iterative witness convergence & unreachable-arm soundness on finite domains.
+//!   5. `SemVer`, `QueryDb` Early Cutoff, `VmMemory` endian/bounds, and `.tmzmeta` determinism laws.
+
+import std.collections;
+import std.io;
+import std.mem;
+import std.slices;
+import std.testing;
+import tmz_core;
+import tmz_sema.attr_check as attr_check;
+import tmz_sema.capless as capless;
+import tmz_sema.checker as checker;
+import tmz_sema.exhaustiveness as exhaustiveness;
+import tmz_sema.layout as layout;
+import tmz_sema.loader as loader;
+import tmz_sema.mangle_meta as mangle_meta;
+import tmz_sema.query_db as query_db;
+import tmz_sema.semir as semir;
+import tmz_sema.symbols as symbols;
+import tmz_sema.types as types;
+import tmz_sema.unify as unify;
+import tmz_sema.vm_bytecode as vm_bytecode;
+
+type Prng struct {
+    state: UInt64
+}
+
+implement Prng {
+    function new(seed: UInt64): Prng {
+        return Prng(state: if (seed == 0u64) { 0x9e3779b97f4a7c15u64 } else { seed });
+    }
+
+    function next_u64(self: *Self): UInt64 {
+        var x = self.state;
+        x = x ^ (x >> 12u64);
+        x = x ^ (x << 25u64);
+        x = x ^ (x >> 27u64);
+        self.state = x;
+        return x.wrapping_mul(other: 0x2545f4914f6cdd1du64);
+    }
+
+    function range(self: *Self, bound: USize): USize {
+        if (bound <= 1usize) { return 0usize; }
+        return USize.truncate(value: self.next_u64()) % bound;
+    }
+
+    function coin(self: *Self): Bool {
+        return (self.next_u64() & 1u64) != 0u64;
+    }
+}
+
+function gen_ground_prim(rng: *Prng): UInt32 {
+    const prims: [10usize]UInt32 = [10usize]UInt32{
+        types.TY_BOOL, types.TY_I8, types.TY_U8, types.TY_I16, types.TY_U16,
+        types.TY_I32, types.TY_U32, types.TY_I64, types.TY_U64, types.TY_F64,
+    };
+    return prims[rng.range(bound: 10usize)];
+}
+
+function gen_type_tree(
+    rng: *Prng,
+    alloc: mem.Allocator,
+    ts: *types.TypeTable,
+    vars: []const UInt32,
+    depth: USize,
+    allow_never: Bool,
+): UInt32 {
+    if (depth == 0usize) {
+        if (len(value: vars) > 0usize && rng.range(bound: 3usize) == 0usize) {
+            return vars[rng.range(bound: len(value: vars))];
+        }
+        if (allow_never && rng.range(bound: 8usize) == 0usize) { return types.TY_NEVER; }
+        return gen_ground_prim(rng: rng);
+    }
+    const choice = rng.range(bound: 7usize);
+    if (choice == 0usize) {
+        return gen_type_tree(rng: rng, alloc: alloc, ts: ts, vars: vars, depth: 0usize, allow_never: allow_never);
+    }
+    if (choice >= 1usize && choice <= 4usize) {
+        const inner = gen_type_tree(rng: rng, alloc: alloc, ts: ts, vars: vars, depth: depth - 1usize, allow_never: false);
+        const cflag = rng.coin();
+        if (choice == 1usize) { return ts.intern_ptr(alloc: alloc, elem: inner, is_const: cflag).expect(message: "ptr"); }
+        if (choice == 2usize) { return ts.intern_slice(alloc: alloc, elem: inner, is_const: cflag).expect(message: "sl"); }
+        if (choice == 3usize) { return ts.intern_multi_ptr(alloc: alloc, elem: inner, is_const: cflag).expect(message: "mp"); }
+        return ts.intern_array(alloc: alloc, elem: inner, length: UInt64(value: 1usize + rng.range(bound: 4usize))).expect(message: "ar");
+    }
+    var two: [2usize]UInt32 = [2usize]UInt32{
+        gen_type_tree(rng: rng, alloc: alloc, ts: ts, vars: vars, depth: depth - 1usize, allow_never: allow_never),
+        gen_type_tree(rng: rng, alloc: alloc, ts: ts, vars: vars, depth: depth - 1usize, allow_never: allow_never),
+    };
+    if (choice == 5usize) {
+        return ts.intern_tuple(alloc: alloc, elems: two[0usize:2usize]).expect(message: "tup");
+    }
+    return ts.intern_func(alloc: alloc, params: two[0usize:1usize], ret: two[1usize], is_variadic: false, is_closure: false).expect(message: "fn");
+}
+
+function wrap_non_trivial_context(rng: *Prng, alloc: mem.Allocator, ts: *types.TypeTable, core_ty: UInt32): UInt32 {
+    var cur = core_ty;
+    const layers = 1usize + rng.range(bound: 3usize);
+    var i = 0usize;
+    for (i < layers) {
+        const k = rng.range(bound: 4usize);
+        if (k == 0usize) {
+            cur = ts.intern_ptr(alloc: alloc, elem: cur, is_const: rng.coin()).expect(message: "wptr");
+        } else if (k == 1usize) {
+            cur = ts.intern_slice(alloc: alloc, elem: cur, is_const: rng.coin()).expect(message: "wslice");
+        } else if (k == 2usize) {
+            var elems: [2usize]UInt32 = [2usize]UInt32{types.TY_I32, cur};
+            cur = ts.intern_tuple(alloc: alloc, elems: elems[0usize:2usize]).expect(message: "wtup");
+        } else {
+            var ps: [1usize]UInt32 = [1usize]UInt32{cur};
+            cur = ts.intern_func(alloc: alloc, params: ps[0usize:1usize], ret: types.TY_BOOL, is_variadic: false, is_closure: false).expect(message: "wfn");
+        }
+        i++;
+    }
+    return cur;
+}
+
+function gen_type_pair(rng: *Prng, alloc: mem.Allocator, ts: *types.TypeTable, vars: []const UInt32): (UInt32, UInt32) {
+    const a = gen_type_tree(rng: rng, alloc: alloc, ts: ts, vars: vars, depth: 2usize, allow_never: false);
+    const b = gen_type_tree(rng: rng, alloc: alloc, ts: ts, vars: vars, depth: 2usize, allow_never: false);
+    return (a, b);
+}
+
+@test
+function test_prop_unify_eq_reflexivity_and_symmetry(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var ts = types.TypeTable.init(alloc: alloc).expect(message: "ts_sym");
+    defer ts.deinit(alloc: alloc);
+    var rng = Prng.new(seed: 0x554e494659303031u64);
+    const no_vars: [0usize]UInt32 = [0usize]UInt32{};
+
+    var iter = 0usize;
+    for (iter < 320usize) {
+        var ic1 = unify.InferContext.init();
+        defer ic1.deinit(alloc: alloc);
+        var ic2 = unify.InferContext.init();
+        defer ic2.deinit(alloc: alloc);
+
+        var vs1: [3usize]UInt32;
+        var vs2: [3usize]UInt32;
+        var v = 0usize;
+        for (v < 3usize) {
+            vs1[v] = ic1.fresh_var(alloc: alloc, ts: &ts, is_const: false).expect(message: "fv1");
+            vs2[v] = ic2.fresh_var(alloc: alloc, ts: &ts, is_const: false).expect(message: "fv2");
+            v++;
+        }
+
+        const g = gen_type_tree(rng: &rng, alloc: alloc, ts: &ts, vars: no_vars[0usize:0usize], depth: 3usize, allow_never: false);
+        testing.expect_true(cond: ic1.unify_eq(alloc: alloc, ts: &ts, a: g, b: g).expect(message: "refl"), message: "ground reflexivity");
+        testing.expect_eq_u64(actual: UInt64(value: ic1.zonk(alloc: alloc, ts: &ts, ty: g).expect(message: "zg")), expected: UInt64(value: g), message: "zonk ground identity");
+
+        const saved = rng.state;
+        const (a1, b1) = gen_type_pair(rng: &rng, alloc: alloc, ts: &ts, vars: vs1[0usize:3usize]);
+        var rng2 = Prng(state: saved);
+        const (a2, b2) = gen_type_pair(rng: &rng2, alloc: alloc, ts: &ts, vars: vs2[0usize:3usize]);
+
+        const ok_ab = ic1.unify_eq(alloc: alloc, ts: &ts, a: a1, b: b1).expect(message: "ab");
+        const ok_ba = ic2.unify_eq(alloc: alloc, ts: &ts, a: b2, b: a2).expect(message: "ba");
+        testing.expect_true(cond: ok_ab == ok_ba, message: "unify_eq symmetry on generated type trees");
+        if (ok_ab) {
+            const za = ic1.zonk(alloc: alloc, ts: &ts, ty: a1).expect(message: "za");
+            const zb = ic1.zonk(alloc: alloc, ts: &ts, ty: b1).expect(message: "zb");
+            testing.expect_eq_u64(actual: UInt64(value: za), expected: UInt64(value: zb), message: "unified terms zonk to identical canonical TypeId");
+        }
+        iter++;
+    }
+}
+
+@test
+function test_prop_unify_zonk_idempotence_and_occurs_check(tc: *testing.TestContext) {
+    var rng = Prng.new(seed: 0x4f43435552533230u64);
+    const alloc = tc.allocator();
+    var ts = types.TypeTable.init(alloc: alloc).expect(message: "ts_occ");
+    defer ts.deinit(alloc: alloc);
+
+    var iter = 0usize;
+    for (iter < 260usize) {
+        var ic = unify.InferContext.init();
+        defer ic.deinit(alloc: alloc);
+        var vars: [4usize]UInt32;
+        var vi = 0usize;
+        for (vi < 4usize) {
+            vars[vi] = ic.fresh_var(alloc: alloc, ts: &ts, is_const: false).expect(message: "fv");
+            vi++;
+        }
+
+        // 1. Occurs check MUST reject `v0 == C[v0]` for every non-trivial context `C[_]`!
+        const cyclic = wrap_non_trivial_context(rng: &rng, alloc: alloc, ts: &ts, core_ty: vars[0usize]);
+        testing.expect_true(cond: ic.occurs_in(ts: &ts, root_var: 0u16, ty: cyclic), message: "occurs_in detects nested inference var");
+        testing.expect_true(cond: !ic.unify_eq(alloc: alloc, ts: &ts, a: vars[0usize], b: cyclic).expect(message: "occ"), message: "unify_eq rejects infinite cyclic type");
+
+        // 2. Chain `v1 -> *v2`, `v2 -> []v3`, `v3 -> ground` and verify zonk idempotence!
+        const leaf = gen_ground_prim(rng: &rng);
+        const s_v3 = ts.intern_slice(alloc: alloc, elem: vars[3usize], is_const: true).expect(message: "sv3");
+        const p_v2 = ts.intern_ptr(alloc: alloc, elem: vars[2usize], is_const: false).expect(message: "pv2");
+        testing.expect_true(cond: ic.unify_eq(alloc: alloc, ts: &ts, a: vars[1usize], b: p_v2).expect(message: "c1"), message: "bind v1");
+        testing.expect_true(cond: ic.unify_eq(alloc: alloc, ts: &ts, a: vars[2usize], b: s_v3).expect(message: "c2"), message: "bind v2");
+        testing.expect_true(cond: ic.unify_eq(alloc: alloc, ts: &ts, a: vars[3usize], b: leaf).expect(message: "c3"), message: "bind v3");
+
+        const z1 = ic.zonk(alloc: alloc, ts: &ts, ty: vars[1usize]).expect(message: "z1");
+        const z2 = ic.zonk(alloc: alloc, ts: &ts, ty: z1).expect(message: "z2");
+        testing.expect_eq_u64(actual: UInt64(value: z1), expected: UInt64(value: z2), message: "zonk is strictly idempotent: zonk(zonk(t)) == zonk(t)");
+        testing.expect_true(cond: ts.as_infer_var(id: z1).is_none(), message: "solved chain contains no remaining infer vars");
+        iter++;
+    }
+}
+
+@test
+function test_prop_subtyping_reflexivity_and_transitivity(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const no_vars: [0usize]UInt32 = [0usize]UInt32{};
+    var ts = types.TypeTable.init(alloc: alloc).expect(message: "ts_sub");
+    defer ts.deinit(alloc: alloc);
+    var rng = Prng.new(seed: 0x5355425459504533u64);
+
+    var pool = collections.vec_empty<UInt32>();
+    defer pool.deinit(alloc: alloc);
+    const pm_i32 = ts.intern_ptr(alloc: alloc, elem: types.TY_I32, is_const: false).expect(message: "pm");
+    const pc_i32 = ts.intern_ptr(alloc: alloc, elem: types.TY_I32, is_const: true).expect(message: "pc");
+    const ppm = ts.intern_ptr(alloc: alloc, elem: pm_i32, is_const: true).expect(message: "ppm");
+    const ppc = ts.intern_ptr(alloc: alloc, elem: pc_i32, is_const: true).expect(message: "ppc");
+    const sm_i32 = ts.intern_slice(alloc: alloc, elem: types.TY_I32, is_const: false).expect(message: "sm");
+    const sc_i32 = ts.intern_slice(alloc: alloc, elem: types.TY_I32, is_const: true).expect(message: "sc");
+    const seeds: [9usize]UInt32 = [9usize]UInt32{
+        types.TY_NEVER, types.TY_I32, types.TY_BOOL, pm_i32, pc_i32, ppm, ppc, sm_i32, sc_i32,
+    };
+    _ = pool.extend_from_slice(alloc: alloc, slice: seeds[0usize:9usize]).expect(message: "seeds");
+    var gi = 0usize;
+    for (gi < 24usize) {
+        const gt = gen_type_tree(rng: &rng, alloc: alloc, ts: &ts, vars: no_vars[0usize:0usize], depth: 2usize, allow_never: true);
+        _ = pool.push(alloc: alloc, value: gt).expect(message: "pg");
+        gi++;
+    }
+
+    var ic = unify.InferContext.init();
+    defer ic.deinit(alloc: alloc);
+    testing.expect_true(
+        cond: ic.constrain_sub(alloc: alloc, ts: &ts, sub_ty: types.TY_NEVER, sup_ty: pm_i32).expect(message: "c1")
+            && ic.constrain_sub(alloc: alloc, ts: &ts, sub_ty: pm_i32, sup_ty: pc_i32).expect(message: "c2")
+            && ic.constrain_sub(alloc: alloc, ts: &ts, sub_ty: types.TY_NEVER, sup_ty: pc_i32).expect(message: "c3"),
+        message: "Never <: *Int32 <: *const Int32 transitive chain",
+    );
+    var step = 0usize;
+    for (step < 512usize) {
+        const t1 = pool.as_slice()[rng.range(bound: pool.len())];
+        const t2 = pool.as_slice()[rng.range(bound: pool.len())];
+        const t3 = pool.as_slice()[rng.range(bound: pool.len())];
+
+        testing.expect_true(cond: ic.constrain_sub(alloc: alloc, ts: &ts, sub_ty: t1, sup_ty: t1).expect(message: "refl"), message: "subtyping reflexivity");
+        const s12 = ic.constrain_sub(alloc: alloc, ts: &ts, sub_ty: t1, sup_ty: t2).expect(message: "s12");
+        const s23 = ic.constrain_sub(alloc: alloc, ts: &ts, sub_ty: t2, sup_ty: t3).expect(message: "s23");
+        if (s12 && s23) {
+            const s13 = ic.constrain_sub(alloc: alloc, ts: &ts, sub_ty: t1, sup_ty: t3).expect(message: "s13");
+            testing.expect_true(cond: s13, message: "subtyping transitivity (T1 <: T2 && T2 <: T3 ==> T1 <: T3)");
+        }
+        step++;
+    }
+}
+
+function gen_cap_set(rng: *Prng, alloc: mem.Allocator, caps: *types.CapSetTable): UInt32 {
+    const mode = rng.range(bound: 8usize);
+    if (mode == 0usize) { return types.CAP_EMPTY; }
+    if (mode == 1usize) { return types.CAP_UNIV; }
+    const cnt = 1usize + rng.range(bound: 3usize);
+    var cur = types.CAP_EMPTY;
+    var i = 0usize;
+    for (i < cnt) {
+        const sym = UInt32.truncate(value: rng.range(bound: 4usize));
+        const is_param = sym >= 2u32;
+        const reach = rng.coin();
+        const elem = if (is_param) {
+            types.CapElem(kind: .Param, is_reach: reach, depth: 0u16, target: sym - 2u32)
+        } else {
+            types.CapElem(kind: .Local, is_reach: reach, depth: 1u16, target: sym + 10u32)
+        };
+        const single = caps.singleton(alloc: alloc, elem: elem).expect(message: "single");
+        cur = caps.union(alloc: alloc, a: cur, b: single).expect(message: "union");
+        i++;
+    }
+    return cur;
+}
+
+@test
+function test_prop_capless_subcapturing_lattice_laws(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var caps = types.CapSetTable.init(alloc: alloc).expect(message: "caps");
+    defer caps.deinit(alloc: alloc);
+    var rng = Prng.new(seed: 0x4341504c45535334u64);
+
+    // Environment: local 10 borrows param 0; local 11 reach-captures param 1*; param 0 reach-captures Univ
+    const p0_cap = caps.singleton(alloc: alloc, elem: types.CapElem(kind: .Param, is_reach: false, depth: 0u16, target: 0u32)).expect(message: "p0");
+    const p1_reach = caps.singleton(alloc: alloc, elem: types.CapElem(kind: .Param, is_reach: true, depth: 0u16, target: 1u32)).expect(message: "p1r");
+    const env: [4usize]capless.VarBinding = [4usize]capless.VarBinding{
+        capless.VarBinding(sym_id: 10u32, depth: 1u16, is_param: false, param_idx: 0u16, direct_cap: p0_cap, reach_cap: p1_reach, borrow_sym: symbols.NO_SYM, fn_target: symbols.NO_SYM, field_dirty: false),
+        capless.VarBinding(sym_id: 11u32, depth: 1u16, is_param: false, param_idx: 0u16, direct_cap: types.CAP_EMPTY, reach_cap: p1_reach, borrow_sym: symbols.NO_SYM, fn_target: symbols.NO_SYM, field_dirty: false),
+        capless.VarBinding(sym_id: 1u32, depth: 0u16, is_param: true, param_idx: 0u16, direct_cap: p0_cap, reach_cap: p1_reach, borrow_sym: symbols.NO_SYM, fn_target: symbols.NO_SYM, field_dirty: false),
+        capless.VarBinding(sym_id: 2u32, depth: 0u16, is_param: true, param_idx: 1u16, direct_cap: types.CAP_EMPTY, reach_cap: types.CAP_EMPTY, borrow_sym: symbols.NO_SYM, fn_target: symbols.NO_SYM, field_dirty: false),
+    };
+    const vars = env[0usize:4usize];
+
+    var iter = 0usize;
+    for (iter < 400usize) {
+        const c1 = gen_cap_set(rng: &rng, alloc: alloc, caps: &caps);
+        const c2 = gen_cap_set(rng: &rng, alloc: alloc, caps: &caps);
+        const c3 = gen_cap_set(rng: &rng, alloc: alloc, caps: &caps);
+        const u12 = caps.union(alloc: alloc, a: c1, b: c2).expect(message: "u12");
+
+        // Lattice bounds & reflexivity
+        testing.expect_true(cond: capless.is_subcapture(caps: &caps, vars: vars, sub_id: types.CAP_EMPTY, sup_id: c1, depth: 0u32), message: "empty is bottom");
+        testing.expect_true(cond: capless.is_subcapture(caps: &caps, vars: vars, sub_id: c1, sup_id: types.CAP_UNIV, depth: 0u32), message: "univ is top");
+        testing.expect_true(cond: capless.is_subcapture(caps: &caps, vars: vars, sub_id: c1, sup_id: c1, depth: 0u32), message: "reflexive");
+
+        // Least Upper Bound (join) law for union
+        testing.expect_true(cond: capless.is_subcapture(caps: &caps, vars: vars, sub_id: c1, sup_id: u12, depth: 0u32), message: "c1 <: c1 U c2");
+        testing.expect_true(cond: capless.is_subcapture(caps: &caps, vars: vars, sub_id: c2, sup_id: u12, depth: 0u32), message: "c2 <: c1 U c2");
+        const c1_le_c3 = capless.is_subcapture(caps: &caps, vars: vars, sub_id: c1, sup_id: c3, depth: 0u32);
+        const c2_le_c3 = capless.is_subcapture(caps: &caps, vars: vars, sub_id: c2, sup_id: c3, depth: 0u32);
+        if (c1_le_c3 && c2_le_c3) {
+            testing.expect_true(
+                cond: capless.is_subcapture(caps: &caps, vars: vars, sub_id: u12, sup_id: c3, depth: 0u32),
+                message: "union LUB: (C1 <: C3 && C2 <: C3) ==> (C1 U C2) <: C3",
+            );
+        }
+
+        // Transitivity: (C1 <: C2 && C2 <: C3) ==> C1 <: C3
+        const c1_le_c2 = capless.is_subcapture(caps: &caps, vars: vars, sub_id: c1, sup_id: c2, depth: 0u32);
+        if (c1_le_c2 && c2_le_c3) {
+            testing.expect_true(
+                cond: c1_le_c3,
+                message: "subcapturing transitivity: (C1 <: C2 && C2 <: C3) ==> C1 <: C3",
+            );
+        }
+        iter++;
+    }
+}
+
+function eval_switch_arms_witness(
+    alloc: mem.Allocator,
+    io_ctx: io.Io,
+    ty_expr: []const Byte,
+    arms: []const collections.String,
+): (Bool, USize, collections.String) {
+    var src = collections.String.init();
+    defer src.deinit(alloc: alloc);
+    _ = src.push_str(alloc: alloc, text: "public function f(x: ").expect(message: "s");
+    _ = src.push_str(alloc: alloc, text: ty_expr).expect(message: "s");
+    _ = src.push_str(alloc: alloc, text: "): Int32 {\n    return switch (x) {\n").expect(message: "s");
+    var i = 0usize;
+    for (i < len(value: arms)) {
+        _ = src.push_str(alloc: alloc, text: "        case ").expect(message: "s");
+        _ = src.push_str(alloc: alloc, text: arms[i].as_bytes()).expect(message: "s");
+        _ = src.push_str(alloc: alloc, text: ": 1i32\n").expect(message: "s");
+        i++;
+    }
+    _ = src.push_str(alloc: alloc, text: "    };\n}\nfunction main() {}\n").expect(message: "s");
+
+    var chk = checker.Checker.init(alloc: alloc).expect(message: "chk");
+    defer chk.deinit(alloc: alloc);
+    var ml = loader.ModuleLoader.init(alloc: alloc, io_ctx: io_ctx, root_dir: "", package_name: "exh_prop").expect(message: "ml");
+    defer ml.deinit(alloc: alloc);
+    _ = chk.check_source(
+        alloc: alloc, mod_loader: &ml, entry_mod_name: "exh_prop",
+        entry_path: "exh.tmznr", entry_src: src.as_bytes(), entry_package_dir: "",
+    ).expect(message: "chk_src");
+
+    var has_e0326 = false;
+    var w0301_cnt = 0usize;
+    var witness = collections.String.init();
+    const ds = chk.bag.items.as_slice();
+    var di = 0usize;
+    for (di < len(value: ds)) {
+        if (ds[di].code.as_bytes() == "E0326") {
+            has_e0326 = true;
+            const nts = ds[di].notes.as_slice();
+            var ni = 0usize;
+            for (ni < len(value: nts)) {
+                const msg = nts[ni].as_bytes();
+                const pref = "missing pattern: `";
+                if (slices.starts_with(haystack: msg, prefix: pref) && len(value: msg) > len(value: pref) + 1usize) {
+                    witness.deinit(alloc: alloc);
+                    witness = collections.String.from_bytes(alloc: alloc, bytes: msg[len(value: pref) : len(value: msg) - 1usize]).expect(message: "w");
+                }
+                ni++;
+            }
+        } else if (ds[di].code.as_bytes() == "W0301") {
+            w0301_cnt++;
+        }
+        di++;
+    }
+    return (!has_e0326, w0301_cnt, witness);
+}
+
+function run_witness_convergence_domain(
+    alloc: mem.Allocator,
+    io_ctx: io.Io,
+    ty_expr: []const Byte,
+    seed_arm: []const Byte,
+    remaining_steps: USize,
+) {
+    var arms = collections.vec_empty<collections.String>();
+    defer {
+        var k = 0usize;
+        for (k < arms.len()) { arms.as_mut_slice()[k].deinit(alloc: alloc); k++; }
+        arms.deinit(alloc: alloc);
+    }
+    _ = arms.push(alloc: alloc, value: collections.String.from_bytes(alloc: alloc, bytes: seed_arm).expect(message: "seed")).expect(message: "p0");
+    var step = 0usize;
+    for (step < remaining_steps) {
+        const (exh, unreach, wit) = eval_switch_arms_witness(alloc: alloc, io_ctx: io_ctx, ty_expr: ty_expr, arms: arms.as_slice());
+        testing.expect_true(cond: !exh, message: "incomplete matrix must emit E0326");
+        testing.expect_eq_usize(actual: unreach, expected: 0usize, message: "synthesized witnesses must never overlap prior arms (0 W0301)");
+        testing.expect_true(cond: !wit.is_empty(), message: "synthesized missing witness is non-empty");
+        _ = arms.push(alloc: alloc, value: wit).expect(message: "push arm");
+        step++;
+    }
+    const (final_exh, final_unreach, final_wit) = eval_switch_arms_witness(alloc: alloc, io_ctx: io_ctx, ty_expr: ty_expr, arms: arms.as_slice());
+    var fw = final_wit;
+    defer fw.deinit(alloc: alloc);
+    testing.expect_true(cond: final_exh, message: "appending all synthesized witnesses converges to exhaustive switch");
+    testing.expect_eq_usize(actual: final_unreach, expected: 0usize, message: "final converged matrix has zero redundant arms");
+}
+
+@test
+function test_prop_maranget_witness_soundness_and_convergence(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const io_ctx = tc.io();
+    // `[3usize]Bool` has exact cardinality 2^3 = 8 (1 seed + 7 synthesized witnesses);
+    // `(Bool, Option<Bool>)` has exact cardinality 2 * 3 = 6 (1 seed + 5 synthesized witnesses)!
+    run_witness_convergence_domain(alloc: alloc, io_ctx: io_ctx, ty_expr: "[3usize]Bool", seed_arm: "[false, false, false]", remaining_steps: 7usize);
+    run_witness_convergence_domain(alloc: alloc, io_ctx: io_ctx, ty_expr: "(Bool, Option<Bool>)", seed_arm: "(false, .None)", remaining_steps: 5usize);
+    testing.expect_eq_u64(actual: UInt64(value: exhaustiveness.MAX_EXHAUST_STEPS), expected: 100000u64, message: "deterministic 100k Maranget step budget");
+}
+
+@test
+function test_prop_semver_total_preorder_and_boundaries(tc: *testing.TestContext) {
+    _ = tc;
+    const ordered: [7usize][]const Byte = [7usize][]const Byte{
+        "v0.0.1", "0.9.9", "v1.0.0-alpha.1", "v1.0.0-alpha.2", "v1.0.0-beta", "v1.0.0", "v2.6.0",
+    };
+    var i = 0usize;
+    for (i < 7usize) {
+        const vi = attr_check.parse_semver(raw: ordered[i]).expect(message: "sv_i");
+        testing.expect_eq_i64(actual: Int64(value: attr_check.cmp_semver(a: &vi, b: &vi)), expected: 0i64, message: "semver antisymmetry/refl");
+        var j = i + 1usize;
+        for (j < 7usize) {
+            const vj = attr_check.parse_semver(raw: ordered[j]).expect(message: "sv_j");
+            testing.expect_true(cond: attr_check.cmp_semver(a: &vi, b: &vj) < 0i32, message: "vi < vj");
+            testing.expect_true(cond: attr_check.cmp_semver(a: &vj, b: &vi) > 0i32, message: "vj > vi");
+            j++;
+        }
+        i++;
+    }
+    testing.expect_true(cond: attr_check.parse_semver(raw: "").is_none(), message: "empty rejected");
+    testing.expect_true(cond: attr_check.parse_semver(raw: "v1.2").is_none(), message: "missing patch rejected");
+}
+
+@test
+function test_prop_vm_memory_tagged_bounds_and_width_roundtrip(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var mem_le = vm_bytecode.VmMemory.init(ptr_width_bytes: 8u8, big_endian: false);
+    defer mem_le.deinit(alloc: alloc);
+    var mem_be = vm_bytecode.VmMemory.init(ptr_width_bytes: 4u8, big_endian: true);
+    defer mem_be.deinit(alloc: alloc);
+
+    const a1 = mem_le.alloc_aggregate(alloc: alloc, byte_size: 16usize, is_mut: true, ty: types.TY_INVALID).expect(message: "a1");
+    const a2 = mem_be.alloc_aggregate(alloc: alloc, byte_size: 16usize, is_mut: true, ty: types.TY_INVALID).expect(message: "a2");
+    var rng = Prng.new(seed: 0x564d4d454d373737u64);
+    var i = 0usize;
+    for (i < 64usize) {
+        const v64 = rng.next_u64();
+        const v32 = v64 & 0xffffffffu64;
+        const v16 = v64 & 0xffffu64;
+        const v8 = v64 & 0xffu64;
+        testing.expect_true(cond: mem_le.write_int_endian(alloc_id: a1, offset: 0u64, width_bytes: 8usize, raw_bits: v64), message: "le w8");
+        testing.expect_eq_u64(actual: mem_le.read_int_endian(alloc_id: a1, offset: 0u64, width_bytes: 8usize).expect(message: "le r8"), expected: v64, message: "le 64 roundtrip");
+        testing.expect_true(cond: mem_be.write_int_endian(alloc_id: a2, offset: 4u64, width_bytes: 4usize, raw_bits: v32), message: "be w4");
+        testing.expect_eq_u64(actual: mem_be.read_int_endian(alloc_id: a2, offset: 4u64, width_bytes: 4usize).expect(message: "be r4"), expected: v32, message: "be 32 roundtrip");
+        testing.expect_true(cond: mem_le.write_int_endian(alloc_id: a1, offset: 8u64, width_bytes: 2usize, raw_bits: v16), message: "le w2");
+        testing.expect_eq_u64(actual: mem_le.read_int_endian(alloc_id: a1, offset: 8u64, width_bytes: 2usize).expect(message: "le r2"), expected: v16, message: "le 16 roundtrip");
+        testing.expect_true(cond: mem_be.write_int_endian(alloc_id: a2, offset: 15u64, width_bytes: 1usize, raw_bits: v8), message: "be w1");
+        testing.expect_eq_u64(actual: mem_be.read_int_endian(alloc_id: a2, offset: 15u64, width_bytes: 1usize).expect(message: "be r1"), expected: v8, message: "be 8 roundtrip");
+        i++;
+    }
+    // Out-of-bounds & freed-block reads/writes MUST deterministically fail!
+    testing.expect_true(cond: !mem_le.write_int_endian(alloc_id: a1, offset: 12u64, width_bytes: 8usize, raw_bits: 1u64), message: "oob write rejected");
+    testing.expect_true(cond: mem_le.read_int_endian(alloc_id: a1, offset: 16u64, width_bytes: 1usize).is_none(), message: "oob read rejected");
+    testing.expect_true(cond: mem_le.free_block(alloc_id: a1), message: "free succeeds once");
+    testing.expect_true(cond: !mem_le.free_block(alloc_id: a1), message: "double free rejected");
+    testing.expect_true(cond: mem_le.read_int_endian(alloc_id: a1, offset: 0u64, width_bytes: 1usize).is_none(), message: "use after free rejected");
+}
+
+@test
+function test_prop_query_db_revision_monotonicity_and_early_cutoff(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var qdb = query_db.QueryDb.init(alloc: alloc).expect(message: "qdb");
+    defer qdb.deinit(alloc: alloc);
+
+    const f_lib = qdb.set_source(
+        alloc: alloc, mod_name: "lib", virtual_path: "lib.tmznr",
+        package_name: "p", package_dir: "",
+        content: "public function calc(x: Int32): Int32 { return x + 1i32; }\n",
+    ).expect(message: "f_lib");
+    const rev1 = qdb.current_rev;
+    // Setting identical text MUST NOT bump revision!
+    _ = qdb.set_source(
+        alloc: alloc, mod_name: "lib", virtual_path: "lib.tmznr",
+        package_name: "p", package_dir: "",
+        content: "public function calc(x: Int32): Int32 { return x + 1i32; }\n",
+    ).expect(message: "same_text");
+    testing.expect_eq_u64(actual: qdb.current_rev, expected: rev1, message: "identical file text keeps revision unchanged");
+
+    const (chg1, cut1) = qdb.ensure_interface(alloc: alloc, qfile_id: f_lib).expect(message: "if1");
+    testing.expect_true(cond: !cut1, message: "initial interface compute is not an early cutoff");
+
+    // Body-only edit bumps global revision, but Early Cutoff keeps `changed_at == chg1`!
+    _ = qdb.set_source(
+        alloc: alloc, mod_name: "lib", virtual_path: "lib.tmznr",
+        package_name: "p", package_dir: "",
+        content: "public function calc(x: Int32): Int32 { const y = x * 2i32; return y - x + 1i32; }\n",
+    ).expect(message: "body_edit");
+    testing.expect_true(cond: qdb.current_rev > rev1, message: "body edit bumps global revision");
+    const (chg2, cut2) = qdb.ensure_interface(alloc: alloc, qfile_id: f_lib).expect(message: "if2");
+    testing.expect_true(cond: cut2, message: "body-only edit triggers Salsa Early Cutoff");
+    testing.expect_eq_u64(actual: chg2, expected: chg1, message: "Early Cutoff preserves interface changed_at on body edit");
+
+    // Signature edit MUST advance `interface.changed_at`!
+    _ = qdb.set_source(
+        alloc: alloc, mod_name: "lib", virtual_path: "lib.tmznr",
+        package_name: "p", package_dir: "",
+        content: "public function calc(x: Int64): Int64 { return x + 1i64; }\n",
+    ).expect(message: "sig_edit");
+    const (chg3, cut3) = qdb.ensure_interface(alloc: alloc, qfile_id: f_lib).expect(message: "if3");
+    testing.expect_true(cond: !cut3 && chg3 > chg1, message: "signature edit advances interface changed_at");
+}
+
+@test
+function test_prop_tmzmeta_deterministic_bytes_and_semir_flags(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    const io_ctx = tc.io();
+    const src = "public type Pair struct { public a: Int32\n public b: Option<*const Int32> }\npublic function id(p: Pair): Pair { return p; }\nfunction main() {}\n";
+
+    var chk1 = checker.Checker.init(alloc: alloc).expect(message: "c1");
+    defer chk1.deinit(alloc: alloc);
+    var ml1 = loader.ModuleLoader.init(alloc: alloc, io_ctx: io_ctx, root_dir: "", package_name: "det").expect(message: "m1");
+    defer ml1.deinit(alloc: alloc);
+    _ = chk1.check_source(alloc: alloc, mod_loader: &ml1, entry_mod_name: "det", entry_path: "d.tmznr", entry_src: src, entry_package_dir: "").expect(message: "s1");
+
+    var b1 = mangle_meta.encode_package_tmzmeta(alloc: alloc, prog: &chk1.prog, lay: &chk1.lay, interner: &chk1.interner, package_name: "det").expect(message: "e1");
+    defer b1.deinit(alloc: alloc);
+    var b2 = mangle_meta.encode_package_tmzmeta(alloc: alloc, prog: &chk1.prog, lay: &chk1.lay, interner: &chk1.interner, package_name: "det").expect(message: "e2");
+    defer b2.deinit(alloc: alloc);
+    testing.expect_bytes_eq(actual: b1.as_slice(), expected: b2.as_slice(), message: "encode_package_tmzmeta is bit-for-bit deterministic");
+
+    // Verify `LayoutEngine` target 32-bit vs 64-bit pointer width scaling!
+    const t32 = tmz_core.target.Target.parse(name: "wasm32-wasi").expect(message: "t32");
+    var lay32 = layout.LayoutEngine.for_target(t: t32);
+    defer lay32.deinit(alloc: alloc);
+    const (psz32, pal32) = lay32.size_align_of(alloc: alloc, prog: &chk1.prog, ty: types.TY_USIZE).expect(message: "usize32");
+    testing.expect_eq_u64(actual: psz32, expected: 4u64, message: "wasm32 USize == 4B");
+    testing.expect_eq_u64(actual: pal32, expected: 4u64, message: "wasm32 USize align == 4B");
+
+    var smod = semir.SemIrModule.init(mod_id: 0u32, file_id: 0u32);
+    defer smod.deinit(alloc: alloc);
+    const sp0 = tmz_core.source.Span.empty();
+    const iidx = smod.push_inst(
+        alloc: alloc, span: sp0,
+        inst: semir.SemInst(op: .ConstInt, flags: 0u8, aux: 0u16, ty: types.TY_I32, a: 7u32, b: 0u32),
+    ).expect(message: "push");
+    const tok = semir.mint_checked_subsumption(
+        sem: &smod, alloc: alloc,
+        synth: semir.SynthExpr(sem_idx: iidx, ty: types.TY_I32, cap_set: types.CAP_EMPTY, is_lvalue: false, is_mut: false),
+        target_ty: types.TY_I32, target_caps: types.CAP_EMPTY, coerce: .Identity, span: sp0,
+    ).expect(message: "mint");
+    testing.expect_eq_u64(actual: UInt64(value: tok.ty()), expected: UInt64(value: types.TY_I32), message: "TypedExpr token carries TypeId");
+    testing.expect_eq_u64(actual: UInt64(value: tok.caps()), expected: UInt64(value: types.CAP_EMPTY), message: "TypedExpr token carries CapSetId");
+}

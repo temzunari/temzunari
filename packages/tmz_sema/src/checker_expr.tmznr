@@ -1,0 +1,1144 @@
+//! Bidirectional Expression Synthesis ($\Gamma \vdash e \Rightarrow \tau$) & Proof-Carrying
+//! Checking ($\Gamma \vdash e \Leftarrow \tau_{\text{exp}}$ -> `semir.TypedExpr`), emitting
+//! 16-byte flat `SemInst`s across all Temzunari v3 expression forms (`T12` / `T13`).
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.checker;
+import tmz_sema.checker_call;
+import tmz_sema.checker_intrinsic;
+import tmz_sema.checker_pat;
+import tmz_sema.checker_stmt;
+import tmz_sema.checker_traits;
+import tmz_sema.checker_type;
+import tmz_sema.semir;
+import tmz_sema.symbols;
+import tmz_sema.types;
+
+function mod_ref(chk: *const checker.Checker, mod_id: UInt32): *const symbols.Module {
+    return &chk.prog.modules.as_slice()[USize(value: mod_id)];
+}
+
+function mod_ast(chk: *const checker.Checker, mod_id: UInt32): *const tmz_front.ast.FileAst {
+    return &mod_ref(chk: chk, mod_id: mod_id).ast;
+}
+
+function idx_pool_at(chk: *const checker.Checker, mod_id: UInt32, off: USize): UInt32 {
+    return mod_ast(chk: chk, mod_id: mod_id).idx_pool.as_slice()[off];
+}
+
+function expr_at(chk: *const checker.Checker, mod_id: UInt32, idx: UInt32): tmz_front.ast.Expr {
+    return mod_ast(chk: chk, mod_id: mod_id).exprs.as_slice()[USize(value: idx)];
+}
+
+function synth_untyped(chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32, expr_idx: UInt32): result.Result<semir.SynthExpr, mem.AllocError> {
+    return synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, expected_ty: types.TY_INVALID);
+}
+
+function emit_rval_sem(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, span: tmz_core.source.Span,
+    op: semir.SemOp, flags: UInt8, aux: UInt16, ty: UInt32, a: UInt32, b: UInt32,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+        op: op, flags: flags, aux: aux, ty: ty, a: a, b: b,
+    ))?;
+    return .Ok(semir.SynthExpr(sem_idx: sidx, ty: ty, cap_set: 0u32, is_lvalue: false, is_mut: false));
+}
+
+function emit_extra_rval_sem(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, span: tmz_core.source.Span,
+    op: semir.SemOp, aux: UInt16, ty: UInt32, words: []const UInt32, cap_set: UInt32,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const er = chk.emit_sem_extra(alloc: alloc, mod_id: mod_id, words: words)?;
+    const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+        op: op, flags: 0u8, aux: aux, ty: ty, a: er.start, b: er.count,
+    ))?;
+    return .Ok(semir.SynthExpr(sem_idx: sidx, ty: ty, cap_set: cap_set, is_lvalue: false, is_mut: false));
+}
+
+function origin_mod_of(chk: *const checker.Checker, mod_id: UInt32, expr_idx: UInt32): UInt32 {
+    const om_slice = mod_ref(chk: chk, mod_id: mod_id).expr_origin_mods.as_slice();
+    if (USize(value: expr_idx) < len(value: om_slice)) { return om_slice[USize(value: expr_idx)]; }
+    return symbols.NO_MOD;
+}
+
+function effective_caller_mod(chk: *const checker.Checker, mod_id: UInt32, expr_idx: UInt32): UInt32 {
+    const om = origin_mod_of(chk: chk, mod_id: mod_id, expr_idx: expr_idx);
+    if (om != symbols.NO_MOD && USize(value: om) < chk.prog.modules.len()) { return om; }
+    return mod_id;
+}
+
+function concat5(
+    alloc: mem.Allocator, a: []const Byte, b: []const Byte, c: []const Byte, d: []const Byte, e: []const Byte,
+): result.Result<collections.String, mem.AllocError> {
+    var msg = collections.String.from_bytes(alloc: alloc, bytes: a)?;
+    errdefer msg.deinit(alloc: alloc);
+    _ = msg.push_str(alloc: alloc, text: b)?;
+    _ = msg.push_str(alloc: alloc, text: c)?;
+    _ = msg.push_str(alloc: alloc, text: d)?;
+    _ = msg.push_str(alloc: alloc, text: e)?;
+    return .Ok(msg);
+}
+
+function emit_e0304_msg(
+    chk: *checker.Checker, alloc: mem.Allocator, span: tmz_core.source.Span,
+    p1: []const Byte, s1: []const Byte, p2: []const Byte, s2: []const Byte, p3: []const Byte,
+): result.Result<USize, mem.AllocError> {
+    var msg = concat5(alloc: alloc, a: p1, b: s1, c: p2, d: s2, e: p3)?;
+    defer msg.deinit(alloc: alloc);
+    return chk.bag.error(alloc: alloc, code: "E0304", span: span, message: msg.as_bytes());
+}
+
+function record_method_op_call(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32,
+    fdef_id: UInt32, target_ty: UInt32, ret_ty: UInt32, auto_addr: Bool,
+): result.Result<Void, mem.AllocError> {
+    const fsym = chk.prog.funcs.as_slice()[USize(value: fdef_id)].sym_id;
+    chk.mark_sym_used(sym_id: fsym);
+    return chk.record_call(alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, info: symbols.CallInfo(
+        kind: .Method, sym_id: fsym, func_def_id: fdef_id,
+        target_ty: target_ty, ret_ty: ret_ty, builtin_id: .None,
+        auto_addr: auto_addr, auto_deref: false, variant_tag: 0u16, trait_def_id: symbols.NO_SYM, vtable_slot: 0u32,
+        type_args: tmz_front.ast.IdxRange.empty(), impl_type_args: tmz_front.ast.IdxRange.empty(),
+    ));
+}
+
+/// Checks `expr_idx` against `expected_ty` and mints a `semir.TypedExpr` exclusively
+/// through `Checker.coerce_and_mint`.
+public function check_expr_typed(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    expr_idx: UInt32,
+    expected_ty: UInt32,
+): result.Result<semir.TypedExpr, mem.AllocError> {
+    if (expr_idx == tmz_front.ast.NO_IDX) { return .Ok(semir.TypedExpr.poisoned()); }
+    const syn = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, expected_ty: expected_ty)?;
+    return chk.coerce_and_mint(alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, syn: syn, expected_ty: expected_ty, span: expr_at(chk: chk, mod_id: mod_id, idx: expr_idx).span);
+}
+
+public function synth_expr(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    scope_id: UInt32,
+    expr_idx: UInt32,
+    expected_ty: UInt32,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    return synth_expr_inner(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, expected_ty: expected_ty, is_negated: false);
+}
+
+function synth_expr_inner(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, expected_ty: UInt32, is_negated: Bool,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    if (expr_idx == tmz_front.ast.NO_IDX) { return .Ok(semir.SynthExpr.invalid()); }
+    const expr = expr_at(chk: chk, mod_id: mod_id, idx: expr_idx);
+    var out = semir.SynthExpr.invalid();
+
+    switch (expr.kind) {
+        case .IntLit(val: v, suffix: suf): {
+            out = synth_int_lit(chk: chk, alloc: alloc, mod_id: mod_id, v: v, suf: suf, is_negated: is_negated, span: expr.span)?;
+        }
+        case .FloatLit(val: fv, suffix: suf): {
+            const fty = if (suf is .F32) { types.TY_F32 } else { types.TY_F64 };
+            const cslot = chk.emit_sem_const64(alloc: alloc, mod_id: mod_id, val: UInt64.bit_cast(value: fv))?;
+            out = emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: expr.span, op: .ConstFloat, flags: semir.SEM_FLAG_CONST, aux: 0u16, ty: fty, a: cslot, b: 0u32)?;
+        }
+        case .ByteLit(val: b): {
+            const cslot = chk.emit_sem_const64(alloc: alloc, mod_id: mod_id, val: UInt64(value: b))?;
+            out = emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: expr.span, op: .ConstInt, flags: semir.SEM_FLAG_CONST, aux: 0u16, ty: types.TY_U8, a: cslot, b: 0u32)?;
+        }
+        case .BoolLit(val: bv): {
+            out = emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: expr.span, op: .ConstBool, flags: semir.SEM_FLAG_CONST, aux: 0u16, ty: types.TY_BOOL, a: if (bv) { 1u32 } else { 0u32 }, b: 0u32)?;
+        }
+        case .StringLit(bytes: br): {
+            out = emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: expr.span, op: .ConstBytes, flags: semir.SEM_FLAG_CONST, aux: 0u16, ty: types.TY_CONST_BYTES, a: br.start, b: br.count)?;
+        }
+        case .Paren(inner: inner): {
+            out = synth_expr_inner(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: inner, expected_ty: expected_ty, is_negated: is_negated)?;
+        }
+        case .Ident(name: name): {
+            out = synth_ident_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, name: name, expected_ty: expected_ty, span: expr.span)?;
+        }
+        case .LeadingDot(name: vname): {
+            out = synth_leading_dot(chk: chk, alloc: alloc, mod_id: mod_id, vname: vname, expected_ty: expected_ty, span: expr.span)?;
+        }
+        case .Unary(op: op, operand: op_idx): {
+            out = synth_unary_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, op: op, op_idx: op_idx, expected_ty: expected_ty, span: expr.span)?;
+        }
+        case .Binary(op: op, left: l, right: r): {
+            out = synth_binary_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, op: op, l: l, r: r, span: expr.span)?;
+        }
+        case .Deref(operand: op_idx): {
+            out = synth_deref_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, op_idx: op_idx, span: expr.span)?;
+        }
+        case .Index(base: b, index: idx_e): {
+            out = synth_index_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, b: b, idx_e: idx_e, span: expr.span)?;
+        }
+        case .Slice(base: b, low: lo, high: hi): {
+            out = synth_slice_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, b: b, lo: lo, hi: hi, span: expr.span)?;
+        }
+        case .Tuple(elems: er): {
+            out = synth_tuple_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, er: er, expected_ty: expected_ty, span: expr.span)?;
+        }
+        case .ArrayLit(arr_ty: at_idx, elems: er): {
+            out = synth_array_lit(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, at_idx: at_idx, er: er, span: expr.span)?;
+        }
+        case .Selector(base: b, member: m, tuple_idx: tidx): {
+            out = synth_selector_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, b: b, m: m, tidx: tidx, expected_ty: expected_ty, span: expr.span)?;
+        }
+        case .TypeInst(base: b, type_args: tar): {
+            out = checker_intrinsic.synth_type_inst(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, b: b, tar: tar, span: expr.span)?;
+        }
+        case .Call(callee: c_idx, type_args: tar, args: args_r): {
+            out = checker_call.synth_call(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, callee_idx: c_idx, tar: tar, args_r: args_r, expected_ty: expected_ty)?;
+        }
+        case .Try(operand: op_idx): {
+            out = synth_try_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, op_idx: op_idx, span: expr.span)?;
+        }
+        case .IfExpr(pat: pat, cond: cond, then_blk: then_b, else_expr: else_e): {
+            out = synth_if_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, pat: pat, cond: cond, then_b: then_b, else_e: else_e, expected_ty: expected_ty, span: expr.span)?;
+        }
+        case .SwitchExpr(target: tgt, cases: cr): {
+            out = synth_switch_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, tgt: tgt, cr: cr, expected_ty: expected_ty, span: expr.span)?;
+        }
+        case .LabeledBlock(label: lbl, body: body_s): {
+            out = synth_labeled_block(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, lbl: lbl, body_s: body_s, expected_ty: expected_ty)?;
+        }
+        case .IsExpr(expr: e, pat: pat, guard: g): {
+            out = synth_is_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, e: e, pat: pat, g: g, span: expr.span)?;
+        }
+        case .FuncLit(captures: caps_r, params: pr, ret: r_idx, body: body_s): {
+            out = checker_intrinsic.synth_func_lit(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, caps_r: caps_r, pr: pr, r_idx: r_idx, body_s: body_s, span: expr.span)?;
+        }
+        default: {}
+    }
+
+    chk.set_expr_type(mod_id: mod_id, expr_idx: expr_idx, ty: out.ty);
+    return .Ok(out);
+}
+
+function synth_labeled_block(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, lbl: UInt32, body_s: UInt32, expected_ty: UInt32,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const is_uns_e = mod_ast(chk: chk, mod_id: mod_id).is_expr_unsafe(idx: expr_idx);
+    if (is_uns_e) { chk.unsafe_depth++; }
+    chk.labeled_block_depth++;
+    _ = chk.labeled_blocks.push(alloc: alloc, value: checker.LabeledBlockCtx(label: lbl, expected_ty: expected_ty, break_ty: types.TY_INVALID))?;
+    const (bt, bsem) = checker_stmt.check_block_val(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, stmt_idx: body_s, expected_ty: expected_ty)?;
+    const lb_ctx = chk.labeled_blocks.pop();
+    chk.labeled_block_depth--;
+    if (is_uns_e) { chk.unsafe_depth--; }
+    var rty = bt;
+    if let .Some(ctx) = lb_ctx {
+        if (ctx.break_ty != types.TY_INVALID && (rty == types.TY_VOID || rty == types.TY_NEVER)) {
+            rty = ctx.break_ty;
+        }
+    }
+    if (!is_uns_e && (rty == types.TY_VOID || rty == types.TY_NEVER) && expected_ty != types.TY_INVALID) {
+        rty = expected_ty;
+    }
+    return .Ok(semir.SynthExpr(sem_idx: bsem, ty: rty, cap_set: 0u32, is_lvalue: false, is_mut: false));
+}
+
+function synth_is_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    e: UInt32, pat: UInt32, g: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const esyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: e)?;
+    const pscope = chk.prog.new_scope(alloc: alloc, parent: scope_id)?;
+    checker_pat.bind_pattern(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: pscope, pat_idx: pat, ty: esyn.ty, is_mut: false, allow_or_reuse: false)?;
+    if (g != tmz_front.ast.NO_IDX) {
+        _ = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: pscope, expr_idx: g, expected_ty: types.TY_BOOL)?;
+    }
+    return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .Unary, flags: 0u8, aux: 10u16, ty: types.TY_BOOL, a: esyn.sem_idx, b: pat);
+}
+
+function synth_int_lit(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32,
+    v: UInt64, suf: tmz_front.ast.IntSuffix, is_negated: Bool, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    if (suf is .None) {
+        if (!chk.bag.has_errors()) {
+            _ = chk.bag.error(alloc: alloc, code: "E0201", span: span, message: "integer literal requires an explicit type suffix")?;
+        }
+        return .Ok(semir.SynthExpr.invalid());
+    }
+    const ity = types.TypeTable.int_from_suffix(suf: suf);
+    const ptr_bits: UInt64 = chk.lay.ptr_size * 8u64;
+    var max_v: UInt64 = 0xffffffffffffffffu64;
+    if let .Int(bits: b_raw, signed: s, is_ptr_sized: ip) = chk.prog.types.get(id: ity) {
+        const bits: UInt64 = if (ip) { ptr_bits } else { UInt64(value: b_raw) };
+        if (s) {
+            const sign_bit: UInt64 = 1u64 << (bits - 1u64);
+            max_v = if (is_negated) { sign_bit } else { sign_bit - 1u64 };
+        } else if (bits < 64u64) {
+            max_v = (1u64 << bits) - 1u64;
+        }
+    }
+    if (v > max_v) {
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "integer literal out of range for target integer suffix")?;
+    }
+    const cslot = chk.emit_sem_const64(alloc: alloc, mod_id: mod_id, val: v)?;
+    return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .ConstInt, flags: semir.SEM_FLAG_CONST, aux: 0u16, ty: ity, a: cslot, b: 0u32);
+}
+
+function lookup_ident_hygienic(chk: *const checker.Checker, mod_id: UInt32, scope_id: UInt32, expr_idx: UInt32, name: UInt32): (option.Option<UInt32>, UInt32) {
+    const origin_mod = origin_mod_of(chk: chk, mod_id: mod_id, expr_idx: expr_idx);
+    if (origin_mod != symbols.NO_MOD && origin_mod != mod_id && USize(value: origin_mod) < chk.prog.modules.len()) {
+        const hl_slice = mod_ref(chk: chk, mod_id: mod_id).expr_is_hyg_local.as_slice();
+        const is_hyg_local = USize(value: expr_idx) < len(value: hl_slice) && hl_slice[USize(value: expr_idx)];
+        if (!is_hyg_local) {
+            const dscope = mod_ref(chk: chk, mod_id: origin_mod).scope_id;
+            const d_found = chk.prog.lookup(scope_id: dscope, name: name);
+            if (d_found.is_some()) { return (d_found, origin_mod); }
+        }
+    }
+    return (chk.prog.lookup(scope_id: scope_id, name: name), mod_id);
+}
+
+function add_did_you_mean_note(chk: *checker.Checker, alloc: mem.Allocator, diag_idx: USize, prefix: []const Byte, cand: []const Byte): result.Result<Void, mem.AllocError> {
+    var note = concat5(alloc: alloc, a: prefix, b: cand, c: "`?", d: "", e: "")?;
+    defer note.deinit(alloc: alloc);
+    return chk.bag.add_note(alloc: alloc, diag_idx: diag_idx, message: note.as_bytes());
+}
+
+function extract_decl_tparams_range(d: tmz_front.ast.Decl, want_name: UInt32): option.Option<tmz_front.ast.IdxRange> {
+    switch (d.kind) {
+        case .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: nm, type_params: tps, params: _, ret_type: _, where_preds: _, body: _): {
+            if (nm == want_name) { return .Some(tps); }
+        }
+        case .TypeDecl(vis: _, name: nm, type_params: tps, body: _): {
+            if (nm == want_name) { return .Some(tps); }
+        }
+        default: {}
+    }
+    return .None;
+}
+
+function resolve_const_tparam_val_ty(
+    chk: *checker.Checker, alloc: mem.Allocator, owner_sym: UInt32, tp_idx: UInt16,
+): result.Result<UInt32, mem.AllocError> {
+    if (USize(value: owner_sym) >= chk.prog.symbols.len()) { return .Ok(types.TY_USIZE); }
+    const osym = chk.prog.symbols.as_slice()[USize(value: owner_sym)];
+    const omod = osym.mod_id;
+    if (USize(value: omod) >= chk.prog.modules.len() || !chk.prog.modules.as_slice()[USize(value: omod)].has_ast) {
+        return .Ok(types.TY_USIZE);
+    }
+    const mast = &chk.prog.modules.as_slice()[USize(value: omod)].ast;
+    const mscope = chk.prog.modules.as_slice()[USize(value: omod)].scope_id;
+    var di = 0usize;
+    for (di < mast.decls.len()) {
+        if let .Some(tps) = extract_decl_tparams_range(d: mast.decls.as_slice()[di], want_name: osym.name) {
+            if (USize(value: tp_idx) < USize(value: tps.count)) {
+                const atp = mast.type_params.as_slice()[USize(value: tps.start) + USize(value: tp_idx)];
+                if (atp.const_type != tmz_front.ast.NO_IDX) {
+                    return checker_type.resolve_type_expr(chk: chk, alloc: alloc, mod_id: omod, scope_id: mscope, ty_idx: atp.const_type);
+                }
+            }
+        }
+        di++;
+    }
+    return .Ok(types.TY_USIZE);
+}
+
+function synth_ident_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, name: UInt32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const nm_s = chk.interner.get(id: name);
+    if (nm_s == "_") {
+        const rty = if (expected_ty != types.TY_INVALID) { expected_ty } else { types.TY_VOID };
+        return .Ok(semir.SynthExpr(sem_idx: semir.NO_SEM, ty: rty, cap_set: 0u32, is_lvalue: true, is_mut: true));
+    }
+    const (found_sid, eff_caller) = lookup_ident_hygienic(chk: chk, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, name: name);
+    if let .Some(sid) = found_sid {
+        chk.mark_sym_used(sym_id: sid);
+        _ = chk.check_symbol_vis(alloc: alloc, sym_id: sid, caller_mod: eff_caller, span: span)?;
+        chk.set_expr_sym(mod_id: mod_id, expr_idx: expr_idx, sym_id: sid);
+        const sym = chk.prog.symbols.as_slice()[USize(value: sid)];
+        var sym_val_ty = sym.ty;
+        var sop: semir.SemOp = switch (sym.kind) {
+            case .Func, .BuiltinFunc: .FuncRef
+            case .Type, .Trait: .TypeVal
+            default: .SymRef
+        };
+        if (sym.kind is .Type) {
+            if let .TypeParam(owner_sym: ow, index: tp_idx, name: _, is_const: is_c) = chk.prog.types.get(id: sym.ty) {
+                if (is_c) {
+                    sym_val_ty = resolve_const_tparam_val_ty(chk: chk, alloc: alloc, owner_sym: ow, tp_idx: tp_idx)?;
+                    sop = .SymRef;
+                }
+            }
+        }
+        const is_lv = (sym.kind is .Var) || (sym.kind is .Const) || (sym.kind is .Param);
+        const flg: UInt8 = (if (is_lv) { semir.SEM_FLAG_LVALUE } else { 0u8 }) | (if (sym.is_mut) { semir.SEM_FLAG_MUT } else { 0u8 });
+        const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+            op: sop, flags: flg, aux: 0u16, ty: sym_val_ty, a: sid, b: 0u32,
+        ))?;
+        return .Ok(semir.SynthExpr(sem_idx: sidx, ty: sym_val_ty, cap_set: sym.cap_set, is_lvalue: is_lv, is_mut: sym.is_mut));
+    }
+
+    const didx = emit_e0304_msg(chk: chk, alloc: alloc, span: span, p1: "undefined identifier `", s1: nm_s, p2: "`", s2: "", p3: "")?;
+    if let .Some(sim) = chk.find_similar_in_scope(scope_id: scope_id, target: nm_s) {
+        add_did_you_mean_note(chk: chk, alloc: alloc, diag_idx: didx, prefix: "did you mean `", cand: sim)?;
+    }
+    return .Ok(semir.SynthExpr.invalid());
+}
+
+public function emit_missing_enum_variant(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    edid: UInt32,
+    vname: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const edef = chk.prog.enums.as_slice()[USize(value: edid)];
+    const want_s = chk.interner.get(id: vname);
+    const didx = emit_e0304_msg(
+        chk: chk, alloc: alloc, span: span,
+        p1: "no variant named `", s1: want_s, p2: "` on enum `", s2: chk.interner.get(id: edef.name), p3: "`",
+    )?;
+
+    const vs = chk.prog.enum_variants(def_id: edid);
+    var best_d = 3usize;
+    var best_nm: []const Byte = "";
+    var i = 0usize;
+    for (i < len(value: vs)) {
+        const cand = chk.interner.get(id: vs[i].name);
+        const d = checker.edit_distance_le2(a: want_s, b: cand);
+        if (d > 0usize && d < best_d) { best_d = d; best_nm = cand; }
+        i++;
+    }
+    if (best_d <= 2usize) {
+        add_did_you_mean_note(chk: chk, alloc: alloc, diag_idx: didx, prefix: "did you mean `.", cand: best_nm)?;
+    }
+    return .Ok(());
+}
+
+function synth_leading_dot(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32,
+    vname: UInt32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const exp_norm = chk.icx.probe(ts: &chk.prog.types, ty: expected_ty);
+    if let .Enum(def_id: edid, type_args: _) = chk.prog.types.get(id: exp_norm) {
+        const vs = chk.prog.enum_variants(def_id: edid);
+        var vi = 0usize;
+        for (vi < len(value: vs)) {
+            if (vs[vi].name == vname) {
+                if (vs[vi].fields.count > 0u32) {
+                    _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "enum variant requires payload arguments")?;
+                }
+                return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .EnumConstruct, flags: 0u8, aux: vs[vi].tag, ty: exp_norm, a: 0u32, b: 0u32);
+            }
+            vi++;
+        }
+        emit_missing_enum_variant(chk: chk, alloc: alloc, edid: edid, vname: vname, span: span)?;
+        return .Ok(semir.SynthExpr.invalid());
+    }
+    if (exp_norm != types.TY_INVALID && chk.prog.types.as_infer_var(id: exp_norm).is_none()) {
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "leading-dot shorthand requires an enum expected type")?;
+        return .Ok(semir.SynthExpr.invalid());
+    }
+    return .Ok(semir.SynthExpr(sem_idx: semir.NO_SEM, ty: exp_norm, cap_set: 0u32, is_lvalue: false, is_mut: false));
+}
+
+function check_packed_field_addr(chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, op_idx: UInt32, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    if let .Selector(base: sb, member: _, tuple_idx: _) = expr_at(chk: chk, mod_id: mod_id, idx: op_idx).kind {
+        const sb_ty = mod_ref(chk: chk, mod_id: mod_id).expr_types.as_slice()[USize(value: sb)];
+        const sb_deref = switch (chk.prog.types.get(id: sb_ty)) {
+            case .Pointer(elem: pe, is_const: _): pe
+            default: sb_ty
+        };
+        if let .Struct(def_id: psd, type_args: _) = chk.prog.types.get(id: sb_deref) {
+            if (chk.prog.structs.as_slice()[USize(value: psd)].is_packed) {
+                _ = chk.bag.error(alloc: alloc, code: "E0342", span: span, message: "cannot take address of field in `@packed` struct")?;
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function try_apply_addr_of_dyn_coercion(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32,
+    concrete_ty: UInt32, want_const: Bool, expected_ty: UInt32, pty: UInt32, span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    if let .Pointer(elem: pe, is_const: exp_const) = chk.prog.types.get(id: expected_ty) {
+        if let .DynTrait(trait_def: td, type_args: tta) = chk.prog.types.get(id: pe) {
+            if (!want_const || exp_const) {
+                if (!(chk.prog.types.get(id: concrete_ty) is .TypeParam(_, _, _, _)) && !checker_traits.type_implements_trait(chk: chk, ty: concrete_ty, trait_def_id: td)) {
+                    _ = chk.bag.error(alloc: alloc, code: "E0319", span: span, message: "type does not implement target trait for `*dyn` coercion")?;
+                    return .Ok(pty);
+                }
+                if let .Some(mp) = chk.prog.modules.get_mut_ptr(index: USize(value: mod_id)) {
+                    _ = mp.dyn_coercions.insert(alloc: alloc, key: expr_idx, value: symbols.DynCoercion(concrete_ty: concrete_ty, trait_def_id: td, trait_type_args: tta))?;
+                }
+                return .Ok(expected_ty);
+            }
+        }
+    }
+    return .Ok(pty);
+}
+
+function synth_addr_of_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, op_idx: UInt32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const inner_exp = switch (chk.prog.types.get(id: expected_ty)) {
+        case .Pointer(elem: e, is_const: _): if (chk.prog.types.get(id: e) is .DynTrait(_, _)) { types.TY_INVALID } else { e }
+        default: types.TY_INVALID
+    };
+    const osyn = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: op_idx, expected_ty: inner_exp)?;
+    check_packed_field_addr(chk: chk, alloc: alloc, mod_id: mod_id, op_idx: op_idx, span: span)?;
+    const place_mut = checker_stmt.is_mutable_place(chk: chk, mod_id: mod_id, expr_idx: op_idx);
+    const want_const = !place_mut || switch (chk.prog.types.get(id: expected_ty)) {
+        case .Pointer(elem: _, is_const: c): c
+        default: false
+    };
+    const base_pty = chk.prog.types.intern_ptr(alloc: alloc, elem: osyn.ty, is_const: want_const)?;
+    const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+        op: .AddrOf, flags: if (want_const) { 0u8 } else { semir.SEM_FLAG_MUT }, aux: 0u16, ty: base_pty, a: osyn.sem_idx, b: 0u32,
+    ))?;
+    const pty = try_apply_addr_of_dyn_coercion(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, concrete_ty: osyn.ty, want_const: want_const, expected_ty: expected_ty, pty: base_pty, span: span)?;
+    return .Ok(semir.SynthExpr(sem_idx: sidx, ty: pty, cap_set: osyn.cap_set, is_lvalue: false, is_mut: false));
+}
+
+function synth_unary_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, op: tmz_front.ast.UnaryOp, op_idx: UInt32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    switch (op) {
+        case .AddrOf: {
+            return synth_addr_of_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, op_idx: op_idx, expected_ty: expected_ty, span: span);
+        }
+        case .Not: {
+            const tok = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: op_idx, expected_ty: types.TY_BOOL)?;
+            return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .Unary, flags: 0u8, aux: 2u16, ty: types.TY_BOOL, a: tok.inst_idx(), b: 0u32);
+        }
+        case .Neg: {
+            const osyn = synth_expr_inner(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: op_idx, expected_ty: expected_ty, is_negated: true)?;
+            const ok_neg = osyn.ty == types.TY_INVALID || chk.prog.types.is_float(id: osyn.ty) || switch (chk.prog.types.get(id: osyn.ty)) {
+                case .Int(bits: _, signed: s, is_ptr_sized: _): s
+                default: false
+            };
+            if (!ok_neg) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "unary `-` requires a signed integer or floating-point operand")?;
+            }
+            return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .Unary, flags: 0u8, aux: 1u16, ty: osyn.ty, a: osyn.sem_idx, b: 0u32);
+        }
+        case .BitNot, .Pos: {
+            const osyn = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: op_idx, expected_ty: expected_ty)?;
+            const is_bit = op is .BitNot;
+            const ty_ok = if (is_bit) { chk.prog.types.is_int(id: osyn.ty) } else { chk.prog.types.is_numeric(id: osyn.ty) };
+            if (osyn.ty != types.TY_INVALID && !ty_ok) {
+                const msg = if (is_bit) { "bitwise `~` requires an integer operand" } else { "unary `+` requires a numeric operand" };
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: msg)?;
+            }
+            if (!is_bit) { return .Ok(osyn); }
+            return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .Unary, flags: 0u8, aux: 3u16, ty: osyn.ty, a: osyn.sem_idx, b: 0u32);
+        }
+    }
+}
+
+function check_cmp_bin_rhs(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, l: UInt32, lsyn: semir.SynthExpr, r: UInt32, is_ord: Bool,
+): result.Result<UInt32, mem.AllocError> {
+    const lt = lsyn.ty;
+    const rsyn = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: r, expected_ty: lt)?;
+    var rsem = rsyn.sem_idx;
+    if (lt != rsyn.ty && chk.prog.types.is_assignable(src: lt, dst: rsyn.ty)) {
+        _ = chk.coerce_and_mint(alloc: alloc, mod_id: mod_id, expr_idx: l, syn: lsyn, expected_ty: rsyn.ty, span: expr_at(chk: chk, mod_id: mod_id, idx: l).span)?;
+    } else {
+        rsem = chk.coerce_and_mint(alloc: alloc, mod_id: mod_id, expr_idx: r, syn: rsyn, expected_ty: lt, span: expr_at(chk: chk, mod_id: mod_id, idx: r).span)?.inst_idx();
+    }
+    checker_intrinsic.record_eq_ord_operator_call(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, lt: lt, is_ord: is_ord)?;
+    return .Ok(rsem);
+}
+
+function check_numeric_bin_rhs(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    lt: UInt32, r: UInt32, span: tmz_core.source.Span,
+): result.Result<UInt32, mem.AllocError> {
+    if (lt != types.TY_INVALID && !chk.prog.types.is_numeric(id: lt)) {
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "arithmetic operator requires numeric operands")?;
+    }
+    return .Ok(check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: r, expected_ty: lt)?.inst_idx());
+}
+
+function check_add_sub_bin_rhs(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    op: tmz_front.ast.BinaryOp, lt: UInt32, r: UInt32, span: tmz_core.source.Span,
+): result.Result<(UInt32, UInt32), mem.AllocError> {
+    if (chk.prog.types.get(id: lt) is .MultiPointer(_, _)) {
+        const rsyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: r)?;
+        if ((op is .Sub) && (chk.prog.types.get(id: rsyn.ty) is .MultiPointer(_, _))) {
+            return .Ok((types.TY_ISIZE, rsyn.sem_idx));
+        }
+        if (rsyn.ty != types.TY_USIZE && rsyn.ty != types.TY_ISIZE && rsyn.ty != types.TY_INVALID) {
+            _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "multi-pointer arithmetic requires `USize` or `ISize` offset")?;
+        }
+        return .Ok((lt, rsyn.sem_idx));
+    }
+    return .Ok((lt, check_numeric_bin_rhs(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, lt: lt, r: r, span: span)?));
+}
+
+function synth_binary_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, op: tmz_front.ast.BinaryOp, l: UInt32, r: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    if (op is .LogAnd || op is .LogOr) {
+        const lt = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: l, expected_ty: types.TY_BOOL)?;
+        const rt = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: r, expected_ty: types.TY_BOOL)?;
+        return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .Binary, flags: 0u8, aux: 0u16, ty: types.TY_BOOL, a: lt.inst_idx(), b: rt.inst_idx());
+    }
+
+    const lsyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: l)?;
+    const lt = lsyn.ty;
+    var res_ty = lt;
+    var rsem = semir.NO_SEM;
+
+    switch (op) {
+        case .RangeExcl, .RangeIncl: {
+            rsem = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: r, expected_ty: lt)?.inst_idx();
+            const rnm = chk.interner.intern(alloc: alloc, s: if (op is .RangeExcl) { "Range" } else { "RangeInclusive" })?;
+            if let .Some(rsym) = chk.prog.lookup(scope_id: chk.prog.universe_scope, name: rnm) {
+                const sdid = chk.prog.symbols.as_slice()[USize(value: rsym)].def_id;
+                var rta: [1usize]UInt32 = [1usize]UInt32{ lt };
+                res_ty = chk.prog.types.intern_struct(alloc: alloc, def_id: sdid, type_args: rta[0usize:1usize])?;
+            }
+        }
+        case .Eq, .Ne, .Lt, .Le, .Gt, .Ge: {
+            rsem = check_cmp_bin_rhs(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, l: l, lsyn: lsyn, r: r, is_ord: !(op is .Eq || op is .Ne))?;
+            res_ty = types.TY_BOOL;
+        }
+        case .Shl, .Shr: {
+            if (lt != types.TY_INVALID && !chk.prog.types.is_int(id: lt)) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "bitwise shift requires an integer left operand")?;
+            }
+            const rsyn = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: r, expected_ty: lt)?;
+            rsem = rsyn.sem_idx;
+            if (rsyn.ty != types.TY_INVALID && !chk.prog.types.is_int(id: rsyn.ty)) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "bitwise shift count must be an integer")?;
+            }
+        }
+        case .BitAnd, .BitOr, .BitXor: {
+            if (lt != types.TY_INVALID && !chk.prog.types.is_int(id: lt) && lt != types.TY_BOOL) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "bitwise operator requires integer or `Bool` operands")?;
+            }
+            rsem = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: r, expected_ty: lt)?.inst_idx();
+        }
+        case .Add, .Sub: {
+            const (at, as_idx) = check_add_sub_bin_rhs(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, op: op, lt: lt, r: r, span: span)?;
+            res_ty = at;
+            rsem = as_idx;
+        }
+        default: {
+            rsem = check_numeric_bin_rhs(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, lt: lt, r: r, span: span)?;
+        }
+    }
+    return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .Binary, flags: 0u8, aux: 0u16, ty: res_ty, a: lsyn.sem_idx, b: rsem);
+}
+
+function synth_deref_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32, op_idx: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const psyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: op_idx)?;
+    var elem = types.TY_INVALID;
+    var is_c = true;
+    switch (chk.prog.types.get(id: psyn.ty)) {
+        case .Pointer(elem: e, is_const: c), .MultiPointer(elem: e, is_const: c): { elem = e; is_c = c; }
+        default: {
+            if (psyn.ty != types.TY_INVALID) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "cannot dereference non-pointer type")?;
+            }
+        }
+    }
+    const flg: UInt8 = semir.SEM_FLAG_LVALUE | (if (!is_c) { semir.SEM_FLAG_MUT } else { 0u8 });
+    const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+        op: .DerefProj, flags: flg, aux: 0u16, ty: elem, a: psyn.sem_idx, b: 0u32,
+    ))?;
+    return .Ok(semir.SynthExpr(sem_idx: sidx, ty: elem, cap_set: psyn.cap_set, is_lvalue: true, is_mut: !is_c));
+}
+
+function synth_struct_index_op(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, bsyn: semir.SynthExpr, idx_e: UInt32, span: tmz_core.source.Span,
+): result.Result<(UInt32, Bool), mem.AllocError> {
+    const im_nm = chk.interner.intern(alloc: alloc, s: "index_mut")?;
+    const ix_nm = chk.interner.intern(alloc: alloc, s: "index")?;
+    var idx_fdef = if (bsyn.is_mut) { checker_traits.lookup_method(chk: chk, target_ty: bsyn.ty, method_name: im_nm) } else { .None };
+    if (idx_fdef.is_none()) { idx_fdef = checker_traits.lookup_method(chk: chk, target_ty: bsyn.ty, method_name: ix_nm); }
+    if let .Some(fdef_id) = idx_fdef {
+        const fps = chk.prog.func_params(def_id: fdef_id);
+        const exp_idx_ty = if (len(value: fps) >= 2usize) { fps[1usize].ty } else { types.TY_USIZE };
+        _ = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: idx_e, expected_ty: exp_idx_ty)?;
+        const raw_r = chk.prog.funcs.as_slice()[USize(value: fdef_id)].ret_ty;
+        var is_mut = false;
+        const elem_ty = switch (chk.prog.types.get(id: raw_r)) {
+            case .Pointer(elem: pe, is_const: c): { is_mut = !c; pe }
+            default: raw_r
+        };
+        record_method_op_call(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, fdef_id: fdef_id, target_ty: bsyn.ty, ret_ty: raw_r, auto_addr: true)?;
+        return .Ok((elem_ty, is_mut));
+    }
+    _ = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: idx_e, expected_ty: types.TY_USIZE)?;
+    _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "type cannot be indexed")?;
+    return .Ok((types.TY_INVALID, false));
+}
+
+function synth_index_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, b: UInt32, idx_e: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const bsyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: b)?;
+    var elem_ty = types.TY_INVALID;
+    var is_mut = false;
+    switch (chk.prog.types.get(id: bsyn.ty)) {
+        case .Slice(elem: e, is_const: c), .MultiPointer(elem: e, is_const: c): {
+            _ = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: idx_e, expected_ty: types.TY_USIZE)?;
+            elem_ty = e;
+            is_mut = !c;
+        }
+        case .Array(elem: e, length: _): {
+            _ = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: idx_e, expected_ty: types.TY_USIZE)?;
+            elem_ty = e;
+            is_mut = bsyn.is_mut;
+        }
+        case .Struct(_, _): {
+            const (et, im) = synth_struct_index_op(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: expr_idx, bsyn: bsyn, idx_e: idx_e, span: span)?;
+            elem_ty = et;
+            is_mut = im;
+        }
+        default: {
+            _ = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: idx_e, expected_ty: types.TY_USIZE)?;
+            if (bsyn.ty != types.TY_INVALID) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "cannot index into non-indexable type")?;
+            }
+        }
+    }
+    const isem = mod_ref(chk: chk, mod_id: mod_id).semir.len();
+    const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+        op: .IndexProj, flags: semir.SEM_FLAG_LVALUE | (if (is_mut) { semir.SEM_FLAG_MUT } else { 0u8 }),
+        aux: 0u16, ty: elem_ty, a: bsyn.sem_idx, b: if (isem > 0usize) { UInt32.truncate(value: isem - 1usize) } else { semir.NO_SEM },
+    ))?;
+    return .Ok(semir.SynthExpr(sem_idx: sidx, ty: elem_ty, cap_set: bsyn.cap_set, is_lvalue: true, is_mut: is_mut));
+}
+
+function synth_slice_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    b: UInt32, lo: UInt32, hi: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const bsyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: b)?;
+    const lo_sem = if (lo != tmz_front.ast.NO_IDX) {
+        check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: lo, expected_ty: types.TY_USIZE)?.inst_idx()
+    } else { semir.NO_SEM };
+    const hi_sem = if (hi != tmz_front.ast.NO_IDX) {
+        check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: hi, expected_ty: types.TY_USIZE)?.inst_idx()
+    } else { semir.NO_SEM };
+    var sty = types.TY_INVALID;
+    switch (chk.prog.types.get(id: bsyn.ty)) {
+        case .Slice(elem: e, is_const: c), .MultiPointer(elem: e, is_const: c): {
+            sty = chk.prog.types.intern_slice(alloc: alloc, elem: e, is_const: c)?;
+        }
+        case .Array(elem: e, length: _): {
+            sty = chk.prog.types.intern_slice(alloc: alloc, elem: e, is_const: !checker_stmt.is_mutable_place(chk: chk, mod_id: mod_id, expr_idx: b))?;
+        }
+        default: {
+            if (bsyn.ty != types.TY_INVALID) {
+                _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "cannot slice non-array/slice/multi-pointer value")?;
+            }
+        }
+    }
+    var words: [3usize]UInt32 = [3usize]UInt32{ bsyn.sem_idx, lo_sem, hi_sem };
+    return emit_extra_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .SliceProj, aux: 0u16, ty: sty, words: words[0usize:3usize], cap_set: bsyn.cap_set);
+}
+
+function synth_tuple_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    er: tmz_front.ast.IdxRange, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    if (er.count == 0u32) {
+        return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .TupleConstruct, flags: semir.SEM_FLAG_CONST, aux: 0u16, ty: types.TY_VOID, a: 0u32, b: 0u32);
+    }
+    var etys = collections.vec_empty<UInt32>();
+    defer etys.deinit(alloc: alloc);
+    var sems = collections.vec_empty<UInt32>();
+    defer sems.deinit(alloc: alloc);
+    var exp_elems = tmz_front.ast.IdxRange.empty();
+    if let .Tuple(elems: ter) = chk.prog.types.get(id: expected_ty) { exp_elems = ter; }
+    var i = 0usize;
+    for (i < USize(value: er.count)) {
+        const sub = idx_pool_at(chk: chk, mod_id: mod_id, off: USize(value: er.start) + i);
+        const exp_i = if (i < USize(value: exp_elems.count)) {
+            chk.prog.types.type_pool.as_slice()[USize(value: exp_elems.start) + i]
+        } else { types.TY_INVALID };
+        const tok = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: sub, expected_ty: exp_i)?;
+        _ = etys.push(alloc: alloc, value: tok.ty())?;
+        _ = sems.push(alloc: alloc, value: tok.inst_idx())?;
+        i++;
+    }
+    const tty = chk.prog.types.intern_tuple(alloc: alloc, elems: etys.as_slice())?;
+    return emit_extra_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .TupleConstruct, aux: 0u16, ty: tty, words: sems.as_slice(), cap_set: 0u32);
+}
+
+function synth_array_lit(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    at_idx: UInt32, er: tmz_front.ast.IdxRange, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const aty = checker_type.resolve_type_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, ty_idx: at_idx)?;
+    var ety = types.TY_INVALID;
+    if let .Array(elem: e, length: alen) = chk.prog.types.get(id: aty) {
+        ety = e;
+        const zst_empty_ok = er.count == 0u32 && checker_type.is_known_zst(chk: chk, ty: ety, depth: 0u32);
+        if ((alen & 0x8000000000000000u64) == 0u64 && UInt64(value: er.count) != alen && !zst_empty_ok) {
+            _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "array literal element count does not match array length")?;
+        }
+    } else if (aty != types.TY_INVALID) {
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "array literal requires an array `[N]T` type")?;
+    }
+    var sems = collections.vec_empty<UInt32>();
+    defer sems.deinit(alloc: alloc);
+    var i = 0usize;
+    for (i < USize(value: er.count)) {
+        const sub = idx_pool_at(chk: chk, mod_id: mod_id, off: USize(value: er.start) + i);
+        _ = sems.push(alloc: alloc, value: check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: sub, expected_ty: ety)?.inst_idx())?;
+        i++;
+    }
+    return emit_extra_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .ArrayConstruct, aux: 0u16, ty: aty, words: sems.as_slice(), cap_set: 0u32);
+}
+
+function synth_selector_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, b: UInt32, m: UInt32, tidx: Int32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const bsyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: b)?;
+    const bt = bsyn.ty;
+    const bsym = mod_ref(chk: chk, mod_id: mod_id).expr_syms.as_slice()[USize(value: b)];
+    const eff_caller = effective_caller_mod(chk: chk, mod_id: mod_id, expr_idx: expr_idx);
+
+    if (bsym != symbols.NO_SYM && (chk.prog.symbols.as_slice()[USize(value: bsym)].kind is .Module)) {
+        const tmid = chk.prog.symbols.as_slice()[USize(value: bsym)].target_mod;
+        const tscope = mod_ref(chk: chk, mod_id: tmid).scope_id;
+        if let .Some(msym) = chk.prog.scope_lookup_local(scope_id: tscope, name: m) {
+            chk.mark_sym_used(sym_id: msym);
+            _ = chk.check_module_member_vis(alloc: alloc, target_mid: tmid, member_name: m, sym_id: msym, caller_mod: eff_caller, span: span)?;
+            chk.set_expr_sym(mod_id: mod_id, expr_idx: expr_idx, sym_id: msym);
+            const sym = chk.prog.symbols.as_slice()[USize(value: msym)];
+            const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+                op: .SymRef, flags: 0u8, aux: 0u16, ty: sym.ty, a: msym, b: 0u32,
+            ))?;
+            return .Ok(semir.SynthExpr(sem_idx: sidx, ty: sym.ty, cap_set: sym.cap_set, is_lvalue: (sym.kind is .Var) || (sym.kind is .Const), is_mut: sym.is_mut));
+        }
+        if (tmid != symbols.BUILTIN_MOD) {
+            _ = emit_e0304_msg(chk: chk, alloc: alloc, span: span, p1: "cannot find `", s1: chk.interner.get(id: m), p2: "` in module", s2: "", p3: "")?;
+        }
+        return .Ok(semir.SynthExpr.invalid());
+    }
+
+    if (tidx >= 0i32) {
+        if let .Tuple(elems: er) = chk.prog.types.get(id: bt) {
+            if (USize.truncate(value: tidx) < USize(value: er.count)) {
+                const ety = chk.prog.types.type_pool.as_slice()[USize(value: er.start) + USize.truncate(value: tidx)];
+                const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+                    op: .TupleProj, flags: semir.SEM_FLAG_LVALUE, aux: UInt16.truncate(value: tidx), ty: ety, a: bsyn.sem_idx, b: 0u32,
+                ))?;
+                return .Ok(semir.SynthExpr(sem_idx: sidx, ty: ety, cap_set: bsyn.cap_set, is_lvalue: true, is_mut: bsyn.is_mut));
+            }
+        }
+        if (bt != types.TY_INVALID) {
+            _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "tuple index out of bounds or base is not a tuple")?;
+        }
+        return .Ok(semir.SynthExpr.invalid());
+    }
+
+    return synth_nominal_selector(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, bsyn: bsyn, bsym: bsym, m: m, eff_caller: eff_caller, expected_ty: expected_ty, span: span);
+}
+
+function clone_type_pool_range(chk: *const checker.Checker, alloc: mem.Allocator, r: tmz_front.ast.IdxRange): result.Result<collections.Vec<UInt32>, mem.AllocError> {
+    var out = collections.vec_empty<UInt32>();
+    errdefer out.deinit(alloc: alloc);
+    _ = out.extend_from_slice(alloc: alloc, slice: chk.prog.types.pool_slice(r: r))?;
+    return .Ok(out);
+}
+
+function resolve_assoc_method_sym(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32,
+    deref_ty: UInt32, m: UInt32, eff_caller: UInt32, span: tmz_core.source.Span,
+): result.Result<(Bool, UInt32), mem.AllocError> {
+    if let .Some(mfid) = checker_traits.lookup_method(chk: chk, target_ty: deref_ty, method_name: m) {
+        const mfd = chk.prog.funcs.as_slice()[USize(value: mfid)];
+        chk.mark_sym_used(sym_id: mfd.sym_id);
+        const mps = chk.prog.params_slice(r: mfd.params);
+        const is_assoc = len(value: mps) == 0usize || chk.interner.get(id: mps[0usize].name) != "self";
+        if (is_assoc && mfd.sym_id != symbols.NO_SYM) {
+            _ = chk.check_symbol_vis(alloc: alloc, sym_id: mfd.sym_id, caller_mod: eff_caller, span: span)?;
+            chk.set_expr_sym(mod_id: mod_id, expr_idx: expr_idx, sym_id: mfd.sym_id);
+            return .Ok((true, mfd.sym_id));
+        }
+        return .Ok((true, symbols.NO_SYM));
+    }
+    return .Ok((false, symbols.NO_SYM));
+}
+
+function synth_struct_selector(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32,
+    bsyn: semir.SynthExpr, ptr_mut: Bool, deref_ty: UInt32, sdid: UInt32, tar: tmz_front.ast.IdxRange,
+    m: UInt32, eff_caller: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const sdef = chk.prog.structs.as_slice()[USize(value: sdid)];
+    var tp_ids = clone_type_pool_range(chk: chk, alloc: alloc, r: sdef.type_params)?;
+    defer tp_ids.deinit(alloc: alloc);
+    var ta_ids = clone_type_pool_range(chk: chk, alloc: alloc, r: tar)?;
+    defer ta_ids.deinit(alloc: alloc);
+
+    var fi = 0usize;
+    for (fi < USize(value: sdef.fields.count)) {
+        const fld = chk.prog.field_pool.as_slice()[USize(value: sdef.fields.start) + fi];
+        if (fld.name == m) {
+            if (!chk.can_access_vis(vis: fld.vis, def_mod: sdef.mod_id, caller_mod: eff_caller)) {
+                if (checker_traits.lookup_method(chk: chk, target_ty: deref_ty, method_name: m).is_some()) { break; }
+                _ = chk.bag.error(alloc: alloc, code: "E0321", span: span, message: "cannot access inaccessible struct field")?;
+            }
+            chk.prog.mark_struct_field_read(def_id: sdid, field_idx: fi);
+            const fty = chk.prog.types.subst(alloc: alloc, ty: fld.ty, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())?;
+            const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+                op: .FieldProj, flags: semir.SEM_FLAG_LVALUE | (if (ptr_mut) { semir.SEM_FLAG_MUT } else { 0u8 }),
+                aux: UInt16.truncate(value: fi), ty: fty, a: bsyn.sem_idx, b: sdid,
+            ))?;
+            return .Ok(semir.SynthExpr(sem_idx: sidx, ty: fty, cap_set: bsyn.cap_set, is_lvalue: true, is_mut: ptr_mut));
+        }
+        fi++;
+    }
+
+    const (found_m, assoc_sym) = resolve_assoc_method_sym(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, deref_ty: deref_ty, m: m, eff_caller: eff_caller, span: span)?;
+    if (found_m) {
+        if (assoc_sym != symbols.NO_SYM) {
+            const raw_mty = chk.prog.symbols.as_slice()[USize(value: assoc_sym)].ty;
+            const fty = chk.prog.types.subst(alloc: alloc, ty: raw_mty, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())?;
+            return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .FuncRef, flags: 0u8, aux: 0u16, ty: fty, a: assoc_sym, b: 0u32);
+        }
+        return .Ok(semir.SynthExpr(sem_idx: bsyn.sem_idx, ty: types.TY_INVALID, cap_set: 0u32, is_lvalue: false, is_mut: false));
+    }
+
+    const sname = chk.interner.get(id: sdef.name);
+    if (sname != "UnsafeCell") {
+        _ = emit_e0304_msg(chk: chk, alloc: alloc, span: span, p1: "no field or method named `", s1: chk.interner.get(id: m), p2: "` on struct `", s2: sname, p3: "`")?;
+    }
+    return .Ok(semir.SynthExpr.invalid());
+}
+
+function synth_enum_selector(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32,
+    bsyn: semir.SynthExpr, bsym: UInt32, deref_ty: UInt32, edid: UInt32,
+    m: UInt32, eff_caller: UInt32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const vs = chk.prog.enum_variants(def_id: edid);
+    var vi = 0usize;
+    for (vi < len(value: vs)) {
+        if (vs[vi].name == m) {
+            var rty = deref_ty;
+            if let .Enum(def_id: exp_edid, type_args: _) = chk.prog.types.get(id: expected_ty) {
+                if (exp_edid == edid) { rty = expected_ty; }
+            }
+            return emit_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .EnumConstruct, flags: 0u8, aux: vs[vi].tag, ty: rty, a: 0u32, b: 0u32);
+        }
+        vi++;
+    }
+    const (found_m, assoc_sym) = resolve_assoc_method_sym(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, deref_ty: deref_ty, m: m, eff_caller: eff_caller, span: span)?;
+    if (found_m) {
+        const rty = if (assoc_sym != symbols.NO_SYM) { chk.prog.symbols.as_slice()[USize(value: assoc_sym)].ty } else { types.TY_INVALID };
+        return .Ok(semir.SynthExpr(sem_idx: bsyn.sem_idx, ty: rty, cap_set: 0u32, is_lvalue: false, is_mut: false));
+    }
+    if (bsym != symbols.NO_SYM && (chk.prog.symbols.as_slice()[USize(value: bsym)].kind is .Type)) {
+        emit_missing_enum_variant(chk: chk, alloc: alloc, edid: edid, vname: m, span: span)?;
+    }
+    return .Ok(semir.SynthExpr.invalid());
+}
+
+function synth_nominal_selector(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32,
+    bsyn: semir.SynthExpr, bsym: UInt32, m: UInt32, eff_caller: UInt32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    var ptr_mut = bsyn.is_mut;
+    const deref_ty = switch (chk.prog.types.get(id: bsyn.ty)) {
+        case .Pointer(elem: e, is_const: c): { ptr_mut = !c; e }
+        default: bsyn.ty
+    };
+    if let .Struct(def_id: sdid, type_args: tar) = chk.prog.types.get(id: deref_ty) {
+        return synth_struct_selector(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, bsyn: bsyn, ptr_mut: ptr_mut, deref_ty: deref_ty, sdid: sdid, tar: tar, m: m, eff_caller: eff_caller, span: span);
+    }
+    if let .Enum(def_id: edid, type_args: _) = chk.prog.types.get(id: deref_ty) {
+        return synth_enum_selector(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, bsyn: bsyn, bsym: bsym, deref_ty: deref_ty, edid: edid, m: m, eff_caller: eff_caller, expected_ty: expected_ty, span: span);
+    }
+    return .Ok(semir.SynthExpr.invalid());
+}
+
+function check_try_err_conversion(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32, src_err: UInt32, span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if let .Enum(def_id: _, type_args: rtar) = chk.prog.types.get(id: chk.cur_ret_ty) {
+        if (rtar.count < 2u32) { return .Ok(()); }
+        const dst_err = chk.prog.types.type_pool.as_slice()[USize(value: rtar.start) + 1usize];
+        if (src_err == dst_err || src_err == types.TY_INVALID || dst_err == types.TY_INVALID) { return .Ok(()); }
+        if let .Some(ffdef) = checker_traits.lookup_from_conv_method(chk: chk, alloc: alloc, dst_err: dst_err, src_err: src_err)? {
+            return record_method_op_call(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, fdef_id: ffdef, target_ty: dst_err, ret_ty: dst_err, auto_addr: false);
+        }
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "`?` error type is not convertible to enclosing function's error type")?;
+    }
+    return .Ok(());
+}
+
+function synth_try_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    expr_idx: UInt32, op_idx: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    if (chk.in_defer_depth > 0u32) {
+        _ = chk.bag.error(alloc: alloc, code: "E0313", span: span, message: "`?` try propagation may not escape a `defer`/`errdefer` block")?;
+    }
+    const osyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: op_idx)?;
+    var res_ty = types.TY_INVALID;
+    if let .Enum(def_id: _, type_args: etar) = chk.prog.types.get(id: osyn.ty) {
+        if (etar.count >= 1u32) {
+            res_ty = chk.prog.types.type_pool.as_slice()[USize(value: etar.start)];
+        }
+        if (etar.count >= 2u32) {
+            const src_err = chk.prog.types.type_pool.as_slice()[USize(value: etar.start) + 1usize];
+            check_try_err_conversion(chk: chk, alloc: alloc, mod_id: mod_id, expr_idx: expr_idx, src_err: src_err, span: span)?;
+        }
+    } else if (osyn.ty != types.TY_INVALID) {
+        _ = chk.bag.error(alloc: alloc, code: "E0307", span: span, message: "`?` operator requires an `Option` or `Result` operand")?;
+    }
+    const sidx = chk.emit_sem(alloc: alloc, mod_id: mod_id, span: span, inst: semir.SemInst(
+        op: .Try, flags: 0u8, aux: 0u16, ty: res_ty, a: osyn.sem_idx, b: 0u32,
+    ))?;
+    return .Ok(semir.SynthExpr(sem_idx: sidx, ty: res_ty, cap_set: osyn.cap_set, is_lvalue: false, is_mut: false));
+}
+
+function choose_if_else_expected_ty(expected_ty: UInt32, tt: UInt32): UInt32 {
+    if (expected_ty != types.TY_INVALID) { return expected_ty; }
+    if (tt != types.TY_NEVER && tt != types.TY_INVALID) { return tt; }
+    return types.TY_INVALID;
+}
+
+function merge_if_branch_types(chk: *const checker.Checker, tt: UInt32, et: UInt32): UInt32 {
+    if (tt == types.TY_NEVER || tt == types.TY_INVALID) { return et; }
+    if (et != types.TY_NEVER && et != types.TY_INVALID && chk.prog.types.is_assignable(src: tt, dst: et)) { return et; }
+    return tt;
+}
+
+function synth_if_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    pat: UInt32, cond: UInt32, then_b: UInt32, else_e: UInt32, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    var cty = types.TY_BOOL;
+    var csem = semir.NO_SEM;
+    if (pat == tmz_front.ast.NO_IDX) {
+        const tok = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: cond, expected_ty: types.TY_BOOL)?;
+        cty = tok.ty();
+        csem = tok.inst_idx();
+    } else {
+        const syn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: cond)?;
+        cty = syn.ty;
+        csem = syn.sem_idx;
+    }
+    const tscope = chk.prog.new_scope(alloc: alloc, parent: scope_id)?;
+    if (pat != tmz_front.ast.NO_IDX) {
+        checker_pat.bind_pattern(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: tscope, pat_idx: pat, ty: cty, is_mut: false, allow_or_reuse: false)?;
+    }
+    const (tt, tsem) = checker_stmt.check_block_val(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: tscope, stmt_idx: then_b, expected_ty: expected_ty)?;
+    var et = types.TY_VOID;
+    var esem = semir.NO_SEM;
+    if (else_e != tmz_front.ast.NO_IDX) {
+        const else_exp = choose_if_else_expected_ty(expected_ty: expected_ty, tt: tt);
+        const esyn = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: else_e, expected_ty: else_exp)?;
+        if (else_exp != types.TY_INVALID && chk.prog.types.is_assignable(src: tt, dst: esyn.ty) && !chk.prog.types.is_assignable(src: esyn.ty, dst: tt)) {
+            et = esyn.ty;
+            esem = esyn.sem_idx;
+        } else {
+            const etok = chk.coerce_and_mint(alloc: alloc, mod_id: mod_id, expr_idx: else_e, syn: esyn, expected_ty: else_exp, span: expr_at(chk: chk, mod_id: mod_id, idx: else_e).span)?;
+            et = etok.ty();
+            esem = etok.inst_idx();
+        }
+    }
+    const res_ty = merge_if_branch_types(chk: chk, tt: tt, et: et);
+    var words: [3usize]UInt32 = [3usize]UInt32{ csem, tsem, esem };
+    return emit_extra_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .If, aux: 1u16, ty: res_ty, words: words[0usize:3usize], cap_set: 0u32);
+}
+
+function synth_switch_expr_arm(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    arm: tmz_front.ast.SwitchCase, tty: UInt32, expected_ty: UInt32, out_ty_ptr: *UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const ast = mod_ast(chk: chk, mod_id: mod_id);
+    const ascope = chk.prog.new_scope(alloc: alloc, parent: scope_id)?;
+    var pi = 0usize;
+    for (pi < USize(value: arm.pats.count)) {
+        const pid = ast.idx_pool.as_slice()[USize(value: arm.pats.start) + pi];
+        checker_pat.bind_pattern(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: ascope, pat_idx: pid, ty: tty, is_mut: false, allow_or_reuse: pi > 0usize)?;
+        pi++;
+    }
+    if (arm.guard != tmz_front.ast.NO_IDX) {
+        _ = check_expr_typed(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: ascope, expr_idx: arm.guard, expected_ty: types.TY_BOOL)?;
+    }
+    var at = types.TY_VOID;
+    var asem = semir.NO_SEM;
+    const cur_out = out_ty_ptr.*;
+    if (arm.body_expr != tmz_front.ast.NO_IDX) {
+        const asyn = synth_expr(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: ascope, expr_idx: arm.body_expr, expected_ty: cur_out)?;
+        if (cur_out != types.TY_INVALID && expected_ty == types.TY_INVALID && chk.prog.types.is_assignable(src: cur_out, dst: asyn.ty) && !chk.prog.types.is_assignable(src: asyn.ty, dst: cur_out)) {
+            out_ty_ptr.* = asyn.ty;
+            at = asyn.ty;
+            asem = asyn.sem_idx;
+        } else {
+            const tok = chk.coerce_and_mint(alloc: alloc, mod_id: mod_id, expr_idx: arm.body_expr, syn: asyn, expected_ty: cur_out, span: expr_at(chk: chk, mod_id: mod_id, idx: arm.body_expr).span)?;
+            at = tok.ty();
+            asem = tok.inst_idx();
+        }
+    } else {
+        var si = 0usize;
+        for (si < USize(value: arm.body_stmts.count)) {
+            const sid = ast.idx_pool.as_slice()[USize(value: arm.body_stmts.start) + si];
+            if (si + 1usize == USize(value: arm.body_stmts.count)) {
+                const (bt, bs) = checker_stmt.check_block_val(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: ascope, stmt_idx: sid, expected_ty: cur_out)?;
+                at = bt;
+                asem = bs;
+            } else {
+                _ = checker_stmt.check_stmt(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: ascope, stmt_idx: sid)?;
+            }
+            si++;
+        }
+    }
+    if (out_ty_ptr.* == types.TY_INVALID && at != types.TY_NEVER) { out_ty_ptr.* = at; }
+    return .Ok(asem);
+}
+
+function synth_switch_expr(
+    chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32, scope_id: UInt32,
+    tgt: UInt32, cr: tmz_front.ast.IdxRange, expected_ty: UInt32, span: tmz_core.source.Span,
+): result.Result<semir.SynthExpr, mem.AllocError> {
+    const tsyn = synth_untyped(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, expr_idx: tgt)?;
+    _ = checker_pat.run_switch_exhaustiveness_diags(chk: chk, alloc: alloc, mod_id: mod_id, tty: tsyn.ty, cr: cr, span: span, is_expr: true)?;
+
+    var sem_words = collections.vec_empty<UInt32>();
+    defer sem_words.deinit(alloc: alloc);
+    _ = sem_words.push(alloc: alloc, value: tsyn.sem_idx)?;
+
+    var out_ty = expected_ty;
+    const ast = mod_ast(chk: chk, mod_id: mod_id);
+    var ci = 0usize;
+    for (ci < USize(value: cr.count)) {
+        const arm = ast.cases.as_slice()[USize(value: cr.start) + ci];
+        const asem = synth_switch_expr_arm(chk: chk, alloc: alloc, mod_id: mod_id, scope_id: scope_id, arm: arm, tty: tsyn.ty, expected_ty: expected_ty, out_ty_ptr: &out_ty)?;
+        if (asem != semir.NO_SEM) { _ = sem_words.push(alloc: alloc, value: asem)?; }
+        ci++;
+    }
+    return emit_extra_rval_sem(chk: chk, alloc: alloc, mod_id: mod_id, span: span, op: .Switch, aux: 1u16, ty: out_ty, words: sem_words.as_slice(), cap_set: 0u32);
+}

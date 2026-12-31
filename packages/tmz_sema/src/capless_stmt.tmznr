@@ -1,0 +1,732 @@
+//! OOPSLA 2025 Modular System Capless ($T^{\wedge\{c, r^*\}}$) Statement/Assignment
+//! Provenance, Lexical Block & Return Avoidance (`E0325`), and Summary Fixed-Point Driver (`T14`).
+
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.capless;
+import tmz_sema.checker;
+import tmz_sema.symbols;
+import tmz_sema.types;
+
+function cs_mod(ca: *const capless.CapAnalyzer): *const symbols.Module {
+    return &ca.chk.prog.modules.as_slice()[USize(value: ca.mod_id)];
+}
+
+function cs_stmt(ca: *const capless.CapAnalyzer, stmt_idx: UInt32): tmz_front.ast.Stmt {
+    return cs_mod(ca: ca).ast.stmts.as_slice()[USize(value: stmt_idx)];
+}
+
+function cs_pool_at(ca: *const capless.CapAnalyzer, r: tmz_front.ast.IdxRange, off: USize): UInt32 {
+    return cs_mod(ca: ca).ast.idx_pool.as_slice()[USize(value: r.start) + off];
+}
+
+function report_local_escape_if_any(
+    ca: *capless.CapAnalyzer,
+    set_id: UInt32,
+    min_depth: UInt16,
+    span: tmz_core.source.Span,
+    message: []const Byte,
+): result.Result<Void, mem.AllocError> {
+    if (!ca.report_errors) { return .Ok(()); }
+    if let .Some(lsid) = capless.cap_first_local_at_or_deeper(caps: &ca.chk.prog.types.caps, set_id: set_id, min_depth: min_depth) {
+        capless.emit_escape_diag(chk: ca.chk, alloc: ca.alloc, span: span, message: message, local_sym_opt: .Some(lsid))?;
+    }
+    return .Ok(());
+}
+
+function param_targets_bitmask(caps: *const types.CapSetTable, set_id: UInt32): UInt64 {
+    var mask = 0u64;
+    const es = caps.elems(id: set_id);
+    var k = 0usize;
+    for (k < len(value: es)) {
+        if ((es[k].kind is .Param) && es[k].target < 60u32) {
+            mask |= (1u64 << UInt64(value: es[k].target));
+        }
+        k++;
+    }
+    return mask;
+}
+
+function find_param_sym_for_func(
+    chk: *const checker.Checker,
+    mod_id: UInt32,
+    pi: USize,
+    pinfo: symbols.ParamInfo,
+    strict_def_span: Bool,
+): UInt32 {
+    var si = chk.prog.symbols.len();
+    for (si > 0usize) {
+        si--;
+        const s = chk.prog.symbols.as_slice()[si];
+        if ((s.kind is .Param) && s.mod_id == mod_id && s.name == pinfo.name) {
+            if (!strict_def_span || (s.def_id == UInt32.truncate(value: pi) && s.span.start() == pinfo.span.start())) {
+                return UInt32.truncate(value: si);
+            }
+        }
+    }
+    return symbols.NO_SYM;
+}
+
+function bind_func_params_into(
+    ca: *capless.CapAnalyzer,
+    fdef_id: UInt32,
+    skip_env: Bool,
+    strict_def_span: Bool,
+): result.Result<Void, mem.AllocError> {
+    const ps = ca.chk.prog.func_params(def_id: fdef_id);
+    var pi = 0usize;
+    for (pi < len(value: ps)) {
+        const pinfo = ps[pi];
+        if (!skip_env || ca.chk.interner.get(id: pinfo.name) != "__env") {
+            const psym = find_param_sym_for_func(chk: ca.chk, mod_id: ca.mod_id, pi: pi, pinfo: pinfo, strict_def_span: strict_def_span);
+            const pidx = UInt16.truncate(value: pi);
+            const dcap = ca.chk.prog.types.caps.singleton(alloc: ca.alloc, elem: types.CapElem.param(idx: pidx, is_reach: false))?;
+            const rcap = ca.chk.prog.types.caps.singleton(alloc: ca.alloc, elem: types.CapElem.param(idx: pidx, is_reach: true))?;
+            ca.bind_var(sym_id: psym, is_param: true, param_idx: pidx, direct_cap: dcap, reach_cap: rcap, borrow_sym: psym, fn_target: symbols.NO_SYM)?;
+        }
+        pi++;
+    }
+    return .Ok(());
+}
+
+function make_cap_analyzer(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    fdef_id: UInt32,
+    report_errors: Bool,
+    init_depth: UInt16,
+    outer_mut_sym: UInt32,
+    closures: *collections.Vec<capless.ClosureInfo>,
+    summaries: []const capless.FuncCapSummary,
+): capless.CapAnalyzer {
+    return capless.CapAnalyzer(
+        chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: fdef_id, report_errors: report_errors,
+        cur_depth: init_depth, labeled_blk_depth: 0u16, labeled_blk_ec: capless.EvalCap.empty(),
+        outer_mut_sym: outer_mut_sym, outer_param_flows: 0u64,
+        vars: collections.vec_empty<capless.VarBinding>(), field_caps: collections.vec_empty<capless.FieldCapEntry>(),
+        closures: closures, summaries: summaries, sum: capless.empty_func_summary(),
+    );
+}
+
+package function analyze_closure_body(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    mod_id: UInt32,
+    cl_fdef: UInt32,
+    body_s: UInt32,
+    mut_outer: UInt32,
+    closures: *collections.Vec<capless.ClosureInfo>,
+    summaries: []const capless.FuncCapSummary,
+    report_errors: Bool,
+): result.Result<UInt64, mem.AllocError> {
+    var sub = make_cap_analyzer(
+        chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: cl_fdef, report_errors: report_errors,
+        init_depth: 1u16, outer_mut_sym: mut_outer, closures: closures, summaries: summaries,
+    );
+    defer {
+        sub.vars.deinit(alloc: alloc);
+        sub.field_caps.deinit(alloc: alloc);
+    }
+    bind_func_params_into(ca: &sub, fdef_id: cl_fdef, skip_env: true, strict_def_span: false)?;
+    _ = check_stmt_cap(ca: &sub, stmt_idx: body_s)?;
+    return .Ok(sub.outer_param_flows);
+}
+
+function lookup_bound_var(ca: *const capless.CapAnalyzer, sym_id: UInt32): (Bool, USize, capless.VarBinding) {
+    if (sym_id != symbols.NO_SYM) {
+        if let .Some(vi) = ca.find_var_idx(sym_id: sym_id) {
+            return (true, vi, ca.vars.as_slice()[vi]);
+        }
+    }
+    return (false, 0usize, capless.VarBinding(
+        sym_id: symbols.NO_SYM, depth: 0u16, is_param: false, param_idx: 0u16,
+        direct_cap: types.CAP_EMPTY, reach_cap: types.CAP_EMPTY,
+        borrow_sym: symbols.NO_SYM, fn_target: symbols.NO_SYM, field_dirty: false,
+    ));
+}
+
+package function propagate_store_to_target_sym(
+    ca: *capless.CapAnalyzer,
+    target_sym: UInt32,
+    fallback_direct: UInt32,
+    flow_cap: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if (flow_cap == types.CAP_EMPTY) { return .Ok(()); }
+    const ext_msg = "reference to stack local cannot escape through external pointer";
+    const (found, vi, vb) = lookup_bound_var(ca: ca, sym_id: target_sym);
+    if (found) {
+        if (vb.is_param) {
+            report_local_escape_if_any(ca: ca, set_id: flow_cap, min_depth: 1u16, span: span, message: ext_msg)?;
+            ca.record_param_flows_to_dest(dst_param_idx: vb.param_idx, val_cap: flow_cap);
+            return .Ok(());
+        }
+        const next_r = ca.union_caps(a: vb.reach_cap, b: flow_cap)?;
+        if let .Some(vp) = ca.vars.get_mut_ptr(index: vi) {
+            vp.reach_cap = next_r;
+            vp.field_dirty = true;
+        }
+        return .Ok(());
+    }
+    const es = ca.chk.prog.types.caps.elems(id: fallback_direct);
+    var i = 0usize;
+    for (i < len(value: es)) {
+        if (es[i].kind is .Param) {
+            report_local_escape_if_any(ca: ca, set_id: flow_cap, min_depth: 1u16, span: span, message: ext_msg)?;
+            ca.record_param_flows_to_dest(dst_param_idx: UInt16.truncate(value: es[i].target), val_cap: flow_cap);
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function finish_lexical_block(
+    ca: *capless.CapAnalyzer,
+    mark: USize,
+    diverged: Bool,
+    span: tmz_core.source.Span,
+): result.Result<UInt16, mem.AllocError> {
+    const exiting_depth = ca.cur_depth;
+    ca.cur_depth--;
+    ca.vars.truncate(new_len: mark);
+    if (!diverged) {
+        check_block_exit_avoidance(ca: ca, exiting_depth: exiting_depth, span: span)?;
+    }
+    return .Ok(exiting_depth);
+}
+
+function eval_block_stmts_val(
+    ca: *capless.CapAnalyzer,
+    sr: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+): result.Result<capless.EvalCap, mem.AllocError> {
+    const mark = ca.vars.len();
+    ca.cur_depth++;
+    var last_ec = capless.EvalCap.empty();
+    var diverged = false;
+    const cnt = USize(value: sr.count);
+    var i = 0usize;
+    for (i < cnt) {
+        const sub_id = cs_pool_at(ca: ca, r: sr, off: i);
+        var handled_tail = false;
+        if (i + 1usize == cnt) {
+            if let .ExprStmt(expr: e) = cs_stmt(ca: ca, stmt_idx: sub_id).kind {
+                last_ec = capless.eval_expr_cap(ca: ca, expr_idx: e)?;
+                handled_tail = true;
+            }
+        }
+        if (!handled_tail && check_stmt_cap(ca: ca, stmt_idx: sub_id)?) { diverged = true; }
+        i++;
+    }
+    const exiting_depth = finish_lexical_block(ca: ca, mark: mark, diverged: diverged, span: span)?;
+    if (!diverged) {
+        report_local_escape_if_any(
+            ca: ca, set_id: ca.combined_cap(ec: last_ec)?, min_depth: exiting_depth, span: span,
+            message: "reference to block-local variable escapes its lexical block",
+        )?;
+    }
+    return .Ok(last_ec);
+}
+
+package function eval_block_val_cap(ca: *capless.CapAnalyzer, stmt_idx: UInt32): result.Result<capless.EvalCap, mem.AllocError> {
+    if (stmt_idx == tmz_front.ast.NO_IDX) { return .Ok(capless.EvalCap.empty()); }
+    const st = cs_stmt(ca: ca, stmt_idx: stmt_idx);
+    if let .Block(stmts: sr) = st.kind {
+        return eval_block_stmts_val(ca: ca, sr: sr, span: st.span);
+    }
+    if let .ExprStmt(expr: e) = st.kind {
+        return capless.eval_expr_cap(ca: ca, expr_idx: e);
+    }
+    _ = check_stmt_cap(ca: ca, stmt_idx: stmt_idx)?;
+    return .Ok(capless.EvalCap.empty());
+}
+
+function check_block_exit_avoidance(ca: *capless.CapAnalyzer, exiting_depth: UInt16, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    if (!ca.report_errors) { return .Ok(()); }
+    var i = 0usize;
+    for (i < ca.vars.len()) {
+        const vb = ca.vars.as_slice()[i];
+        if (vb.depth < exiting_depth && !vb.is_param) {
+            const comb = ca.union_caps(a: vb.direct_cap, b: vb.reach_cap)?;
+            if let .Some(lsid) = capless.cap_first_local_at_or_deeper(caps: &ca.chk.prog.types.caps, set_id: comb, min_depth: exiting_depth) {
+                capless.emit_escape_diag(chk: ca.chk, alloc: ca.alloc, span: span, message: "reference to block-local variable escapes into outer binding", local_sym_opt: .Some(lsid))?;
+                return .Ok(());
+            }
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function check_block_stmt_cap(ca: *capless.CapAnalyzer, sr: tmz_front.ast.IdxRange, span: tmz_core.source.Span): result.Result<Bool, mem.AllocError> {
+    const mark = ca.vars.len();
+    ca.cur_depth++;
+    var diverged = false;
+    var i = 0usize;
+    for (i < USize(value: sr.count)) {
+        if (check_stmt_cap(ca: ca, stmt_idx: cs_pool_at(ca: ca, r: sr, off: i))?) { diverged = true; }
+        i++;
+    }
+    _ = finish_lexical_block(ca: ca, mark: mark, diverged: diverged, span: span)?;
+    return .Ok(diverged);
+}
+
+function check_return_stmt_cap(ca: *capless.CapAnalyzer, val: UInt32, span: tmz_core.source.Span): result.Result<Bool, mem.AllocError> {
+    if (val != tmz_front.ast.NO_IDX) {
+        const ec = capless.eval_expr_cap(ca: ca, expr_idx: val)?;
+        const rty = ca.chk.prog.funcs.as_slice()[USize(value: ca.fdef_id)].ret_ty;
+        if (capless.type_may_carry_cap(prog: &ca.chk.prog, ty: rty, depth: 0u32)) {
+            ca.record_param_flows_to_ret(ec: ec);
+            report_local_escape_if_any(
+                ca: ca, set_id: ca.combined_cap(ec: ec)?, min_depth: 1u16, span: span,
+                message: "reference to local variable cannot escape function return",
+            )?;
+        }
+    }
+    return .Ok(true);
+}
+
+function check_break_stmt_cap(ca: *capless.CapAnalyzer, val: UInt32, span: tmz_core.source.Span): result.Result<Bool, mem.AllocError> {
+    check_block_exit_avoidance(ca: ca, exiting_depth: ca.cur_depth, span: span)?;
+    if (val != tmz_front.ast.NO_IDX) {
+        const bec = capless.eval_expr_cap(ca: ca, expr_idx: val)?;
+        const exit_d = if (ca.labeled_blk_depth > 0u16) { ca.labeled_blk_depth } else { ca.cur_depth };
+        report_local_escape_if_any(
+            ca: ca, set_id: ca.combined_cap(ec: bec)?, min_depth: exit_d, span: span,
+            message: "reference to block-local variable escapes its lexical block",
+        )?;
+        ca.labeled_blk_ec = capless.EvalCap(
+            direct: ca.union_caps(a: ca.labeled_blk_ec.direct, b: bec.direct)?,
+            reach: ca.union_caps(a: ca.labeled_blk_ec.reach, b: bec.reach)?,
+            borrow_sym: if (ca.labeled_blk_ec.borrow_sym != symbols.NO_SYM) { ca.labeled_blk_ec.borrow_sym } else { bec.borrow_sym },
+            fn_target: if (ca.labeled_blk_ec.fn_target != symbols.NO_SYM) { ca.labeled_blk_ec.fn_target } else { bec.fn_target },
+        );
+    }
+    return .Ok(true);
+}
+
+function check_if_stmt_cap(ca: *capless.CapAnalyzer, c: UInt32, tb: UInt32, es: UInt32): result.Result<Bool, mem.AllocError> {
+    _ = capless.eval_expr_cap(ca: ca, expr_idx: c)?;
+    var snap = snapshot_vars(ca: ca)?;
+    defer snap.deinit(alloc: ca.alloc);
+    const td = check_stmt_cap(ca: ca, stmt_idx: tb)?;
+    var after_then = snapshot_vars(ca: ca)?;
+    defer after_then.deinit(alloc: ca.alloc);
+    restore_vars(ca: ca, snap: snap.as_slice());
+    const ed = if (es != tmz_front.ast.NO_IDX) { check_stmt_cap(ca: ca, stmt_idx: es)? } else { false };
+    if (!td && !ed) {
+        join_vars(ca: ca, other: after_then.as_slice())?;
+    } else if (!td && ed) {
+        restore_vars(ca: ca, snap: after_then.as_slice());
+    }
+    return .Ok(td && ed);
+}
+
+function check_for_stmt_cap(
+    ca: *capless.CapAnalyzer,
+    init_s: UInt32,
+    cond_e: UInt32,
+    post_s: UInt32,
+    body_s: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    const mark = ca.vars.len();
+    ca.cur_depth++;
+    if (init_s != tmz_front.ast.NO_IDX) { _ = check_stmt_cap(ca: ca, stmt_idx: init_s)?; }
+    if (cond_e != tmz_front.ast.NO_IDX) { _ = capless.eval_expr_cap(ca: ca, expr_idx: cond_e)?; }
+    _ = check_stmt_cap(ca: ca, stmt_idx: body_s)?;
+    if (post_s != tmz_front.ast.NO_IDX) { _ = check_stmt_cap(ca: ca, stmt_idx: post_s)?; }
+    ca.cur_depth--;
+    ca.vars.truncate(new_len: mark);
+    return .Ok(false);
+}
+
+function check_switch_stmt_cap(ca: *capless.CapAnalyzer, tgt: UInt32, cr: tmz_front.ast.IdxRange): result.Result<Bool, mem.AllocError> {
+    _ = capless.eval_expr_cap(ca: ca, expr_idx: tgt)?;
+    var all_div = cr.count > 0u32;
+    var snap = snapshot_vars(ca: ca)?;
+    defer snap.deinit(alloc: ca.alloc);
+    var joined = collections.vec_empty<capless.VarBinding>();
+    defer joined.deinit(alloc: ca.alloc);
+    var has_live_arm = false;
+    var ci = 0usize;
+    for (ci < USize(value: cr.count)) {
+        restore_vars(ca: ca, snap: snap.as_slice());
+        const arm = cs_mod(ca: ca).ast.cases.as_slice()[USize(value: cr.start) + ci];
+        if (arm.guard != tmz_front.ast.NO_IDX) { _ = capless.eval_expr_cap(ca: ca, expr_idx: arm.guard)?; }
+        var arm_div = false;
+        var si = 0usize;
+        for (si < USize(value: arm.body_stmts.count)) {
+            if (check_stmt_cap(ca: ca, stmt_idx: cs_pool_at(ca: ca, r: arm.body_stmts, off: si))?) { arm_div = true; }
+            si++;
+        }
+        if (!arm_div) {
+            all_div = false;
+            if (!has_live_arm) {
+                joined.clear();
+                _ = joined.extend_from_slice(alloc: ca.alloc, slice: ca.vars.as_slice())?;
+                has_live_arm = true;
+            } else {
+                join_vars_into(ca: ca, acc: &joined, cur: ca.vars.as_slice())?;
+            }
+        }
+        ci++;
+    }
+    if (has_live_arm) { restore_vars(ca: ca, snap: joined.as_slice()); }
+    return .Ok(all_div);
+}
+
+function check_stmt_cap(ca: *capless.CapAnalyzer, stmt_idx: UInt32): result.Result<Bool, mem.AllocError> {
+    if (stmt_idx == tmz_front.ast.NO_IDX) { return .Ok(false); }
+    const st = cs_stmt(ca: ca, stmt_idx: stmt_idx);
+    switch (st.kind) {
+        case .Block(stmts: sr): { return check_block_stmt_cap(ca: ca, sr: sr, span: st.span); }
+        case .VarDecl(name: _, pat: _, ty: _, init: init_idx, is_meta: _),
+             .ConstDecl(name: _, pat: _, ty: _, init: init_idx, is_meta: _): {
+            const ec = if (init_idx != tmz_front.ast.NO_IDX) { capless.eval_expr_cap(ca: ca, expr_idx: init_idx)? } else { capless.EvalCap.empty() };
+            if let .Some(bsym) = cs_mod(ca: ca).stmt_syms.get(key: stmt_idx) {
+                ca.bind_var(sym_id: bsym, is_param: false, param_idx: 0u16, direct_cap: ec.direct, reach_cap: ec.reach, borrow_sym: ec.borrow_sym, fn_target: ec.fn_target)?;
+                populate_ctor_field_caps(ca: ca, bsym: bsym, init_idx: init_idx)?;
+            }
+            return .Ok(false);
+        }
+        case .Assign(op: _, target: tgt, value: val): {
+            check_assign_cap(ca: ca, tgt: tgt, val: val, span: st.span)?;
+            return .Ok(false);
+        }
+        case .Return(value: val): { return check_return_stmt_cap(ca: ca, val: val, span: st.span); }
+        case .Break(label: _, explicit_label: _, value: val): { return check_break_stmt_cap(ca: ca, val: val, span: st.span); }
+        case .Continue(label: _): { return .Ok(true); }
+        case .Defer(is_err: _, body: b): {
+            _ = check_stmt_cap(ca: ca, stmt_idx: b)?;
+            return .Ok(false);
+        }
+        case .If(pat: _, cond: c, then_blk: tb, else_stmt: es): { return check_if_stmt_cap(ca: ca, c: c, tb: tb, es: es); }
+        case .For(label: _, init: init_s, cond: cond_e, post: post_s, body: body_s): {
+            return check_for_stmt_cap(ca: ca, init_s: init_s, cond_e: cond_e, post_s: post_s, body_s: body_s);
+        }
+        case .ForIn(label: _, var_name: _, iter: iter_e, body: body_s),
+             .WhileLet(label: _, pat: _, expr: iter_e, body: body_s): {
+            _ = capless.eval_expr_cap(ca: ca, expr_idx: iter_e)?;
+            _ = check_stmt_cap(ca: ca, stmt_idx: body_s)?;
+            return .Ok(false);
+        }
+        case .Switch(target: tgt, cases: cr): { return check_switch_stmt_cap(ca: ca, tgt: tgt, cr: cr); }
+        case .ExprStmt(expr: e): {
+            _ = capless.eval_expr_cap(ca: ca, expr_idx: e)?;
+            return .Ok(false);
+        }
+        default: { return .Ok(false); }
+    }
+}
+
+function populate_ctor_field_caps(ca: *capless.CapAnalyzer, bsym: UInt32, init_idx: UInt32): result.Result<Void, mem.AllocError> {
+    if (init_idx == tmz_front.ast.NO_IDX) { return .Ok(()); }
+    if let .Call(callee: _, type_args: _, args: args_r) = cs_mod(ca: ca).ast.exprs.as_slice()[USize(value: init_idx)].kind {
+        if let .Some(cinfo) = cs_mod(ca: ca).call_infos.get(key: init_idx) {
+            if (cinfo.kind is .StructCtor) {
+                var ai = 0usize;
+                for (ai < USize(value: args_r.count)) {
+                    const a = cs_mod(ca: ca).ast.args.as_slice()[USize(value: args_r.start) + ai];
+                    if (a.label != tmz_core.intern.STR_EMPTY) {
+                        const ac = capless.eval_expr_cap(ca: ca, expr_idx: a.value)?;
+                        ca.set_field_cap(sym_id: bsym, field_name: a.label, cap: ca.combined_cap(ec: ac)?, overwrite: true)?;
+                    }
+                    ai++;
+                }
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function try_assign_outer_or_global_cap(
+    ca: *capless.CapAnalyzer,
+    rsym: UInt32,
+    tty: UInt32,
+    vcomb: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Bool, mem.AllocError> {
+    if (rsym == symbols.NO_SYM) { return .Ok(false); }
+    if (ca.outer_mut_sym != symbols.NO_SYM) {
+        const rname = ca.chk.prog.symbols.as_slice()[USize(value: rsym)].name;
+        const oname = ca.chk.prog.symbols.as_slice()[USize(value: ca.outer_mut_sym)].name;
+        if (rname == oname && ca.find_var_idx(sym_id: rsym).is_none()) {
+            report_local_escape_if_any(
+                ca: ca, set_id: vcomb, min_depth: 1u16, span: span,
+                message: "reference to closure-local variable cannot escape into captured outer variable",
+            )?;
+            ca.outer_param_flows |= param_targets_bitmask(caps: &ca.chk.prog.types.caps, set_id: vcomb);
+            return .Ok(true);
+        }
+    }
+    if (USize(value: rsym) < ca.chk.prog.symbols.len()) {
+        if (ca.chk.prog.symbols.as_slice()[USize(value: rsym)].is_global && capless.type_may_carry_cap(prog: &ca.chk.prog, ty: tty, depth: 0u32)) {
+            report_local_escape_if_any(
+                ca: ca, set_id: vcomb, min_depth: 1u16, span: span,
+                message: "reference to stack local cannot escape into global variable",
+            )?;
+            ca.sum.param_to_global |= param_targets_bitmask(caps: &ca.chk.prog.types.caps, set_id: vcomb);
+            return .Ok(true);
+        }
+    }
+    return .Ok(false);
+}
+
+function try_update_borrowed_field_cap(
+    ca: *capless.CapAnalyzer,
+    borrow_sym: UInt32,
+    top_field: UInt32,
+    vcomb: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    if (top_field == tmz_core.intern.STR_EMPTY) { return .Ok(false); }
+    ca.set_field_cap(sym_id: borrow_sym, field_name: top_field, cap: vcomb, overwrite: false)?;
+    if let .Some(bvi) = ca.find_var_idx(sym_id: borrow_sym) {
+        if (!ca.vars.as_slice()[bvi].is_param) {
+            const nr = ca.union_caps(a: ca.vars.as_slice()[bvi].reach_cap, b: vcomb)?;
+            if let .Some(bvp) = ca.vars.get_mut_ptr(index: bvi) { bvp.reach_cap = nr; }
+            return .Ok(true);
+        }
+    }
+    return .Ok(false);
+}
+
+function assign_deref_place_cap(
+    ca: *capless.CapAnalyzer,
+    tgt: UInt32,
+    rsym: UInt32,
+    top_field: UInt32,
+    vcomb: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if (rsym != symbols.NO_SYM) {
+        if let .Some(vi) = ca.find_var_idx(sym_id: rsym) {
+            const vb = ca.vars.as_slice()[vi];
+            var dst_sym = rsym;
+            if (!vb.is_param && vb.borrow_sym != symbols.NO_SYM && vb.borrow_sym != rsym) {
+                if (try_update_borrowed_field_cap(ca: ca, borrow_sym: vb.borrow_sym, top_field: top_field, vcomb: vcomb)?) {
+                    return .Ok(());
+                }
+                dst_sym = vb.borrow_sym;
+            }
+            return propagate_store_to_target_sym(ca: ca, target_sym: dst_sym, fallback_direct: vb.direct_cap, flow_cap: vcomb, span: span);
+        }
+    }
+    const tc = capless.eval_expr_cap(ca: ca, expr_idx: tgt)?;
+    return propagate_store_to_target_sym(ca: ca, target_sym: tc.borrow_sym, fallback_direct: tc.direct, flow_cap: vcomb, span: span);
+}
+
+function assign_direct_var_cap(
+    ca: *capless.CapAnalyzer,
+    tgt: UInt32,
+    rsym: UInt32,
+    top_field: UInt32,
+    vc: capless.EvalCap,
+    vcomb: UInt32,
+): result.Result<Void, mem.AllocError> {
+    if (rsym == symbols.NO_SYM) { return .Ok(()); }
+    if let .Some(vi) = ca.find_var_idx(sym_id: rsym) {
+        if (cs_mod(ca: ca).ast.exprs.as_slice()[USize(value: tgt)].kind is .Ident(_)) {
+            if let .Some(vp) = ca.vars.get_mut_ptr(index: vi) {
+                vp.direct_cap = vc.direct;
+                vp.reach_cap = vc.reach;
+                vp.borrow_sym = vc.borrow_sym;
+                vp.fn_target = vc.fn_target;
+            }
+        } else {
+            if (top_field != tmz_core.intern.STR_EMPTY) {
+                ca.set_field_cap(sym_id: rsym, field_name: top_field, cap: vcomb, overwrite: true)?;
+            }
+            const nr = ca.union_caps(a: ca.vars.as_slice()[vi].reach_cap, b: vcomb)?;
+            if let .Some(vp) = ca.vars.get_mut_ptr(index: vi) {
+                vp.reach_cap = nr;
+                if (top_field == tmz_core.intern.STR_EMPTY) { vp.field_dirty = true; }
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function check_assign_cap(ca: *capless.CapAnalyzer, tgt: UInt32, val: UInt32, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    const vc = capless.eval_expr_cap(ca: ca, expr_idx: val)?;
+    const vcomb = ca.combined_cap(ec: vc)?;
+    const tty = cs_mod(ca: ca).expr_types.as_slice()[USize(value: tgt)];
+
+    var saw_deref = false;
+    var top_field = tmz_core.intern.STR_EMPTY;
+    const rsym = capless.resolve_place_root(ca: ca, expr_idx: tgt, saw_deref_or_idx: &saw_deref, top_field_out: &top_field);
+
+    if (try_assign_outer_or_global_cap(ca: ca, rsym: rsym, tty: tty, vcomb: vcomb, span: span)?) {
+        return .Ok(());
+    }
+    if (!capless.type_may_carry_cap(prog: &ca.chk.prog, ty: tty, depth: 0u32)) {
+        return .Ok(());
+    }
+    if (saw_deref) {
+        return assign_deref_place_cap(ca: ca, tgt: tgt, rsym: rsym, top_field: top_field, vcomb: vcomb, span: span);
+    }
+    return assign_direct_var_cap(ca: ca, tgt: tgt, rsym: rsym, top_field: top_field, vc: vc, vcomb: vcomb);
+}
+
+function snapshot_vars(ca: *const capless.CapAnalyzer): result.Result<collections.Vec<capless.VarBinding>, mem.AllocError> {
+    var out = collections.vec_empty<capless.VarBinding>();
+    _ = out.extend_from_slice(alloc: ca.alloc, slice: ca.vars.as_slice())?;
+    return .Ok(out);
+}
+
+function restore_vars(ca: *capless.CapAnalyzer, snap: []const capless.VarBinding) {
+    ca.vars.clear();
+    var i = 0usize;
+    for (i < len(value: snap)) {
+        _ = ca.vars.push(alloc: ca.alloc, value: snap[i]);
+        i++;
+    }
+}
+
+function join_vars_into(ca: *capless.CapAnalyzer, acc: *collections.Vec<capless.VarBinding>, cur: []const capless.VarBinding): result.Result<Void, mem.AllocError> {
+    const n = if (acc.len() < len(value: cur)) { acc.len() } else { len(value: cur) };
+    var i = 0usize;
+    for (i < n) {
+        const a = acc.as_slice()[i];
+        const b = cur[i];
+        if (a.sym_id == b.sym_id) {
+            const nd = ca.union_caps(a: a.direct_cap, b: b.direct_cap)?;
+            const nr = ca.union_caps(a: a.reach_cap, b: b.reach_cap)?;
+            if let .Some(ap) = acc.get_mut_ptr(index: i) {
+                ap.direct_cap = nd;
+                ap.reach_cap = nr;
+                if (a.borrow_sym != b.borrow_sym) { ap.borrow_sym = symbols.NO_SYM; }
+                if (a.fn_target != b.fn_target) { ap.fn_target = symbols.NO_SYM; }
+                ap.field_dirty = a.field_dirty || b.field_dirty;
+            }
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function join_vars(ca: *capless.CapAnalyzer, other: []const capless.VarBinding): result.Result<Void, mem.AllocError> {
+    return join_vars_into(ca: ca, acc: &ca.vars, cur: other);
+}
+
+function union_ret_param_bit(
+    ca: *const capless.CapAnalyzer,
+    mask: UInt64,
+    k: USize,
+    is_reach: Bool,
+    acc: *UInt32,
+): result.Result<Void, mem.AllocError> {
+    if ((mask & (1u64 << UInt64(value: k))) != 0u64) {
+        const c = ca.chk.prog.types.caps.singleton(alloc: ca.alloc, elem: types.CapElem.param(idx: UInt16.truncate(value: k), is_reach: is_reach))?;
+        acc.* = ca.chk.prog.types.caps.union(alloc: ca.alloc, a: acc.*, b: c)?;
+    }
+    return .Ok(());
+}
+
+function verify_explicit_ret_cap(
+    ca: *const capless.CapAnalyzer,
+    rt_ast: UInt32,
+    decl_span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    var found_explicit = false;
+    var allowed = types.CAP_EMPTY;
+    capless.resolve_ast_ret_cap_set(chk: ca.chk, alloc: ca.alloc, mod_id: ca.mod_id, fdef_id: ca.fdef_id, ty_idx: rt_ast, found_any: &found_explicit, acc_cap: &allowed)?;
+    if (!found_explicit) { return .Ok(()); }
+
+    var actual = types.CAP_EMPTY;
+    var k = 0usize;
+    for (k < 60usize) {
+        union_ret_param_bit(ca: ca, mask: ca.sum.direct_to_ret, k: k, is_reach: false, acc: &actual)?;
+        union_ret_param_bit(ca: ca, mask: ca.sum.reach_to_ret, k: k, is_reach: true, acc: &actual)?;
+        k++;
+    }
+    if (!capless.is_subcapture(caps: &ca.chk.prog.types.caps, vars: ca.vars.as_slice(), sub_id: actual, sup_id: allowed, depth: 0u32)) {
+        _ = ca.chk.bag.error(alloc: ca.alloc, code: "E0325", span: decl_span, message: "returned reference captures parameter not listed in declared capture set")?;
+    }
+    return .Ok(());
+}
+
+function analyze_one_func(
+    chk: *checker.Checker,
+    alloc: mem.Allocator,
+    fdef_id: UInt32,
+    summaries: []const capless.FuncCapSummary,
+    closures: *collections.Vec<capless.ClosureInfo>,
+    report_errors: Bool,
+): result.Result<capless.FuncCapSummary, mem.AllocError> {
+    const fd = chk.prog.funcs.as_slice()[USize(value: fdef_id)];
+    if (fd.ast_decl_idx == tmz_front.ast.NO_IDX || (fd.ast_decl_idx & 0x80000000u32) != 0u32) {
+        return .Ok(capless.empty_func_summary());
+    }
+    const mod_id = fd.mod_id;
+    if (USize(value: mod_id) >= chk.prog.modules.len() || !chk.prog.modules.as_slice()[USize(value: mod_id)].has_ast) {
+        return .Ok(capless.empty_func_summary());
+    }
+    const decl = chk.prog.modules.as_slice()[USize(value: mod_id)].ast.decls.as_slice()[USize(value: fd.ast_decl_idx)];
+    var body_s = tmz_front.ast.NO_IDX;
+    var rt_ast = tmz_front.ast.NO_IDX;
+    if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: _, ret_type: rt, where_preds: _, body: b) = decl.kind {
+        body_s = b;
+        rt_ast = rt;
+    }
+    if (body_s == tmz_front.ast.NO_IDX) { return .Ok(capless.empty_func_summary()); }
+
+    var ca = make_cap_analyzer(
+        chk: chk, alloc: alloc, mod_id: mod_id, fdef_id: fdef_id, report_errors: report_errors,
+        init_depth: 0u16, outer_mut_sym: symbols.NO_SYM, closures: closures, summaries: summaries,
+    );
+    defer {
+        ca.vars.deinit(alloc: alloc);
+        ca.field_caps.deinit(alloc: alloc);
+    }
+
+    bind_func_params_into(ca: &ca, fdef_id: fdef_id, skip_env: false, strict_def_span: true)?;
+    _ = check_stmt_cap(ca: &ca, stmt_idx: body_s)?;
+
+    if (report_errors && rt_ast != tmz_front.ast.NO_IDX) {
+        verify_explicit_ret_cap(ca: &ca, rt_ast: rt_ast, decl_span: decl.span)?;
+    }
+    return .Ok(ca.sum);
+}
+
+package function run_program_capless(chk: *checker.Checker, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+    const fcount = chk.prog.funcs.len();
+    var summaries = collections.vec_empty<capless.FuncCapSummary>();
+    defer summaries.deinit(alloc: alloc);
+    _ = summaries.resize(alloc: alloc, new_len: fcount, fill: capless.empty_func_summary())?;
+
+    var closures = collections.vec_empty<capless.ClosureInfo>();
+    defer closures.deinit(alloc: alloc);
+
+    var iter = 0usize;
+    var changed = true;
+    for (changed && iter < 6usize) {
+        changed = false;
+        closures.clear();
+        var fi = 0usize;
+        for (fi < fcount) {
+            const nxt = analyze_one_func(chk: chk, alloc: alloc, fdef_id: UInt32.truncate(value: fi), summaries: summaries.as_slice(), closures: &closures, report_errors: false)?;
+            const prev = summaries.as_slice()[fi];
+            if (!capless.func_summary_eq(a: &nxt, b: &prev)) {
+                _ = summaries.set(index: fi, value: nxt);
+                changed = true;
+            }
+            fi++;
+        }
+        iter++;
+    }
+
+    closures.clear();
+    var fi2 = 0usize;
+    for (fi2 < fcount) {
+        const fmod = chk.prog.funcs.as_slice()[fi2].mod_id;
+        if (chk.same_package(mod_a: fmod, mod_b: chk.prog.entry_mod)) {
+            _ = analyze_one_func(chk: chk, alloc: alloc, fdef_id: UInt32.truncate(value: fi2), summaries: summaries.as_slice(), closures: &closures, report_errors: true)?;
+        }
+        fi2++;
+    }
+    return .Ok(());
+}

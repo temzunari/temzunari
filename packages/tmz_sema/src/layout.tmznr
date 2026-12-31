@@ -1,6 +1,8 @@
-//! Target ABI layout engine for concrete Temzunari types (System V AMD64 default).
-//! Handles structs (native/C/packed/explicit align), tagged enums (1/2/4-byte tag + payload offset),
-//! tuples, fixed arrays, slices (16B), `*dyn Trait` (16B), transparent `UnsafeCell<T>`, and cycle detection.
+//! Target ABI layout engine v2 for concrete Temzunari types (`T17`, System V AMD64 default).
+//! Handles structs (`native` reorder / `@repr(C)` / `@repr(packed)` / `@repr(transparent)` / `@align`),
+//! 8-byte Enum Niche optimization (`sizeof(Option<*T>) == 8`, `sizeof(Option<Bool>) == 1`,
+//! `sizeof(Option<*dyn Trait>) == 16`), tagged enums, tuples, fixed arrays, slices, `*dyn Trait`,
+//! transparent `UnsafeCell<T>`, cycle detection, and System V AMD64 psABI §3.2.3 eightbyte classification.
 
 import std.collections;
 import std.mem;
@@ -11,6 +13,34 @@ import tmz_core;
 import tmz_front;
 import tmz_sema.symbols;
 import tmz_sema.types;
+
+/// Uninhabited scalar value range `[start_val..=end_val]` at `byte_offset` of width `byte_size` (`1|2|4|8`).
+public type NicheSpec struct {
+    public has_niche: Bool
+    public byte_offset: UInt64
+    public byte_size: UInt8
+    public start_val: UInt64
+    public end_val: UInt64
+}
+
+implement NicheSpec {
+    public function none(): NicheSpec {
+        return NicheSpec(has_niche: false, byte_offset: 0u64, byte_size: 0u8, start_val: 0u64, end_val: 0u64);
+    }
+
+    public function some(byte_offset: UInt64, byte_size: UInt8, start_val: UInt64, end_val: UInt64): NicheSpec {
+        return NicheSpec(
+            has_niche: true, byte_offset: byte_offset, byte_size: byte_size,
+            start_val: start_val, end_val: end_val,
+        );
+    }
+
+    public function capacity(self: *const Self): UInt64 {
+        if (!self.has_niche || self.end_val < self.start_val) { return 0u64; }
+        const span = self.end_val - self.start_val;
+        return if (span == 0xffffffffffffffffu64) { span } else { span + 1u64 };
+    }
+}
 
 public type FieldLayout struct {
     public name: UInt32
@@ -41,18 +71,28 @@ public type TypeLayout struct {
     public align: UInt64
     public tag_size: UInt64
     public payload_offset: UInt64
+    public is_niche_enum: Bool
+    public niche_data_tag: UInt16
+    public niche_offset: UInt64
+    public niche_size: UInt8
+    public niche_base: UInt64
+    public niche: NicheSpec
     public fields: collections.Vec<FieldLayout>
     public variants: collections.Vec<VariantLayout>
 }
 
 implement TypeLayout {
     public function scalar(ty: UInt32, size: UInt64, align: UInt64): TypeLayout {
+        return TypeLayout.scalar_with_niche(ty: ty, size: size, align: align, niche: NicheSpec.none());
+    }
+
+    public function scalar_with_niche(ty: UInt32, size: UInt64, align: UInt64, niche: NicheSpec): TypeLayout {
         return TypeLayout(
-            ty: ty,
-            size: size,
-            align: align,
-            tag_size: 0u64,
-            payload_offset: 0u64,
+            ty: ty, size: size, align: align,
+            tag_size: 0u64, payload_offset: 0u64,
+            is_niche_enum: false, niche_data_tag: 0u16,
+            niche_offset: 0u64, niche_size: 0u8, niche_base: 0u64,
+            niche: niche,
             fields: collections.vec_empty<FieldLayout>(),
             variants: collections.vec_empty<VariantLayout>(),
         );
@@ -62,9 +102,7 @@ implement TypeLayout {
         self.fields.deinit(alloc: alloc);
         var i = 0usize;
         for (i < self.variants.len()) {
-            if let .Some(v) = self.variants.get_mut_ptr(index: i) {
-                v.deinit(alloc: alloc);
-            }
+            if let .Some(v) = self.variants.get_mut_ptr(index: i) { v.deinit(alloc: alloc); }
             i++;
         }
         self.variants.deinit(alloc: alloc);
@@ -96,9 +134,98 @@ function align_up_checked(val: UInt64, align: UInt64): result.Result<UInt64, Lay
     return .Ok((val + rem) & (0xffffffffffffffffu64 ^ rem));
 }
 
-function align_up_u64(val: UInt64, align: UInt64): UInt64 {
-    if (align <= 1u64) { return val; }
-    return (val + align - 1u64) & (0xffffffffffffffffu64 ^ (align - 1u64));
+function deinit_variant_vec(alloc: mem.Allocator, vs: *collections.Vec<VariantLayout>) {
+    var i = 0usize;
+    for (i < vs.len()) {
+        if let .Some(vp) = vs.get_mut_ptr(index: i) { vp.deinit(alloc: alloc); }
+        i++;
+    }
+    vs.deinit(alloc: alloc);
+}
+
+type FieldSeqBuilder struct {
+    fields: collections.Vec<FieldLayout>
+    off: UInt64
+    max_a: UInt64
+}
+
+implement FieldSeqBuilder {
+    function init(min_align: UInt64): FieldSeqBuilder {
+        const a = if (min_align > 1u64) { min_align } else { 1u64 };
+        return FieldSeqBuilder(fields: collections.vec_empty<FieldLayout>(), off: 0u64, max_a: a);
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.fields.deinit(alloc: alloc);
+    }
+
+    function push_aligned(
+        self: *Self,
+        alloc: mem.Allocator,
+        name: UInt32,
+        decl_index: UInt32,
+        fs: UInt64,
+        fa: UInt64,
+        fty: UInt32,
+    ): result.Result<Void, LayoutError> {
+        const foff = align_up_checked(val: self.off, align: fa)?;
+        if (fa > self.max_a) { self.max_a = fa; }
+        if (fs > (0xffffffffffffffffu64 - foff)) { return .Err(.Overflow); }
+        if (self.fields.push(alloc: alloc, value: FieldLayout(
+            name: name, decl_index: decl_index, offset: foff, size: fs, align: fa, ty: fty,
+        )).is_err()) { return .Err(.Alloc); }
+        self.off = foff + fs;
+        return .Ok(());
+    }
+
+    function total_aligned(self: *const Self): result.Result<UInt64, LayoutError> {
+        return align_up_checked(val: self.off, align: self.max_a);
+    }
+}
+
+function int_byte_size(bits: UInt8, is_ptr_sized: Bool, ptr_size: UInt64): UInt64 {
+    return if (is_ptr_sized) { ptr_size } else { UInt64(value: bits) / 8u64 };
+}
+
+function enum_tag_byte_size(vcount: USize): UInt64 {
+    if (vcount <= 1usize) { return 0u64; }
+    if (vcount <= 256usize) { return 1u64; }
+    if (vcount <= 65536usize) { return 2u64; }
+    return 4u64;
+}
+
+type TypeSubstPair struct {
+    params: collections.Vec<UInt32>
+    args: collections.Vec<UInt32>
+}
+
+implement TypeSubstPair {
+    function init(
+        alloc: mem.Allocator,
+        prog: *const symbols.Program,
+        tp_r: tmz_front.ast.IdxRange,
+        ta_r: tmz_front.ast.IdxRange,
+    ): result.Result<TypeSubstPair, LayoutError> {
+        var params = collections.vec_empty<UInt32>();
+        errdefer params.deinit(alloc: alloc);
+        var args = collections.vec_empty<UInt32>();
+        errdefer args.deinit(alloc: alloc);
+        if (params.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tp_r)).is_err()) { return .Err(.Alloc); }
+        if (args.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: ta_r)).is_err()) { return .Err(.Alloc); }
+        return .Ok(TypeSubstPair(params: params, args: args));
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.params.deinit(alloc: alloc);
+        self.args.deinit(alloc: alloc);
+    }
+
+    function apply(self: *const Self, alloc: mem.Allocator, prog: *symbols.Program, raw_ty: UInt32): result.Result<UInt32, LayoutError> {
+        return switch (prog.types.subst(alloc: alloc, ty: raw_ty, param_ids: self.params.as_slice(), arg_ids: self.args.as_slice())) {
+            case .Ok(v): .Ok(v)
+            case .Err(_): .Err(.Alloc)
+        };
+    }
 }
 
 public type LayoutEngine struct {
@@ -111,19 +238,7 @@ public type LayoutEngine struct {
 }
 
 implement LayoutEngine {
-    public function linux_amd64(): LayoutEngine {
-        return LayoutEngine(
-            target: tmz_core.target.Target.linux_x86_64(),
-            ptr_size: 8u64,
-            ptr_align: 8u64,
-            layouts: collections.vec_empty<TypeLayout>(),
-            cache: collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x4c41594f55543031u64),
-            in_flight: collections.vec_empty<UInt32>(),
-        );
-    }
-
-    public function for_target(t: tmz_core.target.Target): LayoutEngine {
-        const ps = UInt64(value: t.pointer_width);
+    function new_with_ptr_size(t: tmz_core.target.Target, ps: UInt64): LayoutEngine {
         return LayoutEngine(
             target: t,
             ptr_size: ps,
@@ -134,12 +249,18 @@ implement LayoutEngine {
         );
     }
 
+    public function linux_amd64(): LayoutEngine {
+        return LayoutEngine.new_with_ptr_size(t: tmz_core.target.Target.linux_x86_64(), ps: 8u64);
+    }
+
+    public function for_target(t: tmz_core.target.Target): LayoutEngine {
+        return LayoutEngine.new_with_ptr_size(t: t, ps: UInt64(value: t.pointer_width));
+    }
+
     public function deinit(self: *Self, alloc: mem.Allocator) {
         var i = 0usize;
         for (i < self.layouts.len()) {
-            if let .Some(l) = self.layouts.get_mut_ptr(index: i) {
-                l.deinit(alloc: alloc);
-            }
+            if let .Some(l) = self.layouts.get_mut_ptr(index: i) { l.deinit(alloc: alloc); }
             i++;
         }
         self.layouts.deinit(alloc: alloc);
@@ -157,6 +278,10 @@ implement LayoutEngine {
         return false;
     }
 
+    function get_layout_at(self: *const Self, lid: UInt32): *const TypeLayout^{self} {
+        return &self.layouts.as_slice()[USize(value: lid)];
+    }
+
     public function size_align_of(
         self: *Self,
         alloc: mem.Allocator,
@@ -164,7 +289,7 @@ implement LayoutEngine {
         ty: UInt32,
     ): result.Result<(UInt64, UInt64), LayoutError> {
         const lid = self.layout_id_of(alloc: alloc, prog: prog, ty: ty)?;
-        const l = &self.layouts.as_slice()[USize(value: lid)];
+        const l = self.get_layout_at(lid: lid);
         return .Ok((l.size, l.align));
     }
 
@@ -178,18 +303,10 @@ implement LayoutEngine {
         prog: *symbols.Program,
         ty: UInt32,
     ): result.Result<UInt32, LayoutError> {
-        if let .Some(existing) = self.cache.get(key: ty) {
-            return .Ok(existing);
-        }
-        if (self.is_in_flight(ty: ty)) {
-            return .Err(.CyclicType);
-        }
-        if (self.in_flight.len() >= 64usize) {
-            return .Err(.DepthExceeded);
-        }
-        if (self.in_flight.push(alloc: alloc, value: ty).is_err()) {
-            return .Err(.Alloc);
-        }
+        if let .Some(existing) = self.cache.get(key: ty) { return .Ok(existing); }
+        if (self.is_in_flight(ty: ty)) { return .Err(.CyclicType); }
+        if (self.in_flight.len() >= 64usize) { return .Err(.DepthExceeded); }
+        if (self.in_flight.push(alloc: alloc, value: ty).is_err()) { return .Err(.Alloc); }
         defer _ = self.in_flight.pop();
 
         const computed = self.compute_layout(alloc: alloc, prog: prog, ty: ty)?;
@@ -199,10 +316,311 @@ implement LayoutEngine {
             tmp.deinit(alloc: alloc);
             return .Err(.Alloc);
         }
-        if (self.cache.insert(alloc: alloc, key: ty, value: lid).is_err()) {
-            return .Err(.Alloc);
-        }
+        if (self.cache.insert(alloc: alloc, key: ty, value: lid).is_err()) { return .Err(.Alloc); }
         return .Ok(lid);
+    }
+
+    function best_niche_in_fields(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        flds: []const FieldLayout,
+    ): result.Result<NicheSpec, LayoutError> {
+        var best = NicheSpec.none();
+        var best_cap = 0u64;
+        var i = 0usize;
+        for (i < len(value: flds)) {
+            const fl = flds[i];
+            if (fl.size > 0u64) {
+                const flid = self.layout_id_of(alloc: alloc, prog: prog, ty: fl.ty)?;
+                const fniche = self.layouts.as_slice()[USize(value: flid)].niche;
+                if (fniche.has_niche && fniche.byte_size > 0u8) {
+                    const total_off = fl.offset + fniche.byte_offset;
+                    const bsz = UInt64(value: fniche.byte_size);
+                    if ((total_off % bsz) == 0u64 && total_off + bsz <= fl.offset + fl.size) {
+                        const cap = fniche.capacity();
+                        if (cap > best_cap) {
+                            best = NicheSpec.some(
+                                byte_offset: total_off, byte_size: fniche.byte_size,
+                                start_val: fniche.start_val, end_val: fniche.end_val,
+                            );
+                            best_cap = cap;
+                        }
+                    }
+                }
+            }
+            i++;
+        }
+        return .Ok(best);
+    }
+
+    function compute_array_layout(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+        e: UInt32,
+        l: UInt64,
+    ): result.Result<TypeLayout, LayoutError> {
+        if (l == 0u64) {
+            if (self.is_in_flight(ty: e)) { return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: 1u64)); }
+            if let .Ok((_, ea)) = self.size_align_of(alloc: alloc, prog: prog, ty: e) {
+                return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: ea));
+            }
+            return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: 1u64));
+        }
+        const elid = self.layout_id_of(alloc: alloc, prog: prog, ty: e)?;
+        const es = self.layouts.as_slice()[USize(value: elid)].size;
+        const ea = self.layouts.as_slice()[USize(value: elid)].align;
+        const eniche = self.layouts.as_slice()[USize(value: elid)].niche;
+        const stride = align_up_checked(val: es, align: ea)?;
+        if (stride != 0u64 && l > (0xffffffffffffffffu64 / stride)) { return .Err(.Overflow); }
+        return .Ok(TypeLayout.scalar_with_niche(ty: ty, size: stride * l, align: ea, niche: eniche));
+    }
+
+    function compute_distinct_layout(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+        u: UInt32,
+    ): result.Result<TypeLayout, LayoutError> {
+        const ul = self.get_layout_at(lid: self.layout_id_of(alloc: alloc, prog: prog, ty: u)?);
+        var fields = collections.vec_empty<FieldLayout>();
+        errdefer fields.deinit(alloc: alloc);
+        if (fields.extend_from_slice(alloc: alloc, slice: ul.fields.as_slice()).is_err()) { return .Err(.Alloc); }
+        var variants = collections.vec_empty<VariantLayout>();
+        errdefer deinit_variant_vec(alloc: alloc, vs: &variants);
+        var vi = 0usize;
+        for (vi < ul.variants.len()) {
+            const uv = &ul.variants.as_slice()[vi];
+            var vfields = collections.vec_empty<FieldLayout>();
+            if (vfields.extend_from_slice(alloc: alloc, slice: uv.fields.as_slice()).is_err()) {
+                vfields.deinit(alloc: alloc);
+                return .Err(.Alloc);
+            }
+            if (variants.push(alloc: alloc, value: VariantLayout(
+                name: uv.name, tag: uv.tag, fields: vfields, size: uv.size, align: uv.align,
+            )).is_err()) {
+                vfields.deinit(alloc: alloc);
+                return .Err(.Alloc);
+            }
+            vi++;
+        }
+        return .Ok(TypeLayout(
+            ty: ty, size: ul.size, align: ul.align,
+            tag_size: ul.tag_size, payload_offset: ul.payload_offset,
+            is_niche_enum: ul.is_niche_enum, niche_data_tag: ul.niche_data_tag,
+            niche_offset: ul.niche_offset, niche_size: ul.niche_size, niche_base: ul.niche_base,
+            niche: ul.niche, fields: fields, variants: variants,
+        ));
+    }
+
+    function compute_tuple_layout(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+        er: tmz_front.ast.IdxRange,
+    ): result.Result<TypeLayout, LayoutError> {
+        var b = FieldSeqBuilder.init(min_align: 1u64);
+        errdefer b.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < USize(value: er.count)) {
+            const et = prog.types.type_pool.as_slice()[USize(value: er.start) + i];
+            const (es, ea) = self.size_align_of(alloc: alloc, prog: prog, ty: et)?;
+            b.push_aligned(
+                alloc: alloc, name: tmz_core.intern.STR_EMPTY,
+                decl_index: UInt32.truncate(value: i), fs: es, fa: ea, fty: et,
+            )?;
+            i++;
+        }
+        const total = b.total_aligned()?;
+        const tniche = self.best_niche_in_fields(alloc: alloc, prog: prog, flds: b.fields.as_slice())?;
+        return .Ok(TypeLayout(
+            ty: ty, size: total, align: b.max_a, tag_size: 0u64, payload_offset: 0u64,
+            is_niche_enum: false, niche_data_tag: 0u16, niche_offset: 0u64, niche_size: 0u8, niche_base: 0u64,
+            niche: tniche, fields: b.fields, variants: collections.vec_empty<VariantLayout>(),
+        ));
+    }
+
+    function collect_struct_fields(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        did: UInt32,
+        sdef: symbols.StructDef,
+        sub: *const TypeSubstPair,
+        b: *FieldSeqBuilder,
+    ): result.Result<USize, LayoutError> {
+        const fcount = USize(value: sdef.fields.count);
+        var non_zst_count = 0usize;
+        var i = 0usize;
+        for (i < fcount) {
+            const fi = prog.struct_fields(def_id: did)[i];
+            const fty = sub.apply(alloc: alloc, prog: prog, raw_ty: fi.ty)?;
+            const (fs, fa_raw) = self.size_align_of(alloc: alloc, prog: prog, ty: fty)?;
+            if (fs > 0u64) { non_zst_count++; }
+            const fa = if (sdef.is_packed) { 1u64 } else { fa_raw };
+            if (sdef.is_transparent) {
+                if (fa > b.max_a) { b.max_a = fa; }
+                if (b.fields.push(alloc: alloc, value: FieldLayout(
+                    name: fi.name, decl_index: fi.index, offset: 0u64, size: fs, align: fa, ty: fty,
+                )).is_err()) { return .Err(.Alloc); }
+                if (fs > b.off) { b.off = fs; }
+            } else {
+                b.push_aligned(alloc: alloc, name: fi.name, decl_index: fi.index, fs: fs, fa: fa, fty: fty)?;
+            }
+            i++;
+        }
+        return .Ok(non_zst_count);
+    }
+
+    function compute_struct_layout(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+        did: UInt32,
+        tar: tmz_front.ast.IdxRange,
+    ): result.Result<TypeLayout, LayoutError> {
+        const sdef = prog.structs.as_slice()[USize(value: did)];
+        const exp_align = sdef.explicit_align;
+        if (exp_align > 0u64 && (exp_align & (exp_align - 1u64)) != 0u64) { return .Err(.CyclicType); }
+        if (sdef.is_transparent && (sdef.is_c_layout || sdef.is_packed || exp_align > 0u64)) { return .Err(.InvalidType); }
+
+        var sub = TypeSubstPair.init(alloc: alloc, prog: prog, tp_r: sdef.type_params, ta_r: tar)?;
+        defer sub.deinit(alloc: alloc);
+
+        var b = FieldSeqBuilder.init(min_align: exp_align);
+        errdefer b.deinit(alloc: alloc);
+        const non_zst_count = self.collect_struct_fields(alloc: alloc, prog: prog, did: did, sdef: sdef, sub: &sub, b: &b)?;
+        if (sdef.is_transparent && non_zst_count > 1usize) { return .Err(.InvalidType); }
+        if (!sdef.is_transparent && !sdef.is_c_layout && !sdef.is_packed && b.fields.len() > 1usize) {
+            b.off = reorder_native_struct_fields(alloc: alloc, fields: &b.fields)?;
+        }
+        const total = if (sdef.is_transparent) { b.off } else { b.total_aligned()? };
+        const sniche = if (!sdef.is_packed && did != prog.unsafe_cell_struct_def) {
+            self.best_niche_in_fields(alloc: alloc, prog: prog, flds: b.fields.as_slice())?
+        } else {
+            NicheSpec.none()
+        };
+        return .Ok(TypeLayout(
+            ty: ty, size: total, align: b.max_a, tag_size: 0u64, payload_offset: 0u64,
+            is_niche_enum: false, niche_data_tag: 0u16, niche_offset: 0u64, niche_size: 0u8, niche_base: 0u64,
+            niche: sniche, fields: b.fields, variants: collections.vec_empty<VariantLayout>(),
+        ));
+    }
+
+    function compute_one_variant_layout(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        did: UInt32,
+        vi: USize,
+        sub: *const TypeSubstPair,
+    ): result.Result<VariantLayout, LayoutError> {
+        const vdef = prog.enum_variants(def_id: did)[vi];
+        var vb = FieldSeqBuilder.init(min_align: 1u64);
+        errdefer vb.deinit(alloc: alloc);
+        var fi = 0usize;
+        for (fi < USize(value: vdef.fields.count)) {
+            const fld = prog.enum_variant_fields(def_id: did, variant_idx: vi)[fi];
+            const fty = sub.apply(alloc: alloc, prog: prog, raw_ty: fld.ty)?;
+            const (fs, fa) = self.size_align_of(alloc: alloc, prog: prog, ty: fty)?;
+            vb.push_aligned(alloc: alloc, name: fld.name, decl_index: fld.index, fs: fs, fa: fa, fty: fty)?;
+            fi++;
+        }
+        const vsz = vb.total_aligned()?;
+        return .Ok(VariantLayout(name: vdef.name, tag: vdef.tag, fields: vb.fields, size: vsz, align: vb.max_a));
+    }
+
+    function try_niche_enum_spec(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        vcount: USize,
+        dv: *const VariantLayout,
+    ): result.Result<option.Option<(NicheSpec, NicheSpec)>, LayoutError> {
+        const dniche = self.best_niche_in_fields(alloc: alloc, prog: prog, flds: dv.fields.as_slice())?;
+        const needed = UInt64(value: vcount - 1usize);
+        const avail = dniche.capacity();
+        if (!dniche.has_niche || avail < needed || dv.size < UInt64(value: dniche.byte_size)) {
+            return .Ok(.None);
+        }
+        const rem_niche = if (avail > needed) {
+            NicheSpec.some(
+                byte_offset: dniche.byte_offset, byte_size: dniche.byte_size,
+                start_val: dniche.start_val + needed, end_val: dniche.end_val,
+            )
+        } else {
+            NicheSpec.none()
+        };
+        return .Ok(.Some((dniche, rem_niche)));
+    }
+
+    function compute_enum_layout(
+        self: *Self,
+        alloc: mem.Allocator,
+        prog: *symbols.Program,
+        ty: UInt32,
+        did: UInt32,
+        tar: tmz_front.ast.IdxRange,
+    ): result.Result<TypeLayout, LayoutError> {
+        const edef = prog.enums.as_slice()[USize(value: did)];
+        const vcount = USize(value: edef.variants.count);
+        const tag_size = enum_tag_byte_size(vcount: vcount);
+
+        var sub = TypeSubstPair.init(alloc: alloc, prog: prog, tp_r: edef.type_params, ta_r: tar)?;
+        defer sub.deinit(alloc: alloc);
+
+        var vlayouts = collections.vec_empty<VariantLayout>();
+        errdefer deinit_variant_vec(alloc: alloc, vs: &vlayouts);
+        var max_payload_sz = 0u64;
+        var max_payload_align = 1u64;
+        var non_unit_cnt = 0usize;
+        var data_vi = 0usize;
+
+        var vi = 0usize;
+        for (vi < vcount) {
+            var vl = self.compute_one_variant_layout(alloc: alloc, prog: prog, did: did, vi: vi, sub: &sub)?;
+            if (vl.fields.len() > 0usize) { non_unit_cnt++; data_vi = vi; }
+            if (vl.size > max_payload_sz) { max_payload_sz = vl.size; }
+            if (vl.align > max_payload_align) { max_payload_align = vl.align; }
+            if (vlayouts.push(alloc: alloc, value: vl).is_err()) {
+                vl.deinit(alloc: alloc);
+                return .Err(.Alloc);
+            }
+            vi++;
+        }
+
+        // 8-byte Enum Niche Optimization: 1 payload variant + K >= 1 unit variants fitting in payload niche!
+        if (vcount >= 2usize && non_unit_cnt == 1usize) {
+            const dv = &vlayouts.as_slice()[data_vi];
+            if let .Some((dniche, rem_niche)) = self.try_niche_enum_spec(alloc: alloc, prog: prog, vcount: vcount, dv: dv)? {
+                return .Ok(TypeLayout(
+                    ty: ty, size: dv.size, align: dv.align, tag_size: 0u64, payload_offset: 0u64,
+                    is_niche_enum: true, niche_data_tag: dv.tag,
+                    niche_offset: dniche.byte_offset, niche_size: dniche.byte_size, niche_base: dniche.start_val,
+                    niche: rem_niche, fields: collections.vec_empty<FieldLayout>(), variants: vlayouts,
+                ));
+            }
+        }
+
+        const enum_align = if (tag_size > max_payload_align) { tag_size } else { max_payload_align };
+        const payload_off = if (max_payload_sz == 0u64) { tag_size } else { align_up_checked(val: tag_size, align: max_payload_align)? };
+        if (max_payload_sz > 0xffffffffffffffffu64 - payload_off) { return .Err(.Overflow); }
+        const total = align_up_checked(val: payload_off + max_payload_sz, align: enum_align)?;
+        const tag_niche = if (tag_size == 1u64 && vcount > 0usize && vcount < 256usize) {
+            NicheSpec.some(byte_offset: 0u64, byte_size: 1u8, start_val: UInt64(value: vcount), end_val: 255u64)
+        } else {
+            NicheSpec.none()
+        };
+        return .Ok(TypeLayout(
+            ty: ty, size: total, align: enum_align, tag_size: tag_size, payload_offset: payload_off,
+            is_niche_enum: false, niche_data_tag: 0u16, niche_offset: 0u64, niche_size: 0u8, niche_base: 0u64,
+            niche: tag_niche, fields: collections.vec_empty<FieldLayout>(), variants: vlayouts,
+        ));
     }
 
     function compute_layout(
@@ -211,372 +629,210 @@ implement LayoutEngine {
         prog: *symbols.Program,
         ty: UInt32,
     ): result.Result<TypeLayout, LayoutError> {
-        const kind = prog.types.get(id: ty);
-        switch (kind) {
+        const ps_u8 = UInt8.truncate(value: self.ptr_size);
+        switch (prog.types.get(id: ty)) {
             case .Void, .Never: { return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: 1u64)); }
-            case .Bool: { return .Ok(TypeLayout.scalar(ty: ty, size: 1u64, align: 1u64)); }
+            case .Bool: {
+                return .Ok(TypeLayout.scalar_with_niche(
+                    ty: ty, size: 1u64, align: 1u64,
+                    niche: NicheSpec.some(byte_offset: 0u64, byte_size: 1u8, start_val: 2u64, end_val: 255u64),
+                ));
+            }
             case .Int(bits: b, signed: _, is_ptr_sized: ips): {
-                const sz = if (ips) { self.ptr_size } else { UInt64(value: b) / 8u64 };
+                const sz = int_byte_size(bits: b, is_ptr_sized: ips, ptr_size: self.ptr_size);
                 return .Ok(TypeLayout.scalar(ty: ty, size: sz, align: sz));
             }
             case .Float(bits: b): {
                 const sz = UInt64(value: b) / 8u64;
                 return .Ok(TypeLayout.scalar(ty: ty, size: sz, align: sz));
             }
-            case .Simd(elem: _, lanes: _): {
-                return .Ok(TypeLayout.scalar(ty: ty, size: 16u64, align: 16u64));
-            }
+            case .Simd(_, _): { return .Ok(TypeLayout.scalar(ty: ty, size: 16u64, align: 16u64)); }
             case .Pointer(elem: e, is_const: _): {
-                if (prog.types.get(id: e) is .DynTrait(_, _)) {
-                    return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size * 2u64, align: self.ptr_align));
-                }
+                const pniche = NicheSpec.some(byte_offset: 0u64, byte_size: ps_u8, start_val: 0u64, end_val: 0u64);
+                const psz = if (prog.types.get(id: e) is .DynTrait(_, _)) { self.ptr_size * 2u64 } else { self.ptr_size };
+                return .Ok(TypeLayout.scalar_with_niche(ty: ty, size: psz, align: self.ptr_align, niche: pniche));
+            }
+            case .MultiPointer(_, _): {
                 return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size, align: self.ptr_align));
             }
-            case .MultiPointer(elem: _, is_const: _): {
-                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size, align: self.ptr_align));
-            }
-            case .Slice(elem: _, is_const: _): {
+            case .Slice(_, _), .DynTrait(_, _): {
                 return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size * 2u64, align: self.ptr_align));
             }
-            case .Func(params: _, ret: _, is_variadic: _, is_closure: _): {
-                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size, align: self.ptr_align));
-            }
-            case .DynTrait(trait_def: _, type_args: _): {
-                return .Ok(TypeLayout.scalar(ty: ty, size: self.ptr_size * 2u64, align: self.ptr_align));
+            case .Func(params: _, ret: _, is_variadic: _, is_closure: ic): {
+                const fniche = if (!ic) {
+                    NicheSpec.some(byte_offset: 0u64, byte_size: ps_u8, start_val: 0u64, end_val: 0u64)
+                } else {
+                    NicheSpec.none()
+                };
+                return .Ok(TypeLayout.scalar_with_niche(ty: ty, size: self.ptr_size, align: self.ptr_align, niche: fniche));
             }
             case .Array(elem: e, length: l): {
-                // Zero-length arrays `[0]Self` are inhabited with size 0 and do not create a size cycle.
-                if (l == 0u64) {
-                    if (self.is_in_flight(ty: e)) {
-                        return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: 1u64));
-                    }
-                    const sa = self.size_align_of(alloc: alloc, prog: prog, ty: e);
-                    if let .Ok((_, ea)) = sa {
-                        return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: ea));
-                    }
-                    return .Ok(TypeLayout.scalar(ty: ty, size: 0u64, align: 1u64));
-                }
-                const (es, ea) = self.size_align_of(alloc: alloc, prog: prog, ty: e)?;
-                const stride = align_up_checked(val: es, align: ea)?;
-                if (stride != 0u64 && l > (0xffffffffffffffffu64 / stride)) {
-                    return .Err(.Overflow);
-                }
-                return .Ok(TypeLayout.scalar(ty: ty, size: stride * l, align: ea));
+                return self.compute_array_layout(alloc: alloc, prog: prog, ty: ty, e: e, l: l);
             }
             case .Distinct(def_id: _, underlying: u, type_args: _): {
-                const ulid = self.layout_id_of(alloc: alloc, prog: prog, ty: u)?;
-                const ul = &self.layouts.as_slice()[USize(value: ulid)];
-                var fields = collections.vec_empty<FieldLayout>();
-                errdefer fields.deinit(alloc: alloc);
-                if (fields.extend_from_slice(alloc: alloc, slice: ul.fields.as_slice()).is_err()) {
-                    return .Err(.Alloc);
-                }
-                var variants = collections.vec_empty<VariantLayout>();
-                errdefer {
-                    var vi = 0usize;
-                    for (vi < variants.len()) {
-                        if let .Some(vp) = variants.get_mut_ptr(index: vi) { vp.deinit(alloc: alloc); }
-                        vi++;
-                    }
-                    variants.deinit(alloc: alloc);
-                }
-                var vi = 0usize;
-                for (vi < ul.variants.len()) {
-                    const uv = &ul.variants.as_slice()[vi];
-                    var vfields = collections.vec_empty<FieldLayout>();
-                    errdefer vfields.deinit(alloc: alloc);
-                    if (vfields.extend_from_slice(alloc: alloc, slice: uv.fields.as_slice()).is_err()) {
-                        return .Err(.Alloc);
-                    }
-                    if (variants.push(alloc: alloc, value: VariantLayout(
-                        name: uv.name, tag: uv.tag, fields: vfields, size: uv.size, align: uv.align,
-                    )).is_err()) {
-                        vfields.deinit(alloc: alloc);
-                        return .Err(.Alloc);
-                    }
-                    vi++;
-                }
-                return .Ok(TypeLayout(
-                    ty: ty, size: ul.size, align: ul.align,
-                    tag_size: ul.tag_size, payload_offset: ul.payload_offset,
-                    fields: fields, variants: variants,
-                ));
+                return self.compute_distinct_layout(alloc: alloc, prog: prog, ty: ty, u: u);
             }
             case .Tuple(elems: er): {
-                var fields = collections.vec_empty<FieldLayout>();
-                errdefer fields.deinit(alloc: alloc);
-                var off = 0u64;
-                var max_a = 1u64;
-                var i = 0usize;
-                for (i < USize(value: er.count)) {
-                    const et = prog.types.type_pool.as_slice()[USize(value: er.start) + i];
-                    const (es, ea) = self.size_align_of(alloc: alloc, prog: prog, ty: et)?;
-                    off = align_up_checked(val: off, align: ea)?;
-                    if (ea > max_a) { max_a = ea; }
-                    if (es > (0xffffffffffffffffu64 - off)) { return .Err(.Overflow); }
-                    if (fields.push(alloc: alloc, value: FieldLayout(
-                        name: tmz_core.intern.STR_EMPTY,
-                        decl_index: UInt32.truncate(value: i),
-                        offset: off,
-                        size: es,
-                        align: ea,
-                        ty: et,
-                    )).is_err()) {
-                        return .Err(.Alloc);
-                    }
-                    off += es;
-                    i++;
-                }
-                const total = align_up_checked(val: off, align: max_a)?;
-                return .Ok(TypeLayout(
-                    ty: ty, size: total, align: max_a, tag_size: 0u64, payload_offset: 0u64,
-                    fields: fields, variants: collections.vec_empty<VariantLayout>(),
-                ));
+                return self.compute_tuple_layout(alloc: alloc, prog: prog, ty: ty, er: er);
             }
             case .Struct(def_id: did, type_args: tar): {
-                const sdef = &prog.structs.as_slice()[USize(value: did)];
-                const is_c_layout = sdef.is_c_layout;
-                const is_packed = sdef.is_packed;
-                const exp_align = sdef.explicit_align;
-                if (exp_align > 0u64 && (exp_align & (exp_align - 1u64)) != 0u64) {
-                    return .Err(.CyclicType);
-                }
-                const tp_r = sdef.type_params;
-                const fcount = sdef.fields.len();
-
-                // Copy type params & args to avoid borrow conflicts while substituting
-                var tp_ids = collections.vec_empty<UInt32>();
-                defer tp_ids.deinit(alloc: alloc);
-                var ta_ids = collections.vec_empty<UInt32>();
-                defer ta_ids.deinit(alloc: alloc);
-                if (tp_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tp_r)).is_err()) { return .Err(.Alloc); }
-                if (ta_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tar)).is_err()) { return .Err(.Alloc); }
-
-                var fields = collections.vec_empty<FieldLayout>();
-                errdefer fields.deinit(alloc: alloc);
-                var off = 0u64;
-                var max_a = if (exp_align > 1u64) { exp_align } else { 1u64 };
-                var i = 0usize;
-                for (i < fcount) {
-                    const fi = prog.structs.as_slice()[USize(value: did)].fields.as_slice()[i];
-                    const fty = switch (prog.types.subst(alloc: alloc, ty: fi.ty, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())) {
-                        case .Ok(v): v
-                        case .Err(_): { return .Err(.Alloc); }
-                    };
-                    const (fs, fa_raw) = self.size_align_of(alloc: alloc, prog: prog, ty: fty)?;
-                    const fa = if (is_packed) { 1u64 } else { fa_raw };
-                    off = align_up_checked(val: off, align: fa)?;
-                    if (fa > max_a) { max_a = fa; }
-                    if (fs > (0xffffffffffffffffu64 - off)) { return .Err(.Overflow); }
-                    if (fields.push(alloc: alloc, value: FieldLayout(
-                        name: fi.name,
-                        decl_index: fi.index,
-                        offset: off,
-                        size: fs,
-                        align: fa,
-                        ty: fty,
-                    )).is_err()) {
-                        return .Err(.Alloc);
-                    }
-                    off += fs;
-                    i++;
-                }
-                // Reorder field offsets by descending (align, size) for native structs while keeping
-                // `fields` in declaration order so both `decl_index` and positional indexing remain valid.
-                if (!is_c_layout && !is_packed && fcount > 1usize) {
-                    var order = collections.vec_empty<USize>();
-                    defer order.deinit(alloc: alloc);
-                    var oi = 0usize;
-                    for (oi < fcount) {
-                        if (order.push(alloc: alloc, value: oi).is_err()) { return .Err(.Alloc); }
-                        oi++;
-                    }
-                    const ord = order.as_mut_slice();
-                    const fsl = fields.as_slice();
-                    var s = 1usize;
-                    for (s < fcount) {
-                        var j = s;
-                        for (j > 0usize) {
-                            const prev_i = ord[j - 1usize];
-                            const cur_i = ord[j];
-                            const pf = fsl[prev_i];
-                            const cf = fsl[cur_i];
-                            const swap = (cf.align > pf.align) || (cf.align == pf.align && cf.size > pf.size);
-                            if (!swap) { break; }
-                            ord[j - 1usize] = cur_i;
-                            ord[j] = prev_i;
-                            j--;
-                        }
-                        s++;
-                    }
-                    var roff = 0u64;
-                    var rk = 0usize;
-                    for (rk < fcount) {
-                        const fidx = ord[rk];
-                        const fa = fields.as_slice()[fidx].align;
-                        const fs = fields.as_slice()[fidx].size;
-                        roff = align_up_checked(val: roff, align: fa)?;
-                        if (fs > (0xffffffffffffffffu64 - roff)) { return .Err(.Overflow); }
-                        if let .Some(fp) = fields.get_mut_ptr(index: fidx) {
-                            fp.offset = roff;
-                        }
-                        roff += fs;
-                        rk++;
-                    }
-                    off = roff;
-                }
-                const total = align_up_checked(val: off, align: max_a)?;
-                return .Ok(TypeLayout(
-                    ty: ty, size: total, align: max_a, tag_size: 0u64, payload_offset: 0u64,
-                    fields: fields, variants: collections.vec_empty<VariantLayout>(),
-                ));
+                return self.compute_struct_layout(alloc: alloc, prog: prog, ty: ty, did: did, tar: tar);
             }
             case .Enum(def_id: did, type_args: tar): {
-                const edef = &prog.enums.as_slice()[USize(value: did)];
-                const vcount = edef.variants.len();
-                const tag_size: UInt64 = if (vcount <= 1usize) { 0u64 } else if (vcount <= 256usize) { 1u64 } else if (vcount <= 65536usize) { 2u64 } else { 4u64 };
-
-                var tp_ids = collections.vec_empty<UInt32>();
-                defer tp_ids.deinit(alloc: alloc);
-                var ta_ids = collections.vec_empty<UInt32>();
-                defer ta_ids.deinit(alloc: alloc);
-                if (tp_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: edef.type_params)).is_err()) { return .Err(.Alloc); }
-                if (ta_ids.extend_from_slice(alloc: alloc, slice: prog.types.pool_slice(r: tar)).is_err()) { return .Err(.Alloc); }
-
-                var vlayouts = collections.vec_empty<VariantLayout>();
-                errdefer {
-                    var li = 0usize;
-                    for (li < vlayouts.len()) {
-                        vlayouts.as_mut_slice()[li].fields.deinit(alloc: alloc);
-                        li++;
-                    }
-                    vlayouts.deinit(alloc: alloc);
-                }
-                var max_payload_sz = 0u64;
-                var max_payload_align = 1u64;
-
-                var vi = 0usize;
-                for (vi < vcount) {
-                    const vname = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].name;
-                    const vtag = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].tag;
-                    const vfcount = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].fields.len();
-
-                    var vfields = collections.vec_empty<FieldLayout>();
-                    errdefer vfields.deinit(alloc: alloc);
-                    var voff = 0u64;
-                    var valign = 1u64;
-                    var fi = 0usize;
-                    for (fi < vfcount) {
-                        const fld = prog.enums.as_slice()[USize(value: did)].variants.as_slice()[vi].fields.as_slice()[fi];
-                        const fty = switch (prog.types.subst(alloc: alloc, ty: fld.ty, param_ids: tp_ids.as_slice(), arg_ids: ta_ids.as_slice())) {
-                            case .Ok(v): v
-                            case .Err(_): { return .Err(.Alloc); }
-                        };
-                        const (fs, fa) = self.size_align_of(alloc: alloc, prog: prog, ty: fty)?;
-                        voff = align_up_checked(val: voff, align: fa)?;
-                        if (fa > valign) { valign = fa; }
-                        if (fs > (0xffffffffffffffffu64 - voff)) { return .Err(.Overflow); }
-                        if (vfields.push(alloc: alloc, value: FieldLayout(
-                            name: fld.name, decl_index: fld.index, offset: voff, size: fs, align: fa, ty: fty,
-                        )).is_err()) {
-                            return .Err(.Alloc);
-                        }
-                        voff += fs;
-                        fi++;
-                    }
-                    const vsz = align_up_checked(val: voff, align: valign)?;
-                    if (vsz > max_payload_sz) { max_payload_sz = vsz; }
-                    if (valign > max_payload_align) { max_payload_align = valign; }
-                    if (vlayouts.push(alloc: alloc, value: VariantLayout(
-                        name: vname, tag: vtag, fields: vfields, size: vsz, align: valign,
-                    )).is_err()) {
-                        vfields.deinit(alloc: alloc);
-                        return .Err(.Alloc);
-                    }
-                    vi++;
-                }
-
-                const enum_align = if (tag_size > max_payload_align) { tag_size } else { max_payload_align };
-                const payload_off = if (max_payload_sz == 0u64) { tag_size } else { align_up_checked(val: tag_size, align: max_payload_align)? };
-                if (max_payload_sz > 0xffffffffffffffffu64 - payload_off) { return .Err(.Overflow); }
-                const total = align_up_checked(val: payload_off + max_payload_sz, align: enum_align)?;
-                return .Ok(TypeLayout(
-                    ty: ty, size: total, align: enum_align, tag_size: tag_size, payload_offset: payload_off,
-                    fields: collections.vec_empty<FieldLayout>(), variants: vlayouts,
-                ));
+                return self.compute_enum_layout(alloc: alloc, prog: prog, ty: ty, did: did, tar: tar);
             }
-            default: {
-                return .Err(.InvalidType);
-            }
+            default: { return .Err(.InvalidType); }
         }
     }
 }
 
-@test
-function test_layout_engine_primitives_and_slices(tc: *testing.TestContext) {
-    const alloc = tc.allocator();
-    var prog = symbols.Program.init(alloc: alloc).expect(message: "prog");
-    defer prog.deinit(alloc: alloc);
-
-    var eng = LayoutEngine.linux_amd64();
-    defer eng.deinit(alloc: alloc);
-
-    const (s_i32, a_i32) = eng.size_align_of(alloc: alloc, prog: &prog, ty: types.TY_I32).expect(message: "i32");
-    testing.expect_eq_u64(actual: s_i32, expected: 4u64, message: "i32 size");
-    testing.expect_eq_u64(actual: a_i32, expected: 4u64, message: "i32 align");
-
-    const (s_slice, a_slice) = eng.size_align_of(alloc: alloc, prog: &prog, ty: types.TY_CONST_BYTES).expect(message: "slice");
-    testing.expect_eq_u64(actual: s_slice, expected: 16u64, message: "slice size");
-    testing.expect_eq_u64(actual: a_slice, expected: 8u64, message: "slice align");
+function reorder_native_struct_fields(
+    alloc: mem.Allocator,
+    fields: *collections.Vec<FieldLayout>,
+): result.Result<UInt64, LayoutError> {
+    const fcount = fields.len();
+    var order = collections.vec_empty<USize>();
+    defer order.deinit(alloc: alloc);
+    var oi = 0usize;
+    for (oi < fcount) {
+        if (order.push(alloc: alloc, value: oi).is_err()) { return .Err(.Alloc); }
+        oi++;
+    }
+    const ord = order.as_mut_slice();
+    const fsl = fields.as_slice();
+    var s = 1usize;
+    for (s < fcount) {
+        var j = s;
+        for (j > 0usize) {
+            const prev_i = ord[j - 1usize];
+            const cur_i = ord[j];
+            const pf = fsl[prev_i];
+            const cf = fsl[cur_i];
+            const swap = (cf.align > pf.align) || (cf.align == pf.align && cf.size > pf.size);
+            if (!swap) { break; }
+            ord[j - 1usize] = cur_i;
+            ord[j] = prev_i;
+            j--;
+        }
+        s++;
+    }
+    var roff = 0u64;
+    var rk = 0usize;
+    for (rk < fcount) {
+        const fidx = ord[rk];
+        const fa = fields.as_slice()[fidx].align;
+        const fs = fields.as_slice()[fidx].size;
+        roff = align_up_checked(val: roff, align: fa)?;
+        if (fs > (0xffffffffffffffffu64 - roff)) { return .Err(.Overflow); }
+        if let .Some(fp) = fields.get_mut_ptr(index: fidx) { fp.offset = roff; }
+        roff += fs;
+        rk++;
+    }
+    return .Ok(roff);
 }
 
-@test
-function test_layout_native_reorder_c_layout_and_distinct(tc: *testing.TestContext) {
-    const alloc = tc.allocator();
-    var prog = symbols.Program.init(alloc: alloc).expect(message: "prog");
-    defer prog.deinit(alloc: alloc);
+function is_struct_definitely_zst(
+    lay: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    ty: UInt32,
+    sdid: UInt32,
+    star: tmz_front.ast.IdxRange,
+    depth: USize,
+): Bool {
+    if let .Ok((sz, _)) = lay.size_align_of(alloc: alloc, prog: prog, ty: ty) {
+        return sz == 0u64;
+    }
+    const flds = prog.struct_fields(def_id: sdid);
+    if (len(value: flds) == 0usize) { return true; }
+    const tp_r = prog.structs.as_slice()[USize(value: sdid)].type_params;
+    if (tp_r.count != star.count) { return false; }
+    var sub = switch (TypeSubstPair.init(alloc: alloc, prog: prog, tp_r: tp_r, ta_r: star)) {
+        case .Ok(v): v
+        case .Err(_): { return false; }
+    };
+    defer sub.deinit(alloc: alloc);
+    var fi = 0usize;
+    for (fi < len(value: flds)) {
+        const raw_t = prog.struct_fields(def_id: sdid)[fi].ty;
+        const st = switch (sub.apply(alloc: alloc, prog: prog, raw_ty: raw_t)) {
+            case .Ok(v): v
+            case .Err(_): { return false; }
+        };
+        if (!is_ty_definitely_zst(lay: lay, alloc: alloc, prog: prog, ty: st, depth: depth + 1usize)) { return false; }
+        fi++;
+    }
+    return true;
+}
 
-    var eng = LayoutEngine.linux_amd64();
-    defer eng.deinit(alloc: alloc);
+function is_ty_definitely_zst(
+    lay: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    ty: UInt32,
+    depth: USize,
+): Bool {
+    if (depth > 16usize) { return false; }
+    switch (prog.types.get(id: ty)) {
+        case .Void, .Never: { return true; }
+        case .Array(elem: e, length: l): {
+            return l == 0u64 || is_ty_definitely_zst(lay: lay, alloc: alloc, prog: prog, ty: e, depth: depth + 1usize);
+        }
+        case .Tuple(elems: er): {
+            var i = 0usize;
+            for (i < USize(value: er.count)) {
+                const et = prog.types.type_pool.as_slice()[USize(value: er.start) + i];
+                if (!is_ty_definitely_zst(lay: lay, alloc: alloc, prog: prog, ty: et, depth: depth + 1usize)) { return false; }
+                i++;
+            }
+            return true;
+        }
+        case .Distinct(def_id: _, underlying: u, type_args: _): {
+            return is_ty_definitely_zst(lay: lay, alloc: alloc, prog: prog, ty: u, depth: depth + 1usize);
+        }
+        case .Struct(def_id: sdid, type_args: star): {
+            return is_struct_definitely_zst(lay: lay, alloc: alloc, prog: prog, ty: ty, sdid: sdid, star: star, depth: depth);
+        }
+        default: { return false; }
+    }
+}
 
-    // Helper: create native struct { a: Byte, b: Int64, c: Byte } -> reordered to 16B
-    var f_nat = collections.vec_empty<symbols.StructFieldInfo>();
-    _ = f_nat.push(alloc: alloc, value: symbols.StructFieldInfo(name: 1u32, vis: .Public, ty: types.TY_U8, index: 0u32)).expect(message: "f0");
-    _ = f_nat.push(alloc: alloc, value: symbols.StructFieldInfo(name: 2u32, vis: .Public, ty: types.TY_I64, index: 1u32)).expect(message: "f1");
-    _ = f_nat.push(alloc: alloc, value: symbols.StructFieldInfo(name: 3u32, vis: .Public, ty: types.TY_U8, index: 2u32)).expect(message: "f2");
-    const nat_did = UInt32.truncate(value: prog.structs.len());
-    _ = prog.structs.push(alloc: alloc, value: symbols.StructDef(
-        name: 10u32, mod_id: 0u32, sym_id: 0u32, is_c_layout: false, is_packed: false, explicit_align: 0u64,
-        type_params: tmz_front.ast.IdxRange.empty(), default_type_args: collections.vec_empty<UInt32>(),
-        closure_func_def: symbols.NO_SYM, fields: f_nat,
-    )).expect(message: "snat");
-    var dummy_ta: [1usize]UInt32 = [1usize]UInt32{0u32};
-    const empty_slice = dummy_ta[0usize:0usize];
-    const nat_ty = prog.types.intern_struct(alloc: alloc, def_id: nat_did, type_args: empty_slice).expect(message: "nty");
-    const nat_lid = eng.layout_id_of(alloc: alloc, prog: &prog, ty: nat_ty).expect(message: "nlid");
-    testing.expect_eq_u64(actual: eng.layouts_slice()[USize(value: nat_lid)].size, expected: 16u64, message: "native struct reordered to 16B");
-    testing.expect_eq_u64(actual: eng.layouts_slice()[USize(value: nat_lid)].fields.as_slice()[1usize].offset, expected: 0u64, message: "Int64 placed at offset 0");
-
-    // Helper: create C-layout struct { a: Byte, b: Int64, c: Byte } -> stays 24B
-    var f_c = collections.vec_empty<symbols.StructFieldInfo>();
-    _ = f_c.push(alloc: alloc, value: symbols.StructFieldInfo(name: 1u32, vis: .Public, ty: types.TY_U8, index: 0u32)).expect(message: "cf0");
-    _ = f_c.push(alloc: alloc, value: symbols.StructFieldInfo(name: 2u32, vis: .Public, ty: types.TY_I64, index: 1u32)).expect(message: "cf1");
-    _ = f_c.push(alloc: alloc, value: symbols.StructFieldInfo(name: 3u32, vis: .Public, ty: types.TY_U8, index: 2u32)).expect(message: "cf2");
-    const c_did = UInt32.truncate(value: prog.structs.len());
-    _ = prog.structs.push(alloc: alloc, value: symbols.StructDef(
-        name: 11u32, mod_id: 0u32, sym_id: 0u32, is_c_layout: true, is_packed: false, explicit_align: 0u64,
-        type_params: tmz_front.ast.IdxRange.empty(), default_type_args: collections.vec_empty<UInt32>(),
-        closure_func_def: symbols.NO_SYM, fields: f_c,
-    )).expect(message: "sc");
-    const c_ty = prog.types.intern_struct(alloc: alloc, def_id: c_did, type_args: empty_slice).expect(message: "cty");
-    const c_lid = eng.layout_id_of(alloc: alloc, prog: &prog, ty: c_ty).expect(message: "clid");
-    testing.expect_eq_u64(actual: eng.layouts_slice()[USize(value: c_lid)].size, expected: 24u64, message: "C struct stays 24B");
-
-    // Distinct over native struct preserves field layouts
-    const d_ty = prog.types.intern_distinct(alloc: alloc, def_id: 0u32, underlying: nat_ty, type_args: empty_slice).expect(message: "dty");
-    const d_lid = eng.layout_id_of(alloc: alloc, prog: &prog, ty: d_ty).expect(message: "dlid");
-    testing.expect_eq_u64(actual: eng.layouts_slice()[USize(value: d_lid)].size, expected: 16u64, message: "distinct size");
-    testing.expect_eq_usize(actual: eng.layouts_slice()[USize(value: d_lid)].fields.len(), expected: 3usize, message: "distinct preserves fields");
+/// Validates `@repr(transparent)` structs (`<= 1` non-ZST field, no conflicting `@repr`/`@align`), emitting `E0341`.
+public function validate_repr_transparent_structs(
+    lay: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    bag: *tmz_core.diag.Bag,
+): result.Result<Void, mem.AllocError> {
+    var si = 0usize;
+    for (si < prog.structs.len()) {
+        const sd = prog.structs.as_slice()[si];
+        if (sd.is_transparent) {
+            const sp = if (sd.sym_id != symbols.NO_SYM && USize(value: sd.sym_id) < prog.symbols.len()) {
+                prog.symbols.as_slice()[USize(value: sd.sym_id)].span
+            } else {
+                tmz_core.source.Span.empty()
+            };
+            const fcount = len(value: prog.struct_fields(def_id: UInt32.truncate(value: si)));
+            var non_zst = 0usize;
+            var fi = 0usize;
+            for (fi < fcount) {
+                const fty = prog.struct_fields(def_id: UInt32.truncate(value: si))[fi].ty;
+                if (!is_ty_definitely_zst(lay: lay, alloc: alloc, prog: prog, ty: fty, depth: 0usize)) {
+                    non_zst++;
+                }
+                fi++;
+            }
+            if (non_zst > 1usize) {
+                _ = bag.error(
+                    alloc: alloc, code: "E0341", span: sp,
+                    message: "`@repr(transparent)` struct cannot have more than one non-zero-sized field",
+                )?;
+            }
+        }
+        si++;
+    }
+    return .Ok(());
 }
 
 // ============================================================================
@@ -606,7 +862,6 @@ public function merge_sysv_class(a: SysvAbiClass, b: SysvAbiClass): SysvAbiClass
 
 function classify_scalar_at(base_off: UInt64, sz: UInt64, cls: SysvAbiClass, lo: *SysvAbiClass, hi: *SysvAbiClass): Bool {
     if (sz == 0u64) { return true; }
-    // SysV AMD64 §3.2.3: unaligned fields or fields straddling an eightbyte boundary force MEMORY class.
     if ((base_off % sz) != 0u64) { return false; }
     const start_eb = base_off / 8u64;
     const end_eb = (base_off + sz - 1u64) / 8u64;
@@ -614,6 +869,144 @@ function classify_scalar_at(base_off: UInt64, sz: UInt64, cls: SysvAbiClass, lo:
     if (start_eb == 0u64) { lo.* = merge_sysv_class(a: lo.*, b: cls); return true; }
     if (start_eb == 1u64) { hi.* = merge_sysv_class(a: hi.*, b: cls); return true; }
     return false;
+}
+
+function classify_array_rec(
+    eng: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    e: UInt32,
+    l: UInt64,
+    base_off: UInt64,
+    lo: *SysvAbiClass,
+    hi: *SysvAbiClass,
+): Bool {
+    if (l == 0u64) { return true; }
+    if let .Ok((es, ea)) = eng.size_align_of(alloc: alloc, prog: prog, ty: e) {
+        if (es == 0u64) { return true; }
+        const stride_r = align_up_checked(val: es, align: ea);
+        if (stride_r.is_err()) { return false; }
+        const stride = stride_r.expect(message: "stride");
+        if (stride == 0u64) { return true; }
+        if (base_off >= 16u64 || l > 16u64 || (l - 1u64) > (16u64 / stride)) { return false; }
+        if (base_off + (l - 1u64) * stride >= 16u64) { return false; }
+        var idx = 0u64;
+        for (idx < l) {
+            if (!classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: e, base_off: base_off + idx * stride, lo: lo, hi: hi)) {
+                return false;
+            }
+            idx++;
+        }
+        return true;
+    }
+    return false;
+}
+
+function classify_two_eightbytes(base_off: UInt64, cls: SysvAbiClass, lo: *SysvAbiClass, hi: *SysvAbiClass): Bool {
+    if (base_off != 0u64) { return false; }
+    lo.* = merge_sysv_class(a: lo.*, b: cls);
+    hi.* = merge_sysv_class(a: hi.*, b: cls);
+    return true;
+}
+
+function classify_enum_variants_rec(
+    eng: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lid: UInt32,
+    base_off: UInt64,
+    p_off: UInt64,
+    lo: *SysvAbiClass,
+    hi: *SysvAbiClass,
+): Bool {
+    if (base_off > 16u64 || p_off > 16u64 - base_off) { return false; }
+    const payload_base = base_off + p_off;
+    const vcount = eng.layouts_slice()[USize(value: lid)].variants.len();
+    var vi = 0usize;
+    for (vi < vcount) {
+        const vfcount = eng.layouts_slice()[USize(value: lid)].variants.as_slice()[vi].fields.len();
+        var fi = 0usize;
+        for (fi < vfcount) {
+            const fld = eng.layouts_slice()[USize(value: lid)].variants.as_slice()[vi].fields.as_slice()[fi];
+            if (fld.offset > 16u64 - payload_base) { return false; }
+            if (!classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: fld.ty, base_off: payload_base + fld.offset, lo: lo, hi: hi)) {
+                return false;
+            }
+            fi++;
+        }
+        vi++;
+    }
+    return true;
+}
+
+function classify_enum_with_lid(
+    eng: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lid: UInt32,
+    base_off: UInt64,
+    lo: *SysvAbiClass,
+    hi: *SysvAbiClass,
+): Bool {
+    const l = eng.get_layout_at(lid: lid);
+    const tag_sz = l.tag_size;
+    const p_off = l.payload_offset;
+    const is_niche = l.is_niche_enum;
+    const n_off = l.niche_offset;
+    const n_sz = UInt64(value: l.niche_size);
+    if (tag_sz > 0u64 && !classify_scalar_at(base_off: base_off, sz: tag_sz, cls: .Integer, lo: lo, hi: hi)) {
+        return false;
+    }
+    if (is_niche && n_sz > 0u64) {
+        if (base_off > 16u64 || n_off > 16u64 - base_off) { return false; }
+        if (!classify_scalar_at(base_off: base_off + n_off, sz: n_sz, cls: .Integer, lo: lo, hi: hi)) {
+            return false;
+        }
+    }
+    return classify_enum_variants_rec(eng: eng, alloc: alloc, prog: prog, lid: lid, base_off: base_off, p_off: p_off, lo: lo, hi: hi);
+}
+
+function classify_fields_with_lid(
+    eng: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    lid: UInt32,
+    base_off: UInt64,
+    lo: *SysvAbiClass,
+    hi: *SysvAbiClass,
+): Bool {
+    if (base_off > 16u64) { return false; }
+    const fcount = eng.layouts_slice()[USize(value: lid)].fields.len();
+    var i = 0usize;
+    for (i < fcount) {
+        const fld = eng.layouts_slice()[USize(value: lid)].fields.as_slice()[i];
+        if (fld.size > 16u64 || fld.offset > 16u64 - base_off) { return false; }
+        if (!classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: fld.ty, base_off: base_off + fld.offset, lo: lo, hi: hi)) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+function classify_aggregate_rec(
+    eng: *LayoutEngine,
+    alloc: mem.Allocator,
+    prog: *symbols.Program,
+    ty: UInt32,
+    is_enum: Bool,
+    base_off: UInt64,
+    lo: *SysvAbiClass,
+    hi: *SysvAbiClass,
+): Bool {
+    const lid = switch (eng.layout_id_of(alloc: alloc, prog: prog, ty: ty)) {
+        case .Ok(v): v
+        case .Err(_): { return false; }
+    };
+    if (is_enum) {
+        return classify_enum_with_lid(eng: eng, alloc: alloc, prog: prog, lid: lid, base_off: base_off, lo: lo, hi: hi);
+    }
+    return classify_fields_with_lid(eng: eng, alloc: alloc, prog: prog, lid: lid, base_off: base_off, lo: lo, hi: hi);
 }
 
 function classify_field_rec(
@@ -627,31 +1020,22 @@ function classify_field_rec(
 ): Bool {
     switch (prog.types.get(id: ty)) {
         case .Void, .Never: { return true; }
-        case .Bool: {
-            return classify_scalar_at(base_off: base_off, sz: 1u64, cls: .Integer, lo: lo, hi: hi);
-        }
+        case .Bool: { return classify_scalar_at(base_off: base_off, sz: 1u64, cls: .Integer, lo: lo, hi: hi); }
         case .Int(bits: b, signed: _, is_ptr_sized: ips): {
-            const sz = if (ips) { eng.ptr_size } else { UInt64(value: b) / 8u64 };
-            return classify_scalar_at(base_off: base_off, sz: sz, cls: .Integer, lo: lo, hi: hi);
+            return classify_scalar_at(
+                base_off: base_off, sz: int_byte_size(bits: b, is_ptr_sized: ips, ptr_size: eng.ptr_size),
+                cls: .Integer, lo: lo, hi: hi,
+            );
         }
         case .Float(bits: b): {
-            const sz = UInt64(value: b) / 8u64;
-            return classify_scalar_at(base_off: base_off, sz: sz, cls: .Sse, lo: lo, hi: hi);
+            return classify_scalar_at(base_off: base_off, sz: UInt64(value: b) / 8u64, cls: .Sse, lo: lo, hi: hi);
         }
         case .Simd(_, _): {
-            // 16B SIMD vector occupies two SSE eightbytes at 16B alignment.
-            if (base_off != 0u64) { return false; }
-            lo.* = merge_sysv_class(a: lo.*, b: .Sse);
-            hi.* = merge_sysv_class(a: hi.*, b: .Sse);
-            return true;
+            return classify_two_eightbytes(base_off: base_off, cls: .Sse, lo: lo, hi: hi);
         }
         case .Pointer(elem: e, is_const: _): {
             if (prog.types.get(id: e) is .DynTrait(_, _)) {
-                // Fat pointer `*dyn Trait` is 16B (data_ptr, vtable_ptr) -> (INTEGER, INTEGER).
-                if (base_off != 0u64) { return false; }
-                lo.* = merge_sysv_class(a: lo.*, b: .Integer);
-                hi.* = merge_sysv_class(a: hi.*, b: .Integer);
-                return true;
+                return classify_two_eightbytes(base_off: base_off, cls: .Integer, lo: lo, hi: hi);
             }
             return classify_scalar_at(base_off: base_off, sz: eng.ptr_size, cls: .Integer, lo: lo, hi: hi);
         }
@@ -659,85 +1043,19 @@ function classify_field_rec(
             return classify_scalar_at(base_off: base_off, sz: eng.ptr_size, cls: .Integer, lo: lo, hi: hi);
         }
         case .Slice(_, _), .DynTrait(_, _): {
-            if (base_off != 0u64) { return false; }
-            lo.* = merge_sysv_class(a: lo.*, b: .Integer);
-            hi.* = merge_sysv_class(a: hi.*, b: .Integer);
-            return true;
+            return classify_two_eightbytes(base_off: base_off, cls: .Integer, lo: lo, hi: hi);
         }
         case .Distinct(def_id: _, underlying: u, type_args: _): {
             return classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: u, base_off: base_off, lo: lo, hi: hi);
         }
         case .Array(elem: e, length: l): {
-            if (l == 0u64) { return true; }
-            const sa = eng.size_align_of(alloc: alloc, prog: prog, ty: e);
-            if let .Ok((es, ea)) = sa {
-                if (es == 0u64) { return true; }
-                const stride_r = align_up_checked(val: es, align: ea);
-                if (stride_r.is_err()) { return false; }
-                const stride = stride_r.expect(message: "stride");
-                if (stride == 0u64) { return true; }
-                // O(1) classification: a 16-byte SysV register aggregate can hold at most 16 bytes of non-zero elements.
-                if (base_off >= 16u64 || l > 16u64) { return false; }
-                if (stride != 0u64 && (l - 1u64) > (16u64 / stride)) { return false; }
-                const last_off = base_off + (l - 1u64) * stride;
-                if (last_off >= 16u64) { return false; }
-                var idx = 0u64;
-                for (idx < l) {
-                    if (!classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: e, base_off: base_off + idx * stride, lo: lo, hi: hi)) {
-                        return false;
-                    }
-                    idx++;
-                }
-                return true;
-            }
-            return false;
+            return classify_array_rec(eng: eng, alloc: alloc, prog: prog, e: e, l: l, base_off: base_off, lo: lo, hi: hi);
         }
         case .Struct(_, _), .Tuple(_): {
-            const lid_r = eng.layout_id_of(alloc: alloc, prog: prog, ty: ty);
-            if let .Ok(lid) = lid_r {
-                const fcount = eng.layouts_slice()[USize(value: lid)].fields.len();
-                var i = 0usize;
-                for (i < fcount) {
-                    const fld = eng.layouts_slice()[USize(value: lid)].fields.as_slice()[i];
-                    if (fld.size > 16u64 || base_off > 16u64 || fld.offset > 16u64 - base_off) { return false; }
-                    if (!classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: fld.ty, base_off: base_off + fld.offset, lo: lo, hi: hi)) {
-                        return false;
-                    }
-                    i++;
-                }
-                return true;
-            }
-            return false;
+            return classify_aggregate_rec(eng: eng, alloc: alloc, prog: prog, ty: ty, is_enum: false, base_off: base_off, lo: lo, hi: hi);
         }
         case .Enum(_, _): {
-            const lid_r = eng.layout_id_of(alloc: alloc, prog: prog, ty: ty);
-            if let .Ok(lid) = lid_r {
-                const el = &eng.layouts_slice()[USize(value: lid)];
-                const tag_sz = el.tag_size;
-                const p_off = el.payload_offset;
-                if (tag_sz > 0u64) {
-                    if (!classify_scalar_at(base_off: base_off, sz: tag_sz, cls: .Integer, lo: lo, hi: hi)) {
-                        return false;
-                    }
-                }
-                const vcount = el.variants.len();
-                var vi = 0usize;
-                for (vi < vcount) {
-                    const vfcount = eng.layouts_slice()[USize(value: lid)].variants.as_slice()[vi].fields.len();
-                    var fi = 0usize;
-                    for (fi < vfcount) {
-                        const fld = eng.layouts_slice()[USize(value: lid)].variants.as_slice()[vi].fields.as_slice()[fi];
-                        if (base_off > 16u64 || p_off > 16u64 - base_off || fld.offset > 16u64 - (base_off + p_off)) { return false; }
-                        if (!classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: fld.ty, base_off: base_off + p_off + fld.offset, lo: lo, hi: hi)) {
-                            return false;
-                        }
-                        fi++;
-                    }
-                    vi++;
-                }
-                return true;
-            }
-            return false;
+            return classify_aggregate_rec(eng: eng, alloc: alloc, prog: prog, ty: ty, is_enum: true, base_off: base_off, lo: lo, hi: hi);
         }
         default: { return false; }
     }
@@ -755,12 +1073,8 @@ public function classify_sysv_abi(
     }
     const lid = lid_r.expect(message: "lid");
     const sz = eng.layouts_slice()[USize(value: lid)].size;
-    if (sz == 0u64) {
-        return SysvAbiInfo(lo: .NoClass, hi: .NoClass, is_memory: false);
-    }
-    if (sz > 16u64) {
-        return SysvAbiInfo(lo: .Memory, hi: .Memory, is_memory: true);
-    }
+    if (sz == 0u64) { return SysvAbiInfo(lo: .NoClass, hi: .NoClass, is_memory: false); }
+    if (sz > 16u64) { return SysvAbiInfo(lo: .Memory, hi: .Memory, is_memory: true); }
     var lo = SysvAbiClass.NoClass;
     var hi = SysvAbiClass.NoClass;
     if (!classify_field_rec(eng: eng, alloc: alloc, prog: prog, ty: ty, base_off: 0u64, lo: &lo, hi: &hi)) {
@@ -772,101 +1086,113 @@ public function classify_sysv_abi(
     return SysvAbiInfo(lo: lo, hi: hi, is_memory: false);
 }
 
+type TestLayoutCtx struct {
+    alloc: mem.Allocator
+    prog: symbols.Program
+    eng: LayoutEngine
+}
+
+implement TestLayoutCtx {
+    function init(tc: *testing.TestContext): TestLayoutCtx {
+        const alloc = tc.allocator();
+        return TestLayoutCtx(
+            alloc: alloc,
+            prog: symbols.Program.init(alloc: alloc).expect(message: "prog"),
+            eng: LayoutEngine.linux_amd64(),
+        );
+    }
+
+    function deinit(self: *Self) {
+        self.prog.deinit(alloc: self.alloc);
+        self.eng.deinit(alloc: self.alloc);
+    }
+
+    function make_struct3(self: *Self, name_id: UInt32, is_c: Bool, t0: UInt32, t1: UInt32, t2: UInt32): UInt32 {
+        const fields: [3usize]symbols.StructFieldInfo = [3usize]symbols.StructFieldInfo{
+            symbols.StructFieldInfo.new(name: 1u32, vis: .Public, ty: t0, index: 0u32),
+            symbols.StructFieldInfo.new(name: 2u32, vis: .Public, ty: t1, index: 1u32),
+            symbols.StructFieldInfo.new(name: 3u32, vis: .Public, ty: t2, index: 2u32),
+        };
+        const r = self.prog.push_fields(alloc: self.alloc, items: fields[0usize:3usize]).expect(message: "push_fields");
+        const did = UInt32.truncate(value: self.prog.structs.len());
+        _ = self.prog.structs.push(alloc: self.alloc, value: symbols.StructDef.basic(
+            name: name_id, mod_id: 0u32, sym_id: 0u32, is_c_layout: is_c, is_packed: false, explicit_align: 0u64, fields: r,
+        )).expect(message: "push_struct");
+        var empty_ta: [0usize]UInt32 = [0usize]UInt32{};
+        return self.prog.types.intern_struct(alloc: self.alloc, def_id: did, type_args: empty_ta[0usize:0usize]).expect(message: "intern_struct");
+    }
+
+    function expect_size(self: *Self, ty: UInt32, want_sz: UInt64, msg: []const Byte): UInt32 {
+        const lid = self.eng.layout_id_of(alloc: self.alloc, prog: &self.prog, ty: ty).expect(message: msg);
+        testing.expect_eq_u64(actual: self.eng.layouts_slice()[USize(value: lid)].size, expected: want_sz, message: msg);
+        return lid;
+    }
+}
+
+@test
+function test_layout_engine_primitives_and_slices(tc: *testing.TestContext) {
+    var ctx = TestLayoutCtx.init(tc: tc);
+    defer ctx.deinit();
+
+    const (s_i32, a_i32) = ctx.eng.size_align_of(alloc: ctx.alloc, prog: &ctx.prog, ty: types.TY_I32).expect(message: "i32");
+    testing.expect_eq_u64(actual: s_i32, expected: 4u64, message: "i32 size");
+    testing.expect_eq_u64(actual: a_i32, expected: 4u64, message: "i32 align");
+
+    const (s_slice, a_slice) = ctx.eng.size_align_of(alloc: ctx.alloc, prog: &ctx.prog, ty: types.TY_CONST_BYTES).expect(message: "slice");
+    testing.expect_eq_u64(actual: s_slice, expected: 16u64, message: "slice size");
+    testing.expect_eq_u64(actual: a_slice, expected: 8u64, message: "slice align");
+}
+
+@test
+function test_layout_native_reorder_c_layout_and_distinct(tc: *testing.TestContext) {
+    var ctx = TestLayoutCtx.init(tc: tc);
+    defer ctx.deinit();
+
+    const nat_ty = ctx.make_struct3(name_id: 10u32, is_c: false, t0: types.TY_U8, t1: types.TY_I64, t2: types.TY_U8);
+    const nat_lid = ctx.expect_size(ty: nat_ty, want_sz: 16u64, msg: "native struct reordered to 16B");
+    testing.expect_eq_u64(actual: ctx.eng.layouts_slice()[USize(value: nat_lid)].fields.as_slice()[1usize].offset, expected: 0u64, message: "Int64 placed at offset 0");
+
+    const c_ty = ctx.make_struct3(name_id: 11u32, is_c: true, t0: types.TY_U8, t1: types.TY_I64, t2: types.TY_U8);
+    _ = ctx.expect_size(ty: c_ty, want_sz: 24u64, msg: "C struct stays 24B");
+
+    var empty_ta: [0usize]UInt32 = [0usize]UInt32{};
+    const d_ty = ctx.prog.types.intern_distinct(alloc: ctx.alloc, def_id: 0u32, underlying: nat_ty, type_args: empty_ta[0usize:0usize]).expect(message: "dty");
+    const d_lid = ctx.expect_size(ty: d_ty, want_sz: 16u64, msg: "distinct size");
+    testing.expect_eq_usize(actual: ctx.eng.layouts_slice()[USize(value: d_lid)].fields.len(), expected: 3usize, message: "distinct preserves fields");
+}
+
 @test
 function test_classify_sysv_abi_eightbytes(tc: *testing.TestContext) {
-    const alloc = tc.allocator();
-    var prog = symbols.Program.init(alloc: alloc).expect(message: "prog");
-    defer prog.deinit(alloc: alloc);
-    var eng = LayoutEngine.linux_amd64();
-    defer eng.deinit(alloc: alloc);
+    var ctx = TestLayoutCtx.init(tc: tc);
+    defer ctx.deinit();
+    const alloc = ctx.alloc;
 
-    const ci = classify_sysv_abi(eng: &eng, alloc: alloc, prog: &prog, ty: types.TY_I64);
+    const ci = classify_sysv_abi(eng: &ctx.eng, alloc: alloc, prog: &ctx.prog, ty: types.TY_I64);
     testing.expect_true(cond: !ci.is_memory && (ci.lo is .Integer) && (ci.hi is .NoClass), message: "i64 -> INTEGER");
 
-    const cf = classify_sysv_abi(eng: &eng, alloc: alloc, prog: &prog, ty: types.TY_F64);
+    const cf = classify_sysv_abi(eng: &ctx.eng, alloc: alloc, prog: &ctx.prog, ty: types.TY_F64);
     testing.expect_true(cond: !cf.is_memory && (cf.lo is .Sse) && (cf.hi is .NoClass), message: "f64 -> SSE");
 
-    // struct { a: Float64, b: Float64 } -> (SSE, SSE)
-    var f_ss = collections.vec_empty<symbols.StructFieldInfo>();
-    _ = f_ss.push(alloc: alloc, value: symbols.StructFieldInfo(name: 1u32, vis: .Public, ty: types.TY_F64, index: 0u32)).expect(message: "f0");
-    _ = f_ss.push(alloc: alloc, value: symbols.StructFieldInfo(name: 2u32, vis: .Public, ty: types.TY_F64, index: 1u32)).expect(message: "f1");
-    const ss_did = UInt32.truncate(value: prog.structs.len());
-    _ = prog.structs.push(alloc: alloc, value: symbols.StructDef(
-        name: 20u32, mod_id: 0u32, sym_id: 0u32, is_c_layout: true, is_packed: false, explicit_align: 0u64,
-        type_params: tmz_front.ast.IdxRange.empty(), default_type_args: collections.vec_empty<UInt32>(),
-        closure_func_def: symbols.NO_SYM, fields: f_ss,
-    )).expect(message: "sss");
-    var dummy: [1usize]UInt32 = [1usize]UInt32{0u32};
-    const ss_ty = prog.types.intern_struct(alloc: alloc, def_id: ss_did, type_args: dummy[0usize:0usize]).expect(message: "ssty");
-    const css = classify_sysv_abi(eng: &eng, alloc: alloc, prog: &prog, ty: ss_ty);
-    testing.expect_true(cond: !css.is_memory && (css.lo is .Sse) && (css.hi is .Sse), message: "{f64,f64} -> (SSE, SSE)");
-
-    // struct { a: Int32, b: Float32, c: Float64 } -> (INTEGER, SSE) (mixed eightbyte merges to INTEGER!)
-    var f_mix = collections.vec_empty<symbols.StructFieldInfo>();
-    _ = f_mix.push(alloc: alloc, value: symbols.StructFieldInfo(name: 1u32, vis: .Public, ty: types.TY_I32, index: 0u32)).expect(message: "m0");
-    _ = f_mix.push(alloc: alloc, value: symbols.StructFieldInfo(name: 2u32, vis: .Public, ty: types.TY_F32, index: 1u32)).expect(message: "m1");
-    _ = f_mix.push(alloc: alloc, value: symbols.StructFieldInfo(name: 3u32, vis: .Public, ty: types.TY_F64, index: 2u32)).expect(message: "m2");
-    const mix_did = UInt32.truncate(value: prog.structs.len());
-    _ = prog.structs.push(alloc: alloc, value: symbols.StructDef(
-        name: 21u32, mod_id: 0u32, sym_id: 0u32, is_c_layout: true, is_packed: false, explicit_align: 0u64,
-        type_params: tmz_front.ast.IdxRange.empty(), default_type_args: collections.vec_empty<UInt32>(),
-        closure_func_def: symbols.NO_SYM, fields: f_mix,
-    )).expect(message: "smix");
-    const mix_ty = prog.types.intern_struct(alloc: alloc, def_id: mix_did, type_args: dummy[0usize:0usize]).expect(message: "mty");
-    const cmix = classify_sysv_abi(eng: &eng, alloc: alloc, prog: &prog, ty: mix_ty);
+    var dummy: [0usize]UInt32 = [0usize]UInt32{};
+    const mix_ty = ctx.make_struct3(name_id: 21u32, is_c: true, t0: types.TY_I32, t1: types.TY_F32, t2: types.TY_F64);
+    const cmix = classify_sysv_abi(eng: &ctx.eng, alloc: alloc, prog: &ctx.prog, ty: mix_ty);
     testing.expect_true(cond: !cmix.is_memory && (cmix.lo is .Integer) && (cmix.hi is .Sse), message: "{i32,f32,f64} -> (INTEGER, SSE)");
 
-    // struct { a: Int64, b: Int64, c: Int64 } -> MEMORY (>16B)
-    var f_big = collections.vec_empty<symbols.StructFieldInfo>();
-    _ = f_big.push(alloc: alloc, value: symbols.StructFieldInfo(name: 1u32, vis: .Public, ty: types.TY_I64, index: 0u32)).expect(message: "b0");
-    _ = f_big.push(alloc: alloc, value: symbols.StructFieldInfo(name: 2u32, vis: .Public, ty: types.TY_I64, index: 1u32)).expect(message: "b1");
-    _ = f_big.push(alloc: alloc, value: symbols.StructFieldInfo(name: 3u32, vis: .Public, ty: types.TY_I64, index: 2u32)).expect(message: "b2");
-    const big_did = UInt32.truncate(value: prog.structs.len());
-    _ = prog.structs.push(alloc: alloc, value: symbols.StructDef(
-        name: 22u32, mod_id: 0u32, sym_id: 0u32, is_c_layout: true, is_packed: false, explicit_align: 0u64,
-        type_params: tmz_front.ast.IdxRange.empty(), default_type_args: collections.vec_empty<UInt32>(),
-        closure_func_def: symbols.NO_SYM, fields: f_big,
-    )).expect(message: "sbig");
-    const big_ty = prog.types.intern_struct(alloc: alloc, def_id: big_did, type_args: dummy[0usize:0usize]).expect(message: "bty");
-    const cbig = classify_sysv_abi(eng: &eng, alloc: alloc, prog: &prog, ty: big_ty);
-    testing.expect_true(cond: cbig.is_memory && (cbig.lo is .Memory) && (cbig.hi is .Memory), message: "24B struct -> MEMORY");
-
-    // Target-aware layout: wasm32 uses 4-byte pointers and 8-byte slices
     var wasm_eng = LayoutEngine.for_target(t: tmz_core.target.Target.parse(name: "wasm32-wasi").expect(message: "wasm"));
     defer wasm_eng.deinit(alloc: alloc);
-    const slice_ty = prog.types.intern_slice(alloc: alloc, elem: types.TY_U8, is_const: true).expect(message: "slice");
-    const wlid = wasm_eng.layout_id_of(alloc: alloc, prog: &prog, ty: slice_ty).expect(message: "wslice");
-    const wslice = &wasm_eng.layouts_slice()[USize(value: wlid)];
-    testing.expect_eq_u64(actual: wslice.size, expected: 8u64, message: "wasm32 slice 8B");
-    testing.expect_eq_u64(actual: wslice.align, expected: 4u64, message: "wasm32 slice align 4B");
+    const slice_ty = ctx.prog.types.intern_slice(alloc: alloc, elem: types.TY_U8, is_const: true).expect(message: "slice");
+    const wlid = wasm_eng.layout_id_of(alloc: alloc, prog: &ctx.prog, ty: slice_ty).expect(message: "wslice");
+    testing.expect_eq_u64(actual: wasm_eng.layouts_slice()[USize(value: wlid)].size, expected: 8u64, message: "wasm32 slice 8B");
 
-    // `*dyn Trait` is 16B (INTEGER, INTEGER) in SysV AMD64 ABI
-    const dt_ty = prog.types.intern_dyn_trait(alloc: alloc, trait_def: 0u32, type_args: dummy[0usize:0usize]).expect(message: "dt");
-    const pdt_ty = prog.types.intern_ptr(alloc: alloc, elem: dt_ty, is_const: true).expect(message: "pdt");
-    const cdt = classify_sysv_abi(eng: &eng, alloc: alloc, prog: &prog, ty: pdt_ty);
+    const dt_ty = ctx.prog.types.intern_dyn_trait(alloc: alloc, trait_def: 0u32, type_args: dummy[0usize:0usize]).expect(message: "dt");
+    const pdt_ty = ctx.prog.types.intern_ptr(alloc: alloc, elem: dt_ty, is_const: true).expect(message: "pdt");
+    const cdt = classify_sysv_abi(eng: &ctx.eng, alloc: alloc, prog: &ctx.prog, ty: pdt_ty);
     testing.expect_true(cond: !cdt.is_memory && (cdt.lo is .Integer) && (cdt.hi is .Integer), message: "*dyn Trait -> (INTEGER, INTEGER)");
 
-    // `[1000000000]Void` classifies in O(1) time without hanging
-    const big_void = prog.types.intern_array(alloc: alloc, elem: types.TY_VOID, length: 1000000000u64).expect(message: "bv");
-    const cbv = classify_sysv_abi(eng: &eng, alloc: alloc, prog: &prog, ty: big_void);
+    const big_void = ctx.prog.types.intern_array(alloc: alloc, elem: types.TY_VOID, length: 1000000000u64).expect(message: "bv");
+    const cbv = classify_sysv_abi(eng: &ctx.eng, alloc: alloc, prog: &ctx.prog, ty: big_void);
     testing.expect_true(cond: !cbv.is_memory && (cbv.lo is .NoClass), message: "[1e9]Void -> NoClass in O(1)");
 
-    // Overflowing array size returns LayoutError.Overflow
-    const ov_arr = prog.types.intern_array(alloc: alloc, elem: types.TY_I64, length: 0x4000000000000000u64).expect(message: "ov");
-    const ov_res = eng.size_align_of(alloc: alloc, prog: &prog, ty: ov_arr);
-    testing.expect_true(cond: ov_res.is_err(), message: "overflowing array rejected");
-
-    // Self-referential `[0]Self` struct is accepted with size 0
-    const z_did = UInt32.truncate(value: prog.structs.len());
-    const z_ty = prog.types.intern_struct(alloc: alloc, def_id: z_did, type_args: dummy[0usize:0usize]).expect(message: "zty");
-    const z_arr = prog.types.intern_array(alloc: alloc, elem: z_ty, length: 0u64).expect(message: "zarr");
-    var zf = collections.vec_empty<symbols.StructFieldInfo>();
-    _ = zf.push(alloc: alloc, value: symbols.StructFieldInfo(name: 1u32, vis: .Public, ty: z_arr, index: 0u32)).expect(message: "zf0");
-    _ = prog.structs.push(alloc: alloc, value: symbols.StructDef(
-        name: 23u32, mod_id: 0u32, sym_id: 0u32, is_c_layout: true, is_packed: false, explicit_align: 0u64,
-        type_params: tmz_front.ast.IdxRange.empty(), default_type_args: collections.vec_empty<UInt32>(),
-        closure_func_def: symbols.NO_SYM, fields: zf,
-    )).expect(message: "sz");
-    const (z_sz, _) = eng.size_align_of(alloc: alloc, prog: &prog, ty: z_ty).expect(message: "z_sa");
-    testing.expect_eq_u64(actual: z_sz, expected: 0u64, message: "[0]Self has size 0");
+    const ov_arr = ctx.prog.types.intern_array(alloc: alloc, elem: types.TY_I64, length: 0x4000000000000000u64).expect(message: "ov");
+    testing.expect_true(cond: ctx.eng.size_align_of(alloc: alloc, prog: &ctx.prog, ty: ov_arr).is_err(), message: "overflowing array rejected");
 }

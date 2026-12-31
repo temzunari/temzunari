@@ -1,0 +1,1192 @@
+//! `@must_destroy` Linear Resource CFG Typestate Checker (`E0349`–`E0353`) and
+//! 5-Category Lexical `unsafe { ... }` Boundary Isolation (`E0360`, Rust RFC 2585) (`T14`).
+//!
+//! Primary References:
+//!   - Fernando Borretti, Austral Language Specification (Linear Capabilities & Scope Exit).
+//!   - Ralf Jung et al., "RustBelt: Securing the Foundations of the Rust Programming Language",
+//!     ACM POPL 2018 (DOI: 10.1145/3158154).
+//!   - Rust RFC 2585 (`unsafe_op_in_unsafe_fn`: `unsafe function` body is NOT implicitly `unsafe`).
+
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.checker;
+import tmz_sema.checker_traits;
+import tmz_sema.symbols;
+import tmz_sema.types;
+
+function mod_info(chk: *const checker.Checker, mod_id: UInt32): *const symbols.Module {
+    return &chk.prog.modules.as_slice()[USize(value: mod_id)];
+}
+
+function mod_expr(chk: *const checker.Checker, mod_id: UInt32, idx: UInt32): tmz_front.ast.Expr {
+    return mod_info(chk: chk, mod_id: mod_id).ast.exprs.as_slice()[USize(value: idx)];
+}
+
+function mod_ety(chk: *const checker.Checker, mod_id: UInt32, idx: UInt32): UInt32 {
+    return mod_info(chk: chk, mod_id: mod_id).expr_types.get(index: USize(value: idx)).unwrap_or(fallback: types.TY_INVALID);
+}
+
+function mod_esym(chk: *const checker.Checker, mod_id: UInt32, idx: UInt32): UInt32 {
+    return mod_info(chk: chk, mod_id: mod_id).expr_syms.get(index: USize(value: idx)).unwrap_or(fallback: symbols.NO_SYM);
+}
+
+function mod_stmt(chk: *const checker.Checker, mod_id: UInt32, idx: UInt32): tmz_front.ast.Stmt {
+    return mod_info(chk: chk, mod_id: mod_id).ast.stmts.as_slice()[USize(value: idx)];
+}
+
+function mod_pool_idx(chk: *const checker.Checker, mod_id: UInt32, r: tmz_front.ast.IdxRange, off: USize): UInt32 {
+    return mod_info(chk: chk, mod_id: mod_id).ast.idx_pool.as_slice()[USize(value: r.start) + off];
+}
+
+// ============================================================================
+// Part 1: `@must_destroy` Structural Containment (`E0349`) & Linear Type Query
+// ============================================================================
+
+function pool_range_has_linear(prog: *const symbols.Program, r: tmz_front.ast.IdxRange, next_depth: UInt32): Bool {
+    var i = 0usize;
+    for (i < USize(value: r.count)) {
+        if (is_linear_type(prog: prog, ty: prog.types.type_pool.as_slice()[USize(value: r.start) + i], depth: next_depth)) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+/// Returns `true` if values of `ty` own a `@must_destroy` linear resource by value.
+/// Pointers (`*T`, `*const T`, `[*]T`) and slices (`[]T`) are borrows/views, not ownership!
+public function is_linear_type(prog: *const symbols.Program, ty: UInt32, depth: UInt32): Bool {
+    if (ty == types.TY_INVALID || depth > 14u32) { return false; }
+    const nd = depth + 1u32;
+    switch (prog.types.get(id: ty)) {
+        case .Struct(def_id: d, type_args: tar): {
+            return prog.structs.as_slice()[USize(value: d)].is_must_destroy
+                || pool_range_has_linear(prog: prog, r: tar, next_depth: nd);
+        }
+        case .Enum(def_id: d, type_args: tar): {
+            return prog.enums.as_slice()[USize(value: d)].is_must_destroy
+                || pool_range_has_linear(prog: prog, r: tar, next_depth: nd);
+        }
+        case .Distinct(def_id: s, underlying: u, type_args: tar): {
+            return prog.symbols.as_slice()[USize(value: s)].is_must_destroy
+                || is_linear_type(prog: prog, ty: u, depth: nd)
+                || pool_range_has_linear(prog: prog, r: tar, next_depth: nd);
+        }
+        case .Tuple(elems: r): {
+            return pool_range_has_linear(prog: prog, r: r, next_depth: nd);
+        }
+        case .Array(elem: e, length: l): {
+            return l > 0u64 && is_linear_type(prog: prog, ty: e, depth: nd);
+        }
+        default: { return false; }
+    }
+}
+
+function first_linear_field_span(prog: *const symbols.Program, flds: []const symbols.StructFieldInfo): option.Option<tmz_core.source.Span> {
+    var fi = 0usize;
+    for (fi < len(value: flds)) {
+        if (is_linear_type(prog: prog, ty: flds[fi].ty, depth: 0u32)) { return .Some(flds[fi].span); }
+        fi++;
+    }
+    return .None;
+}
+
+function check_enum_must_destroy(chk: *checker.Checker, alloc: mem.Allocator, edi: USize): result.Result<Void, mem.AllocError> {
+    const vs = chk.prog.enum_variants(def_id: UInt32.truncate(value: edi));
+    var vi = 0usize;
+    for (vi < len(value: vs)) {
+        if (first_linear_field_span(prog: &chk.prog, flds: chk.prog.fields_slice(r: vs[vi].fields)).is_some()) {
+            _ = chk.bag.error(alloc: alloc, code: "E0349", span: vs[vi].span, message: "enum containing a `@must_destroy` variant payload must also be annotated `@must_destroy`")?;
+            return .Ok(());
+        }
+        vi++;
+    }
+    return .Ok(());
+}
+
+/// Verifies `E0349`: any `struct`, `enum`, or `distinct` embedding a `@must_destroy` field/payload
+/// must itself be annotated `@must_destroy`.
+public function check_program_must_destroy_containment(chk: *checker.Checker, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+    var sdi = 0usize;
+    for (sdi < chk.prog.structs.len()) {
+        const sd = chk.prog.structs.as_slice()[sdi];
+        if (!sd.is_must_destroy && sd.mod_id != symbols.BUILTIN_MOD) {
+            if let .Some(fspan) = first_linear_field_span(prog: &chk.prog, flds: chk.prog.fields_slice(r: sd.fields)) {
+                _ = chk.bag.error(alloc: alloc, code: "E0349", span: fspan, message: "struct containing a `@must_destroy` field must also be annotated `@must_destroy`")?;
+            }
+        }
+        sdi++;
+    }
+
+    var edi = 0usize;
+    for (edi < chk.prog.enums.len()) {
+        const ed = chk.prog.enums.as_slice()[edi];
+        if (!ed.is_must_destroy && ed.mod_id != symbols.BUILTIN_MOD) {
+            check_enum_must_destroy(chk: chk, alloc: alloc, edi: edi)?;
+        }
+        edi++;
+    }
+
+    var si = 0usize;
+    for (si < chk.prog.symbols.len()) {
+        const sym = chk.prog.symbols.as_slice()[si];
+        if ((sym.kind is .Type) && !sym.is_must_destroy) {
+            if let .Distinct(def_id: d, underlying: u, type_args: _) = chk.prog.types.get(id: sym.ty) {
+                if (d == UInt32.truncate(value: si) && is_linear_type(prog: &chk.prog, ty: u, depth: 0u32)) {
+                    _ = chk.bag.error(alloc: alloc, code: "E0349", span: sym.span, message: "distinct type wrapping a `@must_destroy` underlying type must also be annotated `@must_destroy`")?;
+                }
+            }
+        }
+        si++;
+    }
+    return .Ok(());
+}
+
+// ============================================================================
+// Part 2: Forward Path-Sensitive `@must_destroy` CFG Typestate (`E0350`–`E0353`)
+// ============================================================================
+
+type LinearState enum {
+    Uninit,
+    Live,
+    ReservedDefer,
+    ReservedErrDefer,
+    Consumed,
+}
+
+implement LinearState {
+    function eq(self: Self, other: Self): Bool {
+        return switch (self) {
+            case .Uninit: other is .Uninit
+            case .Live: other is .Live
+            case .ReservedDefer: other is .ReservedDefer
+            case .ReservedErrDefer: other is .ReservedErrDefer
+            case .Consumed: other is .Consumed
+        };
+    }
+
+    function needs_normal_cleanup(self: Self): Bool {
+        return (self is .Live) || (self is .ReservedErrDefer);
+    }
+
+    function needs_error_cleanup(self: Self): Bool {
+        return self is .Live;
+    }
+}
+
+type LinearVar struct {
+    sym_id: UInt32
+    name: UInt32
+    scope_depth: UInt16
+    loop_depth: UInt16
+    span: tmz_core.source.Span
+    state: LinearState
+    flagged: Bool
+}
+
+type LinearCtx struct {
+    chk: *checker.Checker
+    alloc: mem.Allocator
+    mod_id: UInt32
+    scope_depth: UInt16
+    loop_depth: UInt16
+    defer_mode: UInt8 // 0 = normal, 1 = defer, 2 = errdefer
+    vars: collections.Vec<LinearVar>
+}
+
+function format_named_linear_msg(
+    lc: *const LinearCtx,
+    prefix: []const Byte,
+    name_id: UInt32,
+    suffix: []const Byte,
+): result.Result<collections.String, mem.AllocError> {
+    var msg = collections.String.from_bytes(alloc: lc.alloc, bytes: prefix)?;
+    errdefer msg.deinit(alloc: lc.alloc);
+    _ = msg.push_str(alloc: lc.alloc, text: lc.chk.interner.get(id: name_id))?;
+    _ = msg.push_str(alloc: lc.alloc, text: suffix)?;
+    return .Ok(msg);
+}
+
+function consume_transition(defer_mode: UInt8, st: LinearState): (Bool, LinearState, []const Byte) {
+    if (defer_mode == 1u8) {
+        const bad = (st is .Consumed) || (st is .ReservedDefer);
+        return (bad, .ReservedDefer, "`@must_destroy` value is already consumed or scheduled in `defer`");
+    }
+    if (defer_mode == 2u8) {
+        const bad = (st is .Consumed) || (st is .ReservedDefer) || (st is .ReservedErrDefer);
+        return (bad, .ReservedErrDefer, "`@must_destroy` value is already consumed or scheduled in `defer`/`errdefer`");
+    }
+    const bad = (st is .Consumed) || (st is .ReservedDefer) || (st is .Uninit);
+    return (bad, .Consumed, "`@must_destroy` value used or consumed after already being consumed");
+}
+
+implement LinearCtx {
+    function find_idx(self: *const Self, sym_id: UInt32): option.Option<USize> {
+        const vs = self.vars.as_slice();
+        var i = len(value: vs);
+        for (i > 0usize) {
+            i--;
+            if (vs[i].sym_id == sym_id) { return .Some(i); }
+        }
+        return .None;
+    }
+
+    function add_var(self: *Self, sym_id: UInt32, name: UInt32, span: tmz_core.source.Span, init_live: Bool): result.Result<Void, mem.AllocError> {
+        _ = self.vars.push(alloc: self.alloc, value: LinearVar(
+            sym_id: sym_id, name: name, scope_depth: self.scope_depth, loop_depth: self.loop_depth,
+            span: span, state: if (init_live) { LinearState.Live } else { LinearState.Uninit }, flagged: false,
+        ))?;
+        return .Ok(());
+    }
+
+    function mark_flagged(self: *Self, idx: USize) {
+        if let .Some(p) = self.vars.get_mut_ptr(index: idx) { p.flagged = true; }
+    }
+
+    function flag_e0350(self: *Self, idx: USize, already_flagged: Bool, span: tmz_core.source.Span, msg: []const Byte): result.Result<Void, mem.AllocError> {
+        if (!already_flagged) {
+            _ = self.chk.bag.error(alloc: self.alloc, code: "E0350", span: span, message: msg)?;
+        }
+        self.mark_flagged(idx: idx);
+        return .Ok(());
+    }
+
+    function consume_sym(self: *Self, sym_id: UInt32, use_span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+        if let .Some(idx) = self.find_idx(sym_id: sym_id) {
+            const lv = self.vars.as_slice()[idx];
+            const (bad, nxt, err_msg) = consume_transition(defer_mode: self.defer_mode, st: lv.state);
+            if (bad) {
+                return self.flag_e0350(idx: idx, already_flagged: lv.flagged, span: use_span, msg: err_msg);
+            }
+            if let .Some(p) = self.vars.get_mut_ptr(index: idx) { p.state = nxt; }
+        }
+        return .Ok(());
+    }
+
+    function borrow_sym(self: *Self, sym_id: UInt32, use_span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+        if let .Some(idx) = self.find_idx(sym_id: sym_id) {
+            const lv = self.vars.as_slice()[idx];
+            if ((lv.state is .Consumed) || (lv.state is .Uninit)) {
+                return self.flag_e0350(idx: idx, already_flagged: lv.flagged, span: use_span, msg: "cannot access `@must_destroy` value after it has been consumed");
+            }
+        }
+        return .Ok(());
+    }
+
+    function check_exit_leaks(self: *Self, is_try: Bool, min_depth: UInt16, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+        var i = 0usize;
+        for (i < self.vars.len()) {
+            const lv = self.vars.as_slice()[i];
+            const hit = if (is_try) { lv.state.needs_error_cleanup() } else { lv.scope_depth >= min_depth && lv.state.needs_normal_cleanup() };
+            if (!lv.flagged && hit) {
+                const sfx = if (is_try) {
+                    "` is leaked on `?` early error return (use `defer` or `errdefer`)"
+                } else {
+                    "` leaves scope without being consumed"
+                };
+                var msg = format_named_linear_msg(lc: self, prefix: "`@must_destroy` linear value `", name_id: lv.name, suffix: sfx)?;
+                defer msg.deinit(alloc: self.alloc);
+                const didx = self.chk.bag.error(alloc: self.alloc, code: "E0351", span: span, message: msg.as_bytes())?;
+                if (!is_try && lv.span.is_valid()) {
+                    self.chk.bag.add_label(alloc: self.alloc, diag_idx: didx, span: lv.span, message: "linear resource bound here", is_primary: false)?;
+                }
+                self.mark_flagged(idx: i);
+            }
+            i++;
+        }
+        return .Ok(());
+    }
+
+    function check_normal_exit_from_depth(self: *Self, min_depth: UInt16, exit_span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+        return self.check_exit_leaks(is_try: false, min_depth: min_depth, span: exit_span);
+    }
+
+    function check_try_error_exit(self: *Self, try_span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+        return self.check_exit_leaks(is_try: true, min_depth: 0u16, span: try_span);
+    }
+}
+
+function is_destructor_method_name(nm: []const Byte): Bool {
+    return nm == "deinit" || nm == "destroy" || nm == "close" || nm == "release";
+}
+
+function run_scoped_pat_stmt(
+    lc: *LinearCtx,
+    has_scope: Bool,
+    in_loop: Bool,
+    pat: UInt32,
+    body_s: UInt32,
+    tail_consumed: Bool,
+    span: tmz_core.source.Span,
+): result.Result<Bool, mem.AllocError> {
+    const mark = lc.vars.len();
+    if (has_scope) {
+        lc.scope_depth++;
+        bind_linear_pat_vars(lc: lc, pat_idx: pat)?;
+    }
+    if (in_loop) { lc.loop_depth++; }
+    const d = check_linear_stmt(lc: lc, stmt_idx: body_s, tail_consumed: tail_consumed)?;
+    if (in_loop) { lc.loop_depth--; }
+    if (has_scope) {
+        if (!d) { lc.check_normal_exit_from_depth(min_depth: lc.scope_depth, exit_span: span)?; }
+        lc.scope_depth--;
+        lc.vars.truncate(new_len: mark);
+    }
+    return .Ok(d);
+}
+
+function check_linear_if_common(
+    lc: *LinearCtx,
+    is_stmt: Bool,
+    pat: UInt32,
+    c: UInt32,
+    tb: UInt32,
+    else_idx: UInt32,
+    tail_consumed: Bool,
+    span: tmz_core.source.Span,
+): result.Result<Bool, mem.AllocError> {
+    check_linear_expr(lc: lc, expr_idx: c, consumed_by_parent: pat != tmz_front.ast.NO_IDX)?;
+    var snap = clone_lvars(lc: lc)?;
+    defer snap.deinit(alloc: lc.alloc);
+    const td = run_scoped_pat_stmt(lc: lc, has_scope: is_stmt, in_loop: false, pat: pat, body_s: tb, tail_consumed: tail_consumed, span: span)?;
+    var after_t = clone_lvars(lc: lc)?;
+    defer after_t.deinit(alloc: lc.alloc);
+
+    restore_lvars(lc: lc, snap: snap.as_slice());
+    var ed = false;
+    if (is_stmt) {
+        if (else_idx != tmz_front.ast.NO_IDX) { ed = check_linear_stmt(lc: lc, stmt_idx: else_idx, tail_consumed: false)?; }
+    } else {
+        check_linear_expr(lc: lc, expr_idx: else_idx, consumed_by_parent: tail_consumed)?;
+    }
+    if (!td && !ed) {
+        merge_branch_lvars(lc: lc, a: after_t.as_slice(), b: lc.vars.as_slice(), span: span)?;
+    } else if (!td && ed) {
+        restore_lvars(lc: lc, snap: after_t.as_slice());
+    }
+    return .Ok(td && ed);
+}
+
+function check_linear_expr_range(lc: *LinearCtx, er: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < USize(value: er.count)) {
+        check_linear_expr(lc: lc, expr_idx: mod_pool_idx(chk: lc.chk, mod_id: lc.mod_id, r: er, off: i), consumed_by_parent: true)?;
+        i++;
+    }
+    return .Ok(());
+}
+
+function check_linear_expr(lc: *LinearCtx, expr_idx: UInt32, consumed_by_parent: Bool): result.Result<Void, mem.AllocError> {
+    if (expr_idx == tmz_front.ast.NO_IDX || USize(value: expr_idx) >= mod_info(chk: lc.chk, mod_id: lc.mod_id).ast.exprs.len()) { return .Ok(()); }
+    const ety = mod_ety(chk: lc.chk, mod_id: lc.mod_id, idx: expr_idx);
+    const ex = mod_expr(chk: lc.chk, mod_id: lc.mod_id, idx: expr_idx);
+    switch (ex.kind) {
+        case .Paren(inner: sub): {
+            return check_linear_expr(lc: lc, expr_idx: sub, consumed_by_parent: consumed_by_parent);
+        }
+        case .Ident(_): {
+            const sid = mod_esym(chk: lc.chk, mod_id: lc.mod_id, idx: expr_idx);
+            if (sid != symbols.NO_SYM) {
+                if (consumed_by_parent && is_linear_type(prog: &lc.chk.prog, ty: ety, depth: 0u32)) {
+                    lc.consume_sym(sym_id: sid, use_span: ex.span)?;
+                } else {
+                    lc.borrow_sym(sym_id: sid, use_span: ex.span)?;
+                }
+            }
+            return .Ok(());
+        }
+        case .Unary(op: uop, operand: sub): {
+            return check_linear_expr(lc: lc, expr_idx: sub, consumed_by_parent: !(uop is .AddrOf) && consumed_by_parent);
+        }
+        case .Deref(operand: b), .Selector(base: b, member: _, tuple_idx: _): {
+            return check_linear_expr(lc: lc, expr_idx: b, consumed_by_parent: false);
+        }
+        case .Index(base: l, index: r), .Binary(op: _, left: l, right: r): {
+            check_linear_expr(lc: lc, expr_idx: l, consumed_by_parent: false)?;
+            return check_linear_expr(lc: lc, expr_idx: r, consumed_by_parent: false);
+        }
+        case .Slice(base: b, low: lo, high: hi): {
+            check_linear_expr(lc: lc, expr_idx: b, consumed_by_parent: false)?;
+            check_linear_expr(lc: lc, expr_idx: lo, consumed_by_parent: false)?;
+            return check_linear_expr(lc: lc, expr_idx: hi, consumed_by_parent: false);
+        }
+        case .Tuple(elems: er), .ArrayLit(arr_ty: _, elems: er): {
+            return check_linear_expr_range(lc: lc, er: er);
+        }
+        case .Try(operand: sub): {
+            check_linear_expr(lc: lc, expr_idx: sub, consumed_by_parent: true)?;
+            lc.check_try_error_exit(try_span: ex.span)?;
+            if (!consumed_by_parent && is_linear_type(prog: &lc.chk.prog, ty: ety, depth: 0u32)) {
+                _ = lc.chk.bag.error(alloc: lc.alloc, code: "E0351", span: ex.span, message: "unconsumed `@must_destroy` temporary value")?;
+            }
+            return .Ok(());
+        }
+        case .Call(callee: c_idx, type_args: _, args: args_r): {
+            check_linear_call(lc: lc, expr_idx: expr_idx, callee_idx: c_idx, args_r: args_r)?;
+            if (!consumed_by_parent && is_linear_type(prog: &lc.chk.prog, ty: ety, depth: 0u32)) {
+                _ = lc.chk.bag.error(alloc: lc.alloc, code: "E0351", span: ex.span, message: "`@must_destroy` return value cannot be dropped without consumption")?;
+            }
+            return .Ok(());
+        }
+        case .IfExpr(pat: pat, cond: c, then_blk: tb, else_expr: ee): {
+            _ = check_linear_if_common(lc: lc, is_stmt: false, pat: pat, c: c, tb: tb, else_idx: ee, tail_consumed: consumed_by_parent, span: ex.span)?;
+            return .Ok(());
+        }
+        case .LabeledBlock(label: _, body: bs): {
+            _ = check_linear_stmt(lc: lc, stmt_idx: bs, tail_consumed: consumed_by_parent)?;
+            return .Ok(());
+        }
+        default: { return .Ok(()); }
+    }
+}
+
+function method_consumes_receiver(lc: *const LinearCtx, expr_idx: UInt32, mname: UInt32): Bool {
+    if (is_destructor_method_name(nm: lc.chk.interner.get(id: mname))) { return true; }
+    if let .Some(cinfo) = mod_info(chk: lc.chk, mod_id: lc.mod_id).call_infos.get(key: expr_idx) {
+        if ((cinfo.kind is .Method) && cinfo.func_def_id != symbols.NO_SYM) {
+            const fps = lc.chk.prog.func_params(def_id: cinfo.func_def_id);
+            if (len(value: fps) > 0usize && lc.chk.interner.get(id: fps[0usize].name) == "self") {
+                return !(lc.chk.prog.types.get(id: fps[0usize].ty) is .Pointer(_, _));
+            }
+        }
+    }
+    return false;
+}
+
+function check_linear_call(lc: *LinearCtx, expr_idx: UInt32, callee_idx: UInt32, args_r: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+    const ce = mod_expr(chk: lc.chk, mod_id: lc.mod_id, idx: callee_idx);
+    if let .Selector(base: recv_idx, member: mname, tuple_idx: _) = ce.kind {
+        const rty = mod_ety(chk: lc.chk, mod_id: lc.mod_id, idx: recv_idx);
+        const deref_rty = switch (lc.chk.prog.types.get(id: rty)) {
+            case .Pointer(elem: e, is_const: _): e
+            default: rty
+        };
+        if (method_consumes_receiver(lc: lc, expr_idx: expr_idx, mname: mname) && is_linear_type(prog: &lc.chk.prog, ty: deref_rty, depth: 0u32)) {
+            const rsym = mod_esym(chk: lc.chk, mod_id: lc.mod_id, idx: recv_idx);
+            if (rsym != symbols.NO_SYM) {
+                lc.consume_sym(sym_id: rsym, use_span: ce.span)?;
+            } else {
+                check_linear_expr(lc: lc, expr_idx: recv_idx, consumed_by_parent: true)?;
+            }
+        } else {
+            check_linear_expr(lc: lc, expr_idx: recv_idx, consumed_by_parent: false)?;
+        }
+    } else {
+        check_linear_expr(lc: lc, expr_idx: callee_idx, consumed_by_parent: false)?;
+    }
+
+    var ai = 0usize;
+    for (ai < USize(value: args_r.count)) {
+        const a_val = mod_info(chk: lc.chk, mod_id: lc.mod_id).ast.args.as_slice()[USize(value: args_r.start) + ai].value;
+        const aty = mod_ety(chk: lc.chk, mod_id: lc.mod_id, idx: a_val);
+        check_linear_expr(lc: lc, expr_idx: a_val, consumed_by_parent: is_linear_type(prog: &lc.chk.prog, ty: aty, depth: 0u32))?;
+        ai++;
+    }
+    return .Ok(());
+}
+
+function bind_linear_pat_vars(lc: *LinearCtx, pat_idx: UInt32): result.Result<Void, mem.AllocError> {
+    if (pat_idx == tmz_front.ast.NO_IDX) { return .Ok(()); }
+    const pat = mod_info(chk: lc.chk, mod_id: lc.mod_id).ast.pats.as_slice()[USize(value: pat_idx)];
+    switch (pat.kind) {
+        case .Ident(name: nm): {
+            if (lc.chk.interner.get(id: nm) == "_") { return .Ok(()); }
+            if let .Some(psym) = mod_info(chk: lc.chk, mod_id: lc.mod_id).pat_syms.get(key: pat_idx) {
+                const s = lc.chk.prog.symbols.as_slice()[USize(value: psym)];
+                if (is_linear_type(prog: &lc.chk.prog, ty: s.ty, depth: 0u32)) {
+                    lc.add_var(sym_id: psym, name: nm, span: pat.span, init_live: true)?;
+                }
+            }
+        }
+        case .Tuple(elems: r), .Slice(elems: r, rest_pos: _, rest_name: _): {
+            var i = 0usize;
+            for (i < USize(value: r.count)) {
+                bind_linear_pat_vars(lc: lc, pat_idx: mod_pool_idx(chk: lc.chk, mod_id: lc.mod_id, r: r, off: i))?;
+                i++;
+            }
+        }
+        case .Variant(path: _, type_args: _, leading_dot: _, args: vargs): {
+            var i = 0usize;
+            for (i < USize(value: vargs.count)) {
+                bind_linear_pat_vars(lc: lc, pat_idx: mod_info(chk: lc.chk, mod_id: lc.mod_id).ast.vpat_args.as_slice()[USize(value: vargs.start) + i].pat)?;
+                i++;
+            }
+        }
+        default: {}
+    }
+    return .Ok(());
+}
+
+function clone_lvars(lc: *const LinearCtx): result.Result<collections.Vec<LinearVar>, mem.AllocError> {
+    var out = collections.vec_empty<LinearVar>();
+    _ = out.extend_from_slice(alloc: lc.alloc, slice: lc.vars.as_slice())?;
+    return .Ok(out);
+}
+
+function restore_lvars(lc: *LinearCtx, snap: []const LinearVar) {
+    lc.vars.clear();
+    var i = 0usize;
+    for (i < len(value: snap)) { _ = lc.vars.push(alloc: lc.alloc, value: snap[i]); i++; }
+}
+
+function merge_branch_lvars(lc: *LinearCtx, a: []const LinearVar, b: []const LinearVar, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    const n = if (len(value: a) < len(value: b)) { len(value: a) } else { len(value: b) };
+    lc.vars.clear();
+    var i = 0usize;
+    for (i < n) {
+        var merged = a[i];
+        if (!a[i].state.eq(other: b[i].state) && !a[i].flagged && !b[i].flagged) {
+            var msg = format_named_linear_msg(
+                lc: lc, prefix: "`@must_destroy` linear value `", name_id: a[i].name,
+                suffix: "` is consumed in one branch but left live in another",
+            )?;
+            defer msg.deinit(alloc: lc.alloc);
+            _ = lc.chk.bag.error(alloc: lc.alloc, code: "E0352", span: span, message: msg.as_bytes())?;
+            merged.flagged = true;
+            merged.state = .Consumed;
+        } else if (b[i].flagged) {
+            merged.flagged = true;
+        }
+        _ = lc.vars.push(alloc: lc.alloc, value: merged)?;
+        i++;
+    }
+    return .Ok(());
+}
+
+function check_linear_block_stmt(
+    lc: *LinearCtx,
+    sr: tmz_front.ast.IdxRange,
+    span: tmz_core.source.Span,
+    tail_consumed: Bool,
+): result.Result<Bool, mem.AllocError> {
+    const mark = lc.vars.len();
+    lc.scope_depth++;
+    const cur_d = lc.scope_depth;
+    var diverged = false;
+    var i = 0usize;
+    for (i < USize(value: sr.count)) {
+        const sid = mod_pool_idx(chk: lc.chk, mod_id: lc.mod_id, r: sr, off: i);
+        const is_last = (i + 1usize) == USize(value: sr.count);
+        if (check_linear_stmt(lc: lc, stmt_idx: sid, tail_consumed: is_last && tail_consumed)?) { diverged = true; }
+        i++;
+    }
+    if (!diverged) { lc.check_normal_exit_from_depth(min_depth: cur_d, exit_span: span)?; }
+    lc.scope_depth--;
+    lc.vars.truncate(new_len: mark);
+    return .Ok(diverged);
+}
+
+function check_linear_decl_stmt(
+    lc: *LinearCtx,
+    stmt_idx: UInt32,
+    name: UInt32,
+    pat_idx: UInt32,
+    init_idx: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Bool, mem.AllocError> {
+    const is_wild = (pat_idx == tmz_front.ast.NO_IDX && lc.chk.interner.get(id: name) == "_")
+        || (pat_idx != tmz_front.ast.NO_IDX && (mod_info(chk: lc.chk, mod_id: lc.mod_id).ast.pats.as_slice()[USize(value: pat_idx)].kind is .Wildcard));
+    if (init_idx != tmz_front.ast.NO_IDX) {
+        const ity = mod_ety(chk: lc.chk, mod_id: lc.mod_id, idx: init_idx);
+        check_linear_expr(lc: lc, expr_idx: init_idx, consumed_by_parent: true)?;
+        if (is_wild && is_linear_type(prog: &lc.chk.prog, ty: ity, depth: 0u32)) {
+            _ = lc.chk.bag.error(alloc: lc.alloc, code: "E0351", span: span, message: "`@must_destroy` linear value cannot be discarded with `_`")?;
+            return .Ok(false);
+        }
+    }
+    if (pat_idx != tmz_front.ast.NO_IDX) {
+        bind_linear_pat_vars(lc: lc, pat_idx: pat_idx)?;
+    } else if let .Some(bsym) = mod_info(chk: lc.chk, mod_id: lc.mod_id).stmt_syms.get(key: stmt_idx) {
+        const bty = lc.chk.prog.symbols.as_slice()[USize(value: bsym)].ty;
+        if (lc.chk.interner.get(id: name) != "_" && is_linear_type(prog: &lc.chk.prog, ty: bty, depth: 0u32)) {
+            lc.add_var(sym_id: bsym, name: name, span: span, init_live: init_idx != tmz_front.ast.NO_IDX)?;
+        }
+    }
+    return .Ok(false);
+}
+
+function check_linear_assign_stmt(lc: *LinearCtx, tgt: UInt32, val: UInt32, span: tmz_core.source.Span): result.Result<Bool, mem.AllocError> {
+    const vty = mod_ety(chk: lc.chk, mod_id: lc.mod_id, idx: val);
+    if let .Ident(name: tnm) = mod_expr(chk: lc.chk, mod_id: lc.mod_id, idx: tgt).kind {
+        if (lc.chk.interner.get(id: tnm) == "_") {
+            check_linear_expr(lc: lc, expr_idx: val, consumed_by_parent: true)?;
+            if (is_linear_type(prog: &lc.chk.prog, ty: vty, depth: 0u32)) {
+                _ = lc.chk.bag.error(alloc: lc.alloc, code: "E0351", span: span, message: "`@must_destroy` linear value cannot be discarded with `_ = ...;`")?;
+            }
+            return .Ok(false);
+        }
+        check_linear_expr(lc: lc, expr_idx: val, consumed_by_parent: true)?;
+        if let .Some(idx) = lc.find_idx(sym_id: mod_esym(chk: lc.chk, mod_id: lc.mod_id, idx: tgt)) {
+            const lv = lc.vars.as_slice()[idx];
+            if (!(lv.state is .Consumed) && !(lv.state is .Uninit)) {
+                lc.flag_e0350(idx: idx, already_flagged: lv.flagged, span: span, msg: "cannot overwrite live `@must_destroy` variable before consuming its previous value")?;
+            } else if let .Some(p) = lc.vars.get_mut_ptr(index: idx) {
+                p.state = .Live;
+            }
+            return .Ok(false);
+        }
+    }
+    check_linear_expr(lc: lc, expr_idx: tgt, consumed_by_parent: false)?;
+    check_linear_expr(lc: lc, expr_idx: val, consumed_by_parent: is_linear_type(prog: &lc.chk.prog, ty: vty, depth: 0u32))?;
+    return .Ok(false);
+}
+
+function check_linear_loop_jump(lc: *LinearCtx, span: tmz_core.source.Span, msg: []const Byte): result.Result<Bool, mem.AllocError> {
+    var k = 0usize;
+    for (k < lc.vars.len()) {
+        const lv = lc.vars.as_slice()[k];
+        if (lv.loop_depth == lc.loop_depth && lv.scope_depth >= 1u16 && !lv.flagged && lv.state.needs_normal_cleanup()) {
+            _ = lc.chk.bag.error(alloc: lc.alloc, code: "E0351", span: span, message: msg)?;
+            lc.mark_flagged(idx: k);
+        }
+        k++;
+    }
+    return .Ok(true);
+}
+
+function eval_linear_switch_arm(lc: *LinearCtx, arm: tmz_front.ast.SwitchCase): result.Result<Bool, mem.AllocError> {
+    const mark_a = lc.vars.len();
+    lc.scope_depth++;
+    if (arm.pats.count >= 1u32) {
+        bind_linear_pat_vars(lc: lc, pat_idx: mod_pool_idx(chk: lc.chk, mod_id: lc.mod_id, r: arm.pats, off: 0usize))?;
+    }
+    check_linear_expr(lc: lc, expr_idx: arm.guard, consumed_by_parent: false)?;
+    var arm_div = false;
+    var si = 0usize;
+    for (si < USize(value: arm.body_stmts.count)) {
+        if (check_linear_stmt(lc: lc, stmt_idx: mod_pool_idx(chk: lc.chk, mod_id: lc.mod_id, r: arm.body_stmts, off: si), tail_consumed: false)?) {
+            arm_div = true;
+        }
+        si++;
+    }
+    if (!arm_div) { lc.check_normal_exit_from_depth(min_depth: lc.scope_depth, exit_span: arm.span)?; }
+    lc.scope_depth--;
+    lc.vars.truncate(new_len: mark_a);
+    return .Ok(arm_div);
+}
+
+function check_linear_switch_stmt(lc: *LinearCtx, tgt: UInt32, cr: tmz_front.ast.IdxRange): result.Result<Bool, mem.AllocError> {
+    const tty = mod_ety(chk: lc.chk, mod_id: lc.mod_id, idx: tgt);
+    check_linear_expr(lc: lc, expr_idx: tgt, consumed_by_parent: is_linear_type(prog: &lc.chk.prog, ty: tty, depth: 0u32))?;
+    var snap = clone_lvars(lc: lc)?;
+    defer snap.deinit(alloc: lc.alloc);
+    var joined = collections.vec_empty<LinearVar>();
+    defer joined.deinit(alloc: lc.alloc);
+    var has_live_arm = false;
+    var all_div = cr.count > 0u32;
+    var ci = 0usize;
+    for (ci < USize(value: cr.count)) {
+        restore_lvars(lc: lc, snap: snap.as_slice());
+        const arm = mod_info(chk: lc.chk, mod_id: lc.mod_id).ast.cases.as_slice()[USize(value: cr.start) + ci];
+        if (!eval_linear_switch_arm(lc: lc, arm: arm)?) {
+            all_div = false;
+            if (has_live_arm) {
+                merge_branch_lvars(lc: lc, a: joined.as_slice(), b: lc.vars.as_slice(), span: arm.span)?;
+            }
+            joined.clear();
+            _ = joined.extend_from_slice(alloc: lc.alloc, slice: lc.vars.as_slice())?;
+            has_live_arm = true;
+        }
+        ci++;
+    }
+    if (has_live_arm) { restore_lvars(lc: lc, snap: joined.as_slice()); }
+    return .Ok(all_div);
+}
+
+function finish_loop_backedge(lc: *LinearCtx, bd: Bool, entry: []const LinearVar, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    if (!bd) {
+        return verify_loop_backedge_lvars(lc: lc, entry: entry, span: span);
+    }
+    restore_lvars(lc: lc, snap: entry);
+    return .Ok(());
+}
+
+function check_linear_for_stmt(
+    lc: *LinearCtx,
+    init_s: UInt32,
+    cond_e: UInt32,
+    post_s: UInt32,
+    body_s: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Bool, mem.AllocError> {
+    const mark = lc.vars.len();
+    lc.scope_depth++;
+    _ = check_linear_stmt(lc: lc, stmt_idx: init_s, tail_consumed: false)?;
+    check_linear_expr(lc: lc, expr_idx: cond_e, consumed_by_parent: false)?;
+    var entry_snap = clone_lvars(lc: lc)?;
+    defer entry_snap.deinit(alloc: lc.alloc);
+    lc.loop_depth++;
+    const bd = check_linear_stmt(lc: lc, stmt_idx: body_s, tail_consumed: false)?;
+    _ = check_linear_stmt(lc: lc, stmt_idx: post_s, tail_consumed: false)?;
+    lc.loop_depth--;
+    finish_loop_backedge(lc: lc, bd: bd, entry: entry_snap.as_slice(), span: span)?;
+    lc.check_normal_exit_from_depth(min_depth: lc.scope_depth, exit_span: span)?;
+    lc.scope_depth--;
+    lc.vars.truncate(new_len: mark);
+    return .Ok(false);
+}
+
+function check_linear_while_or_forin(
+    lc: *LinearCtx,
+    pat: UInt32,
+    head_expr: UInt32,
+    body_s: UInt32,
+    has_pat_scope: Bool,
+    span: tmz_core.source.Span,
+): result.Result<Bool, mem.AllocError> {
+    check_linear_expr(lc: lc, expr_idx: head_expr, consumed_by_parent: false)?;
+    var entry_snap = clone_lvars(lc: lc)?;
+    defer entry_snap.deinit(alloc: lc.alloc);
+    const bd = run_scoped_pat_stmt(lc: lc, has_scope: has_pat_scope, in_loop: true, pat: pat, body_s: body_s, tail_consumed: false, span: span)?;
+    finish_loop_backedge(lc: lc, bd: bd, entry: entry_snap.as_slice(), span: span)?;
+    return .Ok(false);
+}
+
+function check_linear_stmt(lc: *LinearCtx, stmt_idx: UInt32, tail_consumed: Bool): result.Result<Bool, mem.AllocError> {
+    if (stmt_idx == tmz_front.ast.NO_IDX || USize(value: stmt_idx) >= mod_info(chk: lc.chk, mod_id: lc.mod_id).ast.stmts.len()) { return .Ok(false); }
+    const st = mod_stmt(chk: lc.chk, mod_id: lc.mod_id, idx: stmt_idx);
+    switch (st.kind) {
+        case .Block(stmts: sr): {
+            return check_linear_block_stmt(lc: lc, sr: sr, span: st.span, tail_consumed: tail_consumed);
+        }
+        case .VarDecl(name: name, pat: pat_idx, ty: _, init: init_idx, is_meta: _),
+             .ConstDecl(name: name, pat: pat_idx, ty: _, init: init_idx, is_meta: _): {
+            return check_linear_decl_stmt(lc: lc, stmt_idx: stmt_idx, name: name, pat_idx: pat_idx, init_idx: init_idx, span: st.span);
+        }
+        case .Assign(op: _, target: tgt, value: val): {
+            return check_linear_assign_stmt(lc: lc, tgt: tgt, val: val, span: st.span);
+        }
+        case .Return(value: val): {
+            check_linear_expr(lc: lc, expr_idx: val, consumed_by_parent: true)?;
+            lc.check_normal_exit_from_depth(min_depth: 0u16, exit_span: st.span)?;
+            return .Ok(true);
+        }
+        case .Break(label: _, explicit_label: _, value: val): {
+            check_linear_expr(lc: lc, expr_idx: val, consumed_by_parent: true)?;
+            return check_linear_loop_jump(lc: lc, span: st.span, msg: "`@must_destroy` value declared in loop is not consumed before `break`");
+        }
+        case .Continue(label: _): {
+            return check_linear_loop_jump(lc: lc, span: st.span, msg: "`@must_destroy` value declared in loop is not consumed before `continue`");
+        }
+        case .Defer(is_err: is_err, body: b): {
+            const prev_dm = lc.defer_mode;
+            lc.defer_mode = if (is_err) { 2u8 } else { 1u8 };
+            _ = check_linear_stmt(lc: lc, stmt_idx: b, tail_consumed: false)?;
+            lc.defer_mode = prev_dm;
+            return .Ok(false);
+        }
+        case .If(pat: pat, cond: c, then_blk: tb, else_stmt: es): {
+            return check_linear_if_common(lc: lc, is_stmt: true, pat: pat, c: c, tb: tb, else_idx: es, tail_consumed: false, span: st.span);
+        }
+        case .Switch(target: tgt, cases: cr): {
+            return check_linear_switch_stmt(lc: lc, tgt: tgt, cr: cr);
+        }
+        case .For(label: _, init: init_s, cond: cond_e, post: post_s, body: body_s): {
+            return check_linear_for_stmt(lc: lc, init_s: init_s, cond_e: cond_e, post_s: post_s, body_s: body_s, span: st.span);
+        }
+        case .ForIn(label: _, var_name: _, iter: iter_e, body: body_s): {
+            return check_linear_while_or_forin(lc: lc, pat: tmz_front.ast.NO_IDX, head_expr: iter_e, body_s: body_s, has_pat_scope: false, span: st.span);
+        }
+        case .WhileLet(label: _, pat: pat, expr: e, body: body_s): {
+            return check_linear_while_or_forin(lc: lc, pat: pat, head_expr: e, body_s: body_s, has_pat_scope: true, span: st.span);
+        }
+        case .ExprStmt(expr: e): {
+            check_linear_expr(lc: lc, expr_idx: e, consumed_by_parent: tail_consumed)?;
+            return .Ok(false);
+        }
+        default: { return .Ok(false); }
+    }
+}
+
+function verify_loop_backedge_lvars(lc: *LinearCtx, entry: []const LinearVar, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < len(value: entry) && i < lc.vars.len()) {
+        const before = entry[i];
+        const after = lc.vars.as_slice()[i];
+        if (before.state.needs_normal_cleanup() && (after.state is .Consumed) && !after.flagged) {
+            var msg = format_named_linear_msg(
+                lc: lc, prefix: "outer `@must_destroy` variable `", name_id: before.name,
+                suffix: "` is consumed inside loop without being re-initialized",
+            )?;
+            defer msg.deinit(alloc: lc.alloc);
+            _ = lc.chk.bag.error(alloc: lc.alloc, code: "E0353", span: span, message: msg.as_bytes())?;
+            lc.mark_flagged(idx: i);
+        }
+        i++;
+    }
+    return .Ok(());
+}
+
+function func_ast_body(chk: *const checker.Checker, fdef_id: UInt32): (UInt32, UInt32, tmz_core.source.Span) {
+    const fd = chk.prog.funcs.as_slice()[USize(value: fdef_id)];
+    if (fd.ast_decl_idx != tmz_front.ast.NO_IDX && (fd.ast_decl_idx & 0x80000000u32) == 0u32) {
+        const m = fd.mod_id;
+        if (USize(value: m) < chk.prog.modules.len() && chk.prog.modules.as_slice()[USize(value: m)].has_ast) {
+            const decl = chk.prog.modules.as_slice()[USize(value: m)].ast.decls.as_slice()[USize(value: fd.ast_decl_idx)];
+            if let .Function(vis: _, is_const: _, extern_abi: _, is_variadic: _, name: _, type_params: _, params: _, ret_type: _, where_preds: _, body: b) = decl.kind {
+                return (m, b, decl.span);
+            }
+        }
+    }
+    return (symbols.NO_MOD, tmz_front.ast.NO_IDX, tmz_core.source.Span.empty());
+}
+
+function find_linear_param_sym(chk: *const checker.Checker, mod_id: UInt32, pi: USize, pinfo: symbols.ParamInfo): UInt32 {
+    var si = chk.prog.symbols.len();
+    for (si > 0usize) {
+        si--;
+        const s = chk.prog.symbols.as_slice()[si];
+        if ((s.kind is .Param) && s.mod_id == mod_id && s.def_id == UInt32.truncate(value: pi) && s.name == pinfo.name && s.span.start() == pinfo.span.start()) {
+            return UInt32.truncate(value: si);
+        }
+    }
+    return symbols.NO_SYM;
+}
+
+function check_one_func_linear(chk: *checker.Checker, alloc: mem.Allocator, fdef_id: UInt32): result.Result<Void, mem.AllocError> {
+    const (mod_id, body_s, decl_span) = func_ast_body(chk: chk, fdef_id: fdef_id);
+    if (body_s == tmz_front.ast.NO_IDX) { return .Ok(()); }
+
+    var lc = LinearCtx(
+        chk: chk, alloc: alloc, mod_id: mod_id, scope_depth: 0u16, loop_depth: 0u16, defer_mode: 0u8,
+        vars: collections.vec_empty<LinearVar>(),
+    );
+    defer lc.vars.deinit(alloc: alloc);
+
+    const fd_name = chk.prog.funcs.as_slice()[USize(value: fdef_id)].name;
+    const is_dtor_fn = is_destructor_method_name(nm: chk.interner.get(id: fd_name));
+    const ps = chk.prog.func_params(def_id: fdef_id);
+    var pi = 0usize;
+    for (pi < len(value: ps)) {
+        const pinfo = ps[pi];
+        if (!(is_dtor_fn && pi == 0usize) && is_linear_type(prog: &chk.prog, ty: pinfo.ty, depth: 0u32)) {
+            const psym = find_linear_param_sym(chk: chk, mod_id: mod_id, pi: pi, pinfo: pinfo);
+            if (psym != symbols.NO_SYM) {
+                lc.add_var(sym_id: psym, name: pinfo.name, span: pinfo.span, init_live: true)?;
+            }
+        }
+        pi++;
+    }
+
+    if (!check_linear_stmt(lc: &lc, stmt_idx: body_s, tail_consumed: false)?) {
+        lc.check_normal_exit_from_depth(min_depth: 0u16, exit_span: decl_span)?;
+    }
+    return .Ok(());
+}
+
+// ============================================================================
+// Part 3: 5-Category Lexical `unsafe { ... }` Isolation (`E0360`, RFC 2585)
+// ============================================================================
+
+type UnsafeCtx struct {
+    chk: *checker.Checker
+    alloc: mem.Allocator
+    mod_id: UInt32
+    depth: UInt32
+}
+
+function is_privileged_builtin(uc: UnsafeCtx, bid: symbols.BuiltinId, expr_idx: UInt32): Bool {
+    if (bid is .BitCast) {
+        const dt = uc.chk.prog.types.get(id: mod_ety(chk: uc.chk, mod_id: uc.mod_id, idx: expr_idx));
+        return (dt is .Pointer(_, _)) || (dt is .MultiPointer(_, _));
+    }
+    return (bid is .PtrFromAddr) || (bid is .SliceFromRaw) || (bid is .MultiFromSingle) ||
+           (bid is .VolatileLoad) || (bid is .VolatileStore) || (bid is .UnsafeCellGet);
+}
+
+function is_sync_interior_wrapper(chk: *checker.Checker, alloc: mem.Allocator, ty: UInt32): result.Result<Bool, mem.AllocError> {
+    if let .Struct(def_id: sdid, type_args: _) = chk.prog.types.get(id: ty) {
+        const smod = chk.prog.structs.as_slice()[USize(value: sdid)].mod_id;
+        if (USize(value: smod) < chk.prog.modules.len()) {
+            const mp = chk.interner.get(id: chk.prog.modules.as_slice()[USize(value: smod)].path);
+            if (mp == "std.atomic" || mp == "std.sync") {
+                return checker_traits.is_type_send_sync(chk: chk, alloc: alloc, ty: ty, want_sync: true, depth: 0u32);
+            }
+        }
+    }
+    return .Ok(false);
+}
+
+function emit_unsafe_req(uc: UnsafeCtx, span: tmz_core.source.Span, msg: []const Byte): result.Result<Void, mem.AllocError> {
+    _ = uc.chk.bag.error(alloc: uc.alloc, code: "E0360", span: span, message: msg)?;
+    return .Ok(());
+}
+
+function require_unsafe_if_mptr(uc: UnsafeCtx, ty_expr: UInt32, span: tmz_core.source.Span, msg: []const Byte): result.Result<Void, mem.AllocError> {
+    if (uc.depth == 0u32 && (uc.chk.prog.types.get(id: mod_ety(chk: uc.chk, mod_id: uc.mod_id, idx: ty_expr)) is .MultiPointer(_, _))) {
+        return emit_unsafe_req(uc: uc, span: span, msg: msg);
+    }
+    return .Ok(());
+}
+
+function uc_val_expr(uc: UnsafeCtx, expr_idx: UInt32): result.Result<Void, mem.AllocError> {
+    return check_unsafe_expr(uc: uc, expr_idx: expr_idx, is_direct_callee: false, is_mut_target: false);
+}
+
+function uc_switch_cases(uc: UnsafeCtx, tgt: UInt32, cr: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+    uc_val_expr(uc: uc, expr_idx: tgt)?;
+    var ci = 0usize;
+    for (ci < USize(value: cr.count)) {
+        const arm = mod_info(chk: uc.chk, mod_id: uc.mod_id).ast.cases.as_slice()[USize(value: cr.start) + ci];
+        uc_val_expr(uc: uc, expr_idx: arm.guard)?;
+        var si = 0usize;
+        for (si < USize(value: arm.body_stmts.count)) {
+            check_unsafe_stmt(uc: uc, stmt_idx: mod_pool_idx(chk: uc.chk, mod_id: uc.mod_id, r: arm.body_stmts, off: si))?;
+            si++;
+        }
+        ci++;
+    }
+    return .Ok(());
+}
+
+function check_unsafe_call(uc: UnsafeCtx, expr_idx: UInt32, c_idx: UInt32, args_r: tmz_front.ast.IdxRange, span: tmz_core.source.Span): result.Result<Void, mem.AllocError> {
+    check_unsafe_expr(uc: uc, expr_idx: c_idx, is_direct_callee: true, is_mut_target: false)?;
+    var ai = 0usize;
+    for (ai < USize(value: args_r.count)) {
+        const a_val = mod_info(chk: uc.chk, mod_id: uc.mod_id).ast.args.as_slice()[USize(value: args_r.start) + ai].value;
+        uc_val_expr(uc: uc, expr_idx: a_val)?;
+        ai++;
+    }
+    if (uc.depth > 0u32) { return .Ok(()); }
+    if let .Some(cinfo) = mod_info(chk: uc.chk, mod_id: uc.mod_id).call_infos.get(key: expr_idx) {
+        if ((cinfo.kind is .Builtin) && is_privileged_builtin(uc: uc, bid: cinfo.builtin_id, expr_idx: expr_idx)) {
+            const bmsg = if (cinfo.builtin_id is .UnsafeCellGet) {
+                "`UnsafeCell.get()` raw pointer access requires an `unsafe { ... }` block"
+            } else {
+                "calling privileged `builtin` intrinsic requires an `unsafe { ... }` block"
+            };
+            return emit_unsafe_req(uc: uc, span: span, msg: bmsg);
+        }
+        if (cinfo.func_def_id != symbols.NO_SYM && USize(value: cinfo.func_def_id) < uc.chk.prog.funcs.len()) {
+            if (uc.chk.prog.funcs.as_slice()[USize(value: cinfo.func_def_id)].is_unsafe) {
+                return emit_unsafe_req(uc: uc, span: span, msg: "calling `unsafe` or external `extern`/`asm` function requires an `unsafe { ... }` block");
+            }
+            return .Ok(());
+        }
+        if (cinfo.sym_id != symbols.NO_SYM && USize(value: cinfo.sym_id) < uc.chk.prog.symbols.len()) {
+            if (uc.chk.prog.symbols.as_slice()[USize(value: cinfo.sym_id)].is_unsafe) {
+                return emit_unsafe_req(uc: uc, span: span, msg: "calling `unsafe` function requires an `unsafe { ... }` block");
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function check_unsafe_expr(
+    uc: UnsafeCtx,
+    expr_idx: UInt32,
+    is_direct_callee: Bool,
+    is_mut_target: Bool,
+): result.Result<Void, mem.AllocError> {
+    if (expr_idx == tmz_front.ast.NO_IDX) { return .Ok(()); }
+    const ex = mod_expr(chk: uc.chk, mod_id: uc.mod_id, idx: expr_idx);
+    switch (ex.kind) {
+        case .Paren(inner: sub): {
+            return check_unsafe_expr(uc: uc, expr_idx: sub, is_direct_callee: is_direct_callee, is_mut_target: is_mut_target);
+        }
+        case .Ident(_): {
+            return check_unsafe_sym_ref(uc: uc, sid: mod_esym(chk: uc.chk, mod_id: uc.mod_id, idx: expr_idx), is_direct_callee: is_direct_callee, is_mut_target: is_mut_target, span: ex.span);
+        }
+        case .Selector(base: b, member: _, tuple_idx: _): {
+            uc_val_expr(uc: uc, expr_idx: b)?;
+            return check_unsafe_sym_ref(uc: uc, sid: mod_esym(chk: uc.chk, mod_id: uc.mod_id, idx: expr_idx), is_direct_callee: is_direct_callee, is_mut_target: is_mut_target, span: ex.span);
+        }
+        case .Unary(op: uop, operand: sub): {
+            var sub_mut = false;
+            if (uop is .AddrOf) {
+                if let .Pointer(elem: _, is_const: ic) = uc.chk.prog.types.get(id: mod_ety(chk: uc.chk, mod_id: uc.mod_id, idx: expr_idx)) { sub_mut = !ic; }
+            }
+            return check_unsafe_expr(uc: uc, expr_idx: sub, is_direct_callee: false, is_mut_target: sub_mut);
+        }
+        case .Deref(operand: sub): {
+            uc_val_expr(uc: uc, expr_idx: sub)?;
+            return require_unsafe_if_mptr(uc: uc, ty_expr: sub, span: ex.span, msg: "dereferencing multi-pointer `[*]T` requires an `unsafe { ... }` block");
+        }
+        case .Index(base: b, index: idx_e): {
+            uc_val_expr(uc: uc, expr_idx: b)?;
+            uc_val_expr(uc: uc, expr_idx: idx_e)?;
+            return require_unsafe_if_mptr(uc: uc, ty_expr: b, span: ex.span, msg: "indexing multi-pointer `[*]T` requires an `unsafe { ... }` block");
+        }
+        case .Slice(base: b, low: lo, high: hi): {
+            uc_val_expr(uc: uc, expr_idx: b)?;
+            uc_val_expr(uc: uc, expr_idx: lo)?;
+            uc_val_expr(uc: uc, expr_idx: hi)?;
+            return require_unsafe_if_mptr(uc: uc, ty_expr: b, span: ex.span, msg: "slicing multi-pointer `[*]T` requires an `unsafe { ... }` block");
+        }
+        case .Binary(op: bop, left: l, right: r): {
+            uc_val_expr(uc: uc, expr_idx: l)?;
+            uc_val_expr(uc: uc, expr_idx: r)?;
+            if ((bop is .Add) || (bop is .Sub)) {
+                return require_unsafe_if_mptr(uc: uc, ty_expr: l, span: ex.span, msg: "pointer arithmetic on `[*]T` requires an `unsafe { ... }` block");
+            }
+            return .Ok(());
+        }
+        case .Tuple(elems: er), .ArrayLit(arr_ty: _, elems: er): {
+            var i = 0usize;
+            for (i < USize(value: er.count)) {
+                uc_val_expr(uc: uc, expr_idx: mod_pool_idx(chk: uc.chk, mod_id: uc.mod_id, r: er, off: i))?;
+                i++;
+            }
+            return .Ok(());
+        }
+        case .Call(callee: c_idx, type_args: _, args: args_r): {
+            return check_unsafe_call(uc: uc, expr_idx: expr_idx, c_idx: c_idx, args_r: args_r, span: ex.span);
+        }
+        case .Try(operand: sub): { return uc_val_expr(uc: uc, expr_idx: sub); }
+        case .IfExpr(pat: _, cond: c, then_blk: tb, else_expr: ee): {
+            uc_val_expr(uc: uc, expr_idx: c)?;
+            check_unsafe_stmt(uc: uc, stmt_idx: tb)?;
+            return uc_val_expr(uc: uc, expr_idx: ee);
+        }
+        case .SwitchExpr(target: tgt, cases: cr): {
+            return uc_switch_cases(uc: uc, tgt: tgt, cr: cr);
+        }
+        case .LabeledBlock(label: _, body: bs): {
+            const nd = if (mod_info(chk: uc.chk, mod_id: uc.mod_id).ast.is_expr_unsafe(idx: expr_idx)) { uc.depth + 1u32 } else { uc.depth };
+            return check_unsafe_stmt(uc: UnsafeCtx(chk: uc.chk, alloc: uc.alloc, mod_id: uc.mod_id, depth: nd), stmt_idx: bs);
+        }
+        case .IsExpr(expr: e, pat: _, guard: g): {
+            uc_val_expr(uc: uc, expr_idx: e)?;
+            return uc_val_expr(uc: uc, expr_idx: g);
+        }
+        case .FuncLit(captures: _, params: _, ret: _, body: bs): {
+            return check_unsafe_stmt(uc: uc, stmt_idx: bs);
+        }
+        default: { return .Ok(()); }
+    }
+}
+
+function check_unsafe_sym_ref(
+    uc: UnsafeCtx,
+    sid: UInt32,
+    is_direct_callee: Bool,
+    is_mut_target: Bool,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if (uc.depth > 0u32 || sid == symbols.NO_SYM || USize(value: sid) >= uc.chk.prog.symbols.len()) {
+        return .Ok(());
+    }
+    const sym = uc.chk.prog.symbols.as_slice()[USize(value: sid)];
+    if (!is_direct_callee && (sym.kind is .Func) && sym.is_unsafe) {
+        return emit_unsafe_req(uc: uc, span: span, msg: "referencing `unsafe` function as a safe function value requires an `unsafe { ... }` block");
+    }
+    if (sym.is_global && sym.is_mut && !sym.is_thread_local) {
+        const is_sync_wrap = !is_mut_target && is_sync_interior_wrapper(chk: uc.chk, alloc: uc.alloc, ty: sym.ty)?;
+        if (!is_sync_wrap) {
+            return emit_unsafe_req(uc: uc, span: span, msg: "accessing non-atomic mutable global `var` requires an `unsafe { ... }` block");
+        }
+    } else if (sym.is_global && sym.is_extern && !is_direct_callee) {
+        return emit_unsafe_req(uc: uc, span: span, msg: "accessing external `import asm` symbol requires an `unsafe { ... }` block");
+    }
+    return .Ok(());
+}
+
+function check_unsafe_stmt(uc: UnsafeCtx, stmt_idx: UInt32): result.Result<Void, mem.AllocError> {
+    if (stmt_idx == tmz_front.ast.NO_IDX) { return .Ok(()); }
+    const st = mod_stmt(chk: uc.chk, mod_id: uc.mod_id, idx: stmt_idx);
+    switch (st.kind) {
+        case .Block(stmts: sr): {
+            const nd = if (mod_info(chk: uc.chk, mod_id: uc.mod_id).ast.is_stmt_unsafe(idx: stmt_idx)) { uc.depth + 1u32 } else { uc.depth };
+            const inner_uc = UnsafeCtx(chk: uc.chk, alloc: uc.alloc, mod_id: uc.mod_id, depth: nd);
+            var i = 0usize;
+            for (i < USize(value: sr.count)) {
+                check_unsafe_stmt(uc: inner_uc, stmt_idx: mod_pool_idx(chk: uc.chk, mod_id: uc.mod_id, r: sr, off: i))?;
+                i++;
+            }
+        }
+        case .VarDecl(name: _, pat: _, ty: _, init: val, is_meta: _),
+             .ConstDecl(name: _, pat: _, ty: _, init: val, is_meta: _),
+             .Return(value: val),
+             .Break(label: _, explicit_label: _, value: val),
+             .ExprStmt(expr: val): {
+            uc_val_expr(uc: uc, expr_idx: val)?;
+        }
+        case .Assign(op: op, target: tgt, value: val): {
+            check_unsafe_expr(uc: uc, expr_idx: tgt, is_direct_callee: false, is_mut_target: true)?;
+            uc_val_expr(uc: uc, expr_idx: val)?;
+            if ((op is .AddAssign) || (op is .SubAssign)) {
+                require_unsafe_if_mptr(uc: uc, ty_expr: tgt, span: st.span, msg: "multi-pointer offset assignment requires an `unsafe { ... }` block")?;
+            }
+        }
+        case .IncDec(is_inc: _, target: tgt): {
+            check_unsafe_expr(uc: uc, expr_idx: tgt, is_direct_callee: false, is_mut_target: true)?;
+            require_unsafe_if_mptr(uc: uc, ty_expr: tgt, span: st.span, msg: "multi-pointer increment/decrement requires an `unsafe { ... }` block")?;
+        }
+        case .Defer(is_err: _, body: b): {
+            check_unsafe_stmt(uc: uc, stmt_idx: b)?;
+        }
+        case .If(pat: _, cond: c, then_blk: tb, else_stmt: es): {
+            uc_val_expr(uc: uc, expr_idx: c)?;
+            check_unsafe_stmt(uc: uc, stmt_idx: tb)?;
+            check_unsafe_stmt(uc: uc, stmt_idx: es)?;
+        }
+        case .For(label: _, init: init_s, cond: cond_e, post: post_s, body: body_s): {
+            check_unsafe_stmt(uc: uc, stmt_idx: init_s)?;
+            uc_val_expr(uc: uc, expr_idx: cond_e)?;
+            check_unsafe_stmt(uc: uc, stmt_idx: post_s)?;
+            check_unsafe_stmt(uc: uc, stmt_idx: body_s)?;
+        }
+        case .ForIn(label: _, var_name: _, iter: e, body: body_s),
+             .WhileLet(label: _, pat: _, expr: e, body: body_s): {
+            uc_val_expr(uc: uc, expr_idx: e)?;
+            check_unsafe_stmt(uc: uc, stmt_idx: body_s)?;
+        }
+        case .Switch(target: tgt, cases: cr): {
+            uc_switch_cases(uc: uc, tgt: tgt, cr: cr)?;
+        }
+        default: {}
+    }
+    return .Ok(());
+}
+
+function check_module_globals_unsafe(chk: *checker.Checker, alloc: mem.Allocator, mod_id: UInt32): result.Result<Void, mem.AllocError> {
+    if (!mod_info(chk: chk, mod_id: mod_id).has_ast) { return .Ok(()); }
+    const gcount = mod_info(chk: chk, mod_id: mod_id).globals.len();
+    const uc = UnsafeCtx(chk: chk, alloc: alloc, mod_id: mod_id, depth: 0u32);
+    var gi = 0usize;
+    for (gi < gcount) {
+        const gsym = mod_info(chk: chk, mod_id: mod_id).globals.as_slice()[gi];
+        const did = chk.prog.symbols.as_slice()[USize(value: gsym)].def_id;
+        if (did != symbols.NO_SYM && USize(value: did) < mod_info(chk: chk, mod_id: mod_id).ast.decls.len()) {
+            const decl = mod_info(chk: chk, mod_id: mod_id).ast.decls.as_slice()[USize(value: did)];
+            const init_e = switch (decl.kind) {
+                case .Var(vis: _, name: _, ty: _, init: ie): ie
+                case .Const(vis: _, name: _, ty: _, init: ie): ie
+                default: tmz_front.ast.NO_IDX
+            };
+            uc_val_expr(uc: uc, expr_idx: init_e)?;
+        }
+        gi++;
+    }
+    return .Ok(());
+}
+
+public function check_program_linear_and_unsafe(chk: *checker.Checker, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+    check_program_must_destroy_containment(chk: chk, alloc: alloc)?;
+
+    var mi = 1usize;
+    for (mi < chk.prog.modules.len()) {
+        check_module_globals_unsafe(chk: chk, alloc: alloc, mod_id: UInt32.truncate(value: mi))?;
+        mi++;
+    }
+
+    var fi = 0usize;
+    for (fi < chk.prog.funcs.len()) {
+        const fdef_id = UInt32.truncate(value: fi);
+        const (m, body_s, _) = func_ast_body(chk: chk, fdef_id: fdef_id);
+        if (body_s != tmz_front.ast.NO_IDX) {
+            const fd = chk.prog.funcs.as_slice()[fi];
+            const skip_uc_stub = chk.interner.get(id: mod_info(chk: chk, mod_id: m).path) == "std.core" && chk.interner.get(id: fd.name) == "get";
+            if (!skip_uc_stub) {
+                check_unsafe_stmt(uc: UnsafeCtx(chk: chk, alloc: alloc, mod_id: m, depth: 0u32), stmt_idx: body_s)?;
+            }
+        }
+        check_one_func_linear(chk: chk, alloc: alloc, fdef_id: fdef_id)?;
+        fi++;
+    }
+    return .Ok(());
+}

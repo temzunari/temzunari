@@ -1,0 +1,1189 @@
+//! Deterministic Register Bytecode VM Execution Engine (`VmMachine`) unifying
+//! `comptime` (`const`, `const function`, `static if`, `[N]T`, structs/slices/casts)
+//! and procedural `macro` / `quote` evaluation with mandatory `*diag.Bag` reporting (`T15`).
+
+import builtin;
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_sema.layout;
+import tmz_sema.symbols;
+import tmz_sema.types;
+import tmz_sema.vm_bytecode;
+import tmz_sema.vm_calls;
+import tmz_sema.vm_compile;
+
+public const MAX_VM_STEPS: UInt32 = 200000u32;
+public const MAX_VM_CALL_DEPTH: UInt32 = 64u32;
+
+public type ValueBind struct {
+    public hyg_name: collections.String
+    public placeholder: collections.String
+    public used_in_quote: Bool
+}
+
+implement ValueBind {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.hyg_name.deinit(alloc: alloc);
+        self.placeholder.deinit(alloc: alloc);
+    }
+}
+
+public type VmEnvVar struct {
+    public name: UInt32
+    public val: vm_bytecode.VmVal
+}
+
+public type VmMachine struct {
+    public prog: *symbols.Program
+    public lay: *layout.LayoutEngine
+    public interner: *const tmz_core.intern.Interner
+    public mut_interner: option.Option<*tmz_core.intern.Interner>
+    public bag: option.Option<*tmz_core.diag.Bag>
+    public had_diag: Bool
+    public is_macro_mode: Bool
+    public caller_mod: UInt32
+    public call_span: tmz_core.source.Span
+    public hyg_counter: option.Option<*UInt64>
+    public intro_scope: UInt32
+    public steps: UInt32
+    public depth: UInt32
+    public mem_arena: vm_bytecode.VmMemory
+    public env: collections.Vec<VmEnvVar>
+    public val_binds: collections.Vec<ValueBind>
+    public const_cache_idx: collections.HashMap<UInt64, UInt32>
+    public const_cache_vals: collections.Vec<vm_bytecode.VmVal>
+    public in_flight: collections.Vec<UInt64>
+}
+
+function int_raw_bits_and_ty(v: *const vm_bytecode.VmVal): option.Option<(UInt64, UInt32)> {
+    switch (v.*) {
+        case .UInt(val: u, ty: t): { return .Some((u, t)); }
+        case .Int(val: iv, ty: t): { return .Some((UInt64.bit_cast(value: iv), t)); }
+        default: { return .None; }
+    }
+}
+
+function eval_eq_ne_op(op_code: UInt32, is_eq: Bool): option.Option<vm_bytecode.VmVal> {
+    if (op_code == 10u32 || op_code == 11u32) {
+        return .Some(.Bool(val: if (op_code == 10u32) { is_eq } else { !is_eq }));
+    }
+    return .None;
+}
+
+function eval_ord_cmp_op(op_code: UInt32, is_eq: Bool, is_lt: Bool, is_gt: Bool): option.Option<vm_bytecode.VmVal> {
+    return switch (op_code) {
+        case 10u32: .Some(.Bool(val: is_eq))
+        case 11u32: .Some(.Bool(val: !is_eq))
+        case 12u32: .Some(.Bool(val: is_lt))
+        case 13u32: .Some(.Bool(val: is_lt || is_eq))
+        case 14u32: .Some(.Bool(val: is_gt))
+        case 15u32: .Some(.Bool(val: is_gt || is_eq))
+        default: .None
+    };
+}
+
+function eval_common_int_bits_op(op_code: UInt32, ra: UInt64, rb: UInt64): option.Option<UInt64> {
+    return switch (op_code) {
+        case 0u32: .Some(ra.wrapping_add(other: rb))
+        case 1u32: .Some(ra.wrapping_sub(other: rb))
+        case 2u32: .Some(ra.wrapping_mul(other: rb))
+        case 5u32: .Some(ra & rb)
+        case 6u32: .Some(ra | rb)
+        case 7u32: .Some(ra ^ rb)
+        default: .None
+    };
+}
+
+function parse_ascii_tuple_index(mname: []const Byte): option.Option<USize> {
+    if (len(value: mname) == 0usize || mname[0usize] < '0' || mname[0usize] > '9') { return .None; }
+    var tidx = 0usize;
+    var di = 0usize;
+    for (di < len(value: mname) && mname[di] >= '0' && mname[di] <= '9') {
+        tidx = tidx * 10usize + USize(value: mname[di] - '0');
+        di++;
+    }
+    return .Some(tidx);
+}
+
+implement VmMachine {
+    function init_base(
+        prog: *symbols.Program, lay: *layout.LayoutEngine, interner: *const tmz_core.intern.Interner,
+        mut_interner: option.Option<*tmz_core.intern.Interner>, bag: option.Option<*tmz_core.diag.Bag>,
+        is_macro_mode: Bool, caller_mod: UInt32, call_span: tmz_core.source.Span,
+        hyg_counter: option.Option<*UInt64>, intro_scope: UInt32, seed: UInt64,
+    ): VmMachine {
+        return VmMachine(
+            prog: prog, lay: lay, interner: interner, mut_interner: mut_interner,
+            bag: bag, had_diag: false, is_macro_mode: is_macro_mode,
+            caller_mod: caller_mod, call_span: call_span,
+            hyg_counter: hyg_counter, intro_scope: intro_scope, steps: 0u32, depth: 0u32,
+            mem_arena: vm_bytecode.VmMemory.init(ptr_width_bytes: UInt8.truncate(value: lay.target.pointer_width), big_endian: false),
+            env: collections.vec_empty<VmEnvVar>(),
+            val_binds: collections.vec_empty<ValueBind>(),
+            const_cache_idx: collections.hashmap_with_seed<UInt64, UInt32>(seed: seed),
+            const_cache_vals: collections.vec_empty<vm_bytecode.VmVal>(),
+            in_flight: collections.vec_empty<UInt64>(),
+        );
+    }
+
+    public function init_comptime(prog: *symbols.Program, lay: *layout.LayoutEngine, interner: *const tmz_core.intern.Interner, bag: option.Option<*tmz_core.diag.Bag>): VmMachine {
+        return VmMachine.init_base(
+            prog: prog, lay: lay, interner: interner, mut_interner: .None, bag: bag,
+            is_macro_mode: false, caller_mod: symbols.NO_MOD, call_span: tmz_core.source.Span.empty(),
+            hyg_counter: .None, intro_scope: 0u32, seed: 0x564d434143484531u64,
+        );
+    }
+
+    public function init_macro(prog: *symbols.Program, lay: *layout.LayoutEngine, interner: *tmz_core.intern.Interner, bag: *tmz_core.diag.Bag, caller_mod: UInt32, call_span: tmz_core.source.Span, hyg_counter: *UInt64, intro_scope: UInt32): VmMachine {
+        return VmMachine.init_base(
+            prog: prog, lay: lay, interner: interner, mut_interner: .Some(interner), bag: .Some(bag),
+            is_macro_mode: true, caller_mod: caller_mod, call_span: call_span,
+            hyg_counter: .Some(hyg_counter), intro_scope: intro_scope, seed: 0x564d434143484532u64,
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.truncate_env(alloc: alloc, mark: 0usize);
+        self.env.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.val_binds.len()) {
+            if let .Some(vb) = self.val_binds.get_mut_ptr(index: i) { vb.deinit(alloc: alloc); }
+            i++;
+        }
+        self.val_binds.deinit(alloc: alloc);
+        var ci = 0usize;
+        for (ci < self.const_cache_vals.len()) {
+            if let .Some(ep) = self.const_cache_vals.get_mut_ptr(index: ci) { ep.deinit(alloc: alloc); }
+            ci++;
+        }
+        self.const_cache_vals.deinit(alloc: alloc);
+        self.const_cache_idx.deinit(alloc: alloc);
+        self.in_flight.deinit(alloc: alloc);
+        self.mem_arena.deinit(alloc: alloc);
+    }
+
+    public function report_err(self: *Self, alloc: mem.Allocator, sp: tmz_core.source.Span, msg: []const Byte): result.Result<Void, mem.AllocError> {
+        if (self.had_diag) { return .Ok(()); }
+        if let .Some(b) = self.bag {
+            const use_sp = if (self.is_macro_mode && self.call_span.is_valid()) { self.call_span } else { sp };
+            _ = b.error(alloc: alloc, code: "E0401", span: use_sp, message: msg)?;
+            self.had_diag = true;
+        }
+        return .Ok(());
+    }
+
+    public function next_hyg_str(self: *Self, alloc: mem.Allocator, prefix: []const Byte): result.Result<collections.String, mem.AllocError> {
+        var out = collections.String.init();
+        errdefer out.deinit(alloc: alloc);
+        _ = out.push_str(alloc: alloc, text: "__tmz_hyg_")?;
+        var v = 1u64;
+        if let .Some(hp) = self.hyg_counter {
+            v = hp.*;
+            hp.* = v + 1u64;
+        }
+        vm_bytecode.append_u64_dec(out: &out, alloc: alloc, v: v)?;
+        _ = out.push_byte(alloc: alloc, b: '_')?;
+        _ = out.push_str(alloc: alloc, text: prefix)?;
+        return .Ok(out);
+    }
+
+    public function push_var(self: *Self, alloc: mem.Allocator, name: UInt32, val: vm_bytecode.VmVal): result.Result<Void, mem.AllocError> {
+        _ = self.env.push(alloc: alloc, value: VmEnvVar(name: name, val: val))?;
+        return .Ok(());
+    }
+
+    public function set_var(self: *Self, alloc: mem.Allocator, mark: USize, name: UInt32, val: vm_bytecode.VmVal): result.Result<Void, mem.AllocError> {
+        if let .Some(vp) = self.get_var_ptr(mark: mark, name: name) {
+            vp.deinit(alloc: alloc);
+            vp.* = val;
+            return .Ok(());
+        }
+        _ = self.env.push(alloc: alloc, value: VmEnvVar(name: name, val: val))?;
+        return .Ok(());
+    }
+
+    public function get_var_ptr(self: *Self, mark: USize, name: UInt32): option.Option<*vm_bytecode.VmVal> {
+        var i = self.env.len();
+        for (i > mark) {
+            i--;
+            if (self.env.as_slice()[i].name == name) {
+                if let .Some(ep) = self.env.get_mut_ptr(index: i) { return .Some(&ep.val); }
+            }
+        }
+        return .None;
+    }
+
+    public function truncate_env(self: *Self, alloc: mem.Allocator, mark: USize) {
+        for (self.env.len() > mark) {
+            if let .Some(ep) = self.env.get_mut_ptr(index: self.env.len() - 1usize) { ep.val.deinit(alloc: alloc); }
+            _ = self.env.pop();
+        }
+    }
+
+    public function eval_expr_vm(self: *Self, alloc: mem.Allocator, mod_id: UInt32, expr_idx: UInt32): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        if (expr_idx == tmz_front.ast.NO_IDX || USize(value: mod_id) >= self.prog.modules.len()) { return .Ok(.Invalid); }
+        var chunk = vm_compile.compile_expr_chunk(alloc: alloc, prog: self.prog, mod_id: mod_id, expr_idx: expr_idx)?;
+        defer chunk.deinit(alloc: alloc);
+        return self.exec_chunk(alloc: alloc, chunk: &chunk);
+    }
+
+    public function eval_const_decl_memo(self: *Self, alloc: mem.Allocator, mod_id: UInt32, decl_idx: UInt32, ty_expr: UInt32, init_e: UInt32, sp: tmz_core.source.Span): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        const key = (UInt64(value: mod_id) << 32u64) | UInt64(value: decl_idx);
+        if let .Some(cidx) = self.const_cache_idx.get(key: key) {
+            return self.const_cache_vals.as_slice()[USize(value: cidx)].clone(alloc: alloc);
+        }
+        var k = 0usize;
+        for (k < self.in_flight.len()) {
+            if (self.in_flight.as_slice()[k] == key) {
+                self.report_err(alloc: alloc, sp: sp, msg: "cyclic compile-time constant evaluation")?;
+                return .Ok(.Invalid);
+            }
+            k++;
+        }
+        _ = self.in_flight.push(alloc: alloc, value: key)?;
+        defer _ = self.in_flight.pop();
+        self.depth += 1u32;
+        if (self.depth > MAX_VM_CALL_DEPTH) {
+            self.depth -= 1u32;
+            self.report_err(alloc: alloc, sp: sp, msg: "compile-time evaluation exceeded recursion depth limit (64)")?;
+            return .Ok(.Invalid);
+        }
+        var cv = self.eval_expr_vm(alloc: alloc, mod_id: mod_id, expr_idx: init_e)?;
+        self.depth -= 1u32;
+        if (ty_expr != tmz_front.ast.NO_IDX) {
+            const cty = vm_calls.resolve_comptime_type(alloc: alloc, prog: self.prog, lay: self.lay, interner: self.interner, mod_id: mod_id, ty_idx: ty_expr)?;
+            cv = self.coerce_int_val_to_ty(val: cv, dst_ty: cty);
+        }
+        const saved = cv.clone(alloc: alloc)?;
+        const cidx = UInt32.truncate(value: self.const_cache_vals.len());
+        _ = self.const_cache_vals.push(alloc: alloc, value: saved)?;
+        _ = self.const_cache_idx.insert(alloc: alloc, key: key, value: cidx)?;
+        return .Ok(cv);
+    }
+
+    public function coerce_int_val_to_ty(self: *const Self, val: vm_bytecode.VmVal, dst_ty: UInt32): vm_bytecode.VmVal {
+        if (self.prog.types.is_int(id: dst_ty)) {
+            if let .Some(pair) = int_raw_bits_and_ty(v: &val) {
+                return self.mem_arena.normalize_int(prog: self.prog, raw_bits: pair.0, ty: dst_ty);
+            }
+        }
+        return val;
+    }
+
+    public function exec_chunk(self: *Self, alloc: mem.Allocator, chunk: *const vm_bytecode.VmChunk): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        return self.exec_chunk_with_base(alloc: alloc, chunk: chunk, frame_env_base: self.env.len());
+    }
+
+    function exec_decl_var_inst(self: *Self, alloc: mem.Allocator, mod_id: UInt32, inst: vm_bytecode.VmInst, regs: []const vm_bytecode.VmVal): result.Result<Void, mem.AllocError> {
+        var cv = regs[USize(value: inst.src_b)].clone(alloc: alloc)?;
+        if (inst.imm != tmz_front.ast.NO_IDX) {
+            const vty = vm_calls.resolve_comptime_type(alloc: alloc, prog: self.prog, lay: self.lay, interner: self.interner, mod_id: mod_id, ty_idx: inst.imm)?;
+            cv = self.coerce_int_val_to_ty(val: cv, dst_ty: vty);
+        }
+        if let .Aggregate(alloc_id: aid, size: sz, ty: aty) = cv {
+            const cid = self.mem_arena.clone_aggregate(alloc: alloc, src_id: aid)?;
+            if (cid != 0xffffffffu32) { cv = .Aggregate(alloc_id: cid, size: sz, ty: aty); }
+        }
+        return self.push_var(alloc: alloc, name: inst.src_a, val: cv);
+    }
+
+    public function exec_chunk_with_base(
+        self: *Self,
+        alloc: mem.Allocator,
+        chunk: *const vm_bytecode.VmChunk,
+        frame_env_base: USize,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        defer self.truncate_env(alloc: alloc, mark: frame_env_base);
+        var scope_marks = collections.vec_empty<USize>();
+        defer scope_marks.deinit(alloc: alloc);
+        var regs = collections.vec_empty<vm_bytecode.VmVal>();
+        defer {
+            var ri = 0usize;
+            for (ri < regs.len()) { if let .Some(rp) = regs.get_mut_ptr(index: ri) { rp.deinit(alloc: alloc); } ri++; }
+            regs.deinit(alloc: alloc);
+        }
+        _ = regs.resize(alloc: alloc, new_len: USize(value: chunk.num_regs) + 1usize, fill: .Invalid)?;
+
+        var pc: USize = 0usize;
+        for (pc < chunk.insts.len()) {
+            if (self.had_diag && self.is_macro_mode) { return .Ok(.Invalid); }
+            self.steps += 1u32;
+            if (self.steps > MAX_VM_STEPS) {
+                self.report_err(alloc: alloc, sp: chunk.spans.as_slice()[pc], msg: "compile-time VM evaluation exceeded step limit (200000)")?;
+                return .Ok(.Invalid);
+            }
+            const inst = chunk.insts.as_slice()[pc];
+            const sp = chunk.spans.as_slice()[pc];
+            if (inst.op == vm_bytecode.VM_OP_RETURN) {
+                return regs.as_slice()[USize(value: inst.src_a)].clone(alloc: alloc);
+            }
+            pc = self.step_one_inst(alloc: alloc, chunk: chunk, frame_base: frame_env_base, scope_marks: &scope_marks, regs: &regs, inst: inst, sp: sp, pc: pc)?;
+        }
+        return .Ok(.Void);
+    }
+
+    function step_one_inst(
+        self: *Self, alloc: mem.Allocator, chunk: *const vm_bytecode.VmChunk, frame_base: USize,
+        scope_marks: *collections.Vec<USize>, regs: *collections.Vec<vm_bytecode.VmVal>,
+        inst: vm_bytecode.VmInst, sp: tmz_core.source.Span, pc: USize,
+    ): result.Result<USize, mem.AllocError> {
+        const op = inst.op;
+        if (op == vm_bytecode.VM_OP_LOAD_CONST) {
+            const cv = chunk.consts.as_slice()[USize(value: inst.imm)].clone(alloc: alloc)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: self.normalize_loaded_const(val: cv));
+            return .Ok(pc + 1usize);
+        }
+        if (op == vm_bytecode.VM_OP_MOVE) {
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: regs.as_slice()[USize(value: inst.src_a)].clone(alloc: alloc)?);
+            return .Ok(pc + 1usize);
+        }
+        if (op == vm_bytecode.VM_OP_ENTER_SCOPE) {
+            _ = scope_marks.push(alloc: alloc, value: self.env.len())?;
+            return .Ok(pc + 1usize);
+        }
+        if (op == vm_bytecode.VM_OP_LEAVE_SCOPE) {
+            if let .Some(mk) = scope_marks.pop() { self.truncate_env(alloc: alloc, mark: mk); }
+            return .Ok(pc + 1usize);
+        }
+        if (op == vm_bytecode.VM_OP_JUMP) { return .Ok(USize(value: inst.imm)); }
+        if (op == vm_bytecode.VM_OP_JUMP_IF_FALSE || op == vm_bytecode.VM_OP_JUMP_IF_TRUE) {
+            const b = self.expect_bool(alloc: alloc, v: &regs.as_slice()[USize(value: inst.src_a)], sp: sp)?;
+            const take = if (op == vm_bytecode.VM_OP_JUMP_IF_TRUE) { b } else { !b };
+            return .Ok(if (take) { USize(value: inst.imm) } else { pc + 1usize });
+        }
+        self.step_env_or_alu_inst(alloc: alloc, chunk: chunk, frame_base: frame_base, regs: regs, inst: inst, sp: sp)?;
+        return .Ok(pc + 1usize);
+    }
+
+    function step_env_or_alu_inst(
+        self: *Self, alloc: mem.Allocator, chunk: *const vm_bytecode.VmChunk, frame_base: USize,
+        regs: *collections.Vec<vm_bytecode.VmVal>, inst: vm_bytecode.VmInst, sp: tmz_core.source.Span,
+    ): result.Result<Void, mem.AllocError> {
+        const op = inst.op;
+        if (op == vm_bytecode.VM_OP_DECL_VAR) {
+            return self.exec_decl_var_inst(alloc: alloc, mod_id: chunk.mod_id, inst: inst, regs: regs.as_slice());
+        }
+        if (op == vm_bytecode.VM_OP_LOAD_VAR) {
+            const v = self.exec_load_var(alloc: alloc, mod_id: chunk.mod_id, frame_base: frame_base, name: inst.src_a, required: inst.src_b != 0u32, sp: sp)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_STORE_VAR) {
+            const rhs = regs.as_slice()[USize(value: inst.src_b)].clone(alloc: alloc)?;
+            return self.exec_store_var(alloc: alloc, frame_base: frame_base, name: inst.src_a, assign_code: inst.imm, rhs: rhs, sp: sp);
+        }
+        if (op == vm_bytecode.VM_OP_INC_DEC) {
+            self.exec_inc_dec(frame_base: frame_base, name: inst.src_a, is_inc: inst.src_b != 0u32);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_UNARY) {
+            const v = self.exec_unary(op_code: inst.imm, src: &regs.as_slice()[USize(value: inst.src_a)], sp: sp, alloc: alloc)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_BINARY) {
+            const v = self.exec_binary(alloc: alloc, op_code: inst.imm, lv: &regs.as_slice()[USize(value: inst.src_a)], rv: &regs.as_slice()[USize(value: inst.src_b)], sp: sp)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        return self.exec_complex_inst(alloc: alloc, chunk: chunk, frame_base: frame_base, regs: regs, inst: inst, sp: sp);
+    }
+
+    function normalize_loaded_const(self: *const Self, val: vm_bytecode.VmVal): vm_bytecode.VmVal {
+        if let .Some(pair) = int_raw_bits_and_ty(v: &val) {
+            return self.mem_arena.normalize_int(prog: self.prog, raw_bits: pair.0, ty: pair.1);
+        }
+        return val;
+    }
+
+    function expect_bool(self: *Self, alloc: mem.Allocator, v: *const vm_bytecode.VmVal, sp: tmz_core.source.Span): result.Result<Bool, mem.AllocError> {
+        if let .Bool(val: b) = v.* { return .Ok(b); }
+        self.report_err(alloc: alloc, sp: sp, msg: "compile-time condition must evaluate to `Bool`")?;
+        return .Ok(false);
+    }
+
+    function exec_complex_inst(
+        self: *Self, alloc: mem.Allocator, chunk: *const vm_bytecode.VmChunk, frame_base: USize,
+        regs: *collections.Vec<vm_bytecode.VmVal>, inst: vm_bytecode.VmInst, sp: tmz_core.source.Span,
+    ): result.Result<Void, mem.AllocError> {
+        const op = inst.op;
+        if (op == vm_bytecode.VM_OP_MAKE_AGG) {
+            const v = self.exec_make_agg(alloc: alloc, chunk: chunk, regs: regs.as_slice(), agg_idx: inst.imm)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_FIELD_GET) {
+            const v = self.exec_field_get(alloc: alloc, mod_id: chunk.mod_id, base_val: &regs.as_slice()[USize(value: inst.src_a)], sel_expr: inst.src_b, member: inst.imm, sp: sp)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_FIELD_SET) {
+            const rhs = regs.as_slice()[USize(value: inst.src_b)].clone(alloc: alloc)?;
+            return self.exec_field_set(alloc: alloc, frame_base: frame_base, var_name: inst.src_a, member: inst.imm, assign_code: UInt32(value: inst.dst), rhs: rhs, sp: sp);
+        }
+        if (op == vm_bytecode.VM_OP_INDEX_GET) {
+            const v = self.exec_index_get(alloc: alloc, base: &regs.as_slice()[USize(value: inst.src_a)], idx_v: &regs.as_slice()[USize(value: inst.src_b)], sp: sp)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_INDEX_SET) {
+            const rhs = regs.as_slice()[USize(value: inst.src_b)].clone(alloc: alloc)?;
+            return self.exec_index_set(alloc: alloc, frame_base: frame_base, var_name: inst.src_a, idx_v: &regs.as_slice()[USize(value: inst.dst)], assign_code: inst.imm, rhs: rhs, sp: sp);
+        }
+        return self.exec_call_pat_iter_inst(alloc: alloc, chunk: chunk, frame_base: frame_base, regs: regs, inst: inst, sp: sp);
+    }
+
+    function exec_call_pat_iter_inst(
+        self: *Self, alloc: mem.Allocator, chunk: *const vm_bytecode.VmChunk, frame_base: USize,
+        regs: *collections.Vec<vm_bytecode.VmVal>, inst: vm_bytecode.VmInst, sp: tmz_core.source.Span,
+    ): result.Result<Void, mem.AllocError> {
+        const op = inst.op;
+        if (op == vm_bytecode.VM_OP_SLICE_OP) {
+            const v = self.exec_slice_op(alloc: alloc, chunk: chunk, regs: regs.as_slice(), sdesc_idx: inst.imm, sp: sp)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_CALL) {
+            const v = vm_calls.exec_vm_call(vm: self, alloc: alloc, chunk: chunk, frame_base: frame_base, regs: regs.as_slice(), cdesc_idx: inst.imm, sp: sp)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_MATCH_CASE || op == vm_bytecode.VM_OP_BIND_PAT) {
+            const tv = &regs.as_slice()[USize(value: inst.src_a)];
+            const do_bind = inst.src_b != 0u32;
+            const ok = if (op == vm_bytecode.VM_OP_MATCH_CASE) {
+                const arm = self.prog.modules.as_slice()[USize(value: chunk.mod_id)].ast.cases.as_slice()[USize(value: inst.imm)];
+                self.match_and_bind_pats(alloc: alloc, mod_id: chunk.mod_id, tv: tv, pats_r: arm.pats, do_bind: do_bind)?
+            } else {
+                self.match_and_bind_one_pat(alloc: alloc, mod_id: chunk.mod_id, tv: tv, pat_idx: inst.imm, do_bind: do_bind)?
+            };
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: .Bool(val: ok));
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_QUOTE_EVAL) {
+            const v = vm_calls.exec_vm_quote_eval(vm: self, alloc: alloc, mod_id: chunk.mod_id, frame_base: frame_base, kind_id: inst.src_a, raw_start: inst.src_b, raw_count: inst.imm)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_ITER_LEN) {
+            const n = self.eval_iter_len(v: &regs.as_slice()[USize(value: inst.src_a)]);
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: .UInt(val: n, ty: types.TY_USIZE));
+            return .Ok(());
+        }
+        if (op == vm_bytecode.VM_OP_ITER_GET) {
+            const v = self.eval_iter_get(alloc: alloc, base: &regs.as_slice()[USize(value: inst.src_a)], idx_v: &regs.as_slice()[USize(value: inst.src_b)], sp: sp)?;
+            set_reg(alloc: alloc, regs: regs, dst: inst.dst, val: v);
+        }
+        return .Ok(());
+    }
+
+    public function mark_scope_name_used(self: *Self, mod_id: UInt32, name: UInt32) {
+        if (USize(value: mod_id) >= self.prog.modules.len()) { return; }
+        const sc = self.prog.modules.as_slice()[USize(value: mod_id)].scope_id;
+        if let .Some(sid) = self.prog.lookup(scope_id: sc, name: name) {
+            if let .Some(sp) = self.prog.symbols.get_mut_ptr(index: USize(value: sid)) { sp.used = true; }
+        }
+    }
+
+    function try_eval_const_decl_at(
+        self: *Self, alloc: mem.Allocator, mod_id: UInt32, decl_idx: UInt32,
+        want_name: UInt32, sp: tmz_core.source.Span,
+    ): result.Result<option.Option<vm_bytecode.VmVal>, mem.AllocError> {
+        if (USize(value: mod_id) >= self.prog.modules.len() || !self.prog.modules.as_slice()[USize(value: mod_id)].has_ast) {
+            return .Ok(.None);
+        }
+        const decls = self.prog.modules.as_slice()[USize(value: mod_id)].ast.decls.as_slice();
+        if (USize(value: decl_idx) >= len(value: decls)) { return .Ok(.None); }
+        if let .Const(vis: _, name: cname, ty: cty_e, init: init_e) = decls[USize(value: decl_idx)].kind {
+            if ((want_name == tmz_core.intern.STR_EMPTY || cname == want_name) && init_e != tmz_front.ast.NO_IDX) {
+                return .Ok(.Some(self.eval_const_decl_memo(alloc: alloc, mod_id: mod_id, decl_idx: decl_idx, ty_expr: cty_e, init_e: init_e, sp: sp)?));
+            }
+        }
+        return .Ok(.None);
+    }
+
+    function exec_load_var(
+        self: *Self, alloc: mem.Allocator, mod_id: UInt32, frame_base: USize,
+        name: UInt32, required: Bool, sp: tmz_core.source.Span,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        if let .Some(vp) = self.get_var_ptr(mark: frame_base, name: name) {
+            return vp.clone(alloc: alloc);
+        }
+        self.mark_scope_name_used(mod_id: mod_id, name: name);
+        const decls_len = self.prog.modules.as_slice()[USize(value: mod_id)].ast.decls.len();
+        var di = 0usize;
+        for (di < decls_len) {
+            if let .Some(v) = self.try_eval_const_decl_at(alloc: alloc, mod_id: mod_id, decl_idx: UInt32.truncate(value: di), want_name: name, sp: sp)? {
+                return .Ok(v);
+            }
+            di++;
+        }
+        const mscope = self.prog.modules.as_slice()[USize(value: mod_id)].scope_id;
+        if let .Some(sid) = self.prog.lookup(scope_id: mscope, name: name) {
+            const sym = self.prog.symbols.as_slice()[USize(value: sid)];
+            if ((sym.kind is .Const) && sym.is_global) {
+                if let .Some(v) = self.try_eval_const_decl_at(alloc: alloc, mod_id: sym.mod_id, decl_idx: sym.def_id, want_name: tmz_core.intern.STR_EMPTY, sp: sp)? {
+                    return .Ok(v);
+                }
+            }
+        }
+        if (required) {
+            self.report_err(alloc: alloc, sp: sp, msg: "identifier is not a compile-time constant")?;
+        }
+        return .Ok(.Invalid);
+    }
+
+    function exec_store_var(
+        self: *Self, alloc: mem.Allocator, frame_base: USize, name: UInt32,
+        assign_code: UInt32, rhs: vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<Void, mem.AllocError> {
+        if (assign_code == 0xffffu32) {
+            return self.set_var(alloc: alloc, mark: frame_base, name: name, val: rhs);
+        }
+        var rhs_mut = rhs;
+        if let .Some(vp) = self.get_var_ptr(mark: frame_base, name: name) {
+            var cur = vp.clone(alloc: alloc)?;
+            defer cur.deinit(alloc: alloc);
+            const nv = self.exec_binary(alloc: alloc, op_code: assign_code, lv: &cur, rv: &rhs_mut, sp: sp)?;
+            rhs_mut.deinit(alloc: alloc);
+            return self.set_var(alloc: alloc, mark: frame_base, name: name, val: nv);
+        }
+        rhs_mut.deinit(alloc: alloc);
+        return .Ok(());
+    }
+
+    function exec_inc_dec(self: *Self, frame_base: USize, name: UInt32, is_inc: Bool) {
+        if let .Some(vp) = self.get_var_ptr(mark: frame_base, name: name) {
+            if let .Some(pair) = int_raw_bits_and_ty(v: vp) {
+                const raw = if (is_inc) { pair.0.wrapping_add(other: 1u64) } else { pair.0.wrapping_sub(other: 1u64) };
+                vp.* = self.mem_arena.normalize_int(prog: self.prog, raw_bits: raw, ty: pair.1);
+            }
+        }
+    }
+
+    function exec_unary(
+        self: *Self, op_code: UInt32, src: *const vm_bytecode.VmVal,
+        sp: tmz_core.source.Span, alloc: mem.Allocator,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        switch (op_code) {
+            case 0u32: { return src.clone(alloc: alloc); }
+            case 1u32: {
+                if let .Some(pair) = int_raw_bits_and_ty(v: src) {
+                    const neg = 0u64.wrapping_sub(other: pair.0);
+                    const st = if (self.prog.types.is_signed_int(id: pair.1)) { pair.1 } else { types.TY_I64 };
+                    return .Ok(self.mem_arena.normalize_int(prog: self.prog, raw_bits: neg, ty: st));
+                }
+                if let .Float(val: f, ty: t) = src.* { return .Ok(.Float(val: 0.0f64 - f, ty: t)); }
+            }
+            case 2u32: {
+                if let .Bool(val: b) = src.* { return .Ok(.Bool(val: !b)); }
+            }
+            case 3u32: {
+                if let .Some(pair) = int_raw_bits_and_ty(v: src) {
+                    return .Ok(self.mem_arena.normalize_int(prog: self.prog, raw_bits: ~pair.0, ty: pair.1));
+                }
+            }
+            default: {}
+        }
+        self.report_err(alloc: alloc, sp: sp, msg: "invalid operand for compile-time unary operator")?;
+        return .Ok(.Invalid);
+    }
+
+    function is_live_block(self: *const Self, aid: UInt32): Bool {
+        return USize(value: aid) < self.mem_arena.blocks.len() && self.mem_arena.blocks.as_slice()[USize(value: aid)].live;
+    }
+
+    public function val_as_str_bytes(self: *const Self, v: *const vm_bytecode.VmVal): option.Option<[]const Byte> {
+        switch (v.*) {
+            case .Str(s: s): { return .Some(s.as_bytes()); }
+            case .Bytes(mod_id: m, bytes: br): {
+                return .Some(self.prog.modules.as_slice()[USize(value: m)].ast.str_bytes(r: br));
+            }
+            case .Slice(alloc_id: aid, offset: off, count: cnt, elem_ty: _, is_bytes: ib): {
+                if (ib && self.is_live_block(aid: aid)) {
+                    const lo = USize.truncate(value: off);
+                    const hi = lo + USize.truncate(value: cnt);
+                    const bs = self.mem_arena.blocks.as_slice()[USize(value: aid)].bytes.as_slice();
+                    if (hi <= len(value: bs)) { return .Some(bs[lo:hi]); }
+                }
+            }
+            default: {}
+        }
+        return .None;
+    }
+
+    function try_exec_str_binary(
+        self: *Self, alloc: mem.Allocator, op_code: UInt32,
+        lv: *const vm_bytecode.VmVal, rv: *const vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<option.Option<vm_bytecode.VmVal>, mem.AllocError> {
+        const ls = switch (self.val_as_str_bytes(v: lv)) { case .Some(s): s case .None: { return .Ok(.None); } };
+        const rs = switch (self.val_as_str_bytes(v: rv)) { case .Some(s): s case .None: { return .Ok(.None); } };
+        if (op_code == 0u32) {
+            if (len(value: ls) + len(value: rs) > 1048576usize) {
+                self.report_err(alloc: alloc, sp: sp, msg: "compile-time string concatenation exceeded 1 MiB limit")?;
+                return .Ok(.Some(.Invalid));
+            }
+            var out = collections.String.from_bytes(alloc: alloc, bytes: ls)?;
+            errdefer out.deinit(alloc: alloc);
+            _ = out.push_str(alloc: alloc, text: rs)?;
+            return .Ok(.Some(.Str(s: out)));
+        }
+        return .Ok(eval_eq_ne_op(op_code: op_code, is_eq: ls == rs));
+    }
+
+    function eval_float_binary(op_code: UInt32, a: Float64, b: Float64, ta: UInt32): option.Option<vm_bytecode.VmVal> {
+        switch (op_code) {
+            case 0u32: { return .Some(.Float(val: a + b, ty: ta)); }
+            case 1u32: { return .Some(.Float(val: a - b, ty: ta)); }
+            case 2u32: { return .Some(.Float(val: a * b, ty: ta)); }
+            case 3u32: { return .Some(.Float(val: a / b, ty: ta)); }
+            default: { return eval_ord_cmp_op(op_code: op_code, is_eq: a == b, is_lt: a < b, is_gt: a > b); }
+        }
+    }
+
+    function eval_enum_binary(self: *Self, alloc: mem.Allocator, op_code: UInt32, an: UInt32, av: UInt32, rv: *const vm_bytecode.VmVal, sp: tmz_core.source.Span): result.Result<option.Option<vm_bytecode.VmVal>, mem.AllocError> {
+        if let .EnumVariant(enum_name: bn, variant_name: bv) = rv.* {
+            if (an != tmz_core.intern.STR_EMPTY && bn != tmz_core.intern.STR_EMPTY && an != bn) {
+                self.report_err(alloc: alloc, sp: sp, msg: "cannot compare variants of distinct enum types")?;
+                return .Ok(.Some(.Invalid));
+            }
+            return .Ok(eval_eq_ne_op(op_code: op_code, is_eq: av == bv));
+        }
+        return .Ok(.None);
+    }
+
+    public function exec_binary(
+        self: *Self, alloc: mem.Allocator, op_code: UInt32,
+        lv: *const vm_bytecode.VmVal, rv: *const vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        if let .Some(sv) = self.try_exec_str_binary(alloc: alloc, op_code: op_code, lv: lv, rv: rv, sp: sp)? {
+            return .Ok(sv);
+        }
+        switch (lv.*) {
+            case .ByteVal(val: lb): {
+                const rb = vm_bytecode.val_to_byte(v: rv);
+                if let .Some(cv) = eval_ord_cmp_op(op_code: op_code, is_eq: lb == rb, is_lt: lb < rb, is_gt: lb > rb) { return .Ok(cv); }
+            }
+            case .UInt(val: a, ty: ta): { return self.exec_uint_binary(alloc: alloc, op_code: op_code, a: a, ta: ta, rv: rv, sp: sp); }
+            case .Int(val: a, ty: ta): { return self.exec_int_binary(alloc: alloc, op_code: op_code, a: a, ta: ta, rv: rv, sp: sp); }
+            case .Float(val: a, ty: ta): {
+                if let .Float(val: b, ty: _) = rv.* {
+                    if let .Some(fv) = VmMachine.eval_float_binary(op_code: op_code, a: a, b: b, ta: ta) { return .Ok(fv); }
+                }
+            }
+            case .Bool(val: a): {
+                if let .Bool(val: b) = rv.* {
+                    switch (op_code) {
+                        case 10u32: { return .Ok(.Bool(val: a == b)); }
+                        case 11u32: { return .Ok(.Bool(val: a != b)); }
+                        case 16u32: { return .Ok(.Bool(val: a && b)); }
+                        case 17u32: { return .Ok(.Bool(val: a || b)); }
+                        default: {}
+                    }
+                }
+            }
+            case .EnumVariant(enum_name: an, variant_name: av): {
+                if let .Some(ev) = self.eval_enum_binary(alloc: alloc, op_code: op_code, an: an, av: av, rv: rv, sp: sp)? { return .Ok(ev); }
+            }
+            default: {}
+        }
+        self.report_err(alloc: alloc, sp: sp, msg: "invalid operands for compile-time binary operator")?;
+        return .Ok(.Invalid);
+    }
+
+    function try_eval_shared_int_op(
+        self: *const Self, op_code: UInt32, ra: UInt64, rb: UInt64, ta: UInt32,
+        is_eq: Bool, is_lt: Bool, is_gt: Bool,
+    ): option.Option<vm_bytecode.VmVal> {
+        if let .Some(raw) = eval_common_int_bits_op(op_code: op_code, ra: ra, rb: rb) {
+            return .Some(self.mem_arena.normalize_int(prog: self.prog, raw_bits: raw, ty: ta));
+        }
+        return eval_ord_cmp_op(op_code: op_code, is_eq: is_eq, is_lt: is_lt, is_gt: is_gt);
+    }
+
+    function exec_int_shift_op(self: *Self, alloc: mem.Allocator, op_code: UInt32, is_signed: Bool, ra: UInt64, shift_ok: Bool, sh_amt: UInt64, ta: UInt32, sp: tmz_core.source.Span): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        if (!shift_ok) {
+            self.report_err(alloc: alloc, sp: sp, msg: "compile-time shift count out of range")?;
+            return .Ok(.Invalid);
+        }
+        var raw = ra >> sh_amt;
+        if (op_code == 8u32) {
+            raw = ra << sh_amt;
+        } else if (is_signed) {
+            raw = UInt64.bit_cast(value: Int64.bit_cast(value: ra) >> Int64.bit_cast(value: sh_amt));
+        }
+        return .Ok(self.mem_arena.normalize_int(prog: self.prog, raw_bits: raw, ty: ta));
+    }
+
+    function exec_signed_div_rem(self: *Self, alloc: mem.Allocator, op_code: UInt32, a: Int64, b: Int64, bits: UInt8, ta: UInt32, sp: tmz_core.source.Span): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        const min_for_ty: Int64 = if (bits >= 64u8) { -9223372036854775807i64 - 1i64 } else { 0i64 - (1i64 << Int64(value: bits - 1u8)) };
+        if (b == 0i64 || (a == min_for_ty && b == -1i64)) {
+            const msg = if (op_code == 3u32) { "compile-time signed division overflow or division by zero" } else { "compile-time signed remainder overflow or division by zero" };
+            self.report_err(alloc: alloc, sp: sp, msg: msg)?;
+            return .Ok(.Invalid);
+        }
+        const q = if (op_code == 3u32) { a / b } else { a % b };
+        return .Ok(self.mem_arena.normalize_int(prog: self.prog, raw_bits: UInt64.bit_cast(value: q), ty: ta));
+    }
+
+    function extract_uint_rhs(rv: *const vm_bytecode.VmVal): option.Option<UInt64> {
+        return switch (rv.*) {
+            case .UInt(val: b, ty: _): .Some(b)
+            case .Int(val: b, ty: _): if (b >= 0i64) { .Some(UInt64.bit_cast(value: b)) } else { .None }
+            case .ByteVal(val: b): .Some(UInt64(value: b))
+            default: .None
+        };
+    }
+
+    function extract_int_rhs(rv: *const vm_bytecode.VmVal): option.Option<Int64> {
+        return switch (rv.*) {
+            case .Int(val: b, ty: _): .Some(b)
+            case .UInt(val: b, ty: _): if (b <= 0x7fffffffffffffffu64) { .Some(Int64.bit_cast(value: b)) } else { .None }
+            default: .None
+        };
+    }
+
+    function exec_uint_binary(
+        self: *Self, alloc: mem.Allocator, op_code: UInt32, a: UInt64,
+        ta: UInt32, rv: *const vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        if let .Int(val: sb, ty: _) = rv.* {
+            if (sb < 0i64) {
+                if let .Some(cv) = eval_ord_cmp_op(op_code: op_code, is_eq: false, is_lt: false, is_gt: true) { return .Ok(cv); }
+                self.report_err(alloc: alloc, sp: sp, msg: "negative integer operand in unsigned compile-time operation")?;
+                return .Ok(.Invalid);
+            }
+        }
+        const b = switch (VmMachine.extract_uint_rhs(rv: rv)) {
+            case .Some(v): v
+            case .None: {
+                self.report_err(alloc: alloc, sp: sp, msg: "invalid unsigned compile-time binary operation")?;
+                return .Ok(.Invalid);
+            }
+        };
+        if let .Some(v) = self.try_eval_shared_int_op(op_code: op_code, ra: a, rb: b, ta: ta, is_eq: a == b, is_lt: a < b, is_gt: a > b) {
+            return .Ok(v);
+        }
+        if (op_code == 3u32 || op_code == 4u32) {
+            if (b == 0u64) {
+                self.report_err(alloc: alloc, sp: sp, msg: if (op_code == 3u32) { "compile-time division by zero" } else { "compile-time remainder by zero" })?;
+                return .Ok(.Invalid);
+            }
+            return .Ok(self.mem_arena.normalize_int(prog: self.prog, raw_bits: if (op_code == 3u32) { a / b } else { a % b }, ty: ta));
+        }
+        if (op_code == 8u32 || op_code == 9u32) {
+            const (bits, _) = self.mem_arena.int_bits_and_sign(prog: self.prog, ty: ta);
+            return self.exec_int_shift_op(alloc: alloc, op_code: op_code, is_signed: false, ra: a, shift_ok: b < UInt64(value: bits), sh_amt: b, ta: ta, sp: sp);
+        }
+        self.report_err(alloc: alloc, sp: sp, msg: "invalid unsigned compile-time binary operation")?;
+        return .Ok(.Invalid);
+    }
+
+    function exec_int_binary(
+        self: *Self, alloc: mem.Allocator, op_code: UInt32, a: Int64,
+        ta: UInt32, rv: *const vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        if let .UInt(val: ub, ty: _) = rv.* {
+            if (a < 0i64 || ub > 0x7fffffffffffffffu64) {
+                if let .Some(cv) = eval_ord_cmp_op(op_code: op_code, is_eq: false, is_lt: true, is_gt: false) { return .Ok(cv); }
+            }
+        }
+        const b = switch (VmMachine.extract_int_rhs(rv: rv)) {
+            case .Some(v): v
+            case .None: {
+                self.report_err(alloc: alloc, sp: sp, msg: "invalid signed compile-time binary operation")?;
+                return .Ok(.Invalid);
+            }
+        };
+        const ra = UInt64.bit_cast(value: a);
+        if let .Some(v) = self.try_eval_shared_int_op(op_code: op_code, ra: ra, rb: UInt64.bit_cast(value: b), ta: ta, is_eq: a == b, is_lt: a < b, is_gt: a > b) {
+            return .Ok(v);
+        }
+        const (bits, _) = self.mem_arena.int_bits_and_sign(prog: self.prog, ty: ta);
+        if (op_code == 3u32 || op_code == 4u32) {
+            return self.exec_signed_div_rem(alloc: alloc, op_code: op_code, a: a, b: b, bits: bits, ta: ta, sp: sp);
+        }
+        if (op_code == 8u32 || op_code == 9u32) {
+            const ok = b >= 0i64 && b < Int64(value: bits);
+            const sh = if (ok) { UInt64.bit_cast(value: b) } else { 0u64 };
+            return self.exec_int_shift_op(alloc: alloc, op_code: op_code, is_signed: true, ra: ra, shift_ok: ok, sh_amt: sh, ta: ta, sp: sp);
+        }
+        self.report_err(alloc: alloc, sp: sp, msg: "invalid signed compile-time binary operation")?;
+        return .Ok(.Invalid);
+    }
+
+    function exec_make_agg(self: *Self, alloc: mem.Allocator, chunk: *const vm_bytecode.VmChunk, regs: []const vm_bytecode.VmVal, agg_idx: UInt32): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        const ad = chunk.aggs.as_slice()[USize(value: agg_idx)];
+        const count = USize(value: ad.field_count);
+        const aid = self.mem_arena.alloc_aggregate(alloc: alloc, byte_size: count * 8usize, is_mut: true, ty: types.TY_INVALID)?;
+        var i = 0usize;
+        for (i < count) {
+            const fr = chunk.agg_fields.as_slice()[USize(value: ad.field_start) + i];
+            const cv = regs[USize(value: fr.reg)].clone(alloc: alloc)?;
+            const boff = UInt64(value: i * 8usize);
+            self.write_val_bytes_if_scalar(alloc_id: aid, offset: boff, width_bytes: 8usize, v: &cv);
+            if let .Some(bp) = self.mem_arena.blocks.get_mut_ptr(index: USize(value: aid)) {
+                _ = bp.slots.push(alloc: alloc, value: vm_bytecode.VmFieldSlot(name: fr.label, byte_offset: boff, val: cv))?;
+            }
+            i++;
+        }
+        if (ad.is_array) {
+            return .Ok(.Slice(alloc_id: aid, offset: 0u64, count: UInt64(value: count), elem_ty: types.TY_INVALID, is_bytes: false));
+        }
+        return .Ok(.Aggregate(alloc_id: aid, size: UInt64(value: count * 8usize), ty: types.TY_INVALID));
+    }
+
+    public function write_val_bytes_if_scalar(self: *Self, alloc_id: UInt32, offset: UInt64, width_bytes: USize, v: *const vm_bytecode.VmVal) {
+        switch (v.*) {
+            case .UInt(val: u, ty: _): { _ = self.mem_arena.write_int_endian(alloc_id: alloc_id, offset: offset, width_bytes: width_bytes, raw_bits: u); }
+            case .Int(val: iv, ty: _): { _ = self.mem_arena.write_int_endian(alloc_id: alloc_id, offset: offset, width_bytes: width_bytes, raw_bits: UInt64.bit_cast(value: iv)); }
+            case .Bool(val: b): { _ = self.mem_arena.write_int_endian(alloc_id: alloc_id, offset: offset, width_bytes: 1usize, raw_bits: if (b) { 1u64 } else { 0u64 }); }
+            case .ByteVal(val: b): { _ = self.mem_arena.write_int_endian(alloc_id: alloc_id, offset: offset, width_bytes: 1usize, raw_bits: UInt64(value: b)); }
+            case .Float(val: f, ty: ft): {
+                if (ft == types.TY_F32) {
+                    const bits32 = unsafe { /* SAFETY: IEEE-754 f32 bits */ builtin.bit_cast<UInt32, Float32>(value: Float32(value: f)) };
+                    _ = self.mem_arena.write_int_endian(alloc_id: alloc_id, offset: offset, width_bytes: 4usize, raw_bits: UInt64(value: bits32));
+                } else {
+                    const bits64 = unsafe { /* SAFETY: IEEE-754 f64 bits */ builtin.bit_cast<UInt64, Float64>(value: f) };
+                    _ = self.mem_arena.write_int_endian(alloc_id: alloc_id, offset: offset, width_bytes: 8usize, raw_bits: bits64);
+                }
+            }
+            default: {}
+        }
+    }
+
+    function update_block_slot(
+        self: *Self, alloc: mem.Allocator, aid: UInt32, si: USize, boff: UInt64,
+        assign_code: UInt32, rhs: vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<Void, mem.AllocError> {
+        var rhs_mut = rhs;
+        var new_v = rhs_mut;
+        if (assign_code != 0xffffu32) {
+            var cur = self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.as_slice()[si].val.clone(alloc: alloc)?;
+            defer cur.deinit(alloc: alloc);
+            new_v = self.exec_binary(alloc: alloc, op_code: assign_code, lv: &cur, rv: &rhs_mut, sp: sp)?;
+            rhs_mut.deinit(alloc: alloc);
+        }
+        self.write_val_bytes_if_scalar(alloc_id: aid, offset: boff, width_bytes: 8usize, v: &new_v);
+        if let .Some(bp) = self.mem_arena.blocks.get_mut_ptr(index: USize(value: aid)) {
+            if let .Some(slp) = bp.slots.get_mut_ptr(index: si) {
+                slp.val.deinit(alloc: alloc);
+                slp.val = new_v;
+            }
+        }
+        return .Ok(());
+    }
+
+    function exec_field_get(
+        self: *Self, alloc: mem.Allocator, mod_id: UInt32, base_val: *const vm_bytecode.VmVal,
+        sel_expr: UInt32, member: UInt32, sp: tmz_core.source.Span,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        const mname = self.interner.get(id: member);
+        if let .NamedArg(arg: ap) = base_val.* {
+            if (mname == "label") { return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: ap.label.as_bytes())?)); }
+            if (mname == "expr") {
+                var frag = vm_bytecode.VmQuoteFrag.from_text(alloc: alloc, bytes: ap.placeholder.as_bytes(), orig_expr: ap.orig_expr, orig_stmt: tmz_front.ast.NO_IDX, vbi: -1i32)?;
+                _ = frag.splices.push(alloc: alloc, value: vm_bytecode.SpliceSpan(start: 0u32, end: UInt32.truncate(value: frag.src.len()), scope_tag: vm_bytecode.CALLER_SCOPE))?;
+                return .Ok(.FragExpr(frag: frag));
+            }
+        }
+        if let .Aggregate(alloc_id: aid, size: _, ty: _) = base_val.* {
+            if (self.is_live_block(aid: aid)) {
+                const slots = self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.as_slice();
+                if let .Some(tidx) = parse_ascii_tuple_index(mname: mname) {
+                    if (tidx < len(value: slots)) { return slots[tidx].val.clone(alloc: alloc); }
+                }
+                for (sl in slots) {
+                    if (sl.name == member) { return sl.val.clone(alloc: alloc); }
+                }
+            }
+        }
+        return vm_calls.eval_static_selector(vm: self, alloc: alloc, mod_id: mod_id, sel_expr: sel_expr, member: member, mname: mname, sp: sp);
+    }
+
+    function exec_field_set(
+        self: *Self, alloc: mem.Allocator, frame_base: USize, var_name: UInt32,
+        member: UInt32, assign_code: UInt32, rhs: vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<Void, mem.AllocError> {
+        var rhs_mut = rhs;
+        var aid_opt: option.Option<UInt32> = .None;
+        if let .Some(vp) = self.get_var_ptr(mark: frame_base, name: var_name) {
+            if let .Aggregate(alloc_id: aid, size: _, ty: _) = vp.* { aid_opt = .Some(aid); }
+        }
+        if let .Some(aid) = aid_opt {
+            if (self.is_live_block(aid: aid)) {
+                const scount = self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.len();
+                var si = 0usize;
+                for (si < scount) {
+                    if (self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.as_slice()[si].name == member) {
+                        const boff = self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.as_slice()[si].byte_offset;
+                        return self.update_block_slot(alloc: alloc, aid: aid, si: si, boff: boff, assign_code: assign_code, rhs: rhs_mut, sp: sp);
+                    }
+                    si++;
+                }
+            }
+        }
+        rhs_mut.deinit(alloc: alloc);
+        return .Ok(());
+    }
+
+    function exec_index_get(
+        self: *Self, alloc: mem.Allocator, base: *const vm_bytecode.VmVal,
+        idx_v: *const vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        const idx = switch (vm_bytecode.val_to_checked_usize(v: idx_v)) {
+            case .Some(u): u
+            case .None: {
+                self.report_err(alloc: alloc, sp: sp, msg: "negative or non-integer index in compile-time indexing")?;
+                return .Ok(.Invalid);
+            }
+        };
+        switch (base.*) {
+            case .Str(s: sp_s): {
+                if (idx < sp_s.len()) { return .Ok(.ByteVal(val: sp_s.as_bytes()[idx])); }
+                if (self.is_macro_mode) { return .Ok(.ByteVal(val: 0u8)); }
+                self.report_err(alloc: alloc, sp: sp, msg: "compile-time string index out of bounds")?;
+                return .Ok(.Invalid);
+            }
+            case .Bytes(mod_id: m, bytes: br): {
+                const bs = self.prog.modules.as_slice()[USize(value: m)].ast.str_bytes(r: br);
+                if (idx < len(value: bs)) { return .Ok(.UInt(val: UInt64(value: bs[idx]), ty: types.TY_U8)); }
+                self.report_err(alloc: alloc, sp: sp, msg: "compile-time byte slice index out of bounds")?;
+                return .Ok(.Invalid);
+            }
+            case .Slice(alloc_id: aid, offset: off, count: cnt, elem_ty: _, is_bytes: is_b): {
+                if (UInt64(value: idx) >= cnt || !self.is_live_block(aid: aid)) {
+                    self.report_err(alloc: alloc, sp: sp, msg: "compile-time slice/array index out of bounds")?;
+                    return .Ok(.Invalid);
+                }
+                const blk = &self.mem_arena.blocks.as_slice()[USize(value: aid)];
+                const pos = USize.truncate(value: off) + idx;
+                if (is_b && pos < blk.bytes.len()) {
+                    return .Ok(.UInt(val: UInt64(value: blk.bytes.as_slice()[pos]), ty: types.TY_U8));
+                }
+                if (!is_b && pos < blk.slots.len()) {
+                    return blk.slots.as_slice()[pos].val.clone(alloc: alloc);
+                }
+            }
+            default: {}
+        }
+        self.report_err(alloc: alloc, sp: sp, msg: "cannot index value at compile time")?;
+        return .Ok(.Invalid);
+    }
+
+    function exec_index_set(
+        self: *Self, alloc: mem.Allocator, frame_base: USize, var_name: UInt32,
+        idx_v: *const vm_bytecode.VmVal, assign_code: UInt32, rhs: vm_bytecode.VmVal, sp: tmz_core.source.Span,
+    ): result.Result<Void, mem.AllocError> {
+        var rhs_mut = rhs;
+        const idx = switch (vm_bytecode.val_to_checked_usize(v: idx_v)) {
+            case .Some(u): u
+            case .None: {
+                rhs_mut.deinit(alloc: alloc);
+                self.report_err(alloc: alloc, sp: sp, msg: "negative or non-integer index in compile-time assignment")?;
+                return .Ok(());
+            }
+        };
+        var slice_info: option.Option<(UInt32, UInt64, UInt64)> = .None;
+        if let .Some(vp) = self.get_var_ptr(mark: frame_base, name: var_name) {
+            if let .Slice(alloc_id: aid, offset: off, count: cnt, elem_ty: _, is_bytes: _) = vp.* {
+                slice_info = .Some((aid, off, cnt));
+            }
+        }
+        if let .Some(info) = slice_info {
+            const (aid, off, cnt) = info;
+            if (UInt64(value: idx) < cnt && self.is_live_block(aid: aid)) {
+                const si = USize.truncate(value: off) + idx;
+                if (si < self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.len()) {
+                    return self.update_block_slot(alloc: alloc, aid: aid, si: si, boff: UInt64(value: si * 8usize), assign_code: assign_code, rhs: rhs_mut, sp: sp);
+                }
+            }
+            rhs_mut.deinit(alloc: alloc);
+            self.report_err(alloc: alloc, sp: sp, msg: "compile-time slice/array write out of bounds")?;
+            return .Ok(());
+        }
+        rhs_mut.deinit(alloc: alloc);
+        return .Ok(());
+    }
+
+    function exec_slice_op(self: *Self, alloc: mem.Allocator, chunk: *const vm_bytecode.VmChunk, regs: []const vm_bytecode.VmVal, sdesc_idx: UInt32, sp: tmz_core.source.Span): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        const sd = chunk.slices.as_slice()[USize(value: sdesc_idx)];
+        const bv = &regs[USize(value: sd.base_reg)];
+        const total_len: USize = switch (bv.*) {
+            case .Str(s: s): s.len()
+            case .Bytes(mod_id: m, bytes: br): len(value: self.prog.modules.as_slice()[USize(value: m)].ast.str_bytes(r: br))
+            case .Slice(alloc_id: _, offset: _, count: c, elem_ty: _, is_bytes: _): USize.truncate(value: c)
+            default: 0usize
+        };
+        var lo = 0usize;
+        var hi = total_len;
+        if (sd.has_lo) {
+            if let .Some(v) = vm_bytecode.val_to_checked_usize(v: &regs[USize(value: sd.lo_reg)]) { lo = v; }
+            else { self.report_err(alloc: alloc, sp: sp, msg: "invalid compile-time slice lower bound")?; return .Ok(.Invalid); }
+        }
+        if (sd.has_hi) {
+            if let .Some(v) = vm_bytecode.val_to_checked_usize(v: &regs[USize(value: sd.hi_reg)]) { hi = v; }
+            else { self.report_err(alloc: alloc, sp: sp, msg: "invalid compile-time slice upper bound")?; return .Ok(.Invalid); }
+        }
+        if (self.is_macro_mode) {
+            if (lo > total_len) { lo = total_len; }
+            if (hi > total_len) { hi = total_len; }
+            if (lo > hi) { lo = hi; }
+        } else if (lo > hi || hi > total_len) {
+            self.report_err(alloc: alloc, sp: sp, msg: "compile-time slice bounds out of range")?;
+            return .Ok(.Invalid);
+        }
+        switch (bv.*) {
+            case .Str(s: s): { return .Ok(.Str(s: collections.String.from_bytes(alloc: alloc, bytes: s.as_bytes()[lo:hi])?)); }
+            case .Bytes(mod_id: m, bytes: br): {
+                const raw = self.prog.modules.as_slice()[USize(value: m)].ast.str_bytes(r: br)[lo:hi];
+                const aid = self.mem_arena.alloc_bytes(alloc: alloc, data: raw, is_mut: false, ty: types.TY_U8)?;
+                return .Ok(.Slice(alloc_id: aid, offset: 0u64, count: UInt64(value: hi - lo), elem_ty: types.TY_U8, is_bytes: true));
+            }
+            case .Slice(alloc_id: aid, offset: off, count: _, elem_ty: et, is_bytes: ib): {
+                return .Ok(.Slice(alloc_id: aid, offset: off + UInt64(value: lo), count: UInt64(value: hi - lo), elem_ty: et, is_bytes: ib));
+            }
+            default: {}
+        }
+        self.report_err(alloc: alloc, sp: sp, msg: "cannot slice value at compile time")?;
+        return .Ok(.Invalid);
+    }
+
+    public function eval_iter_len(self: *const Self, v: *const vm_bytecode.VmVal): UInt64 {
+        switch (v.*) {
+            case .ArgList(items: vp): { return UInt64(value: vp.len()); }
+            case .StmtList(items: vp): { return UInt64(value: vp.len()); }
+            case .Slice(alloc_id: _, offset: _, count: c, elem_ty: _, is_bytes: _): { return c; }
+            case .Str(s: s): { return UInt64(value: s.len()); }
+            case .Bytes(mod_id: m, bytes: br): { return UInt64(value: len(value: self.prog.modules.as_slice()[USize(value: m)].ast.str_bytes(r: br))); }
+            default: { return 0u64; }
+        }
+    }
+
+    function eval_iter_get(self: *Self, alloc: mem.Allocator, base: *const vm_bytecode.VmVal, idx_v: *const vm_bytecode.VmVal, sp: tmz_core.source.Span): result.Result<vm_bytecode.VmVal, mem.AllocError> {
+        const idx = switch (vm_bytecode.val_to_checked_usize(v: idx_v)) { case .Some(u): u case .None: 0usize };
+        if let .ArgList(items: vp) = base.* {
+            if (idx < vp.len()) { return .Ok(.NamedArg(arg: vp.as_slice()[idx].clone(alloc: alloc)?)); }
+            return .Ok(.Invalid);
+        }
+        return self.exec_index_get(alloc: alloc, base: base, idx_v: idx_v, sp: sp);
+    }
+
+    public function match_and_bind_pats(self: *Self, alloc: mem.Allocator, mod_id: UInt32, tv: *const vm_bytecode.VmVal, pats_r: tmz_front.ast.IdxRange, do_bind: Bool): result.Result<Bool, mem.AllocError> {
+        const pids = self.prog.modules.as_slice()[USize(value: mod_id)].ast.idx_slice(r: pats_r);
+        var i = 0usize;
+        for (i < len(value: pids)) {
+            const mark = self.env.len();
+            if (self.match_and_bind_one_pat(alloc: alloc, mod_id: mod_id, tv: tv, pat_idx: pids[i], do_bind: do_bind)?) {
+                return .Ok(true);
+            }
+            self.truncate_env(alloc: alloc, mark: mark);
+            i++;
+        }
+        return .Ok(false);
+    }
+
+    function match_int_lit_pat(tv: *const vm_bytecode.VmVal, v: UInt64, neg: Bool): Bool {
+        switch (tv.*) {
+            case .UInt(val: u, ty: _): { return !neg && u == v; }
+            case .Int(val: iv, ty: _): {
+                const pv = if (neg) { 0i64.wrapping_sub(other: Int64.bit_cast(value: v)) } else { Int64.bit_cast(value: v) };
+                return iv == pv;
+            }
+            default: { return false; }
+        }
+    }
+
+    function match_range_pat(tv: *const vm_bytecode.VmVal, lo: UInt64, lneg: Bool, hi: UInt64, hneg: Bool, incl: Bool): Bool {
+        switch (tv.*) {
+            case .UInt(val: u, ty: _): {
+                if (lneg || hneg) { return false; }
+                const hi_ok = if (incl) { u <= hi } else { u < hi };
+                return u >= lo && hi_ok;
+            }
+            case .Int(val: iv, ty: _): {
+                const l = if (lneg) { 0i64.wrapping_sub(other: Int64.bit_cast(value: lo)) } else { Int64.bit_cast(value: lo) };
+                const h = if (hneg) { 0i64.wrapping_sub(other: Int64.bit_cast(value: hi)) } else { Int64.bit_cast(value: hi) };
+                const hi_ok = if (incl) { iv <= h } else { iv < h };
+                return iv >= l && hi_ok;
+            }
+            default: { return false; }
+        }
+    }
+
+    function match_tuple_pat(self: *Self, alloc: mem.Allocator, mod_id: UInt32, tv: *const vm_bytecode.VmVal, er: tmz_front.ast.IdxRange, do_bind: Bool): result.Result<Bool, mem.AllocError> {
+        if let .Aggregate(alloc_id: aid, size: _, ty: _) = tv.* {
+            if (USize(value: aid) < self.mem_arena.blocks.len()) {
+                const pids_count = USize(value: er.count);
+                if (pids_count != self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.len()) { return .Ok(false); }
+                var k = 0usize;
+                for (k < pids_count) {
+                    const sub_pat = self.prog.modules.as_slice()[USize(value: mod_id)].ast.idx_slice(r: er)[k];
+                    var svm = self.mem_arena.blocks.as_slice()[USize(value: aid)].slots.as_slice()[k].val.clone(alloc: alloc)?;
+                    defer svm.deinit(alloc: alloc);
+                    if (!self.match_and_bind_one_pat(alloc: alloc, mod_id: mod_id, tv: &svm, pat_idx: sub_pat, do_bind: do_bind)?) { return .Ok(false); }
+                    k++;
+                }
+                return .Ok(true);
+            }
+        }
+        return .Ok(false);
+    }
+
+    function match_variant_pat(self: *const Self, mod_id: UInt32, tv: *const vm_bytecode.VmVal, pr: tmz_front.ast.IdxRange): Bool {
+        const segs = self.prog.modules.as_slice()[USize(value: mod_id)].ast.idx_slice(r: pr);
+        if (len(value: segs) >= 1usize) {
+            const pvar = segs[len(value: segs) - 1usize];
+            const code = vm_bytecode.builtin_enum_variant_code(name: self.interner.get(id: pvar));
+            const match_id = if (code != 0u32) { code } else { pvar };
+            if let .EnumVariant(enum_name: _, variant_name: vn) = tv.* {
+                return vn == pvar || vn == match_id;
+            }
+        }
+        return false;
+    }
+
+    function match_and_bind_one_pat(self: *Self, alloc: mem.Allocator, mod_id: UInt32, tv: *const vm_bytecode.VmVal, pat_idx: UInt32, do_bind: Bool): result.Result<Bool, mem.AllocError> {
+        const ast = &self.prog.modules.as_slice()[USize(value: mod_id)].ast;
+        if (pat_idx == tmz_front.ast.NO_IDX || USize(value: pat_idx) >= ast.pats.len()) { return .Ok(false); }
+        const pat = ast.pats.as_slice()[USize(value: pat_idx)];
+        switch (pat.kind) {
+            case .Wildcard: { return .Ok(true); }
+            case .Ident(name: nm): {
+                if (do_bind && self.interner.get(id: nm) != "_") {
+                    self.push_var(alloc: alloc, name: nm, val: tv.clone(alloc: alloc)?)?;
+                }
+                return .Ok(true);
+            }
+            case .BoolLit(val: b): {
+                return .Ok(if let .Bool(val: tb) = tv.* { tb == b } else { false });
+            }
+            case .ByteLit(val: b): {
+                if let .ByteVal(val: tb) = tv.* { return .Ok(tb == b); }
+                return .Ok(if let .UInt(val: u, ty: _) = tv.* { u == UInt64(value: b) } else { false });
+            }
+            case .IntLit(val: v, neg: neg, suffix: _): { return .Ok(VmMachine.match_int_lit_pat(tv: tv, v: v, neg: neg)); }
+            case .Range(lo: lo, lo_neg: lneg, hi: hi, hi_neg: hneg, inclusive: incl, suffix: _): {
+                return .Ok(VmMachine.match_range_pat(tv: tv, lo: lo, lneg: lneg, hi: hi, hneg: hneg, incl: incl));
+            }
+            case .Tuple(elems: er): {
+                return self.match_tuple_pat(alloc: alloc, mod_id: mod_id, tv: tv, er: er, do_bind: do_bind);
+            }
+            case .Variant(path: pr, type_args: _, leading_dot: _, args: _): {
+                return .Ok(self.match_variant_pat(mod_id: mod_id, tv: tv, pr: pr));
+            }
+            default: { return .Ok(false); }
+        }
+    }
+}
+
+function set_reg(alloc: mem.Allocator, regs: *collections.Vec<vm_bytecode.VmVal>, dst: UInt16, val: vm_bytecode.VmVal) {
+    if let .Some(rp) = regs.get_mut_ptr(index: USize(value: dst)) {
+        rp.deinit(alloc: alloc);
+        rp.* = val;
+    }
+}

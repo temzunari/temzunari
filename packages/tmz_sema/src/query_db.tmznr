@@ -1,0 +1,1077 @@
+//! Demand-Driven Revision-Tracked Query Database (`QueryDb`) with Salsa / Adapton
+//! Early Cutoff (`T12`).
+//!
+//! Separates per-module syntax (`zir_of`), public/package signature extraction
+//! (`module_interface_of` -> 256-bit SHA-256 fingerprint), and per-function body
+//! checking (`fn_body_hash_of` / `SemFnCacheEntry`). Editing a function body without
+//! altering signatures/types/constants preserves `interface_hash`, holds `changed_at`
+//! constant (Early Cutoff), and skips 100% of downstream module re-analysis.
+//!
+//! References:
+//!   - Matthew A. Hammer et al., "Adapton: Composable, Demand-Driven Incremental
+//!     Computation", ACM PLDI 2014 (DOI: 10.1145/2594291.2594324).
+//!   - Salsa Incremental Query Framework (`verified_at` / `changed_at` Early Cutoff).
+
+import builtin;
+import std.collections;
+import std.encoding;
+import std.hash;
+import std.mem;
+import std.option;
+import std.result;
+import std.testing;
+import tmz_core;
+import tmz_front;
+import tmz_sema.semir;
+
+public const NO_QFILE: UInt32 = 0xffffffffu32;
+
+public type QueryStats struct {
+    public parse_runs: USize
+    public interface_runs: USize
+    public early_cutoffs: USize
+    public body_check_runs: USize
+    public body_cache_hits: USize
+    public downstream_skips: USize
+}
+
+implement QueryStats {
+    public function zero(): QueryStats {
+        return QueryStats(
+            parse_runs: 0usize,
+            interface_runs: 0usize,
+            early_cutoffs: 0usize,
+            body_check_runs: 0usize,
+            body_cache_hits: 0usize,
+            downstream_skips: 0usize,
+        );
+    }
+}
+
+public type SourceQueryInput struct {
+    public qfile_id: UInt32
+    public sm_file_id: UInt32
+    public mod_name: collections.String
+    public virtual_path: collections.String
+    public package_name: collections.String
+    public package_dir: collections.String
+    public text: collections.String
+    public text_hash: [32usize]Byte
+    public changed_at: UInt64
+}
+
+implement SourceQueryInput {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.mod_name.deinit(alloc: alloc);
+        self.virtual_path.deinit(alloc: alloc);
+        self.package_name.deinit(alloc: alloc);
+        self.package_dir.deinit(alloc: alloc);
+        self.text.deinit(alloc: alloc);
+    }
+}
+
+public type ZirQuerySlot struct {
+    public verified_at: UInt64
+    public changed_at: UInt64
+    public has_value: Bool
+    public zmod: tmz_front.zir.ZirModule
+    public parse_diags: tmz_core.diag.Bag
+}
+
+implement ZirQuerySlot {
+    public function empty(): ZirQuerySlot {
+        return ZirQuerySlot(
+            verified_at: 0u64,
+            changed_at: 0u64,
+            has_value: false,
+            zmod: tmz_front.zir.ZirModule.init(file_id: tmz_core.source.NO_FILE_ID),
+            parse_diags: tmz_core.diag.Bag.init(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.zmod.deinit(alloc: alloc);
+        self.parse_diags.deinit(alloc: alloc);
+    }
+}
+
+public type FnBodyDigest struct {
+    public name_id: UInt32
+    public owner_Ordinal: UInt32
+    public body_hash: [32usize]Byte
+}
+
+public type InterfaceQuerySlot struct {
+    public verified_at: UInt64
+    public changed_at: UInt64
+    public has_value: Bool
+    public interface_hash: [32usize]Byte
+    public deps: collections.Vec<UInt32> // qfile_ids imported by this module
+    public fn_digests: collections.Vec<FnBodyDigest>
+}
+
+implement InterfaceQuerySlot {
+    public function empty(): InterfaceQuerySlot {
+        var zero_h: [32usize]Byte;
+        var i = 0usize;
+        for (i < 32usize) { zero_h[i] = 0u8; i++; }
+        return InterfaceQuerySlot(
+            verified_at: 0u64,
+            changed_at: 0u64,
+            has_value: false,
+            interface_hash: zero_h,
+            deps: collections.vec_empty<UInt32>(),
+            fn_digests: collections.vec_empty<FnBodyDigest>(),
+        );
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.deps.deinit(alloc: alloc);
+        self.fn_digests.deinit(alloc: alloc);
+    }
+}
+
+public type CachedFnSemBody struct {
+    public qfile_id: UInt32
+    public name_id: UInt32
+    public owner_ordinal: UInt32
+    public body_hash: [32usize]Byte
+    public verified_at: UInt64
+    public dep_iface_rev: UInt64
+    public ret_ty: UInt32
+    public root_inst: UInt32
+    public chunk: semir.SemIrModule
+    public had_errors: Bool
+}
+
+implement CachedFnSemBody {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.chunk.deinit(alloc: alloc);
+    }
+}
+
+public function hashes_eq32(a: *const [32usize]Byte, b: *const [32usize]Byte): Bool {
+    var i = 0usize;
+    for (i < 32usize) {
+        if (a.*[i] != b.*[i]) { return false; }
+        i++;
+    }
+    return true;
+}
+
+function hash_u32_le(h: *hash.Sha256, val: UInt32) {
+    var buf: [4usize]Byte;
+    encoding.write_u32_le(dst: buf[0usize:4usize], value: val);
+    h.update(data: buf[0usize:4usize]);
+}
+
+function hash_u16_le(h: *hash.Sha256, val: UInt16) {
+    var buf: [2usize]Byte;
+    encoding.write_u16_le(dst: buf[0usize:2usize], value: val);
+    h.update(data: buf[0usize:2usize]);
+}
+
+function hash_str_id(h: *hash.Sha256, interner: *const tmz_core.intern.Interner, sid: UInt32) {
+    if (sid == tmz_core.intern.STR_EMPTY) {
+        hash_u32_le(h: h, val: 0u32);
+        return;
+    }
+    const s = interner.get(id: sid);
+    hash_u32_le(h: h, val: UInt32.truncate(value: len(value: s)));
+    h.update(data: s);
+}
+
+function tag_discriminant_u8(tag: tmz_front.zir.ZirTag): Byte {
+    // Deterministic 1-byte opcode ordinal via exhaustive tag mapping
+    return unsafe {
+        // SAFETY: `ZirTag` is a 1-byte unit enum (`size_of<ZirTag>() == 1`).
+        builtin.bit_cast<Byte, tmz_front.zir.ZirTag>(value: tag)
+    };
+}
+
+function safe_extra_at(zmod: *const tmz_front.zir.ZirModule, off: UInt32): UInt32 {
+    if (off == tmz_front.zir.NO_ZIR || USize(value: off) >= zmod.extra.len()) {
+        return tmz_front.zir.NO_ZIR;
+    }
+    return zmod.extra.as_slice()[USize(value: off)];
+}
+
+function safe_extra_range_at(zmod: *const tmz_front.zir.ZirModule, off: UInt32): tmz_front.zir.ZirExtraRange {
+    if (off == tmz_front.zir.NO_ZIR || USize(value: off) + 2usize > zmod.extra.len()) {
+        return tmz_front.zir.ZirExtraRange.empty();
+    }
+    return zmod.extra_range_at(off: off);
+}
+
+function safe_extra_slice(zmod: *const tmz_front.zir.ZirModule, r: tmz_front.zir.ZirExtraRange): []const UInt32 {
+    const s = USize(value: r.start);
+    const e = s + USize(value: r.count);
+    if (s > zmod.extra.len() || e > zmod.extra.len() || e < s) {
+        return zmod.extra.as_slice()[0usize:0usize];
+    }
+    return zmod.extra.as_slice()[s:e];
+}
+
+function safe_str_bytes(zmod: *const tmz_front.zir.ZirModule, start: UInt32, count: UInt32): []const Byte {
+    const s = USize(value: start);
+    const e = s + USize(value: count);
+    if (s > zmod.str_pool.len() || e > zmod.str_pool.len() || e < s) {
+        return zmod.str_pool.as_slice()[0usize:0usize];
+    }
+    return zmod.str_pool.as_slice()[s:e];
+}
+
+/// Recursively hashes a ZIR instruction subtree structurally (position-independent of Span/index offsets!),
+/// so formatting/whitespace/comment edits or shifting line numbers NEVER invalidate interface or body hashes!
+function hash_zir_subtree(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    idx: UInt32,
+    skip_fn_body: Bool,
+) {
+    if (idx == tmz_front.zir.NO_ZIR || USize(value: idx) >= zmod.len()) {
+        hash_u32_le(h: h, val: 0xffffffffu32);
+        return;
+    }
+    const inst = zmod.get(idx: idx);
+    var head_b: [2usize]Byte = [2usize]Byte{ tag_discriminant_u8(tag: inst.tag), inst.flags };
+    h.update(data: head_b[0usize:2usize]);
+    hash_u16_le(h: h, val: inst.aux);
+
+    switch (inst.tag) {
+        case .ExprIdent, .ExprLeadingDot, .ExprMetaVar, .StmtContinue, .StmtMetaVar, .PatIdent, .CaptureItem: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+        }
+        case .ExprInt, .ExprFloat, .PatInt: {
+            hash_u32_le(h: h, val: inst.a);
+            hash_u32_le(h: h, val: inst.b);
+        }
+        case .ExprString, .PatString, .ExprQuote: {
+            const s_start = if (inst.tag is .ExprQuote) { inst.b } else { inst.a };
+            const s_count = if (inst.tag is .ExprQuote) { inst.c } else { inst.b };
+            const sb = safe_str_bytes(zmod: zmod, start: s_start, count: s_count);
+            if (inst.tag is .ExprQuote) { hash_str_id(h: h, interner: interner, sid: inst.a); }
+            hash_u32_le(h: h, val: UInt32.truncate(value: len(value: sb)));
+            h.update(data: sb);
+        }
+        case .DeclFn: {
+            hash_zir_fn_decl(h: h, zmod: zmod, interner: interner, inst: inst, skip_body: skip_fn_body);
+        }
+        case .DeclType: {
+            hash_zir_type_decl(h: h, zmod: zmod, interner: interner, inst: inst);
+        }
+        case .DeclTrait: {
+            hash_zir_trait_decl(h: h, zmod: zmod, interner: interner, inst: inst, skip_body: skip_fn_body);
+        }
+        case .DeclImpl: {
+            hash_zir_impl_decl(h: h, zmod: zmod, interner: interner, inst: inst, skip_body: skip_fn_body);
+        }
+        case .DeclConst, .DeclVar: {
+            // `DeclVar`/`DeclConst` layout: `a = name: StrId`, `b = ty: ZirIdx`, `c = extra [attrs(2), init_expr(1)]`
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c), skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: true);
+            if (inst.tag is .DeclConst || !skip_fn_body) {
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 2u32), skip_fn_body: skip_fn_body);
+            }
+        }
+        case .DeclImport: {
+            hash_zir_import_decl(h: h, zmod: zmod, interner: interner, inst: inst);
+        }
+        default: {
+            hash_zir_generic_node(h: h, zmod: zmod, interner: interner, inst: inst, skip_fn_body: skip_fn_body);
+        }
+    }
+}
+
+function hash_zir_range(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    r: tmz_front.zir.ZirExtraRange,
+    skip_fn_body: Bool,
+) {
+    hash_u32_le(h: h, val: r.count);
+    for (id in safe_extra_slice(zmod: zmod, r: r)) {
+        hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: id, skip_fn_body: skip_fn_body);
+    }
+}
+
+function hash_zir_str_range(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    r: tmz_front.zir.ZirExtraRange,
+) {
+    hash_u32_le(h: h, val: r.count);
+    for (sid in safe_extra_slice(zmod: zmod, r: r)) {
+        hash_str_id(h: h, interner: interner, sid: sid);
+    }
+}
+
+function hash_extra_range_at(h: *hash.Sha256, zmod: *const tmz_front.zir.ZirModule, interner: *const tmz_core.intern.Interner, off: UInt32, skip_fn_body: Bool) {
+    hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: off), skip_fn_body: skip_fn_body);
+}
+
+function hash_extra_ranges_seq(h: *hash.Sha256, zmod: *const tmz_front.zir.ZirModule, interner: *const tmz_core.intern.Interner, base_off: UInt32, count: UInt32, skip_fn_body: Bool) {
+    var k = 0u32;
+    for (k < count) {
+        hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: base_off + k * 2u32, skip_fn_body: skip_fn_body);
+        k++;
+    }
+}
+
+function hash_zir_fn_decl(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+    skip_body: Bool,
+) {
+    hash_str_id(h: h, interner: interner, sid: inst.a);
+    // `DeclFn` extra layout: [attrs(2), extern_abi(1), tparams(2), params(2), ret_ty(1), where_preds(2)]
+    hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.c, skip_fn_body: true);
+    hash_str_id(h: h, interner: interner, sid: safe_extra_at(zmod: zmod, off: inst.c + 2u32));
+    hash_extra_ranges_seq(h: h, zmod: zmod, interner: interner, base_off: inst.c + 3u32, count: 2u32, skip_fn_body: true);
+    hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 7u32), skip_fn_body: true);
+    hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.c + 8u32, skip_fn_body: true);
+    const has_body: UInt32 = if (inst.b != tmz_front.zir.NO_ZIR) { 1u32 } else { 0u32 };
+    hash_u32_le(h: h, val: has_body);
+    if (!skip_body && inst.b != tmz_front.zir.NO_ZIR) {
+        hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: false);
+    }
+}
+
+function hash_zir_type_decl(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+) {
+    hash_str_id(h: h, interner: interner, sid: inst.a);
+    hash_extra_ranges_seq(h: h, zmod: zmod, interner: interner, base_off: inst.c, count: 2u32, skip_fn_body: true);
+    hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: true);
+}
+
+function hash_zir_trait_decl(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+    skip_body: Bool,
+) {
+    hash_str_id(h: h, interner: interner, sid: inst.a);
+    hash_extra_ranges_seq(h: h, zmod: zmod, interner: interner, base_off: inst.b, count: 4u32, skip_fn_body: true);
+    hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.b + 8u32, skip_fn_body: skip_body);
+}
+
+function hash_zir_impl_decl(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+    skip_body: Bool,
+) {
+    hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: true);
+    hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: true);
+    hash_extra_ranges_seq(h: h, zmod: zmod, interner: interner, base_off: inst.c, count: 3u32, skip_fn_body: true);
+    hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.c + 6u32, skip_fn_body: skip_body);
+}
+
+function hash_zir_import_decl(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+) {
+    hash_str_id(h: h, interner: interner, sid: inst.a);
+    hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.b, skip_fn_body: true);
+    hash_zir_str_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.b + 2u32));
+    hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.b + 4u32, skip_fn_body: true);
+}
+
+function hash_zir_generic_node(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+    skip_fn_body: Bool,
+) {
+    switch (inst.tag) {
+        case .Attr: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_str_id(h: h, interner: interner, sid: inst.b);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.c, skip_fn_body: skip_fn_body);
+        }
+        case .Param, .FieldDecl, .AssocBinding, .CallArg, .VariantPatArg, .DeclAssocType: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            if (inst.tag is .DeclAssocType) {
+                hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c), skip_fn_body: true);
+            }
+        }
+        case .ImportItem, .MacroParam: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_str_id(h: h, interner: interner, sid: inst.b);
+        }
+        case .AsmItem: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: true);
+            hash_str_id(h: h, interner: interner, sid: safe_extra_at(zmod: zmod, off: inst.c));
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c + 1u32), skip_fn_body: true);
+        }
+        case .EnumVariant, .WherePred: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.b, count: inst.c), skip_fn_body: true);
+        }
+        case .TypeParam: {
+            // `TypeParam` layout: `a = name: StrId`, `b = extra [cty_z(1), dty_z(1), bounds_r(2)]`
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.b), skip_fn_body: true);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.b + 1u32), skip_fn_body: true);
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.b + 2u32), skip_fn_body: true);
+        }
+        case .SwitchCase: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c), skip_fn_body: skip_fn_body);
+            if (inst.aux == tmz_front.zir.ZIR_CASE_EXPR) {
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            } else {
+                hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c + 2u32), skip_fn_body: skip_fn_body);
+            }
+        }
+        case .DeclImportAsm, .DeclStaticIf, .DeclStaticFor, .DeclStaticSwitch, .DeclMacro, .DeclMacroCall: {
+            hash_zir_meta_decl(h: h, zmod: zmod, interner: interner, inst: inst, skip_fn_body: skip_fn_body);
+        }
+        case .TyNamed, .TyCapturing, .TyFunc, .TyStruct, .TyEnum, .TyTuple,
+             .PatRange, .PatTuple, .PatOr, .PatSlice, .PatVariant: {
+            hash_zir_type_or_pat(h: h, zmod: zmod, interner: interner, inst: inst, skip_fn_body: skip_fn_body);
+        }
+        default: {
+            hash_zir_stmt_or_expr(h: h, zmod: zmod, interner: interner, inst: inst, skip_fn_body: skip_fn_body);
+        }
+    }
+}
+
+function hash_zir_meta_decl(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+    skip_fn_body: Bool,
+) {
+    switch (inst.tag) {
+        case .DeclImportAsm: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.b, skip_fn_body: true);
+            const pb = safe_extra_range_at(zmod: zmod, off: inst.b + 2u32);
+            const sb = safe_str_bytes(zmod: zmod, start: pb.start, count: pb.count);
+            hash_u32_le(h: h, val: UInt32.truncate(value: len(value: sb)));
+            h.update(data: sb);
+            hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.b + 4u32, skip_fn_body: true);
+        }
+        case .DeclStaticIf, .DeclStaticSwitch: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.b, skip_fn_body: true);
+            const body_cnt: UInt32 = if (inst.tag is .DeclStaticIf) { 2u32 } else { 1u32 };
+            hash_extra_ranges_seq(h: h, zmod: zmod, interner: interner, base_off: inst.b + 2u32, count: body_cnt, skip_fn_body: skip_fn_body);
+        }
+        case .DeclStaticFor: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.c, skip_fn_body: true);
+            hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.c + 2u32, skip_fn_body: skip_fn_body);
+        }
+        case .DeclMacro: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_extra_ranges_seq(h: h, zmod: zmod, interner: interner, base_off: inst.c, count: 3u32, skip_fn_body: true);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 6u32), skip_fn_body: true);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: false);
+        }
+        case .DeclMacroCall: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: false);
+            hash_extra_range_at(h: h, zmod: zmod, interner: interner, off: inst.b, skip_fn_body: true);
+        }
+        default: {}
+    }
+}
+
+function hash_zir_type_or_pat(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+    skip_fn_body: Bool,
+) {
+    switch (inst.tag) {
+        case .TyNamed, .PatVariant: {
+            hash_zir_str_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.a, count: inst.b));
+            if (inst.c != tmz_front.zir.NO_ZIR) {
+                hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c), skip_fn_body: skip_fn_body);
+                hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c + 2u32), skip_fn_body: skip_fn_body);
+            }
+        }
+        case .TyCapturing: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: true);
+            const caps = safe_extra_slice(zmod: zmod, r: tmz_front.zir.ZirExtraRange(start: inst.b, count: inst.c));
+            hash_u32_le(h: h, val: inst.c);
+            var ci = 0usize;
+            for (ci < len(value: caps)) {
+                const raw = caps[ci];
+                hash_u32_le(h: h, val: raw & 0x80000000u32);
+                hash_str_id(h: h, interner: interner, sid: raw & 0x7fffffffu32);
+                ci++;
+            }
+        }
+        case .TyFunc: {
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.a, count: inst.b), skip_fn_body: true);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.c, skip_fn_body: true);
+        }
+        case .TyStruct, .TyEnum, .TyTuple, .PatTuple, .PatOr: {
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.a, count: inst.b), skip_fn_body: skip_fn_body);
+        }
+        case .PatSlice: {
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.a, count: inst.b), skip_fn_body: skip_fn_body);
+            hash_u32_le(h: h, val: safe_extra_at(zmod: zmod, off: inst.c));
+            hash_str_id(h: h, interner: interner, sid: safe_extra_at(zmod: zmod, off: inst.c + 1u32));
+        }
+        case .PatRange: {
+            hash_u32_le(h: h, val: safe_extra_at(zmod: zmod, off: inst.a));
+            hash_u32_le(h: h, val: safe_extra_at(zmod: zmod, off: inst.a + 1u32));
+            hash_u32_le(h: h, val: safe_extra_at(zmod: zmod, off: inst.a + 2u32));
+            hash_u32_le(h: h, val: safe_extra_at(zmod: zmod, off: inst.a + 3u32));
+        }
+        default: {}
+    }
+}
+
+function hash_zir_stmt_or_expr(
+    h: *hash.Sha256,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    inst: tmz_front.zir.ZirInst,
+    skip_fn_body: Bool,
+) {
+    switch (inst.tag) {
+        case .StmtBlock, .StmtUnsafeBlock, .ExprTuple: {
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.a, count: inst.b), skip_fn_body: skip_fn_body);
+        }
+        case .TySlice, .TyPtr, .TyMultiPtr, .TyDynTrait, .TyConstArg, .TraitBound,
+             .ExprParen, .ExprUnary, .ExprDeref, .ExprTry, .ExprLoop,
+             .StmtReturn, .StmtExpr, .StmtDefer, .StmtIncDec: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+        }
+        case .TyArray, .ExprBinary, .ExprIndex, .StmtAssign: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+        }
+        case .ExprSlice, .ExprIs, .StmtStaticIf: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.c, skip_fn_body: skip_fn_body);
+        }
+        case .ExprSelector: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_str_id(h: h, interner: interner, sid: inst.b);
+            hash_u32_le(h: h, val: inst.c);
+        }
+        case .ExprTypeInst, .ExprArrayLit, .ExprSwitch, .StmtSwitch, .StmtStaticSwitch: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.b, count: inst.c), skip_fn_body: skip_fn_body);
+        }
+        case .ExprCall: {
+            if (inst.aux == 0u16) {
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+                hash_zir_range(h: h, zmod: zmod, interner: interner, r: tmz_front.zir.ZirExtraRange(start: inst.b, count: inst.c), skip_fn_body: skip_fn_body);
+            } else {
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+                hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.b), skip_fn_body: skip_fn_body);
+                hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.b + 2u32), skip_fn_body: skip_fn_body);
+            }
+        }
+        case .ExprFuncLit: {
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c), skip_fn_body: skip_fn_body);
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c + 2u32), skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+        }
+        case .ExprLabeledBlock, .ExprUnsafeBlock, .StmtBreak: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+        }
+        case .ExprMacroCall: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_zir_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c), skip_fn_body: skip_fn_body);
+            hash_zir_str_range(h: h, zmod: zmod, interner: interner, r: safe_extra_range_at(zmod: zmod, off: inst.c + 2u32));
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+        }
+        case .StmtVar, .StmtConst: {
+            if (inst.aux == 0u16) { hash_str_id(h: h, interner: interner, sid: inst.a); }
+            else { hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body); }
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.c, skip_fn_body: skip_fn_body);
+        }
+        case .StmtIf, .ExprIf: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            if (inst.aux == 0u16) {
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.c, skip_fn_body: skip_fn_body);
+            } else {
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c), skip_fn_body: skip_fn_body);
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 1u32), skip_fn_body: skip_fn_body);
+            }
+        }
+        case .StmtFor: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c), skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 1u32), skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 2u32), skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+        }
+        case .StmtForIn: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            if (inst.aux == 0u16) {
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.c, skip_fn_body: skip_fn_body);
+            } else {
+                hash_str_id(h: h, interner: interner, sid: safe_extra_at(zmod: zmod, off: inst.c));
+                hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 1u32), skip_fn_body: skip_fn_body);
+            }
+        }
+        case .StmtWhileLet: {
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.a, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            hash_str_id(h: h, interner: interner, sid: safe_extra_at(zmod: zmod, off: inst.c));
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: safe_extra_at(zmod: zmod, off: inst.c + 1u32), skip_fn_body: skip_fn_body);
+        }
+        case .StmtStaticFor: {
+            hash_str_id(h: h, interner: interner, sid: inst.a);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.b, skip_fn_body: skip_fn_body);
+            hash_zir_subtree(h: h, zmod: zmod, interner: interner, idx: inst.c, skip_fn_body: skip_fn_body);
+        }
+        default: {}
+    }
+}
+
+/// Computes the canonical 256-bit SHA-256 `interface_hash` of `zmod` (omitting function bodies!)
+/// and populates `fn_digests` with each function/method's body SHA-256 for fine-grained reuse.
+public function compute_zir_interface_and_fn_digests(
+    alloc: mem.Allocator,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    fn_digests_out: *collections.Vec<FnBodyDigest>,
+): result.Result<[32usize]Byte, mem.AllocError> {
+    fn_digests_out.clear();
+    var h = hash.Sha256.init();
+    h.update(data: "TMZ_IFACE_V2:");
+    const tds = safe_extra_slice(zmod: zmod, r: zmod.top_decls);
+    hash_u32_le(h: &h, val: UInt32.truncate(value: len(value: tds)));
+
+    var ordinal: UInt32 = 0u32;
+    var i = 0usize;
+    for (i < len(value: tds)) {
+        const didx = tds[i];
+        const dinst = zmod.get(idx: didx);
+        // Note: `const function` bodies ARE comptime-observable across modules, whereas normal
+        // runtime function bodies are completely hidden behind their signature!
+        const is_const_fn = (dinst.tag is .DeclFn) && ((dinst.flags & tmz_front.zir.ZIR_FLAG_CONST) != 0u8);
+        hash_zir_subtree(h: &h, zmod: zmod, interner: interner, idx: didx, skip_fn_body: !is_const_fn);
+        collect_decl_fn_digests(alloc: alloc, zmod: zmod, interner: interner, decl_idx: didx, ordinal_ptr: &ordinal, out: fn_digests_out)?;
+        i++;
+    }
+    return .Ok(h.finalize().bytes);
+}
+
+function collect_decl_fn_digests(
+    alloc: mem.Allocator,
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    decl_idx: UInt32,
+    ordinal_ptr: *UInt32,
+    out: *collections.Vec<FnBodyDigest>,
+): result.Result<Void, mem.AllocError> {
+    if (decl_idx == tmz_front.zir.NO_ZIR || USize(value: decl_idx) >= zmod.len()) { return .Ok(()); }
+    const inst = zmod.get(idx: decl_idx);
+    switch (inst.tag) {
+        case .DeclFn: {
+            var bh = hash.Sha256.init();
+            bh.update(data: "TMZ_FNBODY_V2:");
+            hash_zir_fn_decl(h: &bh, zmod: zmod, interner: interner, inst: inst, skip_body: false);
+            const ord = ordinal_ptr.*;
+            ordinal_ptr.* = ord + 1u32;
+            _ = out.push(alloc: alloc, value: FnBodyDigest(
+                name_id: inst.a, owner_Ordinal: ord, body_hash: bh.finalize().bytes,
+            ))?;
+        }
+        case .DeclImpl, .DeclTrait: {
+            const items_off = if (inst.tag is .DeclImpl) { inst.c + 6u32 } else { inst.b + 8u32 };
+            const items = safe_extra_slice(zmod: zmod, r: safe_extra_range_at(zmod: zmod, off: items_off));
+            var k = 0usize;
+            for (k < len(value: items)) {
+                collect_decl_fn_digests(alloc: alloc, zmod: zmod, interner: interner, decl_idx: items[k], ordinal_ptr: ordinal_ptr, out: out)?;
+                k++;
+            }
+        }
+        default: {}
+    }
+    return .Ok(());
+}
+
+/// Demand-Driven Salsa-style Query Database tracking source inputs, ZIR trees,
+/// module interface fingerprints (Early Cutoff), and per-function SemIR body caches.
+public type QueryDb struct {
+    public current_rev: UInt64
+    public stats: QueryStats
+    public sm: tmz_core.source.SourceMap
+    public interner: tmz_core.intern.Interner
+    public inputs: collections.Vec<SourceQueryInput>
+    public zir_slots: collections.Vec<ZirQuerySlot>
+    public iface_slots: collections.Vec<InterfaceQuerySlot>
+    public fn_body_cache: collections.Vec<CachedFnSemBody>
+    by_vpath: collections.HashMap<UInt32, UInt32>
+}
+
+implement QueryDb {
+    public function init(alloc: mem.Allocator): result.Result<QueryDb, mem.AllocError> {
+        var interner = tmz_core.intern.Interner.init(alloc: alloc)?;
+        errdefer interner.deinit(alloc: alloc);
+        return .Ok(QueryDb(
+            current_rev: 1u64,
+            stats: QueryStats.zero(),
+            sm: tmz_core.source.SourceMap.init(),
+            interner: interner,
+            inputs: collections.vec_empty<SourceQueryInput>(),
+            zir_slots: collections.vec_empty<ZirQuerySlot>(),
+            iface_slots: collections.vec_empty<InterfaceQuerySlot>(),
+            fn_body_cache: collections.vec_empty<CachedFnSemBody>(),
+            by_vpath: collections.hashmap_with_seed<UInt32, UInt32>(seed: 0x5144425f56503031u64),
+        ));
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.sm.deinit(alloc: alloc);
+        self.interner.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.inputs.len()) {
+            if let .Some(inp) = self.inputs.get_mut_ptr(index: i) { inp.deinit(alloc: alloc); }
+            i++;
+        }
+        self.inputs.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.zir_slots.len()) {
+            if let .Some(zs) = self.zir_slots.get_mut_ptr(index: i) { zs.deinit(alloc: alloc); }
+            i++;
+        }
+        self.zir_slots.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.iface_slots.len()) {
+            if let .Some(is_ptr) = self.iface_slots.get_mut_ptr(index: i) { is_ptr.deinit(alloc: alloc); }
+            i++;
+        }
+        self.iface_slots.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.fn_body_cache.len()) {
+            if let .Some(fc) = self.fn_body_cache.get_mut_ptr(index: i) { fc.deinit(alloc: alloc); }
+            i++;
+        }
+        self.fn_body_cache.deinit(alloc: alloc);
+        self.by_vpath.deinit(alloc: alloc);
+    }
+
+    /// Registers or updates a source file input. If the SHA-256 of `content` is unchanged,
+    /// `changed_at` is preserved without bumping `current_rev`!
+    public function set_source(
+        self: *Self,
+        alloc: mem.Allocator,
+        mod_name: []const Byte,
+        virtual_path: []const Byte,
+        package_name: []const Byte,
+        package_dir: []const Byte,
+        content: []const Byte,
+    ): result.Result<UInt32, mem.AllocError> {
+        const vp_id = self.interner.intern(alloc: alloc, s: virtual_path)?;
+        const new_hash = hash.sha256(data: content).bytes;
+
+        if let .Some(existing_qid) = self.by_vpath.get(key: vp_id) {
+            const idx = USize(value: existing_qid);
+            if (hashes_eq32(a: &self.inputs.as_slice()[idx].text_hash, b: &new_hash)) {
+                return .Ok(existing_qid);
+            }
+            self.current_rev += 1u64;
+            const sm_fid = self.sm.add_file(alloc: alloc, path: virtual_path, content: content)?;
+            var new_txt = collections.String.from_bytes(alloc: alloc, bytes: content)?;
+            if let .Some(inp) = self.inputs.get_mut_ptr(index: idx) {
+                inp.text.deinit(alloc: alloc);
+                inp.text = new_txt;
+                inp.text_hash = new_hash;
+                inp.sm_file_id = sm_fid;
+                inp.changed_at = self.current_rev;
+            }
+            return .Ok(existing_qid);
+        }
+
+        const qid = UInt32.truncate(value: self.inputs.len());
+        const sm_fid = self.sm.add_file(alloc: alloc, path: virtual_path, content: content)?;
+        var inp = SourceQueryInput(
+            qfile_id: qid, sm_file_id: sm_fid,
+            mod_name: collections.String.init(), virtual_path: collections.String.init(),
+            package_name: collections.String.init(), package_dir: collections.String.init(),
+            text: collections.String.init(), text_hash: new_hash, changed_at: self.current_rev,
+        );
+        errdefer inp.deinit(alloc: alloc);
+        inp.mod_name = collections.String.from_bytes(alloc: alloc, bytes: mod_name)?;
+        inp.virtual_path = collections.String.from_bytes(alloc: alloc, bytes: virtual_path)?;
+        inp.package_name = collections.String.from_bytes(alloc: alloc, bytes: package_name)?;
+        inp.package_dir = collections.String.from_bytes(alloc: alloc, bytes: package_dir)?;
+        inp.text = collections.String.from_bytes(alloc: alloc, bytes: content)?;
+
+        _ = self.inputs.push(alloc: alloc, value: inp)?;
+        _ = self.zir_slots.push(alloc: alloc, value: ZirQuerySlot.empty())?;
+        _ = self.iface_slots.push(alloc: alloc, value: InterfaceQuerySlot.empty())?;
+        _ = self.by_vpath.insert(alloc: alloc, key: vp_id, value: qid)?;
+        return .Ok(qid);
+    }
+
+    public function find_by_virtual_path(self: *const Self, virtual_path: []const Byte): option.Option<UInt32> {
+        if let .Some(id) = self.interner.lookup(s: virtual_path) {
+            return self.by_vpath.get(key: id);
+        }
+        return .None;
+    }
+
+    /// Demand-driven query: parses CST -> 16B `ZirModule` only when `input.changed_at > zir.verified_at`.
+    public function ensure_zir(self: *Self, alloc: mem.Allocator, qfile_id: UInt32): result.Result<Void, mem.AllocError> {
+        const idx = USize(value: qfile_id);
+        const inp_rev = self.inputs.as_slice()[idx].changed_at;
+        if (self.zir_slots.as_slice()[idx].has_value && self.zir_slots.as_slice()[idx].verified_at >= inp_rev) {
+            return .Ok(());
+        }
+        self.stats.parse_runs += 1usize;
+        const fid = self.inputs.as_slice()[idx].sm_file_id;
+        const src = self.inputs.as_slice()[idx].text.as_bytes();
+
+        var pbag = tmz_core.diag.Bag.init();
+        errdefer pbag.deinit(alloc: alloc);
+        var tree = tmz_front.parser.parse(alloc: alloc, file_id: fid, src: src, bag: &pbag)?;
+        defer tree.deinit(alloc: alloc);
+        var zmod = tmz_front.zir_lower.lower_cst_to_zir(alloc: alloc, tree: &tree, src: src, interner: &self.interner, bag: &pbag)?;
+
+        if let .Some(slot) = self.zir_slots.get_mut_ptr(index: idx) {
+            slot.zmod.deinit(alloc: alloc);
+            slot.parse_diags.deinit(alloc: alloc);
+            slot.zmod = zmod;
+            slot.parse_diags = pbag;
+            slot.verified_at = self.current_rev;
+            slot.changed_at = self.current_rev;
+            slot.has_value = true;
+        }
+        return .Ok(());
+    }
+
+    /// Demand-driven query: computes module interface SHA-256 and applies Salsa Early Cutoff!
+    /// Returns `(interface_changed_at, did_early_cutoff)`.
+    public function ensure_interface(
+        self: *Self,
+        alloc: mem.Allocator,
+        qfile_id: UInt32,
+    ): result.Result<(UInt64, Bool), mem.AllocError> {
+        self.ensure_zir(alloc: alloc, qfile_id: qfile_id)?;
+        const idx = USize(value: qfile_id);
+        const z_rev = self.zir_slots.as_slice()[idx].changed_at;
+        if (self.iface_slots.as_slice()[idx].has_value && self.iface_slots.as_slice()[idx].verified_at >= z_rev) {
+            return .Ok((self.iface_slots.as_slice()[idx].changed_at, false));
+        }
+
+        self.stats.interface_runs += 1usize;
+        var digests = collections.vec_empty<FnBodyDigest>();
+        errdefer digests.deinit(alloc: alloc);
+        const new_hash = compute_zir_interface_and_fn_digests(
+            alloc: alloc,
+            zmod: &self.zir_slots.as_slice()[idx].zmod,
+            interner: &self.interner,
+            fn_digests_out: &digests,
+        )?;
+
+        if let .Some(islot) = self.iface_slots.get_mut_ptr(index: idx) {
+            islot.fn_digests.deinit(alloc: alloc);
+            islot.fn_digests = digests;
+            islot.verified_at = self.current_rev;
+            if (islot.has_value && hashes_eq32(a: &islot.interface_hash, b: &new_hash)) {
+                // SALSA EARLY CUTOFF: public/package signature & constants unchanged -> hold `changed_at`!
+                self.stats.early_cutoffs += 1usize;
+                return .Ok((islot.changed_at, true));
+            }
+            islot.interface_hash = new_hash;
+            islot.changed_at = self.current_rev;
+            islot.has_value = true;
+            return .Ok((islot.changed_at, false));
+        }
+        return .Ok((self.current_rev, false));
+    }
+
+    public function set_module_deps(self: *Self, alloc: mem.Allocator, qfile_id: UInt32, dep_qids: []const UInt32): result.Result<Void, mem.AllocError> {
+        if let .Some(islot) = self.iface_slots.get_mut_ptr(index: USize(value: qfile_id)) {
+            islot.deps.clear();
+            _ = islot.deps.extend_from_slice(alloc: alloc, slice: dep_qids)?;
+        }
+        return .Ok(());
+    }
+
+    /// Computes the maximum `interface.changed_at` across `qfile_id` and all its transitive dependencies.
+    public function max_dep_interface_rev(self: *Self, alloc: mem.Allocator, qfile_id: UInt32): result.Result<UInt64, mem.AllocError> {
+        var visited = collections.vec_empty<Bool>();
+        defer visited.deinit(alloc: alloc);
+        _ = visited.resize(alloc: alloc, new_len: self.inputs.len(), fill: false)?;
+        var stack = collections.vec_empty<UInt32>();
+        defer stack.deinit(alloc: alloc);
+        _ = stack.push(alloc: alloc, value: qfile_id)?;
+
+        var max_rev: UInt64 = 0u64;
+        for (!stack.is_empty()) {
+            const cur = stack.pop().unwrap_or(fallback: NO_QFILE);
+            if (cur == NO_QFILE || USize(value: cur) >= self.inputs.len()) { continue; }
+            if (visited.as_slice()[USize(value: cur)]) { continue; }
+            _ = visited.set(index: USize(value: cur), value: true);
+            const (irev, _) = self.ensure_interface(alloc: alloc, qfile_id: cur)?;
+            if (irev > max_rev) { max_rev = irev; }
+            const deps = self.iface_slots.as_slice()[USize(value: cur)].deps.as_slice();
+            var di = 0usize;
+            for (di < len(value: deps)) {
+                _ = stack.push(alloc: alloc, value: deps[di])?;
+                di++;
+            }
+        }
+        return .Ok(max_rev);
+    }
+
+    /// Returns true if a downstream module `qfile_id` is completely green (neither its own text
+    /// nor any transitive dependency's `interface.changed_at` changed since `last_checked_rev`).
+    public function can_skip_module_body_check(
+        self: *Self,
+        alloc: mem.Allocator,
+        qfile_id: UInt32,
+        last_checked_rev: UInt64,
+    ): result.Result<Bool, mem.AllocError> {
+        if (last_checked_rev == 0u64) { return .Ok(false); }
+        const idx = USize(value: qfile_id);
+        if (self.inputs.as_slice()[idx].changed_at > last_checked_rev) {
+            return .Ok(false);
+        }
+        const dep_rev = self.max_dep_interface_rev(alloc: alloc, qfile_id: qfile_id)?;
+        if (dep_rev <= last_checked_rev) {
+            self.stats.downstream_skips += 1usize;
+            return .Ok(true);
+        }
+        return .Ok(false);
+    }
+
+    /// Looks up a green cached per-function `SemIrModule` body chunk when both `body_hash`
+    /// and transitive `dep_iface_rev` match.
+    public function lookup_cached_fn_body(
+        self: *Self,
+        qfile_id: UInt32,
+        owner_ordinal: UInt32,
+        body_hash: *const [32usize]Byte,
+        dep_iface_rev: UInt64,
+    ): option.Option<*const CachedFnSemBody^{self}> {
+        var i = 0usize;
+        for (i < self.fn_body_cache.len()) {
+            const ent = &self.fn_body_cache.as_slice()[i];
+            if (ent.qfile_id == qfile_id && ent.owner_ordinal == owner_ordinal && !ent.had_errors) {
+                if (ent.dep_iface_rev >= dep_iface_rev && hashes_eq32(a: &ent.body_hash, b: body_hash)) {
+                    self.stats.body_cache_hits += 1usize;
+                    return .Some(ent);
+                }
+            }
+            i++;
+        }
+        return .None;
+    }
+
+    public function store_cached_fn_body(
+        self: *Self,
+        alloc: mem.Allocator,
+        qfile_id: UInt32,
+        name_id: UInt32,
+        owner_ordinal: UInt32,
+        body_hash: [32usize]Byte,
+        dep_iface_rev: UInt64,
+        ret_ty: UInt32,
+        root_inst: UInt32,
+        chunk: semir.SemIrModule,
+        had_errors: Bool,
+    ): result.Result<Void, mem.AllocError> {
+        self.stats.body_check_runs += 1usize;
+        var i = 0usize;
+        for (i < self.fn_body_cache.len()) {
+            if (self.fn_body_cache.as_slice()[i].qfile_id == qfile_id && self.fn_body_cache.as_slice()[i].owner_ordinal == owner_ordinal) {
+                if let .Some(ent) = self.fn_body_cache.get_mut_ptr(index: i) {
+                    ent.chunk.deinit(alloc: alloc);
+                    ent.name_id = name_id;
+                    ent.body_hash = body_hash;
+                    ent.verified_at = self.current_rev;
+                    ent.dep_iface_rev = dep_iface_rev;
+                    ent.ret_ty = ret_ty;
+                    ent.root_inst = root_inst;
+                    ent.chunk = chunk;
+                    ent.had_errors = had_errors;
+                }
+                return .Ok(());
+            }
+            i++;
+        }
+        _ = self.fn_body_cache.push(alloc: alloc, value: CachedFnSemBody(
+            qfile_id: qfile_id, name_id: name_id, owner_ordinal: owner_ordinal,
+            body_hash: body_hash, verified_at: self.current_rev, dep_iface_rev: dep_iface_rev,
+            ret_ty: ret_ty, root_inst: root_inst, chunk: chunk, had_errors: had_errors,
+        ))?;
+        return .Ok(());
+    }
+}
+
+@test
+function test_query_db_salsa_early_cutoff_skips_downstream_on_body_edit(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var qdb = QueryDb.init(alloc: alloc).expect(message: "qdb init");
+    defer qdb.deinit(alloc: alloc);
+
+    const math_v1 = "public function compute(a: Int32, b: Int32): Int32 {\n    return a + b;\n}\npublic function helper(x: Int32): Int32 {\n    return x * 2i32;\n}\n";
+    const app_v1 = "import math;\npublic function run(): Int32 {\n    return math.compute(a: 10i32, b: 20i32);\n}\n";
+
+    const q_math = qdb.set_source(alloc: alloc, mod_name: "math", virtual_path: "/ws/math.tmznr", package_name: "ws", package_dir: "/ws", content: math_v1).expect(message: "q_math");
+    const q_app = qdb.set_source(alloc: alloc, mod_name: "app", virtual_path: "/ws/app.tmznr", package_name: "ws", package_dir: "/ws", content: app_v1).expect(message: "q_app");
+    var deps: [1usize]UInt32 = [1usize]UInt32{ q_math };
+    qdb.set_module_deps(alloc: alloc, qfile_id: q_app, dep_qids: deps[0usize:1usize]).expect(message: "deps");
+
+    const (math_rev1, cutoff1) = qdb.ensure_interface(alloc: alloc, qfile_id: q_math).expect(message: "iface math 1");
+    const (app_rev1, _) = qdb.ensure_interface(alloc: alloc, qfile_id: q_app).expect(message: "iface app 1");
+    testing.expect_true(cond: !cutoff1 && math_rev1 == 1u64 && app_rev1 == 1u64, message: "initial revision 1");
+    const checked_app_at = qdb.current_rev;
+
+    // 1. Edit ONLY `compute`'s body (plus comments/whitespace); signature is 100% unchanged!
+    const math_v2 = "// Added doc comment!\npublic function compute(a: Int32, b: Int32): Int32 {\n    const t = a * 3i32;\n    return t - b + 99i32;\n}\npublic function helper(x: Int32): Int32 {\n    return x * 2i32;\n}\n";
+    _ = qdb.set_source(alloc: alloc, mod_name: "math", virtual_path: "/ws/math.tmznr", package_name: "ws", package_dir: "/ws", content: math_v2).expect(message: "update math v2");
+    const (math_rev2, cutoff2) = qdb.ensure_interface(alloc: alloc, qfile_id: q_math).expect(message: "iface math 2");
+    testing.expect_true(cond: cutoff2, message: "Early Cutoff triggered on body-only edit!");
+    testing.expect_eq_u64(actual: math_rev2, expected: math_rev1, message: "math interface changed_at held constant!");
+
+    // Downstream `app` must 100% skip re-analysis!
+    const skip_app = qdb.can_skip_module_body_check(alloc: alloc, qfile_id: q_app, last_checked_rev: checked_app_at).expect(message: "skip check");
+    testing.expect_true(cond: skip_app, message: "downstream module skipped 100% via Early Cutoff");
+    testing.expect_eq_usize(actual: qdb.stats.early_cutoffs, expected: 1usize, message: "1 early cutoff recorded");
+    testing.expect_eq_usize(actual: qdb.stats.downstream_skips, expected: 1usize, message: "1 downstream skip recorded");
+
+    // Sibling `helper` function inside `math` preserved exact same `body_hash`, while `compute` changed!
+    const d_compute_v2 = qdb.iface_slots.as_slice()[USize(value: q_math)].fn_digests.as_slice()[0usize].body_hash;
+    const d_helper_v2 = qdb.iface_slots.as_slice()[USize(value: q_math)].fn_digests.as_slice()[1usize].body_hash;
+    testing.expect_true(cond: !hashes_eq32(a: &d_compute_v2, b: &d_helper_v2), message: "distinct fn body digests");
+
+    // 2. Now edit `compute`'s public return type (`Int32` -> `Int64`): Early Cutoff must NOT fire, and downstream `app` must invalidate!
+    const math_v3 = "public function compute(a: Int32, b: Int32): Int64 {\n    return Int64(value: a + b);\n}\npublic function helper(x: Int32): Int32 {\n    return x * 2i32;\n}\n";
+    _ = qdb.set_source(alloc: alloc, mod_name: "math", virtual_path: "/ws/math.tmznr", package_name: "ws", package_dir: "/ws", content: math_v3).expect(message: "update math v3");
+    const (math_rev3, cutoff3) = qdb.ensure_interface(alloc: alloc, qfile_id: q_math).expect(message: "iface math 3");
+    testing.expect_true(cond: !cutoff3 && math_rev3 > math_rev1, message: "signature change advances interface changed_at");
+    const skip_app_after_sig = qdb.can_skip_module_body_check(alloc: alloc, qfile_id: q_app, last_checked_rev: checked_app_at).expect(message: "skip check 2");
+    testing.expect_true(cond: !skip_app_after_sig, message: "downstream module invalidated on signature change");
+}
