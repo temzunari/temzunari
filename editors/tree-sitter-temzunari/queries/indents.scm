@@ -1,5 +1,3 @@
-; Tree-sitter indents queries for Temzunari
-
 [
   (block)
   (declaration_block)

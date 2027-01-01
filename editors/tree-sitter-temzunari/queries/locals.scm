@@ -1,5 +1,3 @@
-; Tree-sitter locals queries for Temzunari (scopes, definitions, references)
-
 [
   (source_file)
   (block)

@@ -1,8 +1,4 @@
 #!/bin/sh
-# Deterministic release build & packaging script for pure self-hosted Temzunari.
-# Builds inside an isolated clean `git archive` tree with deterministic buildinfo injection,
-# enforces 3-stage bit-for-bit fixed point (sha256(stage2) == sha256(stage3)),
-# and emits reproducible .tar.zst archives, SPDX 2.3 SBOM, and SHA256SUMS.
 set -eu
 umask 0022
 
@@ -212,8 +208,6 @@ mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib/std" "${WORK_DIR}/s1" "${WORK_DIR}
 printf '==> Building self-hosted temzunari %s (commit=%s, epoch=%s, stage=%s, origin=%s)\n' \
 	"${VERSION}" "${COMMIT}" "${SOURCE_DATE_EPOCH}" "${BUILD_STAGE}" "${BOOTSTRAP_ORIGIN}"
 
-# Build strictly from a clean git archive of COMMIT (or verified extracted --src-dir) so
-# untracked files never leak and the binary archive matches temzunari-<ver>-src.tar.zst 1:1.
 SRC_STAGE="${WORK_DIR}/src-stage"
 SRC_ROOT="${SRC_STAGE}/temzunari-${VERSION}-src"
 mkdir -p "${SRC_ROOT}"
@@ -225,7 +219,6 @@ else
 fi
 cp -a "${SRC_ROOT}/." "${BUILD_SRC}/"
 
-# Deterministically inject release build provenance inside the isolated build tree.
 cat > "${BUILD_SRC}/packages/tmz_core/src/buildinfo_meta.tmznr" <<EOF
 //! Build provenance metadata constants (generated deterministically by scripts/build-release.sh).
 
@@ -242,7 +235,6 @@ case "${BUDGET_JOBS}" in
 	''|*[!0-9]*|0) BUDGET_JOBS=4 ;;
 esac
 
-# Delegate 3-stage self-hosted fixed-point build to the single canonical `scripts/bootstrap.sh` entry point.
 STAGE_OUT="${WORK_DIR}/stage-out"
 mkdir -p "${STAGE_OUT}"
 TEMZUNARI_JOBS="${BUDGET_JOBS}" "${REPO_ROOT}/scripts/bootstrap.sh" \
@@ -272,7 +264,6 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 		printf 'error: smoke check failed: got %s, want %s\n' "${GOT_VER}" "${WANT_VER}" >&2
 		exit 1
 	fi
-	# Verify standalone ../lib/std resolution outside the source tree.
 	SMOKE_TMP="${WORK_DIR}/sysroot-smoke"
 	mkdir -p "${SMOKE_TMP}"
 	printf 'import std.io;\nfunction main(): Int32 { _ = io.stdout(); return 0i32; }\n' > "${SMOKE_TMP}/smoke.tmznr"
@@ -299,7 +290,6 @@ case "${ZSTD_LEVEL}" in
 	''|*[!0-9]*) ZSTD_LEVEL=19 ;;
 esac
 
-# Compress binary and source archives concurrently using deterministic single-thread zstd framing (-T1).
 tar --sort=name \
 	--mtime="@${SOURCE_DATE_EPOCH}" \
 	--owner=0 --group=0 --numeric-owner \

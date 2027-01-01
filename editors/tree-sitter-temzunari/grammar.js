@@ -1,7 +1,3 @@
-// Tree-sitter grammar for the Temzunari v1.0.0 programming language.
-// Matches packages/tmz_front/src/{token,lexer,parser}.tmznr.
-// Covers Neovim, Zed, Helix, and GitHub syntax highlighting.
-
 const PREC = {
   RANGE: 1,
   LOGICAL_OR: 2,
@@ -64,8 +60,6 @@ module.exports = grammar({
   rules: {
     source_file: $ => repeat($._item),
 
-    // --- Comments & Shebang ---
-
     shebang: _ => token(prec(3, /#![^\n\r]*/)),
     module_doc_comment: _ => token(prec(3, /\/\/![^\n\r]*/)),
     doc_comment: _ => token(prec(2, /\/\/\/([^\/\n\r][^\n\r]*)?/)),
@@ -73,8 +67,6 @@ module.exports = grammar({
       prec(3, /\/\/\/\/[^\n\r]*/),
       prec(1, /\/\/[^\n\r]*/),
     )),
-
-    // --- Top-level Declarations ---
 
     _item: $ => choice(
       $.import_asm_declaration,
@@ -413,8 +405,6 @@ module.exports = grammar({
       field('type', $._type),
     ),
 
-    // --- Blocks & Statements ---
-
     block: $ => seq(
       '{',
       repeat($._statement),
@@ -644,8 +634,6 @@ module.exports = grammar({
       $._statement,
     ),
 
-    // --- Types ---
-
     _type: $ => choice(
       $.capturing_type,
       $._base_type,
@@ -696,7 +684,6 @@ module.exports = grammar({
       optional($.type_arguments),
     )),
 
-    // Kept for query compatibility when a named type has type arguments
     generic_type: $ => prec(3, seq(
       $.path,
       $.type_arguments,
@@ -735,8 +722,6 @@ module.exports = grammar({
     parenthesized_type: $ => seq('(', $._type, ')'),
     function_type: $ => seq('function', $.parameter_list, optional($.return_type)),
     dyn_trait_type: $ => seq('dyn', $.named_type),
-
-    // --- Patterns ---
 
     _pattern: $ => choice(
       $.wildcard_pattern,
@@ -818,8 +803,6 @@ module.exports = grammar({
       $.integer_literal,
       $.byte_literal,
     )),
-
-    // --- Expressions ---
 
     _expression: $ => choice(
       $.identifier,
@@ -1059,8 +1042,6 @@ module.exports = grammar({
         )),
       ));
     },
-
-    // --- Identifiers & Literals ---
 
     path: $ => sepBy1Strict('.', choice($.identifier, 'macro')),
 

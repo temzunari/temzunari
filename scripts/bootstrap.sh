@@ -1,7 +1,4 @@
 #!/bin/sh
-# Pure self-hosted single-entry bootstrap & bit-for-bit fixed-point builder for Temzunari.
-# Supports both 3-stage fixed-point builds (`--stages 3`, default) and fast 1-stage builds
-# (`--stages 1`), plus external clean-room source trees (`--src-dir <dir>`).
 set -eu
 
 SEED="${TEMZUNARI_BOOTSTRAP:-}"

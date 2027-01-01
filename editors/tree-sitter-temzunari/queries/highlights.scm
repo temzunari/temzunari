@@ -1,8 +1,3 @@
-; Tree-sitter highlight queries for Temzunari v1.0.0 (Neovim / Zed / Helix)
-; Every keyword literal and node type below is verified to exist in grammar.js.
-
-; --- Keywords ---
-
 [
   "if"
   "else"
@@ -63,8 +58,6 @@
 (macro_binds_clause "binds" @keyword)
 (quote_expression ["expr" "stmt" "decl"] @keyword)
 
-; --- Operators & Punctuation ---
-
 [
   "+" "-" "*" "/" "%"
   "==" "!=" "<" "<=" ">" ">="
@@ -89,15 +82,11 @@
 (attribute "@" @attribute)
 (meta_var "$" @punctuation.special)
 
-; --- Comments ---
-
 (shebang) @keyword.directive
 (module_doc_comment) @comment.documentation
 (doc_comment) @comment.documentation
 (line_comment) @comment
 (block_comment) @comment
-
-; --- Literals ---
 
 (boolean_literal) @boolean
 (integer_literal) @number
@@ -108,11 +97,7 @@
 (byte_literal) @character
 (escape_sequence) @string.escape
 
-; --- Attributes ---
-
 (attribute name: (identifier) @attribute)
-
-; --- Built-in Types, Traits, Functions & Variables ---
 
 ((identifier) @type.builtin
   (#any-of? @type.builtin
@@ -132,8 +117,6 @@
   function: (identifier) @function.builtin
   (#eq? @function.builtin "len"))
 
-; --- Declarations ---
-
 (function_declaration name: (identifier) @function)
 (asm_item name: (identifier) @function)
 (type_declaration name: (identifier) @type.definition)
@@ -151,8 +134,6 @@
 (import_asm_declaration alias: (identifier) @module)
 (import_item name: (identifier) @variable)
 (import_item alias: (identifier) @variable)
-
-; --- Expressions & Patterns ---
 
 (matches_expression "matches" @function.macro)
 (macro_invocation macro: (path (identifier) @function.macro .))

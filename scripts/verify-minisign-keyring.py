@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""Offline Minisign keyring & SemVer 2.0.0 tag-boundary verifier for Temzunari.
-
-Enforces `keys/minisign/keyring.json` lifecycle & tag-boundary invariants:
-  1. `status == "revoked"` -> unconditionally rejected for ALL tags.
-  2. `compromise_cutoff_tag != null`:
-       - rejected if `status == "active"` (invalid keyring state);
-       - rejected if `target_tag > compromise_cutoff_tag`.
-  3. `valid_from_tag` -> requires `target_tag >= valid_from_tag` (inclusive).
-  4. `status == "retired"` (or `successor_key_id != null`) -> requires
-     `successor_key_id` to exist in `keys` and `target_tag < successor.valid_from_tag`
-     (exclusive upper bound).
-"""
-
 import argparse
 import json
 import os
@@ -25,7 +12,6 @@ SEMVER_RE = re.compile(
     r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$"
 )
-
 
 def parse_semver(tag: str):
     m = SEMVER_RE.match(tag.strip())
@@ -46,7 +32,6 @@ def parse_semver(tag: str):
                 pre.append((1, ident))
     return (major, minor, patch, pre)
 
-
 def cmp_semver(a_tag: str, b_tag: str) -> int:
     a = parse_semver(a_tag)
     b = parse_semver(b_tag)
@@ -56,19 +41,18 @@ def cmp_semver(a_tag: str, b_tag: str) -> int:
     if not ap and not bp:
         return 0
     if not ap:
-        return 1  # normal version > prerelease (SemVer 2.0.0 §11.3)
+        return 1
     if not bp:
         return -1
     for x, y in zip(ap, bp):
         if x == y:
             continue
         if x[0] != y[0]:
-            return -1 if x[0] < y[0] else 1  # numeric < alphanumeric (§11.4.1)
+            return -1 if x[0] < y[0] else 1
         return -1 if x[1] < y[1] else 1
     if len(ap) != len(bp):
         return -1 if len(ap) < len(bp) else 1
     return 0
-
 
 def validate_keyring_schema(data: dict) -> dict:
     if not isinstance(data, dict):
@@ -122,7 +106,6 @@ def validate_keyring_schema(data: dict) -> dict:
                 )
     return by_id
 
-
 def check_entry_tag_eligibility(entry: dict, by_id: dict, target_tag: str) -> tuple[bool, str]:
     kid = entry["key_id"].strip()
     status = entry["status"].strip()
@@ -160,7 +143,6 @@ def check_entry_tag_eligibility(entry: dict, by_id: dict, target_tag: str) -> tu
 
     return (True, f"{kid} ({status})")
 
-
 def verify_minisign_with_keyring(
     keyring_data: dict,
     target_tag: str,
@@ -196,9 +178,7 @@ def verify_minisign_with_keyring(
         return (False, "; ".join(rejection_reasons))
     return (False, "offline Minisign signature verification failed against keyring.json")
 
-
 def run_self_tests() -> int:
-    # 1. SemVer 2.0.0 §11 ordering tests
     assert cmp_semver("v1.0.0-alpha", "v1.0.0-alpha.1") < 0
     assert cmp_semver("v1.0.0-alpha.1", "v1.0.0-alpha.beta") < 0
     assert cmp_semver("v1.0.0-beta.2", "v1.0.0-beta.11") < 0
@@ -243,14 +223,11 @@ def run_self_tests() -> int:
                 },
             ],
         }
-        # Active key: valid >= v2.0.0, rejected < v2.0.0
         ok, _ = verify_minisign_with_keyring(kr, "v2.4.0", "", "", checker_for(pub2))
         assert ok, "active key must pass at v2.4.0"
         ok, msg = verify_minisign_with_keyring(kr, "v1.9.9", "", "", checker_for(pub2))
         assert not ok and "precedes valid_from_tag" in msg, f"expected valid_from reject: {msg}"
 
-        # Retired key with compromise_cutoff_tag v1.5.0 and successor v2.0.0:
-        # passes at v1.5.0, rejected at v1.6.0 (cutoff), rejected at v2.0.0 (successor), rejected at v0.0.9 (before valid_from)
         ok, _ = verify_minisign_with_keyring(kr, "v1.5.0", "", "", checker_for(pub1))
         assert ok, "retired key must pass at cutoff v1.5.0"
         ok, msg = verify_minisign_with_keyring(kr, "v1.6.0", "", "", checker_for(pub1))
@@ -262,20 +239,16 @@ def run_self_tests() -> int:
         ok, msg = verify_minisign_with_keyring(kr_no_cutoff, "v2.0.0", "", "", checker_for(pub1))
         assert not ok and "successor" in msg, f"expected successor boundary reject: {msg}"
 
-        # Revoked key: unconditionally rejected even at v0.2.0 (< compromise_cutoff_tag)!
         ok, msg = verify_minisign_with_keyring(kr, "v0.2.0", "", "", checker_for(pub3))
         assert not ok and "REVOKED" in msg, f"expected unconditional revoked reject: {msg}"
 
-        # Active key with compromise_cutoff_tag -> invalid keyring schema rejected!
         kr_bad = json.loads(json.dumps(kr))
         kr_bad["keys"][1]["compromise_cutoff_tag"] = "v2.5.0"
         ok, msg = verify_minisign_with_keyring(kr_bad, "v2.1.0", "", "", checker_for(pub2))
         assert not ok and "cannot specify compromise_cutoff_tag" in msg, f"expected active cutoff schema reject: {msg}"
 
-    # Run deterministic mock policy matrix
     run_policy_matrix("PUB_1", "PUB_2", "PUB_3", lambda expected: (lambda got: got == expected))
 
-    # When `minisign` binary is installed, also run real Ed25519 cryptographic keygen + sign + verify!
     if shutil.which("minisign"):
         with tempfile.TemporaryDirectory(prefix="tmz_keyring_test_") as td:
             pubs = []
@@ -319,7 +292,6 @@ def run_self_tests() -> int:
     sys.stderr.write("  [OK] verify-minisign-keyring.py self-tests passed\n")
     return 0
 
-
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify Minisign signature against Temzunari keyring.json tag boundaries.")
     ap.add_argument("--self-test", action="store_true", help="Run built-in policy & cryptographic unit tests")
@@ -344,7 +316,6 @@ def main() -> int:
         return 1
     sys.stderr.write(f"  [OK] Offline Minisign signature verified by key {msg} for tag {args.tag}\n")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

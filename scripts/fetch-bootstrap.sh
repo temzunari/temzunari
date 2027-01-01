@@ -1,12 +1,4 @@
 #!/bin/sh
-# Zero-Trust pinned stage0 bootstrap seed fetcher and verifier for Temzunari.
-# Verifies on EVERY invocation (even on warm download cache hits):
-#   1. Pinned archive SHA-256 against bootstrap.lock (prevents TOFU / origin tampering)
-#   2. SHA256SUMS agreement with bootstrap.lock
-#   3. Offline Minisign signature + SemVer tag-boundary policy against keys/minisign/keyring.json
-#   4. Optional GitHub SLSA Build provenance (--verify-attestation)
-#   5. Pinned extracted compiler binary SHA-256 AND extracted lib/std SHA-256 manifest
-# Prints the verified executable path to stdout.
 set -eu
 
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
@@ -191,7 +183,6 @@ if [ "${HAVE_CACHED_DL}" = "0" ]; then
 	SRC_SIG="${WORK_DIR}/SHA256SUMS.minisig"
 fi
 
-# 1. Verify pinned archive SHA-256 against bootstrap.lock.
 GOT_ARCHIVE_SHA="$(sha256sum "${SRC_ARCHIVE}" | awk '{print $1}')"
 if [ "${GOT_ARCHIVE_SHA}" != "${BOOTSTRAP_ARCHIVE_SHA256}" ]; then
 	printf 'error: bootstrap archive SHA-256 mismatch!\n  expected: %s\n  actual:   %s\n' \
@@ -200,14 +191,12 @@ if [ "${GOT_ARCHIVE_SHA}" != "${BOOTSTRAP_ARCHIVE_SHA256}" ]; then
 fi
 log "  [OK] Archive SHA-256 matches bootstrap.lock"
 
-# 2. Verify SHA256SUMS entry agrees with pinned archive digest.
 SUMS_ENTRY="$(grep -F "  ${ARCHIVE_NAME}" "${SRC_SUMS}" | awk '{print $1}' | head -n 1 || true)"
 if [ "${SUMS_ENTRY}" != "${BOOTSTRAP_ARCHIVE_SHA256}" ]; then
 	printf 'error: SHA256SUMS entry for %s does not match bootstrap.lock\n' "${ARCHIVE_NAME}" >&2
 	exit 1
 fi
 
-# 3. Verify offline Minisign signature + SemVer tag-boundary policy against keys/minisign/keyring.json.
 if command -v minisign >/dev/null 2>&1; then
 	if [ ! -f "${KEYRING_FILE}" ]; then
 		printf 'error: public keyring not found: %s\n' "${KEYRING_FILE}" >&2
@@ -233,7 +222,6 @@ else
 	log "  [WARN] minisign not installed; verified via pinned SHA-256 only (install minisign for signature check)"
 fi
 
-# 4. Optional SLSA Build Provenance verification via GitHub CLI.
 if [ "${VERIFY_ATTESTATION}" = "1" ]; then
 	if ! command -v gh >/dev/null 2>&1; then
 		printf 'error: --verify-attestation set but `gh` CLI is not installed\n' >&2
@@ -245,7 +233,6 @@ if [ "${VERIFY_ATTESTATION}" = "1" ]; then
 	log "  [OK] GitHub SLSA Build provenance verified"
 fi
 
-# Persist verified download bundle into DL_CACHE_DIR atomically when freshly fetched.
 if [ "${HAVE_CACHED_DL}" = "0" ]; then
 	mkdir -p "${CACHE_DIR}/downloads"
 	STAGE_DL="${CACHE_DIR}/downloads/.tmp-${BOOTSTRAP_VERSION}-${BOOTSTRAP_ARCH}-$$"
@@ -261,7 +248,6 @@ if [ "${HAVE_CACHED_DL}" = "0" ]; then
 	fi
 fi
 
-# 5. If extracted DEST_DIR already matches both BOOTSTRAP_BIN_SHA256 and recorded .std.sha256, reuse in-place.
 if [ -x "${DEST_BIN}" ] && [ -f "${STD_MANIFEST}" ]; then
 	GOT_BIN_SHA="$(sha256sum "${DEST_BIN}" | awk '{print $1}')"
 	if [ "${GOT_BIN_SHA}" = "${BOOTSTRAP_BIN_SHA256}" ]; then
@@ -274,7 +260,6 @@ if [ -x "${DEST_BIN}" ] && [ -f "${STD_MANIFEST}" ]; then
 	log "  [WARN] Extracted stage0 tree checksum mismatch; re-extracting from verified archive"
 fi
 
-# 6. Cleanly extract archive and verify extracted binary SHA-256 against bootstrap.lock.
 zstd -d -q -c "${SRC_ARCHIVE}" | tar -xf - -C "${WORK_DIR}"
 EXTRACTED_BIN="${WORK_DIR}/${PKG_DIR}/bin/temzunari"
 if [ ! -f "${EXTRACTED_BIN}" ]; then

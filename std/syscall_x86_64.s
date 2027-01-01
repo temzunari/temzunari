@@ -1,7 +1,3 @@
-// Pure Linux x86-64 syscall stubs and rt_sigreturn trampoline for `std.os`.
-// SysV AMD64 args: rdi=num, rsi=a1, rdx=a2, rcx=a3, r8=a4, r9=a5, 8(%rsp)=a6
-// Linux x86-64 syscall ABI: rax=num, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6
-
 .section .text.tmznr_syscall0,"ax",@progbits
 .globl tmznr_syscall0
 .type tmznr_syscall0, @function

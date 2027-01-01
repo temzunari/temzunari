@@ -1,6 +1,4 @@
 #!/bin/sh
-# Verifies bit-for-bit reproducibility of pure self-hosted Temzunari release builds by running
-# two independent builds from distinct directory depths and noisy environment variables.
 set -eu
 
 VERSION=""
@@ -83,7 +81,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Intentionally use distinct directory depths and names to verify --remap-path-prefix independence.
 SRC_A="${BASE_TMP}/alpha/src"
 SRC_B="${BASE_TMP}/beta/nested/checkout/src"
 OUT_A="${BASE_TMP}/out-a"

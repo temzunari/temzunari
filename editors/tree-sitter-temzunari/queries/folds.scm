@@ -1,5 +1,3 @@
-; Tree-sitter folds queries for Temzunari
-
 [
   (block)
   (declaration_block)

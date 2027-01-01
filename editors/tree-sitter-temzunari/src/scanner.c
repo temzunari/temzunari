@@ -169,8 +169,6 @@ bool tree_sitter_temzunari_external_scanner_scan(
 ) {
   (void)payload;
 
-  // Inside a quoted string literal, scan raw content without skipping whitespace
-  // or letting comment/shebang extras interfere.
   if (valid_symbols[STRING_CONTENT] && !valid_symbols[ERROR_SENTINEL]) {
     return scan_string_content(lexer);
   }

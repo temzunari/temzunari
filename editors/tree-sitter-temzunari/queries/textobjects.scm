@@ -1,6 +1,3 @@
-; Tree-sitter textobject queries for Temzunari (Neovim nvim-treesitter-textobjects / Helix)
-; Node types verified against editors/tree-sitter-temzunari/grammar.js.
-
 (function_declaration
   body: (block) @function.inner) @function.outer
 

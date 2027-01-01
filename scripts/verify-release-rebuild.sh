@@ -1,15 +1,4 @@
 #!/bin/sh
-# Independent clean-room release rebuilder & attestation generator for Temzunari.
-# Designed to run on any external Linux x86-64 host or container outside GitHub Actions:
-#   1. Downloads a published release (or reads --release-dir)
-#   2. Verifies offline Minisign signature against keys/minisign/keyring.json (rejecting revoked keys)
-#   3. Optionally verifies GitHub SLSA Build Level 2 provenance (`gh attestation verify`)
-#   4. Verifies SHA256SUMS across binary, source, and SPDX SBOM artifacts
-#   5. Extracts ONLY the clean source tarball (`temzunari-<ver>-src.tar.zst`) into a randomized
-#      nested clean-room directory (no git checkout trusted or required)
-#   6. Fetches & verifies the pinned N-1 stage0 seed and runs a full 3-stage fixed-point rebuild
-#   7. Verifies bit-for-bit SHA-256 equality of SHA256SUMS and extracted binaries
-#   8. Emits a JSON rebuild attestation (and optionally signs it with an independent Minisign key)
 set -eu
 umask 0022
 
@@ -152,7 +141,6 @@ printf '==> [2/5] Verifying cryptographic signatures, provenance, and SHA256SUMS
 	sha256sum -c SHA256SUMS
 )
 
-# Extract clean source archive into an isolated deep directory so we can also read keyring.json if run standalone.
 CLEAN_TREE="${WORK_DIR}/cleanroom/independent/nested/extract"
 mkdir -p "${CLEAN_TREE}"
 zstd -d -q -c "${OFFICIAL_DIR}/${SRC_TAR}" | tar -xf - -C "${CLEAN_TREE}"
@@ -203,8 +191,6 @@ if [ "${VERIFY_SLSA}" = "1" ]; then
 	printf '  [OK] GitHub SLSA Build Level 2 provenance verified\n'
 fi
 
-# Parse commit, stage, origin, and SOURCE_DATE_EPOCH directly from the official SPDX SBOM
-# so clean-room rebuilding from the source tarball requires zero `.git` metadata.
 META_LINE="$(python3 - "${OFFICIAL_DIR}/${SBOM_JSON}" <<'PY'
 import datetime, json, re, sys
 sbom = json.load(open(sys.argv[1], "r", encoding="utf-8"))
