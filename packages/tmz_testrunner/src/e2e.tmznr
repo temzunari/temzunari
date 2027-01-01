@@ -1,0 +1,1239 @@
+import builtin;
+import std.collections;
+import std.fs;
+import std.hash;
+import std.heap;
+import std.io;
+import std.json;
+import std.mem;
+import std.os;
+import std.process;
+import std.result;
+import std.slices;
+import std.testing;
+import std.thread;
+import std.time;
+import tmz_core;
+import tmz_driver;
+import tmz_sema;
+import tmz_testrunner.discover;
+
+public const SPEC_NONE: UInt8 = 0u8;
+public const SPEC_OUTPUT: UInt8 = 1u8;
+public const SPEC_COMPILE_ERR: UInt8 = 2u8;
+public const SPEC_TRAP: UInt8 = 3u8;
+
+public const OUTCOME_PASS: UInt8 = 1u8;
+public const OUTCOME_SKIP: UInt8 = 2u8;
+public const OUTCOME_FAIL: UInt8 = 4u8;
+
+public type E2eCaseOutcome struct {
+    public name: collections.String 
+    public status: UInt8 
+    public duration_ms: UInt64 
+    public message: collections.String
+}
+
+implement E2eCaseOutcome {
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        self.name.deinit(alloc: alloc);
+        self.message.deinit(alloc: alloc);
+    }
+}
+
+public function deinit_e2e_outcomes(list: *collections.Vec<E2eCaseOutcome>, alloc: mem.Allocator) {
+    var i = 0usize;
+    for (i < list.len()) {
+        if let.Some(it) = list.get_mut_ptr(index: i) {
+            it.deinit(alloc: alloc);
+        }
+        i++;
+    }
+    list.deinit(alloc: alloc);
+}
+
+public function parse_modes_csv(
+    alloc: mem.Allocator,
+    csv: []const Byte,
+    fallback_mode: tmz_core.target.BuildMode,
+): result.Result<collections.Vec<tmz_core.target.BuildMode>, tmz_driver.DriverError> {
+    var out = collections.vec_empty<tmz_core.target.BuildMode>();
+    errdefer out.deinit(alloc: alloc);
+    const trimmed = slices.trim(s: csv);
+    if (len(value: trimmed) == 0usize) {
+        _ = out.push(alloc: alloc, value: fallback_mode)?;
+        return .Ok(out);
+    }
+    var pos = 0usize;
+    for (pos < len(value: trimmed)) {
+        const st = pos;
+        for (pos < len(value: trimmed) && trimmed[pos] != ',') {
+            pos++;
+        }
+        const tok = slices.trim(s: trimmed[st:pos]);
+        if (pos < len(value: trimmed)) {
+            pos++;
+        }
+        if (len(value: tok) == 0usize) {
+            return .Err(.InvalidOption);
+        }
+        if let.Some(m) = tmz_core.target.BuildMode.parse(name: tok) {
+            _ = out.push(alloc: alloc, value: m)?;
+        } else {
+            return .Err(.InvalidOption);
+        }
+    }
+    if (out.is_empty()) {
+        return .Err(.InvalidOption);
+    }
+    return .Ok(out);
+}
+
+type E2eSpec struct {
+    rel_path: collections.String 
+    source: collections.String 
+    kind: UInt8 
+    has_trap: Bool 
+    has_output: Bool 
+    expected_out: collections.String 
+    err_codes: collections.Vec < collections.String > trap_codes: collections.Vec<collections.String>
+}
+
+implement E2eSpec {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.rel_path.deinit(alloc: alloc);
+        self.source.deinit(alloc: alloc);
+        self.expected_out.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.err_codes.len()) {
+            if let.Some(s) = self.err_codes.get_mut_ptr(index: i) {
+                s.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.err_codes.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.trap_codes.len()) {
+            if let.Some(s) = self.trap_codes.get_mut_ptr(index: i) {
+                s.deinit(alloc: alloc);
+            }
+            i++;
+        }
+        self.trap_codes.deinit(alloc: alloc);
+    }
+}
+
+type E2eJobSlot struct {
+    spec_idx: USize 
+    mode: tmz_core.target.BuildMode 
+    mode_idx: USize 
+    status: UInt8 
+    duration_ms: UInt64 
+    has_obs: Bool 
+    obs_rc: Int32 
+    obs_len: USize 
+    obs_hash: UInt64 
+    fail_msg: [256usize]Byte 
+    fail_len: USize
+}
+
+implement E2eJobSlot {
+    function set_fail(self: *Self, msg: []const Byte) {
+        self.status = OUTCOME_FAIL;
+        const n = if (len(value: msg) > 256usize) {
+            256usize
+        } else {
+            len(value: msg)
+        };
+        var i = 0usize;
+        for (i < n) {
+            self.fail_msg[i] = msg[i];
+            i++;
+        }
+        self.fail_len = n;
+    }
+}
+
+type E2ePoolCtx struct {
+    specs_addr: USize 
+    slots_addr: USize 
+    slot_count: USize 
+    next_idx: UInt64 
+    std_cache_addr: USize 
+    syscall_obj: []const Byte 
+    work_dir: []const Byte 
+    update_goldens: Bool
+}
+
+function normalize_rel_path(p: []const Byte): []const Byte {
+    if (slices.starts_with(haystack: p, prefix: "./") && len(value: p) > 2usize) {
+        return p[2usize:len(value:p)];
+    }
+    return p;
+}
+
+function append_usize_str(
+    out: *collections.String,
+    alloc: mem.Allocator,
+    val: USize
+): result.Result<Void, mem.AllocError> {
+    if (val == 0usize) {
+        _ = out.push_byte(alloc: alloc, b: '0')?;
+        return .Ok(());
+    }
+    var buf: [24usize]Byte;
+    var n = 0usize;
+    var v = val;
+    for (v > 0usize) {
+        buf[n] = Byte.truncate(value: 48usize + (v % 10usize));
+        v /= 10usize;
+        n++;
+    }
+    for (n > 0usize) {
+        n--;
+        _ = out.push_byte(alloc: alloc, b: buf[n])?;
+    }
+    return .Ok(());
+}
+
+function match_directive_prefix(line: []const Byte): (UInt8, []const Byte) {
+    if (!slices.starts_with(haystack: line, prefix: "//")) {
+        return (SPEC_NONE, "");
+    }
+    const after = slices.trim(s: line[2usize:len(value:line)]);
+    if (slices.starts_with(haystack: after, prefix: "Output:")) {
+        return (SPEC_OUTPUT, slices.trim(s: after[7usize:len(value:after)]));
+    }
+    if (slices.starts_with(haystack: after, prefix: "CompileError:")) {
+        return (SPEC_COMPILE_ERR, slices.trim(s: after[13usize:len(value:after)]));
+    }
+    if (slices.starts_with(haystack: after, prefix: "Trap:")) {
+        return (SPEC_TRAP, slices.trim(s: after[5usize:len(value:after)]));
+    }
+    return (SPEC_NONE, "");
+}
+
+function push_nonempty_trimmed(
+    vec: *collections.Vec<collections.String>,
+    alloc: mem.Allocator,
+    raw_text: []const Byte,
+): result.Result<Void, mem.AllocError> {
+    const t = slices.trim(s: raw_text);
+    if (len(value: t) > 0usize) {
+        _ = vec.push(alloc: alloc, value: collections.String.from_bytes(alloc: alloc, bytes: t)?)?;
+    }
+    return .Ok(());
+}
+
+function slice_next_line(src: []const Byte, start: USize): ([]const Byte, USize) {
+    var end = start;
+    for (end < len(value: src) && src[end] != '\n') {
+        end++;
+    }
+    var ln = src[start:end];
+    if (len(value: ln) > 0usize && ln[len(value:ln) - 1usize] == '\r') {
+        ln = ln[0usize:len(value:ln) - 1usize];
+    }
+    const next_pos = if (end < len(value: src)) {
+        end + 1usize
+    } else {
+        end
+    };
+    return (ln, next_pos);
+}
+
+function append_directive_body(
+    dk: UInt8,
+    body: []const Byte,
+    alloc: mem.Allocator,
+    exp_out: *collections.String,
+    errs: *collections.Vec<collections.String>,
+    traps: *collections.Vec<collections.String>,
+): result.Result<Void, mem.AllocError> {
+    if (dk == SPEC_OUTPUT) {
+        _ = exp_out.push_str(alloc: alloc, text: body)?;
+        _ = exp_out.push_byte(alloc: alloc, b: '\n')?;
+    } else if (dk == SPEC_COMPILE_ERR) {
+        push_nonempty_trimmed(vec: errs, alloc: alloc, raw_text: body)?;
+    } else if (dk == SPEC_TRAP) {
+        push_nonempty_trimmed(vec: traps, alloc: alloc, raw_text: body)?;
+    }
+    return .Ok(());
+}
+
+function consume_continuation_comments(
+    raw_src: []const Byte,
+    pos_ptr: *USize,
+    dk: UInt8,
+    alloc: mem.Allocator,
+    exp_out: *collections.String,
+    errs: *collections.Vec<collections.String>,
+    traps: *collections.Vec<collections.String>,
+): result.Result<Void, mem.AllocError> {
+    for (pos_ptr.* < len(value: raw_src)) {
+        const(cln, cnp) = slice_next_line(src: raw_src, start: pos_ptr.*);
+        if (!slices.starts_with(haystack: cln, prefix: "//")) {
+            break;
+        }
+        if (match_directive_prefix(line: cln).0 != SPEC_NONE) {
+            break;
+        }
+        pos_ptr.* = cnp;
+        const raw_b = cln[2usize:len(value:cln)];
+        const body = if (len(value: raw_b) > 0usize && raw_b[0usize] == ' ') {
+            raw_b[1usize:len(value:raw_b)]
+        } else {
+            raw_b
+        };
+        append_directive_body(
+            dk: dk,
+            body: body,
+            alloc: alloc,
+            exp_out: exp_out,
+            errs: errs,
+            traps: traps
+        )?;
+    }
+    return .Ok(());
+}
+
+function parse_e2e_spec(
+    alloc: mem.Allocator,
+    rel_path: []const Byte,
+    raw_src: []const Byte,
+): result.Result<E2eSpec, mem.AllocError> {
+    const norm_p = normalize_rel_path(p: rel_path);
+    var rp = collections.String.from_bytes(alloc: alloc, bytes: norm_p)?;
+    errdefer rp.deinit(alloc: alloc);
+    var sc = collections.String.from_bytes(alloc: alloc, bytes: raw_src)?;
+    errdefer sc.deinit(alloc: alloc);
+    var exp_out = collections.String.init();
+    errdefer exp_out.deinit(alloc: alloc);
+    var errs = collections.vec_empty<collections.String>();
+    var traps = collections.vec_empty<collections.String>();
+
+    var kind = SPEC_NONE;
+    var has_trap = false;
+    var has_out = false;
+    var pos = 0usize;
+    for (pos < len(value: raw_src)) {
+        const(ln, np) = slice_next_line(src: raw_src, start: pos);
+        pos = np;
+
+        const(dk, rest) = match_directive_prefix(line: ln);
+        if (dk == SPEC_NONE) {
+            continue;
+        }
+        if (kind == SPEC_NONE) {
+            kind = dk;
+        }
+        if (dk == SPEC_TRAP) {
+            has_trap = true;
+        }
+        if (dk == SPEC_OUTPUT) {
+            has_out = true;
+        }
+        if (len(value: rest) > 0usize) {
+            append_directive_body(
+                dk: dk,
+                body: rest,
+                alloc: alloc,
+                exp_out: &exp_out,
+                errs: &errs,
+                traps: &traps
+            )?;
+        }
+        consume_continuation_comments(
+            raw_src: raw_src,
+            pos_ptr: &pos,
+            dk: dk,
+            alloc: alloc,
+            exp_out: &exp_out,
+            errs: &errs,
+            traps: &traps
+        )?;
+    }
+    return .Ok(
+        E2eSpec(
+            rel_path: rp,
+            source: sc,
+            kind: kind,
+            has_trap: has_trap,
+            has_output: has_out,
+            expected_out: exp_out,
+            err_codes: errs,
+            trap_codes: traps,
+        )
+    );
+}
+
+type DiagJsonFields struct {
+    code: []const Byte 
+    file: []const Byte 
+    root_file: []const Byte 
+    has_file: Bool 
+    has_line: Bool 
+    has_col: Bool
+}
+
+function record_diag_json_member(
+    toks: *json.JsonTokenizer,
+    key: []const Byte,
+    f: *DiagJsonFields,
+    obj_depth_ptr: *USize
+) {
+    const col_res = toks.next();
+    if (col_res.is_err()) {
+        return;
+    }
+    if (!(col_res.unwrap_or(fallback: .Eof) is.Colon)) {
+        return;
+    }
+    const val_res = toks.next();
+    if (val_res.is_err()) {
+        return;
+    }
+    const vt = val_res.unwrap_or(fallback: .Eof);
+    if (vt is.ObjectStart) {
+        obj_depth_ptr.* = obj_depth_ptr.* +1usize;
+        return;
+    }
+    if (key == "code") {
+        if let.String(raw: v) = vt {
+            f.code = v;
+        }
+    } else if (key == "file") {
+        if let.String(raw: v) = vt {
+            f.file = v;
+            f.has_file = true;
+        }
+    } else if (key == "root_file") {
+        if let.String(raw: v) = vt {
+            f.root_file = v;
+        }
+    } else if (key == "line" || key == "col" || key == "column") {
+        if let.Number(raw: n) = vt {
+            const pos_ok = n != "0" && len(value: n) > 0usize;
+            if (key == "line") {
+                f.has_line = pos_ok;
+            } else {
+                f.has_col = pos_ok;
+            }
+        }
+    }
+}
+
+function diag_fields_match(
+    f: *const DiagJsonFields,
+    want_code: []const Byte,
+    want_file: []const Byte
+): Bool {
+    const code_ok = len(value: want_code) == 0usize || slices.contains(
+        haystack: f.code,
+        needle: want_code
+    );
+    const file_ok = f.file == want_file || (
+        len(value: f.root_file) > 0usize && f.root_file == want_file
+    );
+    const span_ok = (f.has_file && file_ok && f.has_line && f.has_col) || (
+        !f.has_file && f.code == "E0322"
+    );
+    return code_ok && span_ok;
+}
+
+function diag_json_matches_expected(
+    raw_json: []const Byte,
+    want_code: []const Byte,
+    want_file: []const Byte,
+): Bool {
+    var toks = json.JsonTokenizer.init(src: raw_json);
+    var cur = DiagJsonFields(
+        code: "",
+        file: "",
+        root_file: "",
+        has_file: false,
+        has_line: false,
+        has_col: false
+    );
+    var obj_depth = 0usize;
+    for (true) {
+        const tk = switch (toks.next()) {
+            case .Ok(value: t):
+            t 
+            case .Err(error: _): {
+                return false;
+            }
+        };
+        if (tk is.Eof) {
+            break;
+        }
+        if (tk is.ObjectStart) {
+            obj_depth++;
+            if (obj_depth == 1usize) {
+                cur = DiagJsonFields(
+                    code: "",
+                    file: "",
+                    root_file: "",
+                    has_file: false,
+                    has_line: false,
+                    has_col: false
+                );
+            }
+        } else if (tk is.ObjectEnd) {
+            if (
+                obj_depth == 1usize && diag_fields_match(
+                    f: &cur,
+                    want_code: want_code,
+                    want_file: want_file
+                )
+            ) {
+                return true;
+            }
+            if (obj_depth > 0usize) {
+                obj_depth--;
+            }
+        } else if (obj_depth == 1usize) {
+            if let.String(raw: key) = tk {
+                record_diag_json_member(toks: &toks, key: key, f: &cur, obj_depth_ptr: &obj_depth);
+            }
+        }
+    }
+    return false;
+}
+
+function stderr_golden_path(
+    alloc: mem.Allocator,
+    rel_path: []const Byte
+): result.Result<collections.String, mem.AllocError> {
+    const stem = if (slices.ends_with(haystack: rel_path, suffix: ".tmznr")) {
+        rel_path[0usize:len(value:rel_path) - 6usize]
+    } else {
+        rel_path
+    };
+    var out = collections.String.from_bytes(alloc: alloc, bytes: stem)?;
+    errdefer out.deinit(alloc: alloc);
+    _ = out.push_str(alloc: alloc, text: ".stderr")?;
+    return .Ok(out);
+}
+
+function build_e2e_opts(
+    pool: *const E2ePoolCtx,
+    mode: tmz_core.target.BuildMode,
+    want_json: Bool
+): tmz_driver.CompileOptions {
+    var opts = tmz_driver.CompileOptions.init();
+    opts.mode = mode;
+    opts.jobs = 1usize;
+    opts.color_mode = .Never;
+    opts.also_emit_diag_json = want_json;
+    opts.std_cache_addr = pool.std_cache_addr;
+    opts.preassembled_std_syscall_obj = pool.syscall_obj;
+    return opts;
+}
+
+function compile_e2e_spec(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    spec: *const E2eSpec,
+    opts: *const tmz_driver.CompileOptions,
+): result.Result<tmz_driver.CompileResult, tmz_driver.DriverError> {
+    return tmz_driver.compile_source(
+        ctx: ctx,
+        alloc: alloc,
+        file_path: spec.rel_path.as_bytes(),
+        source_bytes: spec.source.as_bytes(),
+        opts: opts,
+    );
+}
+
+function verify_compile_error_job(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    pool: *const E2ePoolCtx,
+    spec: *const E2eSpec,
+    slot: *E2eJobSlot,
+) {
+    var opts = build_e2e_opts(pool: pool, mode: slot.mode, want_json: true);
+    defer opts.deinit(alloc: alloc);
+
+    var res = switch (compile_e2e_spec(ctx: ctx, alloc: alloc, spec: spec, opts: &opts)) {
+        case .Ok(value: r):
+        r 
+        case .Err(error: _): {
+            slot.set_fail(msg: "driver returned internal error on CompileError spec");
+            return;
+        }
+    };
+    defer res.deinit(alloc: alloc);
+    if (res.ok) {
+        slot.set_fail(msg: "expected CompileError, but compilation succeeded");
+        return;
+    }
+
+    var ci = 0usize;
+    for (ci < spec.err_codes.len()) {
+        const want = spec.err_codes.as_slice()[ci].as_bytes();
+        if (!slices.contains(haystack: res.diagnostics.as_bytes(), needle: want)) {
+            slot.set_fail(msg: "human diagnostic missing expected CompileError substring");
+            return;
+        }
+        if (slices.starts_with(haystack: want, prefix: "E0") && len(value: want) == 5usize) {
+            if (
+                !diag_json_matches_expected(
+                    raw_json: res.diagnostics_json.as_bytes(),
+                    want_code: want,
+                    want_file: spec.rel_path.as_bytes()
+                )
+            ) {
+                slot.set_fail(
+                    msg: "structured JSON diagnostic failed (code, file == test_file, line>=1, col>=1)"
+                );
+                return;
+            }
+        }
+        ci++;
+    }
+    if (spec.err_codes.is_empty()) {
+        if (
+            !diag_json_matches_expected(
+                raw_json: res.diagnostics_json.as_bytes(),
+                want_code: "",
+                want_file: spec.rel_path.as_bytes()
+            )
+        ) {
+            slot.set_fail(msg: "structured JSON diagnostic missing test file span");
+            return;
+        }
+    }
+
+    var gp = switch (stderr_golden_path(alloc: alloc, rel_path: spec.rel_path.as_bytes())) {
+        case .Ok(value: p):
+        p 
+        case .Err(error: _): {
+            slot.set_fail(msg: "oom");
+            return;
+        }
+    };
+    defer gp.deinit(alloc: alloc);
+
+    if (pool.update_goldens && slot.mode_idx == 0usize) {
+        _ = fs.write_file(ctx: ctx, path: gp.as_bytes(), data: res.diagnostics.as_bytes());
+    }
+    switch (fs.read_file(ctx: ctx, alloc: alloc, path: gp.as_bytes())) {
+        case .Ok(value: gb0): {
+            var gb = gb0;
+            defer gb.deinit(alloc: alloc);
+            if (gb.as_slice() != res.diagnostics.as_bytes()) {
+                slot.set_fail(msg: "human diagnostic output drifted from .stderr UI golden file");
+                return;
+            }
+        }
+        case .Err(error: _): {
+            slot.set_fail(msg: "missing .stderr UI golden sidecar file for CompileError test");
+            return;
+        }
+    }
+    slot.status = OUTCOME_PASS;
+}
+
+function verify_runnable_or_trap_job(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    pool: *const E2ePoolCtx,
+    spec: *const E2eSpec,
+    slot: *E2eJobSlot,
+    job_idx: USize,
+) {
+    if (spec.has_trap && (slot.mode is.ReleaseFast)) {
+        slot.status = OUTCOME_SKIP;
+        return;
+    }
+    var full_bin = collections.String.from_bytes(alloc: alloc, bytes: pool.work_dir).unwrap_or(
+        fallback: collections.String.init()
+    );
+    defer full_bin.deinit(alloc: alloc);
+    _ = full_bin.push_str(alloc: alloc, text: "/e2e_");
+    _ = append_usize_str(out: &full_bin, alloc: alloc, val: job_idx);
+
+    var opts = build_e2e_opts(pool: pool, mode: slot.mode, want_json: false);
+    defer opts.deinit(alloc: alloc);
+    opts.output_path = collections.String.from_bytes(
+        alloc: alloc,
+        bytes: full_bin.as_bytes()
+    ).unwrap_or(fallback: collections.String.init());
+
+    var res = switch (compile_e2e_spec(ctx: ctx, alloc: alloc, spec: spec, opts: &opts)) {
+        case .Ok(value: r):
+        r 
+        case .Err(error: _): {
+            slot.set_fail(msg: "driver error compiling runnable E2E");
+            return;
+        }
+    };
+    defer res.deinit(alloc: alloc);
+    defer {
+        _ = fs.remove_file(ctx: ctx, path: full_bin.as_bytes());
+    }
+    if (!res.ok) {
+        slot.set_fail(msg: slices.trim(s: res.diagnostics.as_bytes()));
+        return;
+    }
+
+    var cmd = process.Command.new(program: full_bin.as_bytes());
+    var po = switch (cmd.output(ctx: ctx, alloc: alloc)) {
+        case .Ok(value: o):
+        o 
+        case .Err(error: _): {
+            slot.set_fail(msg: "failed to execute compiled E2E binary");
+            return;
+        }
+    };
+    defer po.deinit(alloc: alloc);
+
+    if (spec.has_trap) {
+        const sig = po.status.signal().unwrap_or(fallback: 0i32);
+        if (sig != 4i32 && sig != 8i32) {
+            slot.set_fail(msg: "expected runtime trap signal (SIGILL=4 or SIGFPE=8)");
+            return;
+        }
+        if (spec.has_output && po.stdout != spec.expected_out.as_bytes()) {
+            slot.set_fail(msg: "trap pre-trap stdout mismatch");
+            return;
+        }
+        if (spec.trap_codes.is_empty()) {
+            slot.set_fail(msg: "Trap test missing expected trap code (e.g. // Trap: R0001)");
+            return;
+        }
+        var ti = 0usize;
+        for (ti < spec.trap_codes.len()) {
+            const want_t = spec.trap_codes.as_slice()[ti].as_bytes();
+            if (!slices.contains(haystack: po.stderr, needle: want_t)) {
+                slot.set_fail(msg: "trap stderr missing expected runtime trap code (R000X)");
+                return;
+            }
+            ti++;
+        }
+        slot.status = OUTCOME_PASS;
+        return;
+    }
+
+    if (!po.status.exited() || po.status.code() != 0i32) {
+        slot.set_fail(msg: "expected exit code 0");
+        return;
+    }
+    if (po.stdout != spec.expected_out.as_bytes()) {
+        slot.set_fail(msg: "stdout mismatch against // Output:");
+        return;
+    }
+    slot.status = OUTCOME_PASS;
+    slot.has_obs = true;
+    slot.obs_rc = 0i32;
+    slot.obs_len = len(value: po.stdout);
+    slot.obs_hash = hash.siphash24(
+        k0: 0x544d5a4532453031u64,
+        k1: 0x5645524946593032u64,
+        data: po.stdout
+    );
+}
+
+function e2e_worker_entry(arg: USize) {
+    unsafe {
+        const p_mp = builtin.ptr_from_addr<E2ePoolCtx>(addr: arg);
+        var pool: *E2ePoolCtx = &p_mp[0usize];
+        const specs_mp = builtin.ptr_from_addr<E2eSpec>(addr: pool.specs_addr);
+        const slots_mp = builtin.ptr_from_addr<E2eJobSlot>(addr: pool.slots_addr);
+        var sys = io.SystemIo.init();
+        const real_io = sys.io();
+        var pa = heap.PageAllocator.init();
+        const w_alloc = pa.allocator();
+
+        for (true) {
+            const idx64 = builtin.atomic_rmw_add<UInt64>(
+                ptr: &pool.next_idx,
+                value: 1u64,
+                order: builtin.AtomicOrder.AcqRel
+            );
+            const idx = USize.truncate(value: idx64);
+            if (idx >= pool.slot_count) {
+                return;
+            }
+            var slot: *E2eJobSlot = &slots_mp[idx];
+            const spec: *const E2eSpec = &specs_mp[slot.spec_idx];
+            const t0 = time.Instant.now();
+            if (spec.kind == SPEC_COMPILE_ERR) {
+                verify_compile_error_job(
+                    ctx: real_io,
+                    alloc: w_alloc,
+                    pool: pool,
+                    spec: spec,
+                    slot: slot
+                );
+            } else {
+                verify_runnable_or_trap_job(
+                    ctx: real_io,
+                    alloc: w_alloc,
+                    pool: pool,
+                    spec: spec,
+                    slot: slot,
+                    job_idx: idx
+                );
+            }
+            slot.duration_ms = t0.elapsed().as_millis();
+        }
+    }
+}
+
+function make_e2e_work_dir(
+    ctx: io.Io,
+    alloc: mem.Allocator
+): result.Result<collections.String, tmz_driver.DriverError> {
+    var rnd: [8usize]Byte;
+    _ = os.getrandom(buf: rnd[0usize:8usize], flags: 0usize);
+    var out = collections.String.from_bytes(alloc: alloc, bytes: "/tmp/tmz_e2e_")?;
+    errdefer out.deinit(alloc: alloc);
+    const hex = "0123456789abcdef";
+    var i = 0usize;
+    for (i < 8usize) {
+        _ = out.push_byte(alloc: alloc, b: hex[USize(value:rnd[i] >> 4u8)])?;
+        _ = out.push_byte(alloc: alloc, b: hex[USize(value:rnd[i]&0xfu8)])?;
+        i++;
+    }
+    if (fs.create_dir_all(ctx: ctx, path: out.as_bytes()).is_err()) {
+        return .Err(.IoError);
+    }
+    return .Ok(out);
+}
+
+function deinit_string_vec(list: *collections.Vec<collections.String>, alloc: mem.Allocator) {
+    var k = 0usize;
+    for (k < list.len()) {
+        if let.Some(s) = list.get_mut_ptr(index: k) {
+            s.deinit(alloc: alloc);
+        }
+        k++;
+    }
+    list.deinit(alloc: alloc);
+}
+
+function deinit_spec_vec(specs: *collections.Vec<E2eSpec>, alloc: mem.Allocator) {
+    var idx = specs.len();
+    for (idx > 0usize) {
+        idx--;
+        specs.as_mut_slice()[idx].deinit(alloc: alloc);
+    }
+    specs.deinit(alloc: alloc);
+}
+
+function check_spec_cross_mode(
+    specs: []const E2eSpec,
+    modes_len: USize,
+    slots: []const E2eJobSlot,
+    si: USize
+): (Bool, Bool) {
+    const nspecs = len(value: specs);
+    const s0 = &slots[si];
+    if (s0.status != OUTCOME_PASS || !s0.has_obs) {
+        return (false, true);
+    }
+    var matched = true;
+    var cnt = 1usize;
+    var mj = 1usize;
+    for (mj < modes_len) {
+        const sj = &slots[mj *nspecs + si];
+        if (sj.status == OUTCOME_PASS && sj.has_obs) {
+            cnt++;
+            if (sj.obs_rc != s0.obs_rc || sj.obs_len != s0.obs_len || sj.obs_hash != s0.obs_hash) {
+                matched = false;
+            }
+        }
+        mj++;
+    }
+    return (cnt >= 2usize, matched);
+}
+
+function build_case_display_name(
+    alloc: mem.Allocator,
+    rel_path: []const Byte,
+    mode: tmz_core.target.BuildMode,
+    multi_mode: Bool,
+): result.Result<collections.String, mem.AllocError> {
+    var out = collections.String.from_bytes(alloc: alloc, bytes: rel_path)?;
+    errdefer out.deinit(alloc: alloc);
+    if (multi_mode) {
+        _ = out.push_str(alloc: alloc, text: " [")?;
+        _ = out.push_str(alloc: alloc, text: mode.as_str())?;
+        _ = out.push_byte(alloc: alloc, b: ']')?;
+    }
+    return .Ok(out);
+}
+
+function collect_filtered_specs(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    filter: []const Byte,
+    specs: *collections.Vec<E2eSpec>,
+): result.Result<Void, mem.AllocError> {
+    var paths = collections.vec_empty<collections.String>();
+    defer deinit_string_vec(list: &paths, alloc: alloc);
+    discover.collect_target_tmznr_files(
+        ctx: ctx,
+        alloc: alloc,
+        target_path: target_path,
+        files: &paths
+    )?;
+
+    var pi = 0usize;
+    for (pi < paths.len()) {
+        const rp = paths.as_slice()[pi].as_bytes();
+        if let.Ok(rb0) = fs.read_file(ctx: ctx, alloc: alloc, path: rp) {
+            var rb = rb0;
+            var sp = parse_e2e_spec(alloc: alloc, rel_path: rp, raw_src: rb.as_slice())?;
+            rb.deinit(alloc: alloc);
+            if (
+                sp.kind != SPEC_NONE && (
+                    len(value: filter) == 0usize || slices.contains(
+                        haystack: sp.rel_path.as_bytes(),
+                        needle: filter
+                    )
+                )
+            ) {
+                _ = specs.push(alloc: alloc, value: sp)?;
+            } else {
+                sp.deinit(alloc: alloc);
+            }
+        }
+        pi++;
+    }
+    return .Ok(());
+}
+
+function spawn_and_join_e2e_pool(
+    alloc: mem.Allocator,
+    pool_addr: USize,
+    slot_count: USize,
+    workers: USize
+) {
+    const nw = if (workers <= 1usize) {
+        1usize
+    } else if (workers > slot_count) {
+        slot_count
+    } else {
+        workers
+    };
+    var handles = collections.vec_empty<thread.JoinHandle>();
+    defer handles.deinit(alloc: alloc);
+    var wi = 1usize;
+    for (wi < nw) {
+        if let.Ok(h) = thread.spawn(entry: e2e_worker_entry, arg: pool_addr) {
+            var hv = h;
+            if (handles.push(alloc: alloc, value: hv).is_err()) {
+                e2e_worker_entry(arg: pool_addr);
+                hv.join();
+            }
+        }
+        wi++;
+    }
+    e2e_worker_entry(arg: pool_addr);
+    var hi = 0usize;
+    for (hi < handles.len()) {
+        if let.Some(hp) = handles.get_mut_ptr(index: hi) {
+            hp.join();
+        }
+        hi++;
+    }
+}
+
+function append_slot_outcomes(
+    alloc: mem.Allocator,
+    specs: []const E2eSpec,
+    modes: []const tmz_core.target.BuildMode,
+    slots: []const E2eJobSlot,
+    outcomes: *collections.Vec<E2eCaseOutcome>,
+): result.Result<Void, mem.AllocError> {
+    const nspecs = len(value: specs);
+    const multi_mode = len(value: modes) > 1usize;
+    var mi = 0usize;
+    for (mi < len(value: modes)) {
+        var si = 0usize;
+        for (si < nspecs) {
+            const sl = &slots[mi *nspecs + si];
+            var disp = build_case_display_name(
+                alloc: alloc,
+                rel_path: specs[si].rel_path.as_bytes(),
+                mode: modes[mi],
+                multi_mode: multi_mode,
+            )?;
+            errdefer disp.deinit(alloc: alloc);
+            const msg = if (sl.status == OUTCOME_FAIL) {
+                collections.String.from_bytes(alloc: alloc, bytes: sl.fail_msg[0usize:sl.fail_len])?
+            } else {
+                collections.String.init()
+            };
+            _ = outcomes.push(
+                alloc: alloc,
+                value: E2eCaseOutcome(
+                    name: disp,
+                    status: if (sl.status == 0u8) {
+                        OUTCOME_FAIL
+                    } else {
+                        sl.status
+                    },
+                    duration_ms: sl.duration_ms,
+                    message: msg,
+                )
+            )?;
+            si++;
+        }
+        mi++;
+    }
+    return .Ok(());
+}
+
+function append_cross_mode_outcomes(
+    alloc: mem.Allocator,
+    specs: []const E2eSpec,
+    modes_len: USize,
+    slots: []const E2eJobSlot,
+    outcomes: *collections.Vec<E2eCaseOutcome>,
+): result.Result<Void, mem.AllocError> {
+    if (modes_len <= 1usize) {
+        return .Ok(());
+    }
+    const nspecs = len(value: specs);
+    var diff_checked = 0usize;
+    var si = 0usize;
+    for (si < nspecs) {
+        const(checked, matched) = check_spec_cross_mode(
+            specs: specs,
+            modes_len: modes_len,
+            slots: slots,
+            si: si,
+        );
+        if (checked) {
+            diff_checked++;
+            if (!matched) {
+                var dname = collections.String.from_bytes(
+                    alloc: alloc,
+                    bytes: specs[si].rel_path.as_bytes()
+                )?;
+                errdefer dname.deinit(alloc: alloc);
+                _ = dname.push_str(alloc: alloc, text: " [cross-mode-diff]")?;
+                const dmsg = collections.String.from_bytes(
+                    alloc: alloc,
+                    bytes: "cross-mode output or exit code mismatch"
+                )?;
+                _ = outcomes.push(
+                    alloc: alloc,
+                    value: E2eCaseOutcome(
+                        name: dname,
+                        status: OUTCOME_FAIL,
+                        duration_ms: 0u64,
+                        message: dmsg,
+                    )
+                )?;
+            }
+        }
+        si++;
+    }
+    if (diff_checked > 0usize) {
+        const eq_name = collections.String.from_bytes(
+            alloc: alloc,
+            bytes: "e2e::cross_mode_differential_equivalence"
+        )?;
+        _ = outcomes.push(
+            alloc: alloc,
+            value: E2eCaseOutcome(
+                name: eq_name,
+                status: OUTCOME_PASS,
+                duration_ms: 0u64,
+                message: collections.String.init(),
+            )
+        )?;
+    }
+    return .Ok(());
+}
+
+function init_e2e_job_slots(
+    alloc: mem.Allocator,
+    modes: []const tmz_core.target.BuildMode,
+    spec_count: USize,
+): result.Result<collections.Vec<E2eJobSlot>, mem.AllocError> {
+    var slots = collections.vec_empty<E2eJobSlot>();
+    errdefer slots.deinit(alloc: alloc);
+    var mi = 0usize;
+    for (mi < len(value: modes)) {
+        var si = 0usize;
+        for (si < spec_count) {
+            var empty_msg: [256usize]Byte;
+            _ = slots.push(
+                alloc: alloc,
+                value: E2eJobSlot(
+                    spec_idx: si,
+                    mode: modes[mi],
+                    mode_idx: mi,
+                    status: 0u8,
+                    duration_ms: 0u64,
+                    has_obs: false,
+                    obs_rc: 0i32,
+                    obs_len: 0usize,
+                    obs_hash: 0u64,
+                    fail_msg: empty_msg,
+                    fail_len: 0usize,
+                )
+            )?;
+            si++;
+        }
+        mi++;
+    }
+    return .Ok(slots);
+}
+
+public function run_discovered_e2e_specs(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    target_path: []const Byte,
+    filter: []const Byte,
+    modes: []const tmz_core.target.BuildMode,
+    std_dir: []const Byte,
+    jobs: USize,
+    update_goldens: Bool,
+): result.Result<collections.Vec<E2eCaseOutcome>, tmz_driver.DriverError> {
+    var outcomes = collections.vec_empty<E2eCaseOutcome>();
+    errdefer deinit_e2e_outcomes(list: &outcomes, alloc: alloc);
+    if (ctx.is_mock || len(value: modes) == 0usize) {
+        return .Ok(outcomes);
+    }
+
+    var specs = collections.vec_empty<E2eSpec>();
+    defer deinit_spec_vec(specs: &specs, alloc: alloc);
+    collect_filtered_specs(
+        ctx: ctx,
+        alloc: alloc,
+        target_path: target_path,
+        filter: filter,
+        specs: &specs
+    )?;
+    if (specs.is_empty()) {
+        return .Ok(outcomes);
+    }
+
+    var std_cache_pair = tmz_driver.load_std_cache_and_syscall(
+        alloc: alloc,
+        explicit_dir: std_dir
+    )?;
+    var std_cache = std_cache_pair.0;
+    var syscall_obj = std_cache_pair.1;
+    defer std_cache.deinit(alloc: alloc);
+    defer syscall_obj.deinit(alloc: alloc);
+    const std_cache_addr = builtin.ptr_to_addr<tmz_sema.loader.StdSourceCache>(
+        ptr: unsafe {
+            builtin.multi_from_single<tmz_sema.loader.StdSourceCache>(ptr: &std_cache)
+        },
+    );
+
+    var work_dir = make_e2e_work_dir(ctx: ctx, alloc: alloc)?;
+    defer {
+        _ = fs.remove_dir_all(ctx: ctx, alloc: alloc, path: work_dir.as_bytes());
+        work_dir.deinit(alloc: alloc);
+    }
+
+    var slots = init_e2e_job_slots(alloc: alloc, modes: modes, spec_count: specs.len())?;
+    defer slots.deinit(alloc: alloc);
+
+    const sp0 = &specs.as_slice()[0usize];
+    const sl0 = &slots.as_mut_slice()[0usize];
+    var pool = E2ePoolCtx(
+        specs_addr: builtin.ptr_to_addr<E2eSpec>(
+            ptr: unsafe {
+                builtin.multi_from_single<E2eSpec>(ptr: sp0)
+            }
+        ),
+        slots_addr: builtin.ptr_to_addr<E2eJobSlot>(
+            ptr: unsafe {
+                builtin.multi_from_single<E2eJobSlot>(ptr: sl0)
+            }
+        ),
+        slot_count: slots.len(),
+        next_idx: 0u64,
+        std_cache_addr: std_cache_addr,
+        syscall_obj: syscall_obj.as_slice(),
+        work_dir: work_dir.as_bytes(),
+        update_goldens: update_goldens,
+    );
+    const pool_addr = builtin.ptr_to_addr<E2ePoolCtx>(
+        ptr: unsafe {
+            builtin.multi_from_single<E2ePoolCtx>(ptr: &pool)
+        }
+    );
+    spawn_and_join_e2e_pool(
+        alloc: alloc,
+        pool_addr: pool_addr,
+        slot_count: slots.len(),
+        workers: tmz_driver.resolve_worker_count(configured: jobs)
+    );
+
+    append_slot_outcomes(
+        alloc: alloc,
+        specs: specs.as_slice(),
+        modes: modes,
+        slots: slots.as_slice(),
+        outcomes: &outcomes
+    )?;
+    append_cross_mode_outcomes(
+        alloc: alloc,
+        specs: specs.as_slice(),
+        modes_len: len(value: modes),
+        slots: slots.as_slice(),
+        outcomes: &outcomes
+    )?;
+    return .Ok(outcomes);
+}
+
+@test function test_parse_modes_csv_and_directive_spec(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+
+    var m_single = parse_modes_csv(alloc: alloc, csv: "", fallback_mode: .ReleaseSafe).expect(
+        message: "single"
+    );
+    defer m_single.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: m_single.len(), expected: 1usize, message: "1 fallback mode");
+    testing.expect_true(
+        cond: m_single.as_slice()[0usize]is.ReleaseSafe,
+        message: "release-safe fallback"
+    );
+
+    var m_three = parse_modes_csv(
+        alloc: alloc,
+        csv: "debug,release-safe,release-fast",
+        fallback_mode: .Debug
+    ).expect(message: "three");
+    defer m_three.deinit(alloc: alloc);
+    testing.expect_eq_usize(actual: m_three.len(), expected: 3usize, message: "3 parsed modes");
+
+    testing.expect_true(
+        cond: parse_modes_csv(
+            alloc: alloc,
+            csv: "debug,invalid-mode",
+            fallback_mode: .Debug
+        ).is_err(),
+        message: "invalid mode rejected"
+    );
+
+    var sp = parse_e2e_spec(
+        alloc: alloc,
+        rel_path: "./e2e/hello/hello.tmznr",
+        raw_src: "// Output: hello\n// world\nfunction main() {}\n"
+    ).expect(message: "spec");
+    defer sp.deinit(alloc: alloc);
+    testing.expect_bytes_eq(
+        actual: sp.rel_path.as_bytes(),
+        expected: "e2e/hello/hello.tmznr",
+        message: "leading ./ stripped"
+    );
+    testing.expect_bytes_eq(
+        actual: sp.expected_out.as_bytes(),
+        expected: "hello\nworld\n",
+        message: "multiline Output parsed"
+    );
+}

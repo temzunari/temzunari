@@ -1,0 +1,1092 @@
+import std.collections;
+import std.fs;
+import std.io;
+import std.mem;
+import std.option;
+import std.path;
+import std.result;
+import std.slices;
+import std.testing;
+import tmz_core;
+import tmz_front;
+import tmz_sema.attr_check;
+
+const CORE_STD_MODS: [16usize][]const Byte = [16usize][]const Byte {
+    "atomic", "bits", "core", "encoding", "hash", "iter", "macro", "math", "mmio", "option", "parse", "rand", "range", "result", "toml", "utf8",
+};
+
+const ALLOC_STD_MODS: [4usize][]const Byte = [4usize][]const Byte {
+    "mem", "path", "slices", "collections",
+};
+
+const OS_STD_MODS: [14usize][]const Byte = [14usize][]const Byte {
+    "cli", "fmt", "fs", "heap", "io", "json", "net", "os", "process", "start", "sync", "testing", "thread", "time",
+};
+
+type SpanRange struct {
+    start: UInt32 
+    end: UInt32
+}
+
+type DiagEmitCall struct {
+    method: []const Byte 
+    code_expr: UInt32 
+    is_typed_id: Bool
+}
+
+function append_err_msg(
+    err_out: *collections.String,
+    alloc: mem.Allocator,
+    prefix: []const Byte,
+    detail: []const Byte,
+    path_ctx: []const Byte,
+): result.Result<Bool, mem.AllocError> {
+    if (!err_out.is_empty()) {
+        _ = err_out.push_byte(alloc: alloc, b: '\n')?;
+    }
+    _ = err_out.push_str(alloc: alloc, text: prefix)?;
+    _ = err_out.push_str(alloc: alloc, text: detail)?;
+    if (len(value: path_ctx) > 0usize) {
+        _ = err_out.push_str(alloc: alloc, text: " in ")?;
+        _ = err_out.push_str(alloc: alloc, text: path_ctx)?;
+    }
+    return .Ok(false);
+}
+
+function bytes_less(a: []const Byte, b: []const Byte): Bool {
+    const la = len(value: a);
+    const lb = len(value: b);
+    const m = if (la < lb) {
+        la
+    } else {
+        lb
+    };
+    var i = 0usize;
+    for (i < m) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+        i++;
+    }
+    return la < lb;
+}
+
+function severity_matches_prefix(sev: tmz_core.diag_codes.Severity, first_byte: Byte): Bool {
+    return switch (sev) {
+        case .Error:
+        first_byte == 'E' 
+        case .Warning:
+        first_byte == 'W' 
+        case .Note:
+        false 
+        case .Help:
+        false
+    };
+}
+
+function method_matches_severity(method: []const Byte, sev: tmz_core.diag_codes.Severity): Bool {
+    if (method == "error") {
+        return switch (sev) {
+            case .Error:
+            true 
+            default:
+            false
+        };
+    }
+    if (method == "warn") {
+        return switch (sev) {
+            case .Warning:
+            true 
+            default:
+            false
+        };
+    }
+    return true;
+}
+
+function find_registry_slot(code: []const Byte): option.Option<USize> {
+    const total = tmz_core.diag_codes.code_count();
+    var i = 0usize;
+    for (i < total) {
+        if let.Some(sp) = tmz_core.diag_codes.spec_at(index: i) {
+            if (sp.code == code) {
+                return .Some(i);
+            }
+        }
+        i++;
+    }
+    return .None;
+}
+
+public function verify_registry_invariants(
+    alloc: mem.Allocator,
+    err_out: *collections.String,
+): result.Result<Bool, mem.AllocError> {
+    const total = tmz_core.diag_codes.code_count();
+    var prev_code: []const Byte = "";
+    var i = 0usize;
+    for (i < total) {
+        const sp = switch (tmz_core.diag_codes.spec_at(index: i)) {
+            case .Some(v):
+            v 
+            case .None: {
+                return append_err_msg(
+                    err_out: err_out,
+                    alloc: alloc,
+                    prefix: "missing diag_codes slot",
+                    detail: "",
+                    path_ctx: ""
+                );
+            }
+        };
+        if (len(value: sp.code) != 5usize) {
+            return append_err_msg(
+                err_out: err_out,
+                alloc: alloc,
+                prefix: "invalid diag code length: ",
+                detail: sp.code,
+                path_ctx: ""
+            );
+        }
+        if (!severity_matches_prefix(sev: sp.severity, first_byte: sp.code[0usize])) {
+            return append_err_msg(
+                err_out: err_out,
+                alloc: alloc,
+                prefix: "diag_codes prefix/severity mismatch: ",
+                detail: sp.code,
+                path_ctx: ""
+            );
+        }
+        if (!slices.starts_with(haystack: sp.explanation, prefix: sp.code)) {
+            return append_err_msg(
+                err_out: err_out,
+                alloc: alloc,
+                prefix: "diag_codes explanation missing code prefix: ",
+                detail: sp.code,
+                path_ctx: ""
+            );
+        }
+        if (i > 0usize && !bytes_less(a: prev_code, b: sp.code)) {
+            return append_err_msg(
+                err_out: err_out,
+                alloc: alloc,
+                prefix: "diag_codes table not strictly sorted at ",
+                detail: sp.code,
+                path_ctx: ""
+            );
+        }
+        prev_code = sp.code;
+        i++;
+    }
+    return .Ok(true);
+}
+
+function zir_inst_name_a(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    idx: UInt32,
+): []const Byte {
+    const inst = zmod.get(idx: idx);
+    if (inst.a == tmz_core.intern.STR_EMPTY) {
+        return "";
+    }
+    return interner.get(id: inst.a);
+}
+
+function decl_has_test_or_fuzz_attr(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    attrs: tmz_front.zir.ZirExtraRange,
+): Bool {
+    const ids = zmod.extra_slice(r: attrs);
+    var i = 0usize;
+    for (i < len(value: ids)) {
+        const name = zir_inst_name_a(zmod: zmod, interner: interner, idx: ids[i]);
+        if (name == "test" || name == "expect_trap" || name == "fuzz" || name == "bench") {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+function collect_test_fn_ranges(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    alloc: mem.Allocator,
+    out: *collections.Vec<SpanRange>,
+): result.Result<Void, mem.AllocError> {
+    var zi = 0usize;
+    for (zi < zmod.len()) {
+        const idx = UInt32.truncate(value: zi);
+        const ar = zmod.decl_attrs(idx: idx);
+        if (
+            ar.count > 0u32 && decl_has_test_or_fuzz_attr(zmod: zmod, interner: interner, attrs: ar)
+        ) {
+            const sp = zmod.span_of(idx: idx);
+            _ = out.push(alloc: alloc, value: SpanRange(start: sp.start(), end: sp.end()))?;
+        }
+        zi++;
+    }
+    return .Ok(());
+}
+
+function offset_in_ranges(ranges: []const SpanRange, off: UInt32): Bool {
+    var i = 0usize;
+    for (i < len(value: ranges)) {
+        if (off >= ranges[i].start && off <= ranges[i].end) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+function extract_diag_emit_call(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    call_inst: tmz_front.zir.ZirInst,
+): option.Option<DiagEmitCall> {
+    const(callee_idx, _, args_r) = zmod.call_parts(inst: call_inst);
+    if (USize(value: callee_idx) >= zmod.len()) {
+        return .None;
+    }
+    const callee = zmod.get(idx: callee_idx);
+    if (!(callee.tag is.ExprSelector)) {
+        return .None;
+    }
+    const method = interner.get(id: callee.b);
+    const is_diag_method = method == "error" || method == "warn" || method == "emit" || method == "emit_id";
+    if (!is_diag_method) {
+        return .None;
+    }
+
+    var has_span = false;
+    var has_message = false;
+    var code_expr = tmz_front.zir.NO_ZIR;
+    var is_typed_id = false;
+    const arg_ids = zmod.extra_slice(r: args_r);
+    var i = 0usize;
+    for (i < len(value: arg_ids)) {
+        const ca = zmod.get(idx: arg_ids[i]);
+        if (ca.a != tmz_core.intern.STR_EMPTY) {
+            const an = interner.get(id: ca.a);
+            if (an == "span") {
+                has_span = true;
+            } else if (an == "message") {
+                has_message = true;
+            } else if (an == "code") {
+                code_expr = ca.b;
+                is_typed_id = false;
+            } else if (an == "code_id") {
+                code_expr = ca.b;
+                is_typed_id = true;
+            }
+        }
+        i++;
+    }
+    if (!has_span || !has_message || code_expr == tmz_front.zir.NO_ZIR) {
+        return .None;
+    }
+    return .Some(DiagEmitCall(method: method, code_expr: code_expr, is_typed_id: is_typed_id));
+}
+
+function resolve_emitted_code_bytes(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    code_expr: UInt32,
+    is_typed_id: Bool,
+): option.Option<[]const Byte> {
+    if (USize(value: code_expr) >= zmod.len()) {
+        return .None;
+    }
+    const ce = zmod.get(idx: code_expr);
+    if (!is_typed_id) {
+        if (ce.tag is.ExprString) {
+            return .Some(zmod.str_bytes(start: ce.a, count: ce.b));
+        }
+        return .None;
+    }
+    if (ce.tag is.ExprLeadingDot) {
+        return .Some(interner.get(id: ce.a));
+    }
+    if (ce.tag is.ExprSelector) {
+        return .Some(interner.get(id: ce.b));
+    }
+    return .None;
+}
+
+function validate_one_diag_call(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    rel_path: []const Byte,
+    call: DiagEmitCall,
+    used_counts: []USize,
+    err_out: *collections.String,
+    alloc: mem.Allocator,
+): result.Result<Bool, mem.AllocError> {
+    if (
+        slices.ends_with(
+            haystack: rel_path,
+            suffix: "packages/tmz_core/src/diag.tmznr"
+        ) && call.method == "emit"
+    ) {
+        return .Ok(true);
+    }
+    const code_bytes = switch (
+        resolve_emitted_code_bytes(
+            zmod: zmod,
+            interner: interner,
+            code_expr: call.code_expr,
+            is_typed_id: call.is_typed_id,
+        )
+    ) {
+        case .Some(b):
+        b 
+        case .None: {
+            return append_err_msg(
+                err_out: err_out,
+                alloc: alloc,
+                prefix: "non-static diagnostic code passed to Bag.",
+                detail: call.method,
+                path_ctx: rel_path,
+            );
+        }
+    };
+    const sp = switch (tmz_core.diag_codes.lookup_spec(code: code_bytes)) {
+        case .Some(v):
+        v 
+        case .None: {
+            return append_err_msg(
+                err_out: err_out,
+                alloc: alloc,
+                prefix: "unregistered diagnostic code `",
+                detail: code_bytes,
+                path_ctx: rel_path,
+            );
+        }
+    };
+    if (!method_matches_severity(method: call.method, sev: sp.severity)) {
+        return append_err_msg(
+            err_out: err_out,
+            alloc: alloc,
+            prefix: "diagnostic severity mismatch for code: ",
+            detail: code_bytes,
+            path_ctx: rel_path,
+        );
+    }
+    if let.Some(slot) = find_registry_slot(code: sp.code) {
+        if (slot < len(value: used_counts)) {
+            used_counts[slot] = used_counts[slot]+1usize;
+        }
+    }
+    return .Ok(true);
+}
+
+public function scan_zir_diag_codes(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    rel_path: []const Byte,
+    used_counts: []USize,
+    err_out: *collections.String,
+    alloc: mem.Allocator,
+): result.Result<Bool, mem.AllocError> {
+    var test_ranges = collections.vec_empty<SpanRange>();
+    defer test_ranges.deinit(alloc: alloc);
+    collect_test_fn_ranges(zmod: zmod, interner: interner, alloc: alloc, out: &test_ranges)?;
+    const ranges_slice = test_ranges.as_slice();
+
+    var zi = 0usize;
+    for (zi < zmod.len()) {
+        const idx = UInt32.truncate(value: zi);
+        const inst = zmod.get(idx: idx);
+        if (inst.tag is.ExprCall) {
+            const sp = zmod.span_of(idx: idx);
+            if (!offset_in_ranges(ranges: ranges_slice, off: sp.start())) {
+                if let.Some(dc) = extract_diag_emit_call(
+                    zmod: zmod,
+                    interner: interner,
+                    call_inst: inst
+                ) {
+                    if (
+                        !validate_one_diag_call(
+                            zmod: zmod,
+                            interner: interner,
+                            rel_path: rel_path,
+                            call: dc,
+                            used_counts: used_counts,
+                            err_out: err_out,
+                            alloc: alloc,
+                        )?
+                    ) {
+                        return .Ok(false);
+                    }
+                }
+            }
+        }
+        zi++;
+    }
+    return .Ok(true);
+}
+
+public function verify_all_codes_used(
+    used_counts: []const USize,
+    alloc: mem.Allocator,
+    err_out: *collections.String,
+): result.Result<Bool, mem.AllocError> {
+    const total = tmz_core.diag_codes.code_count();
+    var i = 0usize;
+    for (i < total) {
+        if (i >= len(value: used_counts) || used_counts[i] == 0usize) {
+            const code_str = if let.Some(sp) = tmz_core.diag_codes.spec_at(index: i) {
+                sp.code
+            } else {
+                "?"
+            };
+            return append_err_msg(
+                err_out: err_out,
+                alloc: alloc,
+                prefix: "unused registered diagnostic code (remove or wire up): ",
+                detail: code_str,
+                path_ctx: "packages/tmz_core/src/diag_codes.tmznr",
+            );
+        }
+        i++;
+    }
+    return .Ok(true);
+}
+
+function valid_zir_idx(zmod: *const tmz_front.zir.ZirModule, idx: UInt32): Bool {
+    return idx != tmz_front.zir.NO_ZIR && USize(value: idx) < zmod.len();
+}
+
+function validate_one_bridge_attr(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    attr_zidx: UInt32,
+    cur_v: *const attr_check.SemVer,
+    bootstrap_lock_tag: []const Byte,
+): []const Byte {
+    const at = zmod.get(idx: attr_zidx);
+    if (interner.get(id: at.a) != "bootstrap_bridge") {
+        return "";
+    }
+    if (at.b == tmz_core.intern.STR_EMPTY || interner.get(id: at.b) != "remove_after") {
+        return "@bootstrap_bridge missing `remove_after:` label";
+    }
+    if (!valid_zir_idx(zmod: zmod, idx: at.c)) {
+        return "@bootstrap_bridge missing version literal";
+    }
+    const arg_inst = zmod.get(idx: at.c);
+    if (!(arg_inst.tag is.ExprString)) {
+        return "@bootstrap_bridge argument must be a string literal";
+    }
+    const target_raw = zmod.str_bytes(start: arg_inst.a, count: arg_inst.b);
+    const tv = switch (attr_check.parse_semver(raw: target_raw)) {
+        case .Some(v):
+        v 
+        case .None: {
+            return "@bootstrap_bridge invalid SemVer";
+        }
+    };
+    if (attr_check.cmp_semver(a: cur_v, b: &tv) > 0i32) {
+        return "@bootstrap_bridge expired against buildinfo.VERSION";
+    }
+    if let.Some(lv) = attr_check.parse_semver(raw: bootstrap_lock_tag) {
+        if (attr_check.cmp_semver(a: &lv, b: &tv) >= 0i32) {
+            return "@bootstrap_bridge satisfied by promoted bootstrap.lock seed; remove shim now";
+        }
+    }
+    return "";
+}
+
+public function check_bootstrap_bridge_attrs(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    bootstrap_lock_tag: []const Byte,
+): (Bool, []const Byte) {
+    const cur_v = switch (attr_check.parse_semver(raw: tmz_core.buildinfo.VERSION)) {
+        case .Some(v):
+        v 
+        case .None: {
+            return (false, "invalid buildinfo.VERSION SemVer");
+        }
+    };
+
+    var zi = 0usize;
+    for (zi < zmod.len()) {
+        const inst = zmod.get(idx: UInt32.truncate(value: zi));
+        if (inst.tag is.Attr) {
+            const err_msg = validate_one_bridge_attr(
+                zmod: zmod,
+                interner: interner,
+                attr_zidx: UInt32.truncate(value: zi),
+                cur_v: &cur_v,
+                bootstrap_lock_tag: bootstrap_lock_tag,
+            );
+            if (len(value: err_msg) > 0usize) {
+                return (false, err_msg);
+            }
+        }
+        zi++;
+    }
+    return (true, "");
+}
+
+function resolve_repo_root(ctx: io.Io, alloc: mem.Allocator): option.Option<collections.String> {
+    const cands: [4usize][]const Byte = [4usize][]const Byte {
+        ".", "..", "../..", "../../.."
+    };
+    var i = 0usize;
+    for (i < 4usize) {
+        const base = cands[i];
+        if let.Ok(lock_p) = path.join(alloc: alloc, a: base, b: "bootstrap.lock") {
+            const has_lock = fs.exists(ctx: ctx, path: lock_p);
+            alloc.free<Byte>(slice: lock_p);
+            if (has_lock) {
+                if let.Ok(std_p) = path.join(alloc: alloc, a: base, b: "std/core.tmznr") {
+                    const has_std = fs.exists(ctx: ctx, path: std_p);
+                    alloc.free<Byte>(slice: std_p);
+                    if (has_std) {
+                        if let.Ok(s) = collections.String.from_bytes(alloc: alloc, bytes: base) {
+                            return .Some(s);
+                        }
+                    }
+                }
+            }
+        }
+        i++;
+    }
+    return .None;
+}
+
+function read_bootstrap_lock_tag(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    repo_root: []const Byte
+): result.Result<collections.String, mem.AllocError> {
+    const lock_path = path.join(alloc: alloc, a: repo_root, b: "bootstrap.lock")?;
+    defer alloc.free<Byte>(slice: lock_path);
+    if let.Ok(raw0) = fs.read_file(ctx: ctx, alloc: alloc, path: lock_path) {
+        var raw = raw0;
+        defer raw.deinit(alloc: alloc);
+        const s = raw.as_slice();
+        var i = 0usize;
+        for (i < len(value: s)) {
+            const ls = i;
+            for (i < len(value: s) && s[i] != '\n') {
+                i++;
+            }
+            const ln = slices.trim(s: s[ls:i]);
+            if (i < len(value: s)) {
+                i++;
+            }
+            if (slices.starts_with(haystack: ln, prefix: "BOOTSTRAP_TAG=")) {
+                var v = slices.trim(s: ln[14usize:len(value:ln)]);
+                if (
+                    len(value: v) >= 2usize && v[0usize] == '"' && v[len(value:v) - 1usize] == '"'
+                ) {
+                    v = v[1usize:len(value:v) - 1usize];
+                }
+                return collections.String.from_bytes(alloc: alloc, bytes: v);
+            }
+        }
+    }
+    return collections.String.from_bytes(alloc: alloc, bytes: "v0.0.0");
+}
+
+function collect_tmznr_files_rec(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    dir: []const Byte,
+    out: *collections.Vec<collections.String>,
+): result.Result<Void, mem.AllocError> {
+    if let.Ok(ents0) = fs.read_dir(ctx: ctx, alloc: alloc, path: dir) {
+        var ents = ents0;
+        defer {
+            var k = 0usize;
+            for (k < ents.len()) {
+                ents.as_mut_slice()[k].deinit(alloc: alloc);
+                k++;
+            }
+            ents.deinit(alloc: alloc);
+        }
+        var i = 0usize;
+        for (i < ents.len()) {
+            const en = &ents.as_slice()[i];
+            const nm = en.name.as_bytes();
+            if (nm != "target" && nm != ".git" && nm != "vendor") {
+                const full = path.join(alloc: alloc, a: dir, b: nm)?;
+                defer alloc.free<Byte>(slice: full);
+                if (en.is_dir()) {
+                    collect_tmznr_files_rec(ctx: ctx, alloc: alloc, dir: full, out: out)?;
+                } else if (slices.ends_with(haystack: nm, suffix: ".tmznr")) {
+                    _ = out.push(
+                        alloc: alloc,
+                        value: collections.String.from_bytes(alloc: alloc, bytes: full)?
+                    )?;
+                }
+            }
+            i++;
+        }
+    }
+    return .Ok(());
+}
+
+function deinit_str_list(files: *collections.Vec<collections.String>, alloc: mem.Allocator) {
+    var k = 0usize;
+    for (k < files.len()) {
+        if let.Some(s) = files.get_mut_ptr(index: k) {
+            s.deinit(alloc: alloc);
+        }
+        k++;
+    }
+    files.deinit(alloc: alloc);
+}
+
+function classify_std_layer(mod_name: []const Byte): UInt8 {
+    var i = 0usize;
+    for (i < len(value: CORE_STD_MODS)) {
+        if (CORE_STD_MODS[i] == mod_name) {
+            return 1u8;
+        }
+        i++;
+    }
+    i = 0usize;
+    for (i < len(value: ALLOC_STD_MODS)) {
+        if (ALLOC_STD_MODS[i] == mod_name) {
+            return 2u8;
+        }
+        i++;
+    }
+    i = 0usize;
+    for (i < len(value: OS_STD_MODS)) {
+        if (OS_STD_MODS[i] == mod_name) {
+            return 3u8;
+        }
+        i++;
+    }
+    return 0u8;
+}
+
+function check_std_import_decl(
+    zmod: *const tmz_front.zir.ZirModule,
+    interner: *const tmz_core.intern.Interner,
+    decl_idx: UInt32,
+    mod_name: []const Byte,
+    my_layer: UInt8,
+    err_out: *collections.String,
+    alloc: mem.Allocator,
+): result.Result<Bool, mem.AllocError> {
+    const inst = zmod.get(idx: decl_idx);
+    if (inst.tag is.DeclImport) {
+        const segs = zmod.extra_slice(r: zmod.extra_range_at(off: inst.b + 2u32));
+        if (len(value: segs) == 0usize || interner.get(id: segs[0usize]) == "builtin") {
+            return .Ok(true);
+        }
+        if (len(value: segs) != 2usize || interner.get(id: segs[0usize]) != "std") {
+            _ = err_out.push_str(alloc: alloc, text: "non-std import in std/")?;
+            _ = err_out.push_str(alloc: alloc, text: mod_name)?;
+            return .Ok(false);
+        }
+        const dep_layer = classify_std_layer(mod_name: interner.get(id: segs[1usize]));
+        if (dep_layer == 0u8 || dep_layer > my_layer) {
+            _ = err_out.push_str(alloc: alloc, text: "std layer violation in std/")?;
+            _ = err_out.push_str(alloc: alloc, text: mod_name)?;
+            return .Ok(false);
+        }
+    }
+    return .Ok(true);
+}
+
+function check_one_std_module(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    fp: []const Byte,
+    err_out: *collections.String,
+): result.Result<Bool, mem.AllocError> {
+    const base = path.basename(p: fp);
+    const mod_name = base[0usize:len(value:base) - 6usize];
+    const my_layer = classify_std_layer(mod_name: mod_name);
+    if (my_layer == 0u8) {
+        _ = err_out.push_str(
+            alloc: alloc,
+            text: "unclassified std module (classify in CORE/ALLOC/OS_STD_MODS): "
+        )?;
+        _ = err_out.push_str(alloc: alloc, text: mod_name)?;
+        return .Ok(false);
+    }
+    var raw = switch (fs.read_file(ctx: ctx, alloc: alloc, path: fp)) {
+        case .Ok(value: b):
+        b 
+        case .Err(error: _): {
+            return .Ok(false);
+        }
+    };
+    defer raw.deinit(alloc: alloc);
+
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    var tree = tmz_front.parser.parse(alloc: alloc, file_id: 1u32, src: raw.as_slice(), bag: &bag)?;
+    defer tree.deinit(alloc: alloc);
+    var interner = tmz_core.intern.Interner.init(alloc: alloc)?;
+    defer interner.deinit(alloc: alloc);
+    var zmod = tmz_front.zir_lower.lower_cst_to_zir(
+        alloc: alloc,
+        tree: &tree,
+        src: raw.as_slice(),
+        interner: &interner,
+        bag: &bag
+    )?;
+    defer zmod.deinit(alloc: alloc);
+
+    const tds = zmod.extra_slice(r: zmod.top_decls);
+    var di = 0usize;
+    for (di < len(value: tds)) {
+        if (
+            !check_std_import_decl(
+                zmod: &zmod,
+                interner: &interner,
+                decl_idx: tds[di],
+                mod_name: mod_name,
+                my_layer: my_layer,
+                err_out: err_out,
+                alloc: alloc
+            )?
+        ) {
+            return .Ok(false);
+        }
+        di++;
+    }
+    return .Ok(true);
+}
+
+function parse_sample_zir(
+    alloc: mem.Allocator,
+    src: []const Byte,
+    interner: *tmz_core.intern.Interner,
+): result.Result<tmz_front.zir.ZirModule, mem.AllocError> {
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    var tree = tmz_front.parser.parse(alloc: alloc, file_id: 1u32, src: src, bag: &bag)?;
+    defer tree.deinit(alloc: alloc);
+    return tmz_front.zir_lower.lower_cst_to_zir(
+        alloc: alloc,
+        tree: &tree,
+        src: src,
+        interner: interner,
+        bag: &bag
+    );
+}
+
+@test function test_diag_ssot_and_bridge_unit_rules(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var err_out = collections.String.init();
+    defer err_out.deinit(alloc: alloc);
+
+    testing.expect_true(
+        cond: verify_registry_invariants(alloc: alloc, err_out: &err_out).expect(message: "reg"),
+        message: "registry valid"
+    );
+
+    var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
+    defer interner.deinit(alloc: alloc);
+
+    var counts = collections.vec_empty<USize>();
+    defer counts.deinit(alloc: alloc);
+    _ = counts.resize(alloc: alloc, new_len: tmz_core.diag_codes.code_count(), fill: 0usize).expect(
+        message: "resize"
+    );
+
+    const good_src = "function f(bag: *Bag) {\n    _ = bag.error(alloc: a, code: \"E0202\", span: s, message: \"ok\");\n    _ = bag.warn(alloc: a, code: \"W0301\", span: s, message: \"ok\");\n    _ = bag.emit_id(alloc: a, code_id: .E0999, span: s, message: \"ok\");\n}\n";
+    var z_good = parse_sample_zir(alloc: alloc, src: good_src, interner: &interner).expect(
+        message: "z_good"
+    );
+    defer z_good.deinit(alloc: alloc);
+    testing.expect_true(
+        cond: scan_zir_diag_codes(
+            zmod: &z_good,
+            interner: &interner,
+            rel_path: "sample.tmznr",
+            used_counts: counts.as_mut_slice(),
+            err_out: &err_out,
+            alloc: alloc
+        ).expect(message: "scan good"),
+        message: "valid codes accepted",
+    );
+
+    const unreg_src = "function f(bag: *Bag) { _ = bag.error(alloc: a, code: \"E9998\", span: s, message: \"bad\"); }\n";
+    var z_unreg = parse_sample_zir(alloc: alloc, src: unreg_src, interner: &interner).expect(
+        message: "z_unreg"
+    );
+    defer z_unreg.deinit(alloc: alloc);
+    err_out.clear();
+    testing.expect_true(
+        cond: !scan_zir_diag_codes(
+            zmod: &z_unreg,
+            interner: &interner,
+            rel_path: "bad.tmznr",
+            used_counts: counts.as_mut_slice(),
+            err_out: &err_out,
+            alloc: alloc
+        ).expect(message: "scan unreg"),
+        message: "unregistered diagnostic code rejected",
+    );
+
+    const mis_src = "function f(bag: *Bag) { _ = bag.warn(alloc: a, code: \"E0304\", span: s, message: \"bad\"); }\n";
+    var z_mis = parse_sample_zir(alloc: alloc, src: mis_src, interner: &interner).expect(
+        message: "z_mis"
+    );
+    defer z_mis.deinit(alloc: alloc);
+    err_out.clear();
+    testing.expect_true(
+        cond: !scan_zir_diag_codes(
+            zmod: &z_mis,
+            interner: &interner,
+            rel_path: "mis.tmznr",
+            used_counts: counts.as_mut_slice(),
+            err_out: &err_out,
+            alloc: alloc
+        ).expect(message: "scan mis"),
+        message: "severity mismatch rejected",
+    );
+
+    const br_src = "@bootstrap_bridge(remove_after: \"v99.0.0\")\nfunction shim() {}\n";
+    var z_br = parse_sample_zir(alloc: alloc, src: br_src, interner: &interner).expect(
+        message: "z_br"
+    );
+    defer z_br.deinit(alloc: alloc);
+    testing.expect_true(
+        cond: check_bootstrap_bridge_attrs(
+            zmod: &z_br,
+            interner: &interner,
+            bootstrap_lock_tag: "v98.0.0"
+        ).0,
+        message: "valid when lock < remove_after"
+    );
+    testing.expect_true(
+        cond: !check_bootstrap_bridge_attrs(
+            zmod: &z_br,
+            interner: &interner,
+            bootstrap_lock_tag: "v99.0.0"
+        ).0,
+        message: "rejected once bootstrap.lock promoted to remove_after"
+    );
+}
+
+function verify_one_pkg_file(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    fp: []const Byte,
+    lock_tag: []const Byte,
+    used_diag_counts: []USize,
+    err_out: *collections.String,
+): Bool {
+    var raw = fs.read_file(ctx: ctx, alloc: alloc, path: fp).expect(message: "read pkg file");
+    defer raw.deinit(alloc: alloc);
+    const src = raw.as_slice();
+
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    var tree = tmz_front.parser.parse(alloc: alloc, file_id: 1u32, src: src, bag: &bag).expect(
+        message: "parse pkg"
+    );
+    defer tree.deinit(alloc: alloc);
+    var recon = tree.reconstruct(alloc: alloc, src: src).expect(message: "reconstruct pkg");
+    defer recon.deinit(alloc: alloc);
+
+    var ok = true;
+    if (recon.as_bytes() != src) {
+        _ = append_err_msg(
+            err_out: err_out,
+            alloc: alloc,
+            prefix: "CST lossless roundtrip mismatch: ",
+            detail: fp,
+            path_ctx: ""
+        );
+        ok = false;
+    }
+    var interner = tmz_core.intern.Interner.init(alloc: alloc).expect(message: "interner");
+    defer interner.deinit(alloc: alloc);
+    var zmod = tmz_front.zir_lower.lower_cst_to_zir(
+        alloc: alloc,
+        tree: &tree,
+        src: src,
+        interner: &interner,
+        bag: &bag
+    ).expect(message: "zir pkg");
+    defer zmod.deinit(alloc: alloc);
+
+    const(b_ok, b_msg) = check_bootstrap_bridge_attrs(
+        zmod: &zmod,
+        interner: &interner,
+        bootstrap_lock_tag: lock_tag
+    );
+    if (!b_ok) {
+        _ = append_err_msg(err_out: err_out, alloc: alloc, prefix: b_msg, detail: "", path_ctx: fp);
+        ok = false;
+    }
+    if (
+        !scan_zir_diag_codes(
+            zmod: &zmod,
+            interner: &interner,
+            rel_path: fp,
+            used_counts: used_diag_counts,
+            err_out: err_out,
+            alloc: alloc
+        ).expect(message: "scan diag")
+    ) {
+        ok = false;
+    }
+    return ok;
+}
+
+function verify_one_std_file(
+    ctx: io.Io,
+    alloc: mem.Allocator,
+    fp: []const Byte,
+    err_out: *collections.String,
+): Bool {
+    var raw = fs.read_file(ctx: ctx, alloc: alloc, path: fp).expect(message: "read std file");
+    defer raw.deinit(alloc: alloc);
+    const src = raw.as_slice();
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    var tree = tmz_front.parser.parse(alloc: alloc, file_id: 1u32, src: src, bag: &bag).expect(
+        message: "parse std"
+    );
+    defer tree.deinit(alloc: alloc);
+    var recon = tree.reconstruct(alloc: alloc, src: src).expect(message: "reconstruct std");
+    defer recon.deinit(alloc: alloc);
+
+    var ok = true;
+    if (recon.as_bytes() != src) {
+        _ = append_err_msg(
+            err_out: err_out,
+            alloc: alloc,
+            prefix: "CST lossless roundtrip mismatch: ",
+            detail: fp,
+            path_ctx: ""
+        );
+        ok = false;
+    }
+    if (
+        !check_one_std_module(ctx: ctx, alloc: alloc, fp: fp, err_out: err_out).expect(
+            message: "std layer"
+        )
+    ) {
+        ok = false;
+    }
+    return ok;
+}
+
+@test function test_workspace_core_invariants_cst_diag_bridge_and_std_layers(
+    tc: *testing.TestContext
+) {
+    const alloc = tc.allocator();
+    var sys_io = io.SystemIo.init();
+    const ctx = sys_io.io();
+
+    const root_opt = resolve_repo_root(ctx: ctx, alloc: alloc);
+    if (root_opt is.None) {
+        return;
+    }
+    var repo_root = root_opt.unwrap_or(fallback: collections.String.init());
+    defer repo_root.deinit(alloc: alloc);
+
+    var err_out = collections.String.init();
+    defer err_out.deinit(alloc: alloc);
+    testing.expect_true(
+        cond: verify_registry_invariants(alloc: alloc, err_out: &err_out).expect(message: "reg"),
+        message: "diag_codes registry invariants"
+    );
+
+    var lock_tag = read_bootstrap_lock_tag(
+        ctx: ctx,
+        alloc: alloc,
+        repo_root: repo_root.as_bytes()
+    ).expect(message: "lock tag");
+    defer lock_tag.deinit(alloc: alloc);
+
+    const pkgs_dir = path.join(alloc: alloc, a: repo_root.as_bytes(), b: "packages").expect(
+        message: "pkgs_dir"
+    );
+    defer alloc.free<Byte>(slice: pkgs_dir);
+    const std_dir = path.join(alloc: alloc, a: repo_root.as_bytes(), b: "std").expect(
+        message: "std_dir"
+    );
+    defer alloc.free<Byte>(slice: std_dir);
+
+    var pkg_files = collections.vec_empty<collections.String>();
+    defer deinit_str_list(files: &pkg_files, alloc: alloc);
+    collect_tmznr_files_rec(ctx: ctx, alloc: alloc, dir: pkgs_dir, out: &pkg_files).expect(
+        message: "collect pkgs"
+    );
+
+    var std_files = collections.vec_empty<collections.String>();
+    defer deinit_str_list(files: &std_files, alloc: alloc);
+    collect_tmznr_files_rec(ctx: ctx, alloc: alloc, dir: std_dir, out: &std_files).expect(
+        message: "collect std"
+    );
+    testing.expect_true(
+        cond: pkg_files.len() > 0usize && std_files.len() > 0usize,
+        message: "discovered packages/ and std/ sources"
+    );
+
+    var used_diag_counts = collections.vec_empty<USize>();
+    defer used_diag_counts.deinit(alloc: alloc);
+    _ = used_diag_counts.resize(
+        alloc: alloc,
+        new_len: tmz_core.diag_codes.code_count(),
+        fill: 0usize
+    ).expect(message: "resize counts");
+
+    var all_ok = true;
+    var i = 0usize;
+    for (i < pkg_files.len()) {
+        if (
+            !verify_one_pkg_file(
+                ctx: ctx,
+                alloc: alloc,
+                fp: pkg_files.as_slice()[i].as_bytes(),
+                lock_tag: lock_tag.as_bytes(),
+                used_diag_counts: used_diag_counts.as_mut_slice(),
+                err_out: &err_out
+            )
+        ) {
+            all_ok = false;
+        }
+        i++;
+    }
+    i = 0usize;
+    for (i < std_files.len()) {
+        if (
+            !verify_one_std_file(
+                ctx: ctx,
+                alloc: alloc,
+                fp: std_files.as_slice()[i].as_bytes(),
+                err_out: &err_out
+            )
+        ) {
+            all_ok = false;
+        }
+        i++;
+    }
+    if (
+        all_ok && !verify_all_codes_used(
+            used_counts: used_diag_counts.as_slice(),
+            alloc: alloc,
+            err_out: &err_out
+        ).expect(message: "all codes used")
+    ) {
+        all_ok = false;
+    }
+    if (!all_ok) {
+        _ = ctx.write_fd(fd: 2u32, data: err_out.as_bytes());
+        _ = ctx.write_fd(fd: 2u32, data: "\n");
+    }
+    testing.expect_true(
+        cond: all_ok,
+        message: "all workspace CST, diag_codes SSOT, @bootstrap_bridge, and std 3-layer invariants hold"
+    );
+}

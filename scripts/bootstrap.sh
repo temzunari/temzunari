@@ -8,7 +8,6 @@ MODE="release-safe"
 STD_DIR=""
 SRC_DIR=""
 STAGES="3"
-SKIP_VERIFY_BIN="0"
 
 usage() {
 	cat <<'EOF'
@@ -22,7 +21,6 @@ Options:
   --std-dir <dir>      Sysroot std directory (default: <src-dir>/std)
   --mode <mode>        Build mode (default: release-safe)
   --stages <1|3>       Number of bootstrap stages: 3 = bit-for-bit fixed-point (default), 1 = Stage 1 only
-  --no-verify-bin      Skip building packages/tmz_verify (used when packaging end-user release archives)
   -h, --help           Show this help
 EOF
 }
@@ -63,10 +61,6 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--stages=*)
 			STAGES="${1#*=}"
-			shift
-			;;
-		--no-verify-bin)
-			SKIP_VERIFY_BIN="1"
 			shift
 			;;
 		-h|--help)
@@ -131,11 +125,6 @@ if [ ! -f "${STD_DIR}/core.tmznr" ]; then
 	exit 1
 fi
 
-HAS_VERIFY_PKG="0"
-if [ "${SKIP_VERIFY_BIN}" = "0" ] && [ -f "${SRC_DIR}/packages/tmz_verify/temzunari.toml" ]; then
-	HAS_VERIFY_PKG="1"
-fi
-
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/temzunari-bootstrap-XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 
@@ -157,36 +146,21 @@ build_stage_binaries() {
 	rm -rf "${DEST_DIR}/lib/std"
 	cp -a "${STD_DIR}" "${DEST_DIR}/lib/std"
 
-	TARGET_COUNT=2
-	if [ "${HAS_VERIFY_PKG}" = "1" ]; then
-		TARGET_COUNT=3
-	fi
-
 	(
 		cd "${SRC_DIR}"
-		if [ "${BUDGET_JOBS}" -ge "${TARGET_COUNT}" ]; then
-			PAR_JOBS=$((BUDGET_JOBS / TARGET_COUNT))
-			printf '==> [%s] Building toolchain binaries with %s (parallel, %sx%s jobs)\n' "${STAGE_LABEL}" "${COMPILER_BIN}" "${TARGET_COUNT}" "${PAR_JOBS}"
+		if [ "${BUDGET_JOBS}" -ge 2 ]; then
+			PAR_JOBS=$((BUDGET_JOBS / 2))
+			printf '==> [%s] Building toolchain binaries with %s (parallel, 2x%s jobs)\n' "${STAGE_LABEL}" "${COMPILER_BIN}" "${PAR_JOBS}"
 			if [ -n "${EXTRA_STD_FLAG}" ]; then
 				TEMZUNARI_JOBS="${PAR_JOBS}" "${COMPILER_BIN}" build packages/tmz_cli -o "${DEST_DIR}/temzunari" --mode="${MODE}" --std-dir="${STD_DIR}" --remap-path-prefix="${SRC_DIR}=/temzunari" &
 				P_CLI=$!
 				TEMZUNARI_JOBS="${PAR_JOBS}" "${COMPILER_BIN}" build packages/tmz_lsp_bin -o "${DEST_DIR}/temzunari-lsp" --mode="${MODE}" --std-dir="${STD_DIR}" --remap-path-prefix="${SRC_DIR}=/temzunari" &
 				P_LSP=$!
-				if [ "${HAS_VERIFY_PKG}" = "1" ]; then
-					TEMZUNARI_JOBS="${PAR_JOBS}" "${COMPILER_BIN}" build packages/tmz_verify -o "${DEST_DIR}/temzunari-verify" --mode="${MODE}" --std-dir="${STD_DIR}" --remap-path-prefix="${SRC_DIR}=/temzunari" &
-					P_VER=$!
-					wait "${P_VER}"
-				fi
 			else
 				TEMZUNARI_JOBS="${PAR_JOBS}" "${COMPILER_BIN}" build packages/tmz_cli -o "${DEST_DIR}/temzunari" --mode="${MODE}" --remap-path-prefix="${SRC_DIR}=/temzunari" &
 				P_CLI=$!
 				TEMZUNARI_JOBS="${PAR_JOBS}" "${COMPILER_BIN}" build packages/tmz_lsp_bin -o "${DEST_DIR}/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${SRC_DIR}=/temzunari" &
 				P_LSP=$!
-				if [ "${HAS_VERIFY_PKG}" = "1" ]; then
-					TEMZUNARI_JOBS="${PAR_JOBS}" "${COMPILER_BIN}" build packages/tmz_verify -o "${DEST_DIR}/temzunari-verify" --mode="${MODE}" --remap-path-prefix="${SRC_DIR}=/temzunari" &
-					P_VER=$!
-					wait "${P_VER}"
-				fi
 			fi
 			wait "${P_CLI}"
 			wait "${P_LSP}"
@@ -195,15 +169,9 @@ build_stage_binaries() {
 			if [ -n "${EXTRA_STD_FLAG}" ]; then
 				TEMZUNARI_JOBS=1 "${COMPILER_BIN}" build packages/tmz_cli -o "${DEST_DIR}/temzunari" --mode="${MODE}" --std-dir="${STD_DIR}" --remap-path-prefix="${SRC_DIR}=/temzunari"
 				TEMZUNARI_JOBS=1 "${COMPILER_BIN}" build packages/tmz_lsp_bin -o "${DEST_DIR}/temzunari-lsp" --mode="${MODE}" --std-dir="${STD_DIR}" --remap-path-prefix="${SRC_DIR}=/temzunari"
-				if [ "${HAS_VERIFY_PKG}" = "1" ]; then
-					TEMZUNARI_JOBS=1 "${COMPILER_BIN}" build packages/tmz_verify -o "${DEST_DIR}/temzunari-verify" --mode="${MODE}" --std-dir="${STD_DIR}" --remap-path-prefix="${SRC_DIR}=/temzunari"
-				fi
 			else
 				TEMZUNARI_JOBS=1 "${COMPILER_BIN}" build packages/tmz_cli -o "${DEST_DIR}/temzunari" --mode="${MODE}" --remap-path-prefix="${SRC_DIR}=/temzunari"
 				TEMZUNARI_JOBS=1 "${COMPILER_BIN}" build packages/tmz_lsp_bin -o "${DEST_DIR}/temzunari-lsp" --mode="${MODE}" --remap-path-prefix="${SRC_DIR}=/temzunari"
-				if [ "${HAS_VERIFY_PKG}" = "1" ]; then
-					TEMZUNARI_JOBS=1 "${COMPILER_BIN}" build packages/tmz_verify -o "${DEST_DIR}/temzunari-verify" --mode="${MODE}" --remap-path-prefix="${SRC_DIR}=/temzunari"
-				fi
 			fi
 		fi
 	)
@@ -229,10 +197,10 @@ else
 	H2_LSP="$(sha256sum "${WORK_DIR}/stage2/temzunari-lsp" | awk '{print $1}')"
 	H3_LSP="$(sha256sum "${WORK_DIR}/stage3/temzunari-lsp" | awk '{print $1}')"
 
-	printf '  stage2 temzunari:        %s\n' "${H2_CLI}"
-	printf '  stage3 temzunari:        %s\n' "${H3_CLI}"
-	printf '  stage2 temzunari-lsp:    %s\n' "${H2_LSP}"
-	printf '  stage3 temzunari-lsp:    %s\n' "${H3_LSP}"
+	printf '  stage2 temzunari:     %s\n' "${H2_CLI}"
+	printf '  stage3 temzunari:     %s\n' "${H3_CLI}"
+	printf '  stage2 temzunari-lsp: %s\n' "${H2_LSP}"
+	printf '  stage3 temzunari-lsp: %s\n' "${H3_LSP}"
 
 	if [ "${H2_CLI}" != "${H3_CLI}" ]; then
 		printf 'ERROR: temzunari fixed-point mismatch (stage2 != stage3)!\n' >&2
@@ -242,17 +210,6 @@ else
 		printf 'ERROR: temzunari-lsp fixed-point mismatch (stage2 != stage3)!\n' >&2
 		exit 1
 	fi
-
-	if [ "${HAS_VERIFY_PKG}" = "1" ]; then
-		H2_VER="$(sha256sum "${WORK_DIR}/stage2/temzunari-verify" | awk '{print $1}')"
-		H3_VER="$(sha256sum "${WORK_DIR}/stage3/temzunari-verify" | awk '{print $1}')"
-		printf '  stage2 temzunari-verify: %s\n' "${H2_VER}"
-		printf '  stage3 temzunari-verify: %s\n' "${H3_VER}"
-		if [ "${H2_VER}" != "${H3_VER}" ]; then
-			printf 'ERROR: temzunari-verify fixed-point mismatch (stage2 != stage3)!\n' >&2
-			exit 1
-		fi
-	fi
 	FINAL_DIR="${WORK_DIR}/stage3"
 fi
 
@@ -260,10 +217,6 @@ mkdir -p "${OUT_DIR}/lib"
 cp "${FINAL_DIR}/temzunari" "${OUT_DIR}/temzunari"
 cp "${FINAL_DIR}/temzunari-lsp" "${OUT_DIR}/temzunari-lsp"
 chmod 0755 "${OUT_DIR}/temzunari" "${OUT_DIR}/temzunari-lsp"
-if [ "${HAS_VERIFY_PKG}" = "1" ]; then
-	cp "${FINAL_DIR}/temzunari-verify" "${OUT_DIR}/temzunari-verify"
-	chmod 0755 "${OUT_DIR}/temzunari-verify"
-fi
 rm -rf "${OUT_DIR}/lib/std"
 cp -a "${STD_DIR}" "${OUT_DIR}/lib/std"
 

@@ -7,8 +7,6 @@ A personal hobby programming language and **100% self-hosted**, zero-dependency 
 ## Quickstart
 
 ```bash
-# Fetch the pinned stage0 seed (bootstrap.lock), run a 3-stage fixed-point bootstrap
-# (sha256(stage2) == sha256(stage3)), and install into target/{temzunari,temzunari-lsp,temzunari-verify}
 ./scripts/bootstrap.sh
 
 # Compile and run an example (Linux x86-64, zero libc / zero external linker)
@@ -20,8 +18,10 @@ A personal hobby programming language and **100% self-hosted**, zero-dependency 
 ./target/temzunari compile e2e/hello/hello.tmznr --emit=ir
 ./target/temzunari compile e2e/hello/hello.tmznr --emit=asm
 
-# Run the full Pure-Temzunari verification suite (AST guardrails, 14 packages, E2E x 3 modes, ELF64/DWARF5/SFrameV3/CET/RELRO gates, examples/tmz-kvs, fuzz)
-./target/temzunari-verify --prebuilt-bin ./target/temzunari --prebuilt-lsp ./target/temzunari-lsp
+./target/temzunari test --mode=release-safe
+./target/temzunari test e2e --modes=debug,release-safe,release-fast
+./target/temzunari fuzz --iters=200
+./target/temzunari lint
 
 # Run examples/tmz-kvs tests & benchmarks
 ./target/temzunari test examples/tmz-kvs --mode=release-safe

@@ -243,8 +243,7 @@ TEMZUNARI_JOBS="${BUDGET_JOBS}" "${REPO_ROOT}/scripts/bootstrap.sh" \
 	--seed "${BOOTSTRAP_BIN}" \
 	--out-dir "${STAGE_OUT}" \
 	--mode release-safe \
-	--stages 3 \
-	--no-verify-bin
+	--stages 3
 
 H3_CLI="$(sha256sum "${STAGE_OUT}/temzunari" | awk '{print $1}')"
 H3_LSP="$(sha256sum "${STAGE_OUT}/temzunari-lsp" | awk '{print $1}')"
