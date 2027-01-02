@@ -1,0 +1,1254 @@
+import std.collections;
+import std.encoding;
+import std.hash;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_middle;
+import tmz_wasm32.wasm_leb as leb;
+import tmz_wasm32.wasm_ops as ops;
+
+const DATA_BASE_ADDR: UInt32 = 64u32;
+const SHADOW_STACK_BYTES: UInt32 = 1048576u32;
+
+type WasmSig struct {
+    params: collections.Vec<Byte>
+    results: collections.Vec<Byte>
+}
+
+implement WasmSig {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.params.deinit(alloc: alloc);
+        self.results.deinit(alloc: alloc);
+    }
+}
+
+type WasmModuleCtx struct {
+    alloc: mem.Allocator
+    ir_mod: *const tmz_middle.ir.IrModule
+    interner: *const tmz_core.intern.Interner
+    sigs: collections.Vec<WasmSig>
+    import_ir_indices: collections.Vec<USize>
+    defined_ir_indices: collections.Vec<USize>
+    func_wasm_idx: collections.Vec<UInt32>
+    func_type_idx: collections.Vec<UInt32>
+    table_funcs: collections.Vec<UInt32>
+    sym_addr_map: collections.HashMap<UInt64, UInt32>
+    sym_name_keys: collections.Vec<collections.String>
+    sym_name_vals: collections.Vec<UInt32>
+    rodata_addrs: collections.Vec<UInt32>
+    data_image: collections.Vec<Byte>
+    data_end: UInt32
+    stack_top: UInt32
+    heap_base: UInt32
+    has_wrapper_start: Bool
+    wrapper_func_idx: UInt32
+    wrapper_type_idx: UInt32
+    entry_wasm_idx: UInt32
+}
+
+implement WasmModuleCtx {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        var i = 0usize;
+        for (i < self.sigs.len()) {
+            if let .Some(s) = self.sigs.get_mut_ptr(index: i) { s.deinit(alloc: alloc); }
+            i++;
+        }
+        self.sigs.deinit(alloc: alloc);
+        self.import_ir_indices.deinit(alloc: alloc);
+        self.defined_ir_indices.deinit(alloc: alloc);
+        self.func_wasm_idx.deinit(alloc: alloc);
+        self.func_type_idx.deinit(alloc: alloc);
+        self.table_funcs.deinit(alloc: alloc);
+        self.sym_addr_map.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.sym_name_keys.len()) {
+            if let .Some(k) = self.sym_name_keys.get_mut_ptr(index: i) { k.deinit(alloc: alloc); }
+            i++;
+        }
+        self.sym_name_keys.deinit(alloc: alloc);
+        self.sym_name_vals.deinit(alloc: alloc);
+        self.rodata_addrs.deinit(alloc: alloc);
+        self.data_image.deinit(alloc: alloc);
+    }
+
+    function intern_sig(self: *Self, params: []const Byte, results: []const Byte): result.Result<UInt32, mem.AllocError> {
+        var i = 0usize;
+        for (i < self.sigs.len()) {
+            if (self.sigs.as_slice()[i].params.as_slice() == params && self.sigs.as_slice()[i].results.as_slice() == results) {
+                return .Ok(UInt32.truncate(value: i));
+            }
+            i++;
+        }
+        var p = collections.vec_empty<Byte>();
+        errdefer p.deinit(alloc: self.alloc);
+        _ = p.extend_from_slice(alloc: self.alloc, slice: params)?;
+        var r = collections.vec_empty<Byte>();
+        errdefer r.deinit(alloc: self.alloc);
+        _ = r.extend_from_slice(alloc: self.alloc, slice: results)?;
+        const idx = UInt32.truncate(value: self.sigs.len());
+        _ = self.sigs.push(alloc: self.alloc, value: WasmSig(params: p, results: r))?;
+        return .Ok(idx);
+    }
+
+    function record_sym_val(self: *Self, name: []const Byte, val: UInt32): result.Result<Void, mem.AllocError> {
+        const idx = self.sym_name_keys.len();
+        const k = collections.String.from_bytes(alloc: self.alloc, bytes: name)?;
+        _ = self.sym_name_keys.push(alloc: self.alloc, value: k)?;
+        _ = self.sym_name_vals.push(alloc: self.alloc, value: val)?;
+        const h = hash.wyhash(seed: 0x5741534du64, data: name);
+        if (!self.sym_addr_map.contains(key: h)) {
+            _ = self.sym_addr_map.insert(alloc: self.alloc, key: h, value: UInt32.truncate(value: idx))?;
+        }
+        return .Ok(());
+    }
+
+    function lookup_sym_val(self: *const Self, name: []const Byte): UInt32 {
+        const h = hash.wyhash(seed: 0x5741534du64, data: name);
+        if let .Some(cand) = self.sym_addr_map.get(key: h) {
+            const cu = USize(value: cand);
+            if (cu < self.sym_name_keys.len() && self.sym_name_keys.as_slice()[cu].as_bytes() == name) {
+                return self.sym_name_vals.as_slice()[cu];
+            }
+            var i = 0usize;
+            for (i < self.sym_name_keys.len()) {
+                if (self.sym_name_keys.as_slice()[i].as_bytes() == name) {
+                    return self.sym_name_vals.as_slice()[i];
+                }
+                i++;
+            }
+        }
+        return 0u32;
+    }
+
+    function lookup_func_wasm_idx(self: *const Self, name: []const Byte): UInt32 {
+        var i = 0usize;
+        for (i < self.ir_mod.funcs.len()) {
+            if (self.ir_mod.funcs.as_slice()[i].link_name.as_bytes() == name) {
+                return self.func_wasm_idx.as_slice()[i];
+            }
+            i++;
+        }
+        return 0u32;
+    }
+}
+
+function align_up_u32(v: UInt32, al: UInt32): UInt32 {
+    const a = if (al == 0u32) { 4u32 } else { al };
+    return (v + a - 1u32) & (0xffffffffu32 ^ (a - 1u32));
+}
+
+function is_builtin_wasm_stub(f: *const tmz_middle.ir.IrFunc): Bool {
+    return f.is_extern && f.link_name.as_bytes() == "__tmznr_get_init_sp";
+}
+
+function intern_ir_func_sig(mctx: *WasmModuleCtx, f: *const tmz_middle.ir.IrFunc): result.Result<UInt32, mem.AllocError> {
+    var ps = collections.vec_empty<Byte>();
+    defer ps.deinit(alloc: mctx.alloc);
+    var pi = 0usize;
+    for (pi < f.param_tys.len()) {
+        const pt = f.param_tys.as_slice()[pi];
+        if (!(pt is .Void)) {
+            _ = ps.push(alloc: mctx.alloc, value: ops.wasm_val_type(ty: pt))?;
+        }
+        pi++;
+    }
+    var rs = collections.vec_empty<Byte>();
+    defer rs.deinit(alloc: mctx.alloc);
+    if (!(f.ret_ty is .Void)) {
+        _ = rs.push(alloc: mctx.alloc, value: ops.wasm_val_type(ty: f.ret_ty))?;
+    }
+    return mctx.intern_sig(params: ps.as_slice(), results: rs.as_slice());
+}
+
+function index_funcs_and_data(mctx: *WasmModuleCtx): result.Result<Void, mem.AllocError> {
+    const nf = mctx.ir_mod.funcs.len();
+    _ = mctx.func_wasm_idx.resize(alloc: mctx.alloc, new_len: nf, fill: 0u32)?;
+    _ = mctx.func_type_idx.resize(alloc: mctx.alloc, new_len: nf, fill: 0u32)?;
+
+    var next_widx = 0u32;
+    var fi = 0usize;
+    for (fi < nf) {
+        const f = &mctx.ir_mod.funcs.as_slice()[fi];
+        const tidx = intern_ir_func_sig(mctx: mctx, f: f)?;
+        _ = mctx.func_type_idx.set(index: fi, value: tidx);
+        if (f.is_extern && !is_builtin_wasm_stub(f: f)) {
+            _ = mctx.func_wasm_idx.set(index: fi, value: next_widx);
+            _ = mctx.import_ir_indices.push(alloc: mctx.alloc, value: fi)?;
+            next_widx++;
+        }
+        fi++;
+    }
+    fi = 0usize;
+    for (fi < nf) {
+        const f = &mctx.ir_mod.funcs.as_slice()[fi];
+        if (!f.is_extern || is_builtin_wasm_stub(f: f)) {
+            _ = mctx.func_wasm_idx.set(index: fi, value: next_widx);
+            _ = mctx.defined_ir_indices.push(alloc: mctx.alloc, value: fi)?;
+            next_widx++;
+        }
+        fi++;
+    }
+    if (mctx.ir_mod.entry_sym.len() > 0usize) {
+        mctx.has_wrapper_start = true;
+        mctx.wrapper_func_idx = next_widx;
+        var res_i32: [1usize]Byte = [1usize]Byte{leb.WASM_VAL_I32};
+        var empty_p: [0usize]Byte = [0usize]Byte{};
+        mctx.wrapper_type_idx = mctx.intern_sig(params: empty_p[0usize:0usize], results: res_i32[0usize:1usize])?;
+        mctx.entry_wasm_idx = mctx.lookup_func_wasm_idx(name: mctx.ir_mod.entry_sym.as_bytes());
+    }
+
+    fi = 0usize;
+    for (fi < nf) {
+        const f = &mctx.ir_mod.funcs.as_slice()[fi];
+        const widx = mctx.func_wasm_idx.as_slice()[fi];
+        _ = mctx.table_funcs.push(alloc: mctx.alloc, value: widx)?;
+        const tbl_slot = UInt32.truncate(value: mctx.table_funcs.len());
+        mctx.record_sym_val(name: f.link_name.as_bytes(), val: tbl_slot)?;
+        fi++;
+    }
+    return layout_linear_memory_data(mctx: mctx);
+}
+
+function layout_linear_memory_data(mctx: *WasmModuleCtx): result.Result<Void, mem.AllocError> {
+    var cur = DATA_BASE_ADDR;
+    var ri = 0usize;
+    for (ri < mctx.ir_mod.rodata.len()) {
+        const rd = &mctx.ir_mod.rodata.as_slice()[ri];
+        cur = align_up_u32(v: cur, al: 4u32);
+        const rel_off = USize(value: cur - DATA_BASE_ADDR);
+        if (mctx.data_image.len() < rel_off) {
+            _ = mctx.data_image.resize(alloc: mctx.alloc, new_len: rel_off, fill: 0u8)?;
+        }
+        _ = mctx.rodata_addrs.push(alloc: mctx.alloc, value: cur)?;
+        mctx.record_sym_val(name: rd.sym_name.as_bytes(), val: cur)?;
+        _ = mctx.data_image.extend_from_slice(alloc: mctx.alloc, slice: rd.data.as_slice())?;
+        cur += UInt32.truncate(value: rd.data.len());
+        ri++;
+    }
+
+    var global_offsets = collections.vec_empty<USize>();
+    defer global_offsets.deinit(alloc: mctx.alloc);
+    var gi = 0usize;
+    for (gi < mctx.ir_mod.globals.len()) {
+        const g = &mctx.ir_mod.globals.as_slice()[gi];
+        const al = if (g.align < 4u64) { 4u32 } else { UInt32.truncate(value: g.align) };
+        cur = align_up_u32(v: cur, al: al);
+        const rel_off = USize(value: cur - DATA_BASE_ADDR);
+        _ = global_offsets.push(alloc: mctx.alloc, value: rel_off)?;
+        const gsz = USize(value: if (g.size == 0u64) { 4u64 } else { g.size });
+        _ = mctx.data_image.resize(alloc: mctx.alloc, new_len: rel_off + gsz, fill: 0u8)?;
+        if (g.init_bytes.len() > 0usize) {
+            const copy_n = if (g.init_bytes.len() < gsz) { g.init_bytes.len() } else { gsz };
+            mem.copy_bytes(dst: mctx.data_image.as_mut_slice()[rel_off:rel_off + copy_n], src: g.init_bytes.as_slice()[0usize:copy_n], count: copy_n);
+        }
+        mctx.record_sym_val(name: g.sym_name.as_bytes(), val: cur)?;
+        cur += UInt32.truncate(value: gsz);
+        gi++;
+    }
+
+    gi = 0usize;
+    for (gi < mctx.ir_mod.globals.len()) {
+        const g = &mctx.ir_mod.globals.as_slice()[gi];
+        const base_rel = global_offsets.as_slice()[gi];
+        var rli = 0usize;
+        for (rli < g.relocs.len()) {
+            const gr = &g.relocs.as_slice()[rli];
+            const patch_at = base_rel + USize(value: gr.offset);
+            if (patch_at + 4usize <= mctx.data_image.len()) {
+                const base_v = mctx.lookup_sym_val(name: gr.target_sym.as_bytes());
+                const patched = UInt32.bit_cast(value: Int32.bit_cast(value: base_v) + Int32.truncate(value: gr.addend));
+                encoding.write_u32_le(dst: mctx.data_image.as_mut_slice()[patch_at:patch_at + 4usize], value: patched);
+            }
+            rli++;
+        }
+        gi++;
+    }
+
+    mctx.data_end = align_up_u32(v: cur, al: 16u32);
+    mctx.stack_top = mctx.data_end + SHADOW_STACK_BYTES;
+    mctx.heap_base = mctx.stack_top;
+    return .Ok(());
+}
+
+type FuncEmitCtx struct {
+    f: *const tmz_middle.ir.IrFunc
+    val_local: collections.Vec<UInt32>
+    slot_offs: collections.Vec<Int32>
+    frame_size: UInt32
+    fp_local: UInt32
+    bb_local: UInt32
+    scratch: ops.ScratchLocals
+    edge_tmps_i32: collections.Vec<UInt32>
+    edge_tmps_i64: collections.Vec<UInt32>
+    edge_tmps_f32: collections.Vec<UInt32>
+    edge_tmps_f64: collections.Vec<UInt32>
+    local_types: collections.Vec<Byte>
+    use_dispatcher: Bool
+}
+
+implement FuncEmitCtx {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.val_local.deinit(alloc: alloc);
+        self.slot_offs.deinit(alloc: alloc);
+        self.edge_tmps_i32.deinit(alloc: alloc);
+        self.edge_tmps_i64.deinit(alloc: alloc);
+        self.edge_tmps_f32.deinit(alloc: alloc);
+        self.edge_tmps_f64.deinit(alloc: alloc);
+        self.local_types.deinit(alloc: alloc);
+    }
+
+    function add_local(self: *Self, alloc: mem.Allocator, param_cnt: UInt32, vt: Byte): result.Result<UInt32, mem.AllocError> {
+        const idx = param_cnt + UInt32.truncate(value: self.local_types.len());
+        _ = self.local_types.push(alloc: alloc, value: vt)?;
+        return .Ok(idx);
+    }
+}
+
+function block0_loops_to_self(f: *const tmz_middle.ir.IrFunc): Bool {
+    if (f.blocks.len() != 1usize) { return false; }
+    return switch (f.blocks.as_slice()[0usize].term) {
+        case .Jmp(target: t, args: _): t == 0u32
+        case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): tb == 0u32 || eb == 0u32
+        case .SwitchInt(_, _, _, _): true
+        default: false
+    };
+}
+
+function alloc_edge_tmp_locals(fctx: *FuncEmitCtx, alloc: mem.Allocator, f: *const tmz_middle.ir.IrFunc, pcnt: UInt32): result.Result<Void, mem.AllocError> {
+    var max_bp = 0usize;
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const plen = f.blocks.as_slice()[bi].params.len();
+        if (plen > max_bp) { max_bp = plen; }
+        bi++;
+    }
+    var k = 0usize;
+    for (k < max_bp) {
+        _ = fctx.edge_tmps_i32.push(alloc: alloc, value: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I32)?)?;
+        _ = fctx.edge_tmps_i64.push(alloc: alloc, value: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I64)?)?;
+        _ = fctx.edge_tmps_f32.push(alloc: alloc, value: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_F32)?)?;
+        _ = fctx.edge_tmps_f64.push(alloc: alloc, value: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_F64)?)?;
+        k++;
+    }
+    return .Ok(());
+}
+
+function prepare_func_emit_ctx(alloc: mem.Allocator, f: *const tmz_middle.ir.IrFunc): result.Result<FuncEmitCtx, mem.AllocError> {
+    var fctx = FuncEmitCtx(
+        f: f,
+        val_local: collections.vec_empty<UInt32>(),
+        slot_offs: collections.vec_empty<Int32>(),
+        frame_size: 0u32,
+        fp_local: 0u32,
+        bb_local: 0u32,
+        scratch: ops.ScratchLocals(tmp_i32_a: 0u32, tmp_i32_b: 0u32, tmp_i64_a: 0u32, tmp_i64_b: 0u32, tmp_i64_c: 0u32, tmp_f32: 0u32, tmp_f64: 0u32),
+        edge_tmps_i32: collections.vec_empty<UInt32>(),
+        edge_tmps_i64: collections.vec_empty<UInt32>(),
+        edge_tmps_f32: collections.vec_empty<UInt32>(),
+        edge_tmps_f64: collections.vec_empty<UInt32>(),
+        local_types: collections.vec_empty<Byte>(),
+        use_dispatcher: f.blocks.len() > 1usize || block0_loops_to_self(f: f),
+    );
+    errdefer fctx.deinit(alloc: alloc);
+
+    var pcnt = 0u32;
+    var pi = 0usize;
+    for (pi < f.param_tys.len()) {
+        if (!(f.param_tys.as_slice()[pi] is .Void)) { pcnt++; }
+        pi++;
+    }
+
+    var cur_off = 0u32;
+    var si = 0usize;
+    for (si < f.slots.len()) {
+        const sl = f.slots.as_slice()[si];
+        if (sl.is_dead) {
+            _ = fctx.slot_offs.push(alloc: alloc, value: 0i32)?;
+        } else {
+            const al = if (sl.align < 4u64) { 4u32 } else { UInt32.truncate(value: sl.align) };
+            cur_off = align_up_u32(v: cur_off, al: al);
+            _ = fctx.slot_offs.push(alloc: alloc, value: Int32.bit_cast(value: cur_off))?;
+            cur_off += UInt32.truncate(value: sl.size);
+        }
+        si++;
+    }
+    fctx.frame_size = align_up_u32(v: cur_off, al: 16u32);
+    if (fctx.frame_size > 0u32) {
+        fctx.fp_local = fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I32)?;
+    }
+    if (fctx.use_dispatcher) {
+        fctx.bb_local = fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I32)?;
+    }
+    fctx.scratch = ops.ScratchLocals(
+        tmp_i32_a: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I32)?,
+        tmp_i32_b: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I32)?,
+        tmp_i64_a: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I64)?,
+        tmp_i64_b: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I64)?,
+        tmp_i64_c: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_I64)?,
+        tmp_f32: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_F32)?,
+        tmp_f64: fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: leb.WASM_VAL_F64)?,
+    );
+
+    _ = fctx.val_local.resize(alloc: alloc, new_len: f.insts.len(), fill: 0u32)?;
+    var ii = 0usize;
+    for (ii < f.insts.len()) {
+        const inst = f.insts.as_slice()[ii];
+        if (!inst.dead && !(inst.ty is .Void)) {
+            if let .FuncParam(param_idx: pidx) = inst.op {
+                _ = fctx.val_local.set(index: ii, value: pidx);
+            } else {
+                const l = fctx.add_local(alloc: alloc, param_cnt: pcnt, vt: ops.wasm_val_type(ty: inst.ty))?;
+                _ = fctx.val_local.set(index: ii, value: l);
+            }
+        }
+        ii++;
+    }
+    alloc_edge_tmp_locals(fctx: &fctx, alloc: alloc, f: f, pcnt: pcnt)?;
+    return .Ok(fctx);
+}
+
+function intern_call_sig(mctx: *WasmModuleCtx, f: *const tmz_middle.ir.IrFunc, ar: tmz_front.ast.IdxRange, ret_ty: tmz_middle.ir.IrTy): result.Result<UInt32, mem.AllocError> {
+    var ps = collections.vec_empty<Byte>();
+    defer ps.deinit(alloc: mctx.alloc);
+    var i = 0usize;
+    for (i < USize(value: ar.count)) {
+        const av = f.arg_pool.as_slice()[USize(value: ar.start) + i];
+        const aty = f.insts.as_slice()[USize(value: av)].ty;
+        if (!(aty is .Void)) {
+            _ = ps.push(alloc: mctx.alloc, value: ops.wasm_val_type(ty: aty))?;
+        }
+        i++;
+    }
+    var rs = collections.vec_empty<Byte>();
+    defer rs.deinit(alloc: mctx.alloc);
+    if (!(ret_ty is .Void)) {
+        _ = rs.push(alloc: mctx.alloc, value: ops.wasm_val_type(ty: ret_ty))?;
+    }
+    return mctx.intern_sig(params: ps.as_slice(), results: rs.as_slice());
+}
+
+function emit_atomic_inst_wasm(
+    code: *collections.Vec<Byte>,
+    alloc: mem.Allocator,
+    fctx: *const FuncEmitCtx,
+    inst: tmz_middle.ir.IrInst,
+    dst_loc: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const vl = fctx.val_local.as_slice();
+    switch (inst.op) {
+        case .AtomicLoad(addr: a, order: _): {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: a)])?;
+            ops.emit_mem_load(code: code, alloc: alloc, ty: inst.ty)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst_loc);
+        }
+        case .AtomicStore(addr: a, val: v, order: _): {
+            const vty = fctx.f.insts.as_slice()[USize(value: v)].ty;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: a)])?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: v)])?;
+            return ops.emit_mem_store(code: code, alloc: alloc, ty: vty);
+        }
+        case .AtomicRmw(rmw_op: rop, addr: a, val: v, order: _): {
+            const la = vl[USize(value: a)];
+            const lv = vl[USize(value: v)];
+            const is64 = inst.ty is .I64;
+            ops.emit_local_get(code: code, alloc: alloc, idx: la)?;
+            ops.emit_mem_load(code: code, alloc: alloc, ty: inst.ty)?;
+            ops.emit_local_set(code: code, alloc: alloc, idx: dst_loc)?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: la)?;
+            if (rop == 0u8) {
+                ops.emit_local_get(code: code, alloc: alloc, idx: dst_loc)?;
+                ops.emit_local_get(code: code, alloc: alloc, idx: lv)?;
+                _ = code.push(alloc: alloc, value: if (is64) { 0x7cu8 } else { 0x6au8 })?;
+            } else if (rop == 1u8) {
+                ops.emit_local_get(code: code, alloc: alloc, idx: dst_loc)?;
+                ops.emit_local_get(code: code, alloc: alloc, idx: lv)?;
+                _ = code.push(alloc: alloc, value: if (is64) { 0x7du8 } else { 0x6bu8 })?;
+            } else {
+                ops.emit_local_get(code: code, alloc: alloc, idx: lv)?;
+            }
+            return ops.emit_mem_store(code: code, alloc: alloc, ty: inst.ty);
+        }
+        case .AtomicCmpXchg(addr: a, expected: ex, desired: ds, order: _): {
+            const la = vl[USize(value: a)];
+            ops.emit_local_get(code: code, alloc: alloc, idx: la)?;
+            ops.emit_mem_load(code: code, alloc: alloc, ty: inst.ty)?;
+            ops.emit_local_set(code: code, alloc: alloc, idx: dst_loc)?;
+            ops.emit_icmp_op(code: code, alloc: alloc, pred: .Eq, ty: inst.ty, la: dst_loc, lb: vl[USize(value: ex)])?;
+            _ = code.push(alloc: alloc, value: 0x04u8)?;
+            _ = code.push(alloc: alloc, value: leb.WASM_BLOCK_VOID)?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: la)?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: ds)])?;
+            ops.emit_mem_store(code: code, alloc: alloc, ty: inst.ty)?;
+            _ = code.push(alloc: alloc, value: 0x0bu8)?;
+            return .Ok(());
+        }
+        default: { return .Ok(()); }
+    }
+}
+
+function emit_one_ir_inst(
+    mctx: *WasmModuleCtx,
+    fctx: *const FuncEmitCtx,
+    code: *collections.Vec<Byte>,
+    vid: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    const f = fctx.f;
+    const inst = f.insts.as_slice()[USize(value: vid)];
+    if (inst.dead || (inst.op is .FuncParam(_)) || (inst.op is .BlockParam(_, _)) || (inst.op is .Nop)) {
+        return .Ok(());
+    }
+    const vl = fctx.val_local.as_slice();
+    const dst = vl[USize(value: vid)];
+    switch (inst.op) {
+        case .ConstInt(val: v): {
+            if (inst.ty is .I64) { ops.emit_i64_const(code: code, alloc: alloc, v: Int64.bit_cast(value: v))?; }
+            else { ops.emit_i32_const(code: code, alloc: alloc, v: Int32.truncate(value: Int64.bit_cast(value: v)))?; }
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .ConstFloat(bits: bits): {
+            if (inst.ty is .F32) {
+                _ = code.push(alloc: alloc, value: 0x43u8)?;
+                leb.push_f32_le(out: code, alloc: alloc, bits: UInt32.truncate(value: bits))?;
+            } else {
+                _ = code.push(alloc: alloc, value: 0x44u8)?;
+                leb.push_f64_le(out: code, alloc: alloc, bits: bits)?;
+            }
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .ConstSym(sym_name: s), .TlsAddr(sym_name: s): {
+            const addr = mctx.lookup_sym_val(name: mctx.interner.get(id: s));
+            ops.emit_i32_const(code: code, alloc: alloc, v: Int32.bit_cast(value: addr))?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .ConstData(rodata_idx: ridx): {
+            const addr = mctx.rodata_addrs.as_slice()[USize(value: ridx)];
+            ops.emit_i32_const(code: code, alloc: alloc, v: Int32.bit_cast(value: addr))?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .StackAddr(slot: sl, offset: off): {
+            const total = fctx.slot_offs.as_slice()[USize(value: sl)] + off;
+            ops.emit_local_get(code: code, alloc: alloc, idx: fctx.fp_local)?;
+            if (total != 0i32) {
+                ops.emit_i32_const(code: code, alloc: alloc, v: total)?;
+                _ = code.push(alloc: alloc, value: 0x6au8)?;
+            }
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .Copy(val: v): {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: v)])?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .Load(addr: a, is_volatile: _): {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: a)])?;
+            ops.emit_mem_load(code: code, alloc: alloc, ty: inst.ty)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .Store(addr: a, val: v, val_ty: vt, is_volatile: _): {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: a)])?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: v)])?;
+            return ops.emit_mem_store(code: code, alloc: alloc, ty: vt);
+        }
+        case .MemCopy(dst: d, src: s, size: sz): {
+            if (sz == 0u64) { return .Ok(()); }
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: d)])?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: s)])?;
+            ops.emit_i32_const(code: code, alloc: alloc, v: Int32.truncate(value: sz))?;
+            _ = code.push(alloc: alloc, value: 0xfcu8)?;
+            _ = code.push(alloc: alloc, value: 0x0au8)?;
+            _ = code.push(alloc: alloc, value: 0x00u8)?;
+            _ = code.push(alloc: alloc, value: 0x00u8)?;
+            return .Ok(());
+        }
+        case .MemSet(dst: d, fill_byte: fb, size: sz): {
+            if (sz == 0u64) { return .Ok(()); }
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: d)])?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: fb)])?;
+            ops.emit_i32_const(code: code, alloc: alloc, v: Int32.truncate(value: sz))?;
+            _ = code.push(alloc: alloc, value: 0xfcu8)?;
+            _ = code.push(alloc: alloc, value: 0x0bu8)?;
+            _ = code.push(alloc: alloc, value: 0x00u8)?;
+            return .Ok(());
+        }
+        case .AtomicLoad(_, _), .AtomicStore(_, _, _), .AtomicRmw(_, _, _, _), .AtomicCmpXchg(_, _, _, _), .AtomicFence(_): {
+            return emit_atomic_inst_wasm(code: code, alloc: alloc, fctx: fctx, inst: inst, dst_loc: dst);
+        }
+        default: {
+            return emit_alu_or_call_inst(mctx: mctx, fctx: fctx, code: code, inst: inst, dst: dst);
+        }
+    }
+}
+
+function push_call_arg_locals(code: *collections.Vec<Byte>, alloc: mem.Allocator, f: *const tmz_middle.ir.IrFunc, vl: []const UInt32, ar: tmz_front.ast.IdxRange): result.Result<Void, mem.AllocError> {
+    var ai = 0usize;
+    for (ai < USize(value: ar.count)) {
+        const av = f.arg_pool.as_slice()[USize(value: ar.start) + ai];
+        if (!(f.insts.as_slice()[USize(value: av)].ty is .Void)) {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: av)])?;
+        }
+        ai++;
+    }
+    return .Ok(());
+}
+
+function emit_call_or_trap_inst(
+    mctx: *WasmModuleCtx,
+    fctx: *const FuncEmitCtx,
+    code: *collections.Vec<Byte>,
+    inst: tmz_middle.ir.IrInst,
+    dst: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    const f = fctx.f;
+    const vl = fctx.val_local.as_slice();
+    switch (inst.op) {
+        case .Select(cond: c, tval: tv, fval: fv): {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: tv)])?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: fv)])?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: c)])?;
+            ops.emit_i32_const(code: code, alloc: alloc, v: 1i32)?;
+            _ = code.push(alloc: alloc, value: 0x71u8)?;
+            _ = code.push(alloc: alloc, value: 0x1bu8)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .Call(callee_sym: cs, args: ar): {
+            push_call_arg_locals(code: code, alloc: alloc, f: f, vl: vl, ar: ar)?;
+            _ = code.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: code, alloc: alloc, val: mctx.lookup_func_wasm_idx(name: mctx.interner.get(id: cs)))?;
+            if (!(inst.ty is .Void)) { return ops.emit_local_set(code: code, alloc: alloc, idx: dst); }
+            return .Ok(());
+        }
+        case .IndirectCall(callee_ptr: cp, args: ar): {
+            const tidx = intern_call_sig(mctx: mctx, f: f, ar: ar, ret_ty: inst.ty)?;
+            push_call_arg_locals(code: code, alloc: alloc, f: f, vl: vl, ar: ar)?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: cp)])?;
+            _ = code.push(alloc: alloc, value: 0x11u8)?;
+            leb.push_uleb_u32(out: code, alloc: alloc, val: tidx)?;
+            _ = code.push(alloc: alloc, value: 0x00u8)?;
+            if (!(inst.ty is .Void)) { return ops.emit_local_set(code: code, alloc: alloc, idx: dst); }
+            return .Ok(());
+        }
+        case .Trap(_), .Syscall(_): {
+            _ = code.push(alloc: alloc, value: 0x00u8)?;
+            return .Ok(());
+        }
+        default: { return .Ok(()); }
+    }
+}
+
+function emit_alu_or_call_inst(
+    mctx: *WasmModuleCtx,
+    fctx: *const FuncEmitCtx,
+    code: *collections.Vec<Byte>,
+    inst: tmz_middle.ir.IrInst,
+    dst: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    const f = fctx.f;
+    const vl = fctx.val_local.as_slice();
+    switch (inst.op) {
+        case .Add(a: a, b: b), .Sub(a: a, b: b), .Mul(a: a, b: b),
+             .SDiv(a: a, b: b), .UDiv(a: a, b: b), .SRem(a: a, b: b), .URem(a: a, b: b),
+             .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b),
+             .Shl(a: a, b: b), .LShr(a: a, b: b), .AShr(a: a, b: b): {
+            ops.emit_int_binop(code: code, alloc: alloc, op: inst.op, ty: inst.ty, b_ty: f.insts.as_slice()[USize(value: b)].ty, la: vl[USize(value: a)], lb: vl[USize(value: b)])?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .CheckedAdd(a: a, b: b, signed: sgn): {
+            ops.emit_checked_arith(code: code, alloc: alloc, kind: 0u8, signed: sgn, ty: inst.ty, la: vl[USize(value: a)], lb: vl[USize(value: b)], sc: fctx.scratch)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .CheckedSub(a: a, b: b, signed: sgn): {
+            ops.emit_checked_arith(code: code, alloc: alloc, kind: 1u8, signed: sgn, ty: inst.ty, la: vl[USize(value: a)], lb: vl[USize(value: b)], sc: fctx.scratch)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .CheckedMul(a: a, b: b, signed: sgn): {
+            ops.emit_checked_arith(code: code, alloc: alloc, kind: 2u8, signed: sgn, ty: inst.ty, la: vl[USize(value: a)], lb: vl[USize(value: b)], sc: fctx.scratch)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .UMulHi(a: a, b: b): {
+            ops.emit_mul_hi_i64(code: code, alloc: alloc, signed: false, la: vl[USize(value: a)], lb: vl[USize(value: b)], sc: fctx.scratch)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .SMulHi(a: a, b: b): {
+            ops.emit_mul_hi_i64(code: code, alloc: alloc, signed: true, la: vl[USize(value: a)], lb: vl[USize(value: b)], sc: fctx.scratch)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .Neg(a: a), .BitNot(a: a), .Ctpop(a: a), .Ctlz(a: a), .Cttz(a: a), .Bswap(a: a): {
+            ops.emit_unary_bitop(code: code, alloc: alloc, op: inst.op, ty: inst.ty, la: vl[USize(value: a)], sc: fctx.scratch)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .FAdd(a: a, b: b), .FSub(a: a, b: b), .FMul(a: a, b: b), .FDiv(a: a, b: b): {
+            const f32 = inst.ty is .F32;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: a)])?;
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: b)])?;
+            const fop: Byte = switch (inst.op) {
+                case .FAdd(_, _): if (f32) { 0x92u8 } else { 0xa0u8 }
+                case .FSub(_, _): if (f32) { 0x93u8 } else { 0xa1u8 }
+                case .FMul(_, _): if (f32) { 0x94u8 } else { 0xa2u8 }
+                default: if (f32) { 0x95u8 } else { 0xa3u8 }
+            };
+            _ = code.push(alloc: alloc, value: fop)?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .FNeg(a: a): {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: a)])?;
+            _ = code.push(alloc: alloc, value: if (inst.ty is .F32) { 0x8cu8 } else { 0x9au8 })?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .ICmp(pred: p, a: a, b: b): {
+            ops.emit_icmp_op(code: code, alloc: alloc, pred: p, ty: f.insts.as_slice()[USize(value: a)].ty, la: vl[USize(value: a)], lb: vl[USize(value: b)])?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .FCmp(pred: p, a: a, b: b): {
+            ops.emit_fcmp_op(code: code, alloc: alloc, pred: p, is_f32: f.insts.as_slice()[USize(value: a)].ty is .F32, la: vl[USize(value: a)], lb: vl[USize(value: b)])?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        case .ZExt(a: a), .SExt(a: a), .Trunc(a: a), .IntToFloat(a: a, signed: _),
+             .FloatToInt(a: a, signed: _), .FloatConv(a: a), .BitCast(a: a): {
+            ops.emit_conv_op(code: code, alloc: alloc, op: inst.op, src_ty: f.insts.as_slice()[USize(value: a)].ty, dst_ty: inst.ty, la: vl[USize(value: a)])?;
+            return ops.emit_local_set(code: code, alloc: alloc, idx: dst);
+        }
+        default: {
+            return emit_call_or_trap_inst(mctx: mctx, fctx: fctx, code: code, inst: inst, dst: dst);
+        }
+    }
+}
+
+function edge_tmp_for_ty(fctx: *const FuncEmitCtx, slot: USize, vt: Byte): UInt32 {
+    if (vt == leb.WASM_VAL_I64) { return fctx.edge_tmps_i64.as_slice()[slot]; }
+    if (vt == leb.WASM_VAL_F32) { return fctx.edge_tmps_f32.as_slice()[slot]; }
+    if (vt == leb.WASM_VAL_F64) { return fctx.edge_tmps_f64.as_slice()[slot]; }
+    return fctx.edge_tmps_i32.as_slice()[slot];
+}
+
+function emit_jump_to_bb(
+    code: *collections.Vec<Byte>,
+    alloc: mem.Allocator,
+    fctx: *const FuncEmitCtx,
+    target_bb: UInt32,
+    ar: tmz_front.ast.IdxRange,
+    loop_depth: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const f = fctx.f;
+    const vl = fctx.val_local.as_slice();
+    const bps = f.blocks.as_slice()[USize(value: target_bb)].params.as_slice();
+    const n = if (USize(value: ar.count) < len(value: bps)) { USize(value: ar.count) } else { len(value: bps) };
+    var i = 0usize;
+    for (i < n) {
+        const av = f.arg_pool.as_slice()[USize(value: ar.start) + i];
+        const pv = bps[i];
+        const pty = f.insts.as_slice()[USize(value: pv)].ty;
+        if (!(pty is .Void)) {
+            const tmp = edge_tmp_for_ty(fctx: fctx, slot: i, vt: ops.wasm_val_type(ty: pty));
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: av)])?;
+            ops.emit_local_set(code: code, alloc: alloc, idx: tmp)?;
+        }
+        i++;
+    }
+    i = 0usize;
+    for (i < n) {
+        const pv = bps[i];
+        const pty = f.insts.as_slice()[USize(value: pv)].ty;
+        if (!(pty is .Void)) {
+            const tmp = edge_tmp_for_ty(fctx: fctx, slot: i, vt: ops.wasm_val_type(ty: pty));
+            ops.emit_local_get(code: code, alloc: alloc, idx: tmp)?;
+            ops.emit_local_set(code: code, alloc: alloc, idx: vl[USize(value: pv)])?;
+        }
+        i++;
+    }
+    ops.emit_i32_const(code: code, alloc: alloc, v: Int32.bit_cast(value: target_bb))?;
+    ops.emit_local_set(code: code, alloc: alloc, idx: fctx.bb_local)?;
+    _ = code.push(alloc: alloc, value: 0x0cu8)?;
+    return leb.push_uleb_u32(out: code, alloc: alloc, val: loop_depth);
+}
+
+function emit_restore_sp(code: *collections.Vec<Byte>, alloc: mem.Allocator, fctx: *const FuncEmitCtx): result.Result<Void, mem.AllocError> {
+    if (fctx.frame_size > 0u32) {
+        ops.emit_local_get(code: code, alloc: alloc, idx: fctx.fp_local)?;
+        ops.emit_i32_const(code: code, alloc: alloc, v: Int32.bit_cast(value: fctx.frame_size))?;
+        _ = code.push(alloc: alloc, value: 0x6au8)?;
+        _ = code.push(alloc: alloc, value: 0x24u8)?;
+        leb.push_uleb_u32(out: code, alloc: alloc, val: 0u32)?;
+    }
+    return .Ok(());
+}
+
+function emit_block_term(
+    mctx: *WasmModuleCtx,
+    fctx: *const FuncEmitCtx,
+    code: *collections.Vec<Byte>,
+    bi: USize,
+    loop_depth: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    const f = fctx.f;
+    const vl = fctx.val_local.as_slice();
+    const blk = &f.blocks.as_slice()[bi];
+    switch (blk.term) {
+        case .Ret(val: v1, val2: _): {
+            emit_restore_sp(code: code, alloc: alloc, fctx: fctx)?;
+            if (v1 != tmz_middle.ir.NO_VAL && !(f.ret_ty is .Void)) {
+                ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: v1)])?;
+            }
+            _ = code.push(alloc: alloc, value: 0x0fu8)?;
+        }
+        case .Jmp(target: t, args: ar): {
+            emit_jump_to_bb(code: code, alloc: alloc, fctx: fctx, target_bb: t, ar: ar, loop_depth: loop_depth)?;
+        }
+        case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: c)])?;
+            ops.emit_i32_const(code: code, alloc: alloc, v: 1i32)?;
+            _ = code.push(alloc: alloc, value: 0x71u8)?;
+            _ = code.push(alloc: alloc, value: 0x04u8)?;
+            _ = code.push(alloc: alloc, value: leb.WASM_BLOCK_VOID)?;
+            emit_jump_to_bb(code: code, alloc: alloc, fctx: fctx, target_bb: tb, ar: ta, loop_depth: loop_depth + 1u32)?;
+            _ = code.push(alloc: alloc, value: 0x05u8)?;
+            emit_jump_to_bb(code: code, alloc: alloc, fctx: fctx, target_bb: eb, ar: ea, loop_depth: loop_depth + 1u32)?;
+            _ = code.push(alloc: alloc, value: 0x0bu8)?;
+        }
+        case .SwitchInt(discr: d, cases: cr, default_bb: db, default_args: da): {
+            const dty = f.insts.as_slice()[USize(value: d)].ty;
+            const is64 = dty is .I64;
+            const dloc = vl[USize(value: d)];
+            var k = 0usize;
+            for (k < USize(value: cr.count)) {
+                const sc = f.switch_cases.as_slice()[USize(value: cr.start) + k];
+                ops.emit_local_get(code: code, alloc: alloc, idx: dloc)?;
+                if (!is64) { ops.emit_zext_sub32(code: code, alloc: alloc, ty: dty)?; }
+                if (is64) {
+                    ops.emit_i64_const(code: code, alloc: alloc, v: Int64.bit_cast(value: sc.val))?;
+                    _ = code.push(alloc: alloc, value: 0x51u8)?;
+                } else {
+                    ops.emit_i32_const(code: code, alloc: alloc, v: Int32.truncate(value: Int64.bit_cast(value: sc.val)))?;
+                    _ = code.push(alloc: alloc, value: 0x46u8)?;
+                }
+                _ = code.push(alloc: alloc, value: 0x04u8)?;
+                _ = code.push(alloc: alloc, value: leb.WASM_BLOCK_VOID)?;
+                emit_jump_to_bb(code: code, alloc: alloc, fctx: fctx, target_bb: sc.target_bb, ar: sc.args, loop_depth: loop_depth + 1u32)?;
+                _ = code.push(alloc: alloc, value: 0x0bu8)?;
+                k++;
+            }
+            emit_jump_to_bb(code: code, alloc: alloc, fctx: fctx, target_bb: db, ar: da, loop_depth: loop_depth)?;
+        }
+        case .TailCall(callee_sym: cs, args: ar): {
+            emit_restore_sp(code: code, alloc: alloc, fctx: fctx)?;
+            var ai = 0usize;
+            for (ai < USize(value: ar.count)) {
+                const av = f.arg_pool.as_slice()[USize(value: ar.start) + ai];
+                if (!(f.insts.as_slice()[USize(value: av)].ty is .Void)) {
+                    ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: av)])?;
+                }
+                ai++;
+            }
+            _ = code.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: code, alloc: alloc, val: mctx.lookup_func_wasm_idx(name: mctx.interner.get(id: cs)))?;
+            _ = code.push(alloc: alloc, value: 0x0fu8)?;
+        }
+        case .IndirectTailCall(callee_ptr: cp, args: ar): {
+            emit_restore_sp(code: code, alloc: alloc, fctx: fctx)?;
+            const tidx = intern_call_sig(mctx: mctx, f: f, ar: ar, ret_ty: f.ret_ty)?;
+            var ai = 0usize;
+            for (ai < USize(value: ar.count)) {
+                const av = f.arg_pool.as_slice()[USize(value: ar.start) + ai];
+                if (!(f.insts.as_slice()[USize(value: av)].ty is .Void)) {
+                    ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: av)])?;
+                }
+                ai++;
+            }
+            ops.emit_local_get(code: code, alloc: alloc, idx: vl[USize(value: cp)])?;
+            _ = code.push(alloc: alloc, value: 0x11u8)?;
+            leb.push_uleb_u32(out: code, alloc: alloc, val: tidx)?;
+            _ = code.push(alloc: alloc, value: 0x00u8)?;
+            _ = code.push(alloc: alloc, value: 0x0fu8)?;
+        }
+        case .Unreachable: {
+            _ = code.push(alloc: alloc, value: 0x00u8)?;
+        }
+    }
+    return .Ok(());
+}
+
+function encode_local_decls(out: *collections.Vec<Byte>, alloc: mem.Allocator, ltypes: []const Byte): result.Result<Void, mem.AllocError> {
+    if (len(value: ltypes) == 0usize) {
+        return leb.push_uleb_u32(out: out, alloc: alloc, val: 0u32);
+    }
+    var run_counts = collections.vec_empty<UInt32>();
+    defer run_counts.deinit(alloc: alloc);
+    var run_tys = collections.vec_empty<Byte>();
+    defer run_tys.deinit(alloc: alloc);
+    var i = 0usize;
+    for (i < len(value: ltypes)) {
+        const t = ltypes[i];
+        var cnt = 1u32;
+        for (i + USize(value: cnt) < len(value: ltypes) && ltypes[i + USize(value: cnt)] == t) {
+            cnt++;
+        }
+        _ = run_counts.push(alloc: alloc, value: cnt)?;
+        _ = run_tys.push(alloc: alloc, value: t)?;
+        i += USize(value: cnt);
+    }
+    leb.push_uleb_usize(out: out, alloc: alloc, val: run_counts.len())?;
+    var ri = 0usize;
+    for (ri < run_counts.len()) {
+        leb.push_uleb_u32(out: out, alloc: alloc, val: run_counts.as_slice()[ri])?;
+        _ = out.push(alloc: alloc, value: run_tys.as_slice()[ri])?;
+        ri++;
+    }
+    return .Ok(());
+}
+
+function build_ir_func_body(mctx: *WasmModuleCtx, f: *const tmz_middle.ir.IrFunc, out: *collections.Vec<Byte>): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    if (is_builtin_wasm_stub(f: f)) {
+        var stub = collections.vec_empty<Byte>();
+        defer stub.deinit(alloc: alloc);
+        leb.push_uleb_u32(out: &stub, alloc: alloc, val: 0u32)?;
+        ops.emit_i32_const(code: &stub, alloc: alloc, v: 0i32)?;
+        _ = stub.push(alloc: alloc, value: 0x0bu8)?;
+        leb.push_uleb_usize(out: out, alloc: alloc, val: stub.len())?;
+        _ = out.extend_from_slice(alloc: alloc, slice: stub.as_slice())?;
+        return .Ok(());
+    }
+
+    var fctx = prepare_func_emit_ctx(alloc: alloc, f: f)?;
+    defer fctx.deinit(alloc: alloc);
+
+    var body = collections.vec_empty<Byte>();
+    defer body.deinit(alloc: alloc);
+    encode_local_decls(out: &body, alloc: alloc, ltypes: fctx.local_types.as_slice())?;
+
+    if (fctx.frame_size > 0u32) {
+        _ = body.push(alloc: alloc, value: 0x23u8)?;
+        leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+        ops.emit_i32_const(code: &body, alloc: alloc, v: Int32.bit_cast(value: fctx.frame_size))?;
+        _ = body.push(alloc: alloc, value: 0x6bu8)?;
+        ops.emit_local_tee(code: &body, alloc: alloc, idx: fctx.fp_local)?;
+        _ = body.push(alloc: alloc, value: 0x24u8)?;
+        leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+    }
+
+    if (!fctx.use_dispatcher) {
+        if (f.blocks.len() > 0usize) {
+            for (const vid in f.blocks.as_slice()[0usize].insts.as_slice()) {
+                emit_one_ir_inst(mctx: mctx, fctx: &fctx, code: &body, vid: vid)?;
+            }
+            emit_block_term(mctx: mctx, fctx: &fctx, code: &body, bi: 0usize, loop_depth: 0u32)?;
+        }
+        _ = body.push(alloc: alloc, value: 0x00u8)?;
+        _ = body.push(alloc: alloc, value: 0x0bu8)?;
+    } else {
+        const nb = f.blocks.len();
+        _ = body.push(alloc: alloc, value: 0x03u8)?;
+        _ = body.push(alloc: alloc, value: leb.WASM_BLOCK_VOID)?;
+        var k = 0usize;
+        for (k < nb) {
+            _ = body.push(alloc: alloc, value: 0x02u8)?;
+            _ = body.push(alloc: alloc, value: leb.WASM_BLOCK_VOID)?;
+            k++;
+        }
+        ops.emit_local_get(code: &body, alloc: alloc, idx: fctx.bb_local)?;
+        _ = body.push(alloc: alloc, value: 0x0eu8)?;
+        leb.push_uleb_usize(out: &body, alloc: alloc, val: nb)?;
+        k = 0usize;
+        for (k < nb) {
+            leb.push_uleb_usize(out: &body, alloc: alloc, val: k)?;
+            k++;
+        }
+        leb.push_uleb_usize(out: &body, alloc: alloc, val: nb - 1usize)?;
+
+        var bi = 0usize;
+        for (bi < nb) {
+            _ = body.push(alloc: alloc, value: 0x0bu8)?;
+            for (const vid in f.blocks.as_slice()[bi].insts.as_slice()) {
+                emit_one_ir_inst(mctx: mctx, fctx: &fctx, code: &body, vid: vid)?;
+            }
+            const ldepth = UInt32.truncate(value: (nb - 1usize) - bi);
+            emit_block_term(mctx: mctx, fctx: &fctx, code: &body, bi: bi, loop_depth: ldepth)?;
+            bi++;
+        }
+        _ = body.push(alloc: alloc, value: 0x00u8)?;
+        _ = body.push(alloc: alloc, value: 0x0bu8)?;
+        _ = body.push(alloc: alloc, value: 0x00u8)?;
+        _ = body.push(alloc: alloc, value: 0x0bu8)?;
+    }
+
+    leb.push_uleb_usize(out: out, alloc: alloc, val: body.len())?;
+    _ = out.extend_from_slice(alloc: alloc, slice: body.as_slice())?;
+    return .Ok(());
+}
+
+function build_wrapper_start_body(mctx: *const WasmModuleCtx, out: *collections.Vec<Byte>): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    var body = collections.vec_empty<Byte>();
+    defer body.deinit(alloc: alloc);
+
+    switch (mctx.ir_mod.entry_kind) {
+        case .ResultSRet(err_size: esz): {
+            const fsz = align_up_u32(v: if (esz < 16u64) { 16u32 } else { UInt32.truncate(value: esz) }, al: 16u32);
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 2u32)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 2u32)?;
+            _ = body.push(alloc: alloc, value: leb.WASM_VAL_I32)?;
+            _ = body.push(alloc: alloc, value: 0x23u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            ops.emit_i32_const(code: &body, alloc: alloc, v: Int32.bit_cast(value: fsz))?;
+            _ = body.push(alloc: alloc, value: 0x6bu8)?;
+            ops.emit_local_tee(code: &body, alloc: alloc, idx: 0u32)?;
+            _ = body.push(alloc: alloc, value: 0x24u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            ops.emit_local_get(code: &body, alloc: alloc, idx: 0u32)?;
+            _ = body.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: mctx.entry_wasm_idx)?;
+            ops.emit_mem_load(code: &body, alloc: alloc, ty: .I8)?;
+            ops.emit_local_set(code: &body, alloc: alloc, idx: 1u32)?;
+            ops.emit_local_get(code: &body, alloc: alloc, idx: 0u32)?;
+            ops.emit_i32_const(code: &body, alloc: alloc, v: Int32.bit_cast(value: fsz))?;
+            _ = body.push(alloc: alloc, value: 0x6au8)?;
+            _ = body.push(alloc: alloc, value: 0x24u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            ops.emit_local_get(code: &body, alloc: alloc, idx: 1u32)?;
+        }
+        case .InitInt32: {
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            ops.emit_i32_const(code: &body, alloc: alloc, v: 0i32)?;
+            _ = body.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: mctx.entry_wasm_idx)?;
+        }
+        case .Int32: {
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            _ = body.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: mctx.entry_wasm_idx)?;
+        }
+        case .ResultReg: {
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            _ = body.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: mctx.entry_wasm_idx)?;
+            ops.emit_i32_const(code: &body, alloc: alloc, v: 255i32)?;
+            _ = body.push(alloc: alloc, value: 0x71u8)?;
+        }
+        case .InitVoid: {
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            ops.emit_i32_const(code: &body, alloc: alloc, v: 0i32)?;
+            _ = body.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: mctx.entry_wasm_idx)?;
+            ops.emit_i32_const(code: &body, alloc: alloc, v: 0i32)?;
+        }
+        case .Void: {
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: 0u32)?;
+            _ = body.push(alloc: alloc, value: 0x10u8)?;
+            leb.push_uleb_u32(out: &body, alloc: alloc, val: mctx.entry_wasm_idx)?;
+            ops.emit_i32_const(code: &body, alloc: alloc, v: 0i32)?;
+        }
+    }
+    _ = body.push(alloc: alloc, value: 0x0bu8)?;
+    leb.push_uleb_usize(out: out, alloc: alloc, val: body.len())?;
+    _ = out.extend_from_slice(alloc: alloc, slice: body.as_slice())?;
+    return .Ok(());
+}
+
+function emit_wasm_metadata_sections(mctx: *const WasmModuleCtx, out: *collections.Vec<Byte>): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    var sec = collections.vec_empty<Byte>();
+    defer sec.deinit(alloc: alloc);
+
+    leb.push_uleb_usize(out: &sec, alloc: alloc, val: mctx.sigs.len())?;
+    var ti = 0usize;
+    for (ti < mctx.sigs.len()) {
+        const s = &mctx.sigs.as_slice()[ti];
+        _ = sec.push(alloc: alloc, value: 0x60u8)?;
+        leb.push_name(out: &sec, alloc: alloc, s: s.params.as_slice())?;
+        leb.push_name(out: &sec, alloc: alloc, s: s.results.as_slice())?;
+        ti++;
+    }
+    leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_TYPE, payload: sec.as_slice())?;
+
+    if (mctx.import_ir_indices.len() > 0usize) {
+        sec.clear();
+        leb.push_uleb_usize(out: &sec, alloc: alloc, val: mctx.import_ir_indices.len())?;
+        var ii = 0usize;
+        for (ii < mctx.import_ir_indices.len()) {
+            const fi = mctx.import_ir_indices.as_slice()[ii];
+            leb.push_name(out: &sec, alloc: alloc, s: "env")?;
+            leb.push_name(out: &sec, alloc: alloc, s: mctx.ir_mod.funcs.as_slice()[fi].link_name.as_bytes())?;
+            _ = sec.push(alloc: alloc, value: 0x00u8)?;
+            leb.push_uleb_u32(out: &sec, alloc: alloc, val: mctx.func_type_idx.as_slice()[fi])?;
+            ii++;
+        }
+        leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_IMPORT, payload: sec.as_slice())?;
+    }
+
+    sec.clear();
+    const def_cnt = mctx.defined_ir_indices.len() + (if (mctx.has_wrapper_start) { 1usize } else { 0usize });
+    leb.push_uleb_usize(out: &sec, alloc: alloc, val: def_cnt)?;
+    var di = 0usize;
+    for (di < mctx.defined_ir_indices.len()) {
+        const fi = mctx.defined_ir_indices.as_slice()[di];
+        leb.push_uleb_u32(out: &sec, alloc: alloc, val: mctx.func_type_idx.as_slice()[fi])?;
+        di++;
+    }
+    if (mctx.has_wrapper_start) {
+        leb.push_uleb_u32(out: &sec, alloc: alloc, val: mctx.wrapper_type_idx)?;
+    }
+    leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_FUNCTION, payload: sec.as_slice())?;
+
+    sec.clear();
+    leb.push_uleb_u32(out: &sec, alloc: alloc, val: 1u32)?;
+    _ = sec.push(alloc: alloc, value: leb.WASM_FUNCREF)?;
+    _ = sec.push(alloc: alloc, value: 0x00u8)?;
+    leb.push_uleb_usize(out: &sec, alloc: alloc, val: mctx.table_funcs.len() + 1usize)?;
+    leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_TABLE, payload: sec.as_slice())?;
+
+    sec.clear();
+    const min_bytes = mctx.heap_base + 1048576u32;
+    const min_pages = (min_bytes + 65535u32) / 65536u32;
+    leb.push_uleb_u32(out: &sec, alloc: alloc, val: 1u32)?;
+    _ = sec.push(alloc: alloc, value: 0x00u8)?;
+    leb.push_uleb_u32(out: &sec, alloc: alloc, val: if (min_pages < 32u32) { 32u32 } else { min_pages })?;
+    leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_MEMORY, payload: sec.as_slice())?;
+
+    sec.clear();
+    leb.push_uleb_u32(out: &sec, alloc: alloc, val: 3u32)?;
+    const gvals: [3usize]UInt32 = [3usize]UInt32{mctx.stack_top, mctx.data_end, mctx.heap_base};
+    var gi = 0usize;
+    for (gi < 3usize) {
+        _ = sec.push(alloc: alloc, value: leb.WASM_VAL_I32)?;
+        _ = sec.push(alloc: alloc, value: if (gi == 0usize) { 0x01u8 } else { 0x00u8 })?;
+        ops.emit_i32_const(code: &sec, alloc: alloc, v: Int32.bit_cast(value: gvals[gi]))?;
+        _ = sec.push(alloc: alloc, value: 0x0bu8)?;
+        gi++;
+    }
+    return leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_GLOBAL, payload: sec.as_slice());
+}
+
+function emit_wasm_exports_and_elements(mctx: *const WasmModuleCtx, out: *collections.Vec<Byte>): result.Result<Void, mem.AllocError> {
+    const alloc = mctx.alloc;
+    var sec = collections.vec_empty<Byte>();
+    defer sec.deinit(alloc: alloc);
+
+    var extra_exports = collections.vec_empty<USize>();
+    defer extra_exports.deinit(alloc: alloc);
+    var fi = 0usize;
+    for (fi < mctx.ir_mod.funcs.len()) {
+        const f = &mctx.ir_mod.funcs.as_slice()[fi];
+        const nm = f.link_name.as_bytes();
+        if (!f.is_extern && (f.is_public_export || f.is_c_abi) && nm != "_start" && nm != "main" && nm != "__tmznr_get_init_sp") {
+            _ = extra_exports.push(alloc: alloc, value: fi)?;
+        }
+        fi++;
+    }
+
+    const base_exp = 3usize + (if (mctx.has_wrapper_start) { 2usize } else { 0usize }) + extra_exports.len();
+    leb.push_uleb_usize(out: &sec, alloc: alloc, val: base_exp)?;
+    leb.push_name(out: &sec, alloc: alloc, s: "memory")?;
+    _ = sec.push(alloc: alloc, value: 0x02u8)?;
+    leb.push_uleb_u32(out: &sec, alloc: alloc, val: 0u32)?;
+    leb.push_name(out: &sec, alloc: alloc, s: "__data_end")?;
+    _ = sec.push(alloc: alloc, value: 0x03u8)?;
+    leb.push_uleb_u32(out: &sec, alloc: alloc, val: 1u32)?;
+    leb.push_name(out: &sec, alloc: alloc, s: "__heap_base")?;
+    _ = sec.push(alloc: alloc, value: 0x03u8)?;
+    leb.push_uleb_u32(out: &sec, alloc: alloc, val: 2u32)?;
+    if (mctx.has_wrapper_start) {
+        leb.push_name(out: &sec, alloc: alloc, s: "_start")?;
+        _ = sec.push(alloc: alloc, value: 0x00u8)?;
+        leb.push_uleb_u32(out: &sec, alloc: alloc, val: mctx.wrapper_func_idx)?;
+        leb.push_name(out: &sec, alloc: alloc, s: "main")?;
+        _ = sec.push(alloc: alloc, value: 0x00u8)?;
+        leb.push_uleb_u32(out: &sec, alloc: alloc, val: mctx.wrapper_func_idx)?;
+    }
+    var ei = 0usize;
+    for (ei < extra_exports.len()) {
+        const idx = extra_exports.as_slice()[ei];
+        leb.push_name(out: &sec, alloc: alloc, s: mctx.ir_mod.funcs.as_slice()[idx].link_name.as_bytes())?;
+        _ = sec.push(alloc: alloc, value: 0x00u8)?;
+        leb.push_uleb_u32(out: &sec, alloc: alloc, val: mctx.func_wasm_idx.as_slice()[idx])?;
+        ei++;
+    }
+    leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_EXPORT, payload: sec.as_slice())?;
+
+    if (mctx.table_funcs.len() > 0usize) {
+        sec.clear();
+        leb.push_uleb_u32(out: &sec, alloc: alloc, val: 1u32)?;
+        leb.push_uleb_u32(out: &sec, alloc: alloc, val: 0u32)?;
+        ops.emit_i32_const(code: &sec, alloc: alloc, v: 1i32)?;
+        _ = sec.push(alloc: alloc, value: 0x0bu8)?;
+        leb.push_uleb_usize(out: &sec, alloc: alloc, val: mctx.table_funcs.len())?;
+        var ti = 0usize;
+        for (ti < mctx.table_funcs.len()) {
+            leb.push_uleb_u32(out: &sec, alloc: alloc, val: mctx.table_funcs.as_slice()[ti])?;
+            ti++;
+        }
+        leb.push_section(out: out, alloc: alloc, sec_id: leb.SEC_ELEMENT, payload: sec.as_slice())?;
+    }
+    return .Ok(());
+}
+
+public function encode_wasm_module(
+    alloc: mem.Allocator,
+    ir_mod: *const tmz_middle.ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+): result.Result<collections.Vec<Byte>, mem.AllocError> {
+    var mctx = WasmModuleCtx(
+        alloc: alloc,
+        ir_mod: ir_mod,
+        interner: interner,
+        sigs: collections.vec_empty<WasmSig>(),
+        import_ir_indices: collections.vec_empty<USize>(),
+        defined_ir_indices: collections.vec_empty<USize>(),
+        func_wasm_idx: collections.vec_empty<UInt32>(),
+        func_type_idx: collections.vec_empty<UInt32>(),
+        table_funcs: collections.vec_empty<UInt32>(),
+        sym_addr_map: collections.hashmap_with_seed<UInt64, UInt32>(seed: 0x5741534du64),
+        sym_name_keys: collections.vec_empty<collections.String>(),
+        sym_name_vals: collections.vec_empty<UInt32>(),
+        rodata_addrs: collections.vec_empty<UInt32>(),
+        data_image: collections.vec_empty<Byte>(),
+        data_end: DATA_BASE_ADDR,
+        stack_top: DATA_BASE_ADDR + SHADOW_STACK_BYTES,
+        heap_base: DATA_BASE_ADDR + SHADOW_STACK_BYTES,
+        has_wrapper_start: false,
+        wrapper_func_idx: 0u32,
+        wrapper_type_idx: 0u32,
+        entry_wasm_idx: 0u32,
+    );
+    defer mctx.deinit(alloc: alloc);
+    index_funcs_and_data(mctx: &mctx)?;
+
+    var code_sec = collections.vec_empty<Byte>();
+    defer code_sec.deinit(alloc: alloc);
+    const def_cnt = mctx.defined_ir_indices.len() + (if (mctx.has_wrapper_start) { 1usize } else { 0usize });
+    leb.push_uleb_usize(out: &code_sec, alloc: alloc, val: def_cnt)?;
+    var di = 0usize;
+    for (di < mctx.defined_ir_indices.len()) {
+        const fi = mctx.defined_ir_indices.as_slice()[di];
+        build_ir_func_body(mctx: &mctx, f: &ir_mod.funcs.as_slice()[fi], out: &code_sec)?;
+        di++;
+    }
+    if (mctx.has_wrapper_start) {
+        build_wrapper_start_body(mctx: &mctx, out: &code_sec)?;
+    }
+
+    var out = collections.vec_empty<Byte>();
+    errdefer out.deinit(alloc: alloc);
+    const magic: [8usize]Byte = [8usize]Byte{0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8};
+    _ = out.extend_from_slice(alloc: alloc, slice: magic[0usize:8usize])?;
+
+    emit_wasm_metadata_sections(mctx: &mctx, out: &out)?;
+    emit_wasm_exports_and_elements(mctx: &mctx, out: &out)?;
+    leb.push_section(out: &out, alloc: alloc, sec_id: leb.SEC_CODE, payload: code_sec.as_slice())?;
+
+    if (mctx.data_image.len() > 0usize) {
+        var dsec = collections.vec_empty<Byte>();
+        defer dsec.deinit(alloc: alloc);
+        leb.push_uleb_u32(out: &dsec, alloc: alloc, val: 1u32)?;
+        leb.push_uleb_u32(out: &dsec, alloc: alloc, val: 0u32)?;
+        ops.emit_i32_const(code: &dsec, alloc: alloc, v: Int32.bit_cast(value: DATA_BASE_ADDR))?;
+        _ = dsec.push(alloc: alloc, value: 0x0bu8)?;
+        leb.push_uleb_usize(out: &dsec, alloc: alloc, val: mctx.data_image.len())?;
+        _ = dsec.extend_from_slice(alloc: alloc, slice: mctx.data_image.as_slice())?;
+        leb.push_section(out: &out, alloc: alloc, sec_id: leb.SEC_DATA, payload: dsec.as_slice())?;
+    }
+    return .Ok(out);
+}

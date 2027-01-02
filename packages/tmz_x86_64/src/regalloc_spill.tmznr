@@ -1,0 +1,2795 @@
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_x86_64.machir;
+import tmz_x86_64.regalloc_bundles as bundles;
+import tmz_x86_64.regalloc_liveness as liveness;
+
+const NO_SPILL_OFF: Int32 = 0x7fffffffi32;
+
+const TEMP_GPR_ORDER: [15usize]UInt8 = [15usize]UInt8{
+    machir.REG_R10, machir.REG_R11,
+    machir.REG_RAX, machir.REG_RCX, machir.REG_RDX, machir.REG_RSI, machir.REG_RDI,
+    machir.REG_R8, machir.REG_R9,
+    machir.REG_RBX, machir.REG_R12, machir.REG_R13, machir.REG_R14, machir.REG_R15, machir.REG_RBP,
+};
+
+const TEMP_XMM_ORDER: [16usize]UInt8 = [16usize]UInt8{
+    14u8, 15u8, 12u8, 13u8, 10u8, 11u8, 8u8, 9u8,
+    6u8, 7u8, 4u8, 5u8, 2u8, 3u8, 0u8, 1u8,
+};
+
+package function assigned_reg_for_vreg_at(
+    vreg: UInt32,
+    pos: Int32,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    ivs: []const liveness.LiveInterval,
+    ranges_pool: []const liveness.LiveRange,
+): UInt8 {
+    const vi = USize(value: vreg);
+    if (vi + 1usize >= len(value: child_off)) { return machir.REG_NONE; }
+    var ci = child_off[vi];
+    const c_end = child_off[vi + 1usize];
+    for (ci < c_end) {
+        const iv = ivs[USize(value: child_list[ci])];
+        if (iv.assigned != machir.REG_NONE && iv.range_count > 0u32 && iv.start <= pos && pos <= iv.end) {
+            if (liveness.ranges_contain_pos(ranges: liveness.interval_ranges(pool: ranges_pool, iv: iv), pos: pos)) {
+                return iv.assigned;
+            }
+        }
+        ci++;
+    }
+    return machir.REG_NONE;
+}
+
+function build_assigned_children_csr(
+    alloc: mem.Allocator,
+    lv: *const liveness.FuncLiveness,
+    child_off: *collections.Vec<USize>,
+    child_list: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var counts = collections.vec_empty<USize>();
+    defer counts.deinit(alloc: alloc);
+    _ = counts.resize(alloc: alloc, new_len: lv.nv, fill: 0usize)?;
+    var ii = 0usize;
+    for (ii < lv.ivs.len()) {
+        const iv = lv.ivs.as_slice()[ii];
+        if (iv.assigned != machir.REG_NONE && iv.range_count > 0u32 && iv.end >= iv.start && USize(value: iv.vreg) < lv.nv) {
+            const ov = USize(value: iv.vreg);
+            _ = counts.set(index: ov, value: counts.as_slice()[ov] + 1usize);
+        }
+        ii++;
+    }
+    _ = child_off.resize(alloc: alloc, new_len: lv.nv + 1usize, fill: 0usize)?;
+    var tot = 0usize;
+    var vi = 0usize;
+    for (vi < lv.nv) {
+        _ = child_off.set(index: vi, value: tot);
+        tot += counts.as_slice()[vi];
+        vi++;
+    }
+    _ = child_off.set(index: lv.nv, value: tot);
+    _ = child_list.resize(alloc: alloc, new_len: tot, fill: 0u32)?;
+    var cur = collections.vec_empty<USize>();
+    defer cur.deinit(alloc: alloc);
+    _ = cur.extend_from_slice(alloc: alloc, slice: child_off.as_slice()[0usize:lv.nv])?;
+    ii = 0usize;
+    for (ii < lv.ivs.len()) {
+        const iv = lv.ivs.as_slice()[ii];
+        if (iv.assigned != machir.REG_NONE && iv.range_count > 0u32 && iv.end >= iv.start && USize(value: iv.vreg) < lv.nv) {
+            const ov = USize(value: iv.vreg);
+            const p = cur.as_slice()[ov];
+            _ = child_list.set(index: p, value: UInt32.truncate(value: ii));
+            _ = cur.set(index: ov, value: p + 1usize);
+        }
+        ii++;
+    }
+    return .Ok(());
+}
+
+function mark_v128_if_vreg(is_128: *collections.Vec<Bool>, v: UInt32): Bool {
+    if (!machir.is_phys(v: v) && USize(value: v) < is_128.len() && !is_128.as_slice()[USize(value: v)]) {
+        _ = is_128.set(index: USize(value: v), value: true);
+        return true;
+    }
+    return false;
+}
+
+function scan_v128_seed_inst(
+    alloc: mem.Allocator,
+    inst: machir.MachInst,
+    is_128: *collections.Vec<Bool>,
+    is_256: *collections.Vec<Bool>,
+    xmm_copies: *collections.Vec<(UInt32, UInt32)>,
+): result.Result<Bool, mem.AllocError> {
+    switch (inst) {
+        case .XmmLoad128(dst: d, base: _, disp: _): { return .Ok(mark_v128_if_vreg(is_128: is_128, v: d)); }
+        case .XmmStore128(base: _, disp: _, src: s): { return .Ok(mark_v128_if_vreg(is_128: is_128, v: s)); }
+        case .VmovdquLoadYmm(dst: d, base: _, disp: _): { return .Ok(mark_v128_if_vreg(is_128: is_256, v: d)); }
+        case .VmovdquStoreYmm(base: _, disp: _, src: s): { return .Ok(mark_v128_if_vreg(is_128: is_256, v: s)); }
+        case .VpxorYmm(dst: d, src1: a, src2: b): {
+            const c0 = mark_v128_if_vreg(is_128: is_256, v: d);
+            const c1 = mark_v128_if_vreg(is_128: is_256, v: a);
+            const c2 = mark_v128_if_vreg(is_128: is_256, v: b);
+            return .Ok(c0 || c1 || c2);
+        }
+        case .XmmMovRR(dst: d, src: s): {
+            if (!machir.is_phys(v: d) && !machir.is_phys(v: s)) {
+                _ = xmm_copies.push(alloc: alloc, value: (d, s))?;
+            }
+            return .Ok(false);
+        }
+        default: { return .Ok(false); }
+    }
+}
+
+function propagate_v128_copies(nv: USize, xmm_copies: []const (UInt32, UInt32), is_128: *collections.Vec<Bool>): Bool {
+    var changed = false;
+    var ci = 0usize;
+    for (ci < len(value: xmm_copies)) {
+        const (d, s) = xmm_copies[ci];
+        if (USize(value: s) < nv && is_128.as_slice()[USize(value: s)] && mark_v128_if_vreg(is_128: is_128, v: d)) { changed = true; }
+        if (USize(value: d) < nv && is_128.as_slice()[USize(value: d)] && mark_v128_if_vreg(is_128: is_128, v: s)) { changed = true; }
+        ci++;
+    }
+    return changed;
+}
+
+function detect_v128_vregs(
+    alloc: mem.Allocator,
+    mf: *const machir.MachFunc,
+    nv: USize,
+    is_128: *collections.Vec<Bool>,
+    is_256: *collections.Vec<Bool>,
+): result.Result<Void, mem.AllocError> {
+    _ = is_128.resize(alloc: alloc, new_len: nv, fill: false)?;
+    _ = is_256.resize(alloc: alloc, new_len: nv, fill: false)?;
+    var xmm_copies = collections.vec_empty<(UInt32, UInt32)>();
+    defer xmm_copies.deinit(alloc: alloc);
+    var any = false;
+    var bi = 0usize;
+    for (bi < mf.blocks.len()) {
+        const insts = mf.blocks.as_slice()[bi].insts.as_slice();
+        var ii = 0usize;
+        for (ii < len(value: insts)) {
+            if (scan_v128_seed_inst(alloc: alloc, inst: insts[ii], is_128: is_128, is_256: is_256, xmm_copies: &xmm_copies)?) { any = true; }
+            ii++;
+        }
+        bi++;
+    }
+    for (any) {
+        const c1 = propagate_v128_copies(nv: nv, xmm_copies: xmm_copies.as_slice(), is_128: is_128);
+        const c2 = propagate_v128_copies(nv: nv, xmm_copies: xmm_copies.as_slice(), is_128: is_256);
+        any = c1 || c2;
+    }
+    return .Ok(());
+}
+
+function vreg_all_points_assigned(
+    lv: *const liveness.FuncLiveness,
+    vi: USize,
+    child_off: []const USize,
+    child_list: []const UInt32,
+): Bool {
+    const v = UInt32.truncate(value: vi);
+    const vpos = lv.vreg_positions(vi: vi);
+    var pi = 0usize;
+    for (pi < len(value: vpos)) {
+        if (assigned_reg_for_vreg_at(
+            vreg: v, pos: vpos[pi], child_off: child_off, child_list: child_list,
+            ivs: lv.ivs.as_slice(), ranges_pool: lv.ranges_pool.as_slice(),
+        ) == machir.REG_NONE) {
+            return false;
+        }
+        pi++;
+    }
+    const r0 = USize(value: lv.orig_range_start.as_slice()[vi]);
+    const rc = USize(value: lv.orig_range_count.as_slice()[vi]);
+    var ri = 0usize;
+    for (ri < rc) {
+        const rng = lv.ranges_pool.as_slice()[r0 + ri];
+        const a0 = assigned_reg_for_vreg_at(vreg: v, pos: rng.start, child_off: child_off, child_list: child_list, ivs: lv.ivs.as_slice(), ranges_pool: lv.ranges_pool.as_slice());
+        const a1 = assigned_reg_for_vreg_at(vreg: v, pos: rng.end - 1i32, child_off: child_off, child_list: child_list, ivs: lv.ivs.as_slice(), ranges_pool: lv.ranges_pool.as_slice());
+        if (a0 == machir.REG_NONE || a1 == machir.REG_NONE) { return false; }
+        ri++;
+    }
+    return true;
+}
+
+function verify_needs_spill(
+    lv: *const liveness.FuncLiveness,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    needs_spill: *collections.Vec<Bool>,
+) {
+    var vi = 0usize;
+    for (vi < lv.nv) {
+        if (bundles.is_rematerializable(lv: lv, vi: vi) || lv.orig_range_count.as_slice()[vi] == 0u32) {
+            _ = needs_spill.set(index: vi, value: false);
+        } else if (!needs_spill.as_slice()[vi]) {
+            if (!vreg_all_points_assigned(lv: lv, vi: vi, child_off: child_off, child_list: child_list)) {
+                _ = needs_spill.set(index: vi, value: true);
+            }
+        }
+        vi++;
+    }
+}
+
+function orig_ranges_of(lv: *const liveness.FuncLiveness, vi: USize): []const liveness.LiveRange {
+    const r0 = USize(value: lv.orig_range_start.as_slice()[vi]);
+    const rc = USize(value: lv.orig_range_count.as_slice()[vi]);
+    return lv.ranges_pool.as_slice()[r0 : r0 + rc];
+}
+
+function sort_spilled_by_start(lv: *const liveness.FuncLiveness, arr: []UInt32) {
+    const n = len(value: arr);
+    if (n <= 1usize) { return; }
+    var start = n / 2usize;
+    for (start > 0usize) {
+        start--;
+        sift_spilled(lv: lv, arr: arr, root_in: start, lim: n);
+    }
+    var end = n - 1usize;
+    for (end > 0usize) {
+        const t = arr[0usize];
+        arr[0usize] = arr[end];
+        arr[end] = t;
+        sift_spilled(lv: lv, arr: arr, root_in: 0usize, lim: end);
+        end--;
+    }
+}
+
+function spilled_less(lv: *const liveness.FuncLiveness, a: UInt32, b: UInt32): Bool {
+    const ra = orig_ranges_of(lv: lv, vi: USize(value: a));
+    const rb = orig_ranges_of(lv: lv, vi: USize(value: b));
+    const sa = if (len(value: ra) > 0usize) { ra[0usize].start } else { 0i32 };
+    const sb = if (len(value: rb) > 0usize) { rb[0usize].start } else { 0i32 };
+    if (sa != sb) { return sa < sb; }
+    return a < b;
+}
+
+function sift_spilled(lv: *const liveness.FuncLiveness, arr: []UInt32, root_in: USize, lim: USize) {
+    var root = root_in;
+    for (true) {
+        const left = root * 2usize + 1usize;
+        if (left >= lim) { break; }
+        var largest = left;
+        const right = left + 1usize;
+        if (right < lim && spilled_less(lv: lv, a: arr[left], b: arr[right])) { largest = right; }
+        if (!spilled_less(lv: lv, a: arr[root], b: arr[largest])) { break; }
+        const tmp = arr[root];
+        arr[root] = arr[largest];
+        arr[largest] = tmp;
+        root = largest;
+    }
+}
+
+function slot_conflicts_with_vreg(
+    lv: *const liveness.FuncLiveness,
+    cur_ranges: []const liveness.LiveRange,
+    head_v: UInt32,
+    next_in_slot: []const UInt32,
+): Bool {
+    var cur = head_v;
+    for (cur != liveness.NO_VREG) {
+        const other_r = orig_ranges_of(lv: lv, vi: USize(value: cur));
+        if (liveness.ranges_intersect(a: cur_ranges, b: other_r)) {
+            return true;
+        }
+        cur = next_in_slot[USize(value: cur)];
+    }
+    return false;
+}
+
+function color_spill_class(
+    alloc: mem.Allocator,
+    lv: *const liveness.FuncLiveness,
+    cands: []UInt32,
+    slot_bytes: UInt64,
+    cur_frame_in: UInt64,
+    next_in_slot: []UInt32,
+    vreg_spill_off: *collections.Vec<Int32>,
+): result.Result<UInt64, mem.AllocError> {
+    if (len(value: cands) == 0usize) { return .Ok(cur_frame_in); }
+    sort_spilled_by_start(lv: lv, arr: cands);
+    var slot_heads = collections.vec_empty<UInt32>();
+    defer slot_heads.deinit(alloc: alloc);
+    var slot_max_end = collections.vec_empty<Int32>();
+    defer slot_max_end.deinit(alloc: alloc);
+    var slot_neg_off = collections.vec_empty<Int32>();
+    defer slot_neg_off.deinit(alloc: alloc);
+
+    var cur_frame = cur_frame_in;
+    var i = 0usize;
+    for (i < len(value: cands)) {
+        const v = cands[i];
+        const vi = USize(value: v);
+        const vr = orig_ranges_of(lv: lv, vi: vi);
+        const v_start = vr[0usize].start;
+        const v_end = vr[len(value: vr) - 1usize].end;
+        var chosen_slot = slot_heads.len();
+        var si = 0usize;
+        for (si < slot_heads.len()) {
+            if (slot_max_end.as_slice()[si] <= v_start
+                || !slot_conflicts_with_vreg(lv: lv, cur_ranges: vr, head_v: slot_heads.as_slice()[si], next_in_slot: next_in_slot))
+            {
+                chosen_slot = si;
+                break;
+            }
+            si++;
+        }
+        if (chosen_slot == slot_heads.len()) {
+            cur_frame = (cur_frame + slot_bytes + slot_bytes - 1u64) & (0xffffffffffffffffu64 ^ (slot_bytes - 1u64));
+            const neg_off = 0i32 - Int32.truncate(value: cur_frame);
+            _ = slot_heads.push(alloc: alloc, value: v)?;
+            _ = slot_max_end.push(alloc: alloc, value: v_end)?;
+            _ = slot_neg_off.push(alloc: alloc, value: neg_off)?;
+            _ = vreg_spill_off.set(index: vi, value: neg_off);
+        } else {
+            next_in_slot[vi] = slot_heads.as_slice()[chosen_slot];
+            _ = slot_heads.set(index: chosen_slot, value: v);
+            if (v_end > slot_max_end.as_slice()[chosen_slot]) {
+                _ = slot_max_end.set(index: chosen_slot, value: v_end);
+            }
+            _ = vreg_spill_off.set(index: vi, value: slot_neg_off.as_slice()[chosen_slot]);
+        }
+        i++;
+    }
+    return .Ok(cur_frame);
+}
+
+function color_spill_slots(
+    alloc: mem.Allocator,
+    lv: *const liveness.FuncLiveness,
+    needs_spill: []const Bool,
+    is_128: []const Bool,
+    is_256: []const Bool,
+    frame_in: UInt64,
+    vreg_spill_off: *collections.Vec<Int32>,
+): result.Result<(UInt64, Bool), mem.AllocError> {
+    _ = vreg_spill_off.resize(alloc: alloc, new_len: lv.nv, fill: NO_SPILL_OFF)?;
+    var cands_64 = collections.vec_empty<UInt32>();
+    defer cands_64.deinit(alloc: alloc);
+    var cands_128 = collections.vec_empty<UInt32>();
+    defer cands_128.deinit(alloc: alloc);
+    var cands_256 = collections.vec_empty<UInt32>();
+    defer cands_256.deinit(alloc: alloc);
+    var vi = 0usize;
+    for (vi < lv.nv) {
+        if (needs_spill[vi] && lv.orig_range_count.as_slice()[vi] > 0u32) {
+            if (is_256[vi]) {
+                _ = cands_256.push(alloc: alloc, value: UInt32.truncate(value: vi))?;
+            } else if (is_128[vi]) {
+                _ = cands_128.push(alloc: alloc, value: UInt32.truncate(value: vi))?;
+            } else {
+                _ = cands_64.push(alloc: alloc, value: UInt32.truncate(value: vi))?;
+            }
+        }
+        vi++;
+    }
+    var next_in_slot = collections.vec_empty<UInt32>();
+    defer next_in_slot.deinit(alloc: alloc);
+    _ = next_in_slot.resize(alloc: alloc, new_len: lv.nv, fill: liveness.NO_VREG)?;
+    var cur_frame = color_spill_class(
+        alloc: alloc, lv: lv, cands: cands_256.as_mut_slice(), slot_bytes: 32u64,
+        cur_frame_in: frame_in, next_in_slot: next_in_slot.as_mut_slice(), vreg_spill_off: vreg_spill_off,
+    )?;
+    cur_frame = color_spill_class(
+        alloc: alloc, lv: lv, cands: cands_128.as_mut_slice(), slot_bytes: 16u64,
+        cur_frame_in: cur_frame, next_in_slot: next_in_slot.as_mut_slice(), vreg_spill_off: vreg_spill_off,
+    )?;
+    cur_frame = color_spill_class(
+        alloc: alloc, lv: lv, cands: cands_64.as_mut_slice(), slot_bytes: 8u64,
+        cur_frame_in: cur_frame, next_in_slot: next_in_slot.as_mut_slice(), vreg_spill_off: vreg_spill_off,
+    )?;
+    return .Ok((cur_frame, cands_128.len() > 0usize || cands_256.len() > 0usize));
+}
+
+function mark_span_in_live_masks(masks: []UInt16, s: Int32, e: Int32, bit: UInt16) {
+    const n = len(value: masks);
+    if (n == 0usize || bit == 0u16) { return; }
+    const s_clamped = if (s < 0i32) { 0i32 } else { s };
+    const e_incl = if (e <= s) { s_clamped } else { e - 1i32 };
+    if (e_incl < s_clamped) { return; }
+    const lo = USize(value: UInt32.bit_cast(value: s_clamped / 2i32));
+    var hi = USize(value: UInt32.bit_cast(value: e_incl / 2i32));
+    if (lo >= n) { return; }
+    if (hi >= n) { hi = n - 1usize; }
+    var k = lo;
+    for (k <= hi) {
+        masks[k] = masks[k] | bit;
+        k++;
+    }
+}
+
+function mark_phys_operand_live(gpr_m: []UInt16, xmm_m: []UInt16, k: USize, v: UInt32) {
+    if (!machir.is_phys(v: v) || k >= len(value: gpr_m)) { return; }
+    const r = machir.phys_of(v: v);
+    if (r >= 16u8) { return; }
+    if (machir.is_phys_xmm(v: v)) {
+        xmm_m[k] = xmm_m[k] | (1u16 << UInt16(value: r));
+    } else {
+        gpr_m[k] = gpr_m[k] | (1u16 << UInt16(value: r));
+    }
+}
+
+function build_inst_live_masks(
+    alloc: mem.Allocator,
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    gpr_live_at: *collections.Vec<UInt16>,
+    xmm_live_at: *collections.Vec<UInt16>,
+): result.Result<Void, mem.AllocError> {
+    const max_end = if (lv.nb > 0usize) { lv.bb_end.as_slice()[lv.nb - 1usize] } else { 0i32 };
+    const slots = USize(value: UInt32.bit_cast(value: max_end / 2i32)) + 1usize;
+    var base_gpr: UInt16 = 1u16 << UInt16(value: machir.REG_RSP);
+    if (!lv.omit_fp) { base_gpr = base_gpr | (1u16 << UInt16(value: machir.REG_RBP)); }
+    if (mf.use_rbx_frame_base) { base_gpr = base_gpr | (1u16 << UInt16(value: machir.REG_RBX)); }
+    _ = gpr_live_at.resize(alloc: alloc, new_len: slots, fill: base_gpr)?;
+    _ = xmm_live_at.resize(alloc: alloc, new_len: slots, fill: 0u16)?;
+
+    var ii = 0usize;
+    for (ii < lv.ivs.len()) {
+        const iv = lv.ivs.as_slice()[ii];
+        if (iv.assigned != machir.REG_NONE && iv.range_count > 0u32 && iv.end >= iv.start) {
+            const bit = 1u16 << UInt16(value: iv.assigned);
+            const dst = if (iv.is_fp) { xmm_live_at.as_mut_slice() } else { gpr_live_at.as_mut_slice() };
+            const rs = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: iv);
+            var ri = 0usize;
+            for (ri < len(value: rs)) {
+                mark_span_in_live_masks(masks: dst, s: rs[ri].start, e: rs[ri].end, bit: bit);
+                ri++;
+            }
+        }
+        ii++;
+    }
+    var ci = 0usize;
+    for (ci < lv.gpr_clobbers.len()) {
+        const cl = lv.gpr_clobbers.as_slice()[ci];
+        mark_span_in_live_masks(masks: gpr_live_at.as_mut_slice(), s: cl.start, e: cl.end, bit: cl.mask);
+        ci++;
+    }
+    ci = 0usize;
+    for (ci < lv.xmm_clobbers.len()) {
+        const cl = lv.xmm_clobbers.as_slice()[ci];
+        mark_span_in_live_masks(masks: xmm_live_at.as_mut_slice(), s: cl.start, e: cl.end, bit: cl.mask);
+        ci++;
+    }
+    return mark_explicit_phys_operands(mf: mf, lv: lv, gpr_m: gpr_live_at.as_mut_slice(), xmm_m: xmm_live_at.as_mut_slice());
+}
+
+function mark_explicit_phys_operands(
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    gpr_m: []UInt16,
+    xmm_m: []UInt16,
+): result.Result<Void, mem.AllocError> {
+    var bi = 0usize;
+    for (bi < lv.nb) {
+        var pos = lv.bb_start.as_slice()[bi];
+        const insts = mf.blocks.as_slice()[bi].insts.as_slice();
+        var ii = 0usize;
+        for (ii < len(value: insts)) {
+            const k = USize(value: UInt32.bit_cast(value: pos / 2i32));
+            const ops = liveness.inst_vreg_operands(inst: insts[ii]);
+            mark_phys_operand_live(gpr_m: gpr_m, xmm_m: xmm_m, k: k, v: ops.u0);
+            mark_phys_operand_live(gpr_m: gpr_m, xmm_m: xmm_m, k: k, v: ops.u1);
+            mark_phys_operand_live(gpr_m: gpr_m, xmm_m: xmm_m, k: k, v: ops.u2);
+            mark_phys_operand_live(gpr_m: gpr_m, xmm_m: xmm_m, k: k, v: ops.d0);
+            if (insts[ii] is .TailJmpReg(_, _)) {
+                gpr_m[k] = gpr_m[k] | (1u16 << UInt16(value: machir.REG_R11));
+            }
+            pos += 2i32;
+            ii++;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+function bump_unassigned_vreg(
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    v: UInt32,
+    p: Int32,
+    ng: *USize,
+    nx: *USize,
+) {
+    if (v == liveness.NO_VREG || machir.is_phys(v: v)) { return; }
+    if (assigned_reg_for_vreg_at(vreg: v, pos: p, child_off: child_off, child_list: child_list, ivs: lv.ivs.as_slice(), ranges_pool: lv.ranges_pool.as_slice()) != machir.REG_NONE) {
+        return;
+    }
+    if (mf.is_fp_vreg(v: v)) {
+        if (nx.* < 4usize) { nx.* = nx.* + 1usize; }
+    } else {
+        if (ng.* < 4usize) { ng.* = ng.* + 1usize; }
+    }
+}
+
+function count_unassigned_vreg_need(
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    inst: machir.MachInst,
+    pos: Int32,
+): (USize, USize) {
+    const ops = liveness.inst_vreg_operands(inst: inst);
+    var ng = 0usize;
+    var nx = 0usize;
+    bump_unassigned_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.u0, p: pos, ng: &ng, nx: &nx);
+    bump_unassigned_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.u1, p: pos, ng: &ng, nx: &nx);
+    bump_unassigned_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.u2, p: pos, ng: &ng, nx: &nx);
+    bump_unassigned_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.d0, p: pos + 1i32, ng: &ng, nx: &nx);
+    return (ng, nx);
+}
+
+function pick_free_temp_gpr(live_mask: UInt16, callee_saved_mask: UInt16, omit_fp: Bool): UInt8 {
+    var pass = 0usize;
+    for (pass < 3usize) {
+        var i = 0usize;
+        for (i < 15usize) {
+            const r = TEMP_GPR_ORDER[i];
+            if (r == machir.REG_RBP && !omit_fp) { i++; continue; }
+            const bit = 1u16 << UInt16(value: r);
+            if ((live_mask & bit) == 0u16) {
+                const is_cs = (liveness.callee_saved_mask_for(omit_fp: omit_fp) & bit) != 0u16;
+                if (pass == 0usize && !is_cs) { return r; }
+                if (pass == 1usize && is_cs && (callee_saved_mask & bit) != 0u16) { return r; }
+                if (pass == 2usize) { return r; }
+            }
+            i++;
+        }
+        pass++;
+    }
+    return machir.REG_NONE;
+}
+
+function pick_free_temp_xmm(live_mask: UInt16): UInt8 {
+    var i = 0usize;
+    for (i < 16usize) {
+        const r = TEMP_XMM_ORDER[i];
+        if ((live_mask & (1u16 << UInt16(value: r))) == 0u16) { return r; }
+        i++;
+    }
+    return machir.REG_NONE;
+}
+
+type FrameFinalLayout struct {
+    spill_base: UInt8
+    saved_shift: Int32
+    saved_count: UInt64
+    dynamic_align: Bool
+    emerg_gpr_off: [4usize]Int32
+    emerg_xmm_off: [4usize]Int32
+}
+
+function pin_prescan_vreg(
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    v: UInt32,
+    p: Int32,
+    gm: *UInt16,
+    xm: *UInt16,
+) {
+    if (v == liveness.NO_VREG) { return; }
+    const r = if (machir.is_phys(v: v)) {
+        machir.phys_of(v: v)
+    } else {
+        assigned_reg_for_vreg_at(vreg: v, pos: p, child_off: child_off, child_list: child_list, ivs: lv.ivs.as_slice(), ranges_pool: lv.ranges_pool.as_slice())
+    };
+    if (r >= 16u8) { return; }
+    if (mf.is_fp_vreg(v: v)) {
+        xm.* = xm.* | (1u16 << UInt16(value: r));
+    } else {
+        gm.* = gm.* | (1u16 << UInt16(value: r));
+    }
+}
+
+function prescan_inst_pin_masks(
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    inst: machir.MachInst,
+    pos: Int32,
+): (UInt16, UInt16) {
+    const (imp_g, imp_x) = inst_implicit_pin_masks(inst: inst);
+    var gp: UInt16 = (1u16 << UInt16(value: machir.REG_RSP)) | imp_g;
+    if (!lv.omit_fp) { gp = gp | (1u16 << UInt16(value: machir.REG_RBP)); }
+    if (mf.use_rbx_frame_base || mf.max_stack_align > 16u64) { gp = gp | (1u16 << UInt16(value: machir.REG_RBX)); }
+    var xp: UInt16 = imp_x;
+    const ops = liveness.inst_vreg_operands(inst: inst);
+    pin_prescan_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.u0, p: pos, gm: &gp, xm: &xp);
+    pin_prescan_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.u1, p: pos, gm: &gp, xm: &xp);
+    pin_prescan_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.u2, p: pos, gm: &gp, xm: &xp);
+    pin_prescan_vreg(mf: mf, lv: lv, child_off: child_off, child_list: child_list, v: ops.d0, p: pos + 1i32, gm: &gp, xm: &xp);
+    return (gp, xp);
+}
+
+function simulate_gpr_temps(mf: *machir.MachFunc, omit_fp: Bool, cs_all: UInt16, live_in: UInt16, ng: USize): USize {
+    var gm = live_in;
+    var g_need = 0usize;
+    var gi = 0usize;
+    for (gi < ng) {
+        const r = pick_free_temp_gpr(live_mask: gm, callee_saved_mask: mf.callee_saved_mask, omit_fp: omit_fp);
+        if (r != machir.REG_NONE) {
+            const bit = 1u16 << UInt16(value: r);
+            gm = gm | bit;
+            if ((cs_all & bit) != 0u16) { mf.callee_saved_mask = mf.callee_saved_mask | bit; }
+        } else {
+            g_need++;
+        }
+        gi++;
+    }
+    return g_need;
+}
+
+function simulate_xmm_temps(live_in: UInt16, nx: USize): USize {
+    var xm = live_in;
+    var x_need = 0usize;
+    var xi = 0usize;
+    for (xi < nx) {
+        const rx = pick_free_temp_xmm(live_mask: xm);
+        if (rx != machir.REG_NONE) { xm = xm | (1u16 << UInt16(value: rx)); }
+        else { x_need++; }
+        xi++;
+    }
+    return x_need;
+}
+
+function prescan_one_inst_temps(
+    mf: *machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    cs_all: UInt16,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    gpr_live_at: []const UInt16,
+    xmm_live_at: []const UInt16,
+    inst: machir.MachInst,
+    pos: Int32,
+    max_eg: *USize,
+    max_ex: *USize,
+) {
+    if (inst is .DefVReg(_)) { return; }
+    const (ng, nx) = count_unassigned_vreg_need(mf: mf, lv: lv, child_off: child_off, child_list: child_list, inst: inst, pos: pos);
+    if (ng == 0usize && nx == 0usize) { return; }
+    const k = USize(value: UInt32.bit_cast(value: pos / 2i32));
+    const (gp, xp) = prescan_inst_pin_masks(mf: mf, lv: lv, child_off: child_off, child_list: child_list, inst: inst, pos: pos);
+    if (ng > 0usize) {
+        const gn = simulate_gpr_temps(mf: mf, omit_fp: lv.omit_fp, cs_all: cs_all, live_in: gpr_live_at[k] | gp, ng: ng);
+        if (gn > max_eg.*) { max_eg.* = gn; }
+    }
+    if (nx > 0usize) {
+        const xn = simulate_xmm_temps(live_in: xmm_live_at[k] | xp, nx: nx);
+        if (xn > max_ex.*) { max_ex.* = xn; }
+    }
+}
+
+function prescan_temps_for_func(
+    mf: *machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    gpr_live_at: []const UInt16,
+    xmm_live_at: []const UInt16,
+): (USize, USize) {
+    var max_eg = 0usize;
+    var max_ex = 0usize;
+    const cs_all = liveness.callee_saved_mask_for(omit_fp: lv.omit_fp);
+    var bi = 0usize;
+    for (bi < lv.nb) {
+        var pos = lv.bb_start.as_slice()[bi];
+        const insts = mf.blocks.as_slice()[bi].insts.as_slice();
+        var ii = 0usize;
+        for (ii < len(value: insts)) {
+            prescan_one_inst_temps(
+                mf: mf, lv: lv, cs_all: cs_all, child_off: child_off, child_list: child_list,
+                gpr_live_at: gpr_live_at, xmm_live_at: xmm_live_at,
+                inst: insts[ii], pos: pos, max_eg: &max_eg, max_ex: &max_ex,
+            );
+            pos += 2i32;
+            ii++;
+        }
+        bi++;
+    }
+    return (max_eg, max_ex);
+}
+
+function shift_spill_offsets(vreg_spill_off: *collections.Vec<Int32>, emerg_g: *[4usize]Int32, emerg_x: *[4usize]Int32, add_val: Int32) {
+    var i = 0usize;
+    for (i < vreg_spill_off.len()) {
+        const s = vreg_spill_off.as_slice()[i];
+        if (s != NO_SPILL_OFF) { _ = vreg_spill_off.set(index: i, value: s + add_val); }
+        i++;
+    }
+    i = 0usize;
+    for (i < 4usize) {
+        if (emerg_g.*[i] != NO_SPILL_OFF) { emerg_g.*[i] += add_val; }
+        i++;
+    }
+    i = 0usize;
+    for (i < 4usize) {
+        if (emerg_x.*[i] != NO_SPILL_OFF) { emerg_x.*[i] += add_val; }
+        i++;
+    }
+}
+
+function finalize_frame_layout(
+    mf: *machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    cur_frame_in: UInt64,
+    has_128_spill: Bool,
+    max_eg: USize,
+    max_ex: USize,
+    vreg_spill_off: *collections.Vec<Int32>,
+): FrameFinalLayout {
+    var cur_frame = cur_frame_in;
+    var emerg_g: [4usize]Int32 = [4usize]Int32{ NO_SPILL_OFF, NO_SPILL_OFF, NO_SPILL_OFF, NO_SPILL_OFF };
+    var emerg_x: [4usize]Int32 = [4usize]Int32{ NO_SPILL_OFF, NO_SPILL_OFF, NO_SPILL_OFF, NO_SPILL_OFF };
+    var ei = 0usize;
+    for (ei < max_ex && ei < 4usize) {
+        cur_frame = (cur_frame + 31u64) & (0xffffffffffffffffu64 ^ 15u64);
+        emerg_x[ei] = 0i32 - Int32.truncate(value: cur_frame);
+        ei++;
+    }
+    ei = 0usize;
+    for (ei < max_eg && ei < 4usize) {
+        cur_frame = (cur_frame + 15u64) & (0xffffffffffffffffu64 ^ 7u64);
+        emerg_g[ei] = 0i32 - Int32.truncate(value: cur_frame);
+        ei++;
+    }
+
+    var saved_count = 0u64;
+    var sr: UInt8 = 0u8;
+    for (sr < 16u8) {
+        if ((mf.callee_saved_mask & (1u16 << UInt16(value: sr))) != 0u16) { saved_count++; }
+        sr++;
+    }
+
+    if (lv.omit_fp) {
+        var f_bytes = 0u64;
+        var sp_top = 0u64;
+        const need_16_top = mf.slot_offsets.len() > 0usize || has_128_spill || max_ex > 0usize;
+        if (cur_frame == 0u64 && !mf.has_calls && !mf.needs_canary) {
+            f_bytes = 0u64;
+            sp_top = 0u64;
+        } else if ((saved_count & 1u64) != 0u64) {
+            f_bytes = (cur_frame + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+            sp_top = f_bytes;
+        } else if (!need_16_top && cur_frame <= 8u64 && !mf.needs_canary) {
+            f_bytes = 8u64;
+            sp_top = 8u64;
+        } else {
+            sp_top = (cur_frame + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+            f_bytes = sp_top + 8u64;
+        }
+        mf.frame_size = f_bytes;
+        mf.sp_frame_top = sp_top;
+        shift_spill_offsets(vreg_spill_off: vreg_spill_off, emerg_g: &emerg_g, emerg_x: &emerg_x, add_val: Int32.truncate(value: sp_top));
+        return FrameFinalLayout(
+            spill_base: machir.REG_RSP, saved_shift: 0i32, saved_count: saved_count,
+            dynamic_align: false, emerg_gpr_off: emerg_g, emerg_xmm_off: emerg_x,
+        );
+    }
+
+    const dynamic_align = mf.max_stack_align > 16u64;
+    if (dynamic_align) {
+        const al = mf.max_stack_align;
+        mf.frame_size = (cur_frame + al - 1u64) & (0xffffffffffffffffu64 ^ (al - 1u64));
+        shift_spill_offsets(vreg_spill_off: vreg_spill_off, emerg_g: &emerg_g, emerg_x: &emerg_x, add_val: Int32.truncate(value: mf.frame_size));
+        const sb = if (mf.use_rbx_frame_base) { machir.REG_RBX } else { machir.REG_RSP };
+        return FrameFinalLayout(
+            spill_base: sb, saved_shift: 0i32, saved_count: saved_count,
+            dynamic_align: true, emerg_gpr_off: emerg_g, emerg_xmm_off: emerg_x,
+        );
+    }
+
+    const saved_shift_u64 = ((saved_count * 8u64) + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+    const saved_shift = Int32.truncate(value: saved_shift_u64);
+    if (saved_shift > 0i32) {
+        shift_spill_offsets(vreg_spill_off: vreg_spill_off, emerg_g: &emerg_g, emerg_x: &emerg_x, add_val: 0i32 - saved_shift);
+    }
+    mf.frame_size = (cur_frame + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
+    return FrameFinalLayout(
+        spill_base: machir.REG_RBP, saved_shift: saved_shift, saved_count: saved_count,
+        dynamic_align: false, emerg_gpr_off: emerg_g, emerg_xmm_off: emerg_x,
+    );
+}
+
+type RewriteCtx struct {
+    nb: USize
+    omit_fp: Bool
+    use_rbx_frame_base: Bool
+    callee_saved_mask: UInt16
+    vreg_is_fp: []const Bool
+    bb_start: []const Int32
+    bb_end: []const Int32
+    ivs: []const liveness.LiveInterval
+    ranges_pool: []const liveness.LiveRange
+    remats: []const liveness.RematKind
+    bb_live_in_off: []const USize
+    bb_live_in_vregs: []const UInt32
+    child_off: []const USize
+    child_list: []const UInt32
+    vreg_spill_off: []const Int32
+    is_128: []const Bool
+    is_256: []const Bool
+    gpr_live_at: []const UInt16
+    xmm_live_at: []const UInt16
+    frame_size: UInt64
+    sp_frame_top: UInt64
+    saved_count: UInt64
+    saved_shift: Int32
+    dynamic_align: Bool
+    spill_base: UInt8
+    emerg_gpr_off: [4usize]Int32
+    emerg_xmm_off: [4usize]Int32
+}
+
+implement RewriteCtx {
+    function reg_at(self: *const Self, v: UInt32, pos: Int32): UInt8 {
+        if (machir.is_phys(v: v)) { return machir.phys_of(v: v); }
+        return assigned_reg_for_vreg_at(
+            vreg: v, pos: pos, child_off: self.child_off, child_list: self.child_list,
+            ivs: self.ivs, ranges_pool: self.ranges_pool,
+        );
+    }
+
+    function is_fp_vreg(self: *const Self, v: UInt32): Bool {
+        if (machir.is_phys_xmm(v: v)) { return true; }
+        if (machir.is_phys(v: v)) { return false; }
+        const idx = USize(value: v);
+        return idx < len(value: self.vreg_is_fp) && self.vreg_is_fp[idx];
+    }
+
+    function spill_of(self: *const Self, v: UInt32): Int32 {
+        if (machir.is_phys(v: v) || USize(value: v) >= len(value: self.vreg_spill_off)) { return NO_SPILL_OFF; }
+        return self.vreg_spill_off[USize(value: v)];
+    }
+
+    function has_spill(self: *const Self, v: UInt32): Bool {
+        return self.spill_of(v: v) != NO_SPILL_OFF;
+    }
+
+    function is_remat(self: *const Self, v: UInt32): Bool {
+        if (machir.is_phys(v: v)) { return false; }
+        const vi = USize(value: v);
+        return vi < len(value: self.remats) && !(self.remats[vi] is .None);
+    }
+
+    function is_v128(self: *const Self, v: UInt32): Bool {
+        return !machir.is_phys(v: v) && USize(value: v) < len(value: self.is_128) && self.is_128[USize(value: v)];
+    }
+
+    function is_v256(self: *const Self, v: UInt32): Bool {
+        return !machir.is_phys(v: v) && USize(value: v) < len(value: self.is_256) && self.is_256[USize(value: v)];
+    }
+
+    function resolve_stack_slot(self: *const Self, off: Int32): (UInt32, Int32) {
+        if (self.omit_fp) {
+            const rsp = machir.phys_vreg(reg: machir.REG_RSP);
+            if (off >= 0i32) {
+                const caller_disp = Int32.truncate(value: self.frame_size + self.saved_count * 8u64) + (off - 8i32);
+                return (rsp, caller_disp);
+            }
+            return (rsp, Int32.truncate(value: self.sp_frame_top) + off);
+        }
+        if (off >= 0i32) {
+            return (machir.phys_vreg(reg: machir.REG_RBP), off);
+        }
+        if (self.dynamic_align) {
+            return (machir.phys_vreg(reg: self.spill_base), Int32.truncate(value: self.frame_size) + off);
+        }
+        return (machir.phys_vreg(reg: machir.REG_RBP), off - self.saved_shift);
+    }
+}
+
+function emit_remat_to_reg(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    dst_reg: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const rk = ctx.remats[USize(value: v)];
+    switch (rk) {
+        case .ConstImm(imm: imm, size: sz): {
+            _ = out.push(alloc: alloc, value: .MovImm(dst: machir.phys_vreg(reg: dst_reg), imm: imm, size: sz))?;
+        }
+        case .StackLea(rbp_off: off): {
+            const (sbase, disp) = ctx.resolve_stack_slot(off: off);
+            _ = out.push(alloc: alloc, value: .LeaMem(dst: machir.phys_vreg(reg: dst_reg), base: sbase, disp: disp))?;
+        }
+        case .RipSym(sym: sym): {
+            _ = out.push(alloc: alloc, value: .LeaRipSym(dst: machir.phys_vreg(reg: dst_reg), sym: sym))?;
+        }
+        case .FloatZero: {
+            const px = machir.phys_xmm_vreg(xmm: dst_reg);
+            _ = out.push(alloc: alloc, value: .XmmXorRR(dst: px, src: px))?;
+        }
+        case .AvxZero: {
+            const px = machir.phys_xmm_vreg(xmm: dst_reg);
+            _ = out.push(alloc: alloc, value: .VpxorYmm(dst: px, src1: px, src2: px))?;
+        }
+        case .None: {}
+    }
+    return .Ok(());
+}
+
+function emit_xmm_spill_load(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    dst_xmm: UInt8,
+    soff: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const px = machir.phys_xmm_vreg(xmm: dst_xmm);
+    const sb = machir.phys_vreg(reg: ctx.spill_base);
+    if (ctx.is_v256(v: v)) {
+        _ = out.push(alloc: alloc, value: .VmovdquLoadYmm(dst: px, base: sb, disp: soff))?;
+    } else if (ctx.is_v128(v: v)) {
+        _ = out.push(alloc: alloc, value: .XmmLoad128(dst: px, base: sb, disp: soff))?;
+    } else {
+        _ = out.push(alloc: alloc, value: .XmmLoad(dst: px, base: sb, disp: soff, is_f32: false))?;
+    }
+    return .Ok(());
+}
+
+function emit_xmm_spill_store(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    src_xmm: UInt8,
+    soff: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (soff == NO_SPILL_OFF) { return .Ok(()); }
+    const px = machir.phys_xmm_vreg(xmm: src_xmm);
+    const sb = machir.phys_vreg(reg: ctx.spill_base);
+    if (ctx.is_v256(v: v)) {
+        _ = out.push(alloc: alloc, value: .VmovdquStoreYmm(base: sb, disp: soff, src: px))?;
+    } else if (ctx.is_v128(v: v)) {
+        _ = out.push(alloc: alloc, value: .XmmStore128(base: sb, disp: soff, src: px))?;
+    } else {
+        _ = out.push(alloc: alloc, value: .XmmStore(base: sb, disp: soff, src: px, is_f32: false))?;
+    }
+    return .Ok(());
+}
+
+function inst_implicit_pin_masks(inst: machir.MachInst): (UInt16, UInt16) {
+    switch (inst) {
+        case .LockCmpXchg(_, _, _): { return (1u16 << UInt16(value: machir.REG_RAX), 0u16); }
+        case .ShlCL(_, _), .ShrCL(_, _), .SarCL(_, _): { return (1u16 << UInt16(value: machir.REG_RCX), 0u16); }
+        case .MulxRRR(_, _, _, _): { return (1u16 << UInt16(value: machir.REG_RDX), 0u16); }
+        case .JmpTable(_, _, _): { return ((1u16 << UInt16(value: machir.REG_R10)) | (1u16 << UInt16(value: machir.REG_R11)), 0u16); }
+        case .IDivR(_, _), .DivR(_, _), .MulR(_, _), .IMulR(_, _), .CQO: {
+            return ((1u16 << UInt16(value: machir.REG_RAX)) | (1u16 << UInt16(value: machir.REG_RDX)), 0u16);
+        }
+        case .RepMovsb, .RepMovsq: {
+            return ((1u16 << UInt16(value: machir.REG_RDI)) | (1u16 << UInt16(value: machir.REG_RSI)) | (1u16 << UInt16(value: machir.REG_RCX)), 0u16);
+        }
+        case .RepStosb, .RepStosq: {
+            return ((1u16 << UInt16(value: machir.REG_RDI)) | (1u16 << UInt16(value: machir.REG_RAX)) | (1u16 << UInt16(value: machir.REG_RCX)), 0u16);
+        }
+        case .XmmConvIntToFloat(dst: _, src: _, is_f32: _, signed: sgn): {
+            if (!sgn) { return ((1u16 << UInt16(value: machir.REG_R10)) | (1u16 << UInt16(value: machir.REG_R11)), 0u16); }
+            return (0u16, 0u16);
+        }
+        case .XmmConvFloatToInt(dst: _, src: _, is_f32: _, signed: sgn): {
+            if (!sgn) { return ((1u16 << UInt16(value: machir.REG_R10)) | (1u16 << UInt16(value: machir.REG_R11)), (1u16 << 14u16) | (1u16 << 15u16)); }
+            return (0u16, 0u16);
+        }
+        case .FpuBinOp(_, _, _, _, _), .FpuCmp(_, _, _, _, _): { return (0u16, 3u16); }
+        case .FpuConv(_, _, _): { return (3u16, 3u16); }
+        case .TailJmpReg(_, _): { return (1u16 << UInt16(value: machir.REG_R11), 0u16); }
+        default: { return (0u16, 0u16); }
+    }
+}
+
+function pin_vreg_at(ctx: *const RewriteCtx, v: UInt32, p: Int32, gm: *UInt16, xm: *UInt16) {
+    if (v == liveness.NO_VREG) { return; }
+    const r = ctx.reg_at(v: v, pos: p);
+    if (r >= 16u8) { return; }
+    if (ctx.is_fp_vreg(v: v)) {
+        xm.* = xm.* | (1u16 << UInt16(value: r));
+    } else {
+        gm.* = gm.* | (1u16 << UInt16(value: r));
+    }
+}
+
+type TempScope struct {
+    gpr_live: UInt16
+    xmm_live: UInt16
+    gpr_pin: UInt16
+    xmm_pin: UInt16
+    saved_gpr_cnt: USize
+    saved_gprs: [4usize]UInt8
+    saved_xmm_cnt: USize
+    saved_xmms: [4usize]UInt8
+}
+
+function init_temp_scope(ctx: *const RewriteCtx, inst: machir.MachInst, pos: Int32): TempScope {
+    const k = USize(value: UInt32.bit_cast(value: pos / 2i32));
+    const (imp_g, imp_x) = inst_implicit_pin_masks(inst: inst);
+    var gp: UInt16 = (1u16 << UInt16(value: machir.REG_RSP)) | (1u16 << UInt16(value: ctx.spill_base)) | imp_g;
+    if (!ctx.omit_fp) { gp = gp | (1u16 << UInt16(value: machir.REG_RBP)); }
+    if (ctx.use_rbx_frame_base) { gp = gp | (1u16 << UInt16(value: machir.REG_RBX)); }
+    var xp: UInt16 = imp_x;
+    const ops = liveness.inst_vreg_operands(inst: inst);
+    pin_vreg_at(ctx: ctx, v: ops.u0, p: pos, gm: &gp, xm: &xp);
+    pin_vreg_at(ctx: ctx, v: ops.u1, p: pos, gm: &gp, xm: &xp);
+    pin_vreg_at(ctx: ctx, v: ops.u2, p: pos, gm: &gp, xm: &xp);
+    pin_vreg_at(ctx: ctx, v: ops.d0, p: pos + 1i32, gm: &gp, xm: &xp);
+    return TempScope(
+        gpr_live: ctx.gpr_live_at[k] | gp,
+        xmm_live: ctx.xmm_live_at[k] | xp,
+        gpr_pin: gp,
+        xmm_pin: xp,
+        saved_gpr_cnt: 0usize,
+        saved_gprs: [4usize]UInt8{ machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE },
+        saved_xmm_cnt: 0usize,
+        saved_xmms: [4usize]UInt8{ machir.REG_NONE, machir.REG_NONE, machir.REG_NONE, machir.REG_NONE },
+    );
+}
+
+function acquire_temp_gpr(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<UInt8, mem.AllocError> {
+    const free_r = pick_free_temp_gpr(live_mask: ts.gpr_live, callee_saved_mask: ctx.callee_saved_mask, omit_fp: ctx.omit_fp);
+    if (free_r != machir.REG_NONE) {
+        const bit = 1u16 << UInt16(value: free_r);
+        ts.gpr_live = ts.gpr_live | bit;
+        ts.gpr_pin = ts.gpr_pin | bit;
+        return .Ok(free_r);
+    }
+    var i = 0usize;
+    for (i < 15usize) {
+        const cand = TEMP_GPR_ORDER[i];
+        const bit = 1u16 << UInt16(value: cand);
+        if ((ts.gpr_pin & bit) == 0u16) {
+            ts.gpr_pin = ts.gpr_pin | bit;
+            const slot = ts.saved_gpr_cnt;
+            ts.saved_gprs[slot] = cand;
+            ts.saved_gpr_cnt = slot + 1usize;
+            _ = out.push(alloc: alloc, value: .MovStore(
+                base: machir.phys_vreg(reg: ctx.spill_base),
+                disp: ctx.emerg_gpr_off[slot],
+                src: machir.phys_vreg(reg: cand),
+                size: 8u8,
+            ))?;
+            return .Ok(cand);
+        }
+        i++;
+    }
+    return .Ok(machir.REG_R10);
+}
+
+function acquire_temp_xmm(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<UInt8, mem.AllocError> {
+    const free_x = pick_free_temp_xmm(live_mask: ts.xmm_live);
+    if (free_x != machir.REG_NONE) {
+        const bit = 1u16 << UInt16(value: free_x);
+        ts.xmm_live = ts.xmm_live | bit;
+        ts.xmm_pin = ts.xmm_pin | bit;
+        return .Ok(free_x);
+    }
+    var i = 0usize;
+    for (i < 16usize) {
+        const cand = TEMP_XMM_ORDER[i];
+        const bit = 1u16 << UInt16(value: cand);
+        if ((ts.xmm_pin & bit) == 0u16) {
+            ts.xmm_pin = ts.xmm_pin | bit;
+            const slot = ts.saved_xmm_cnt;
+            ts.saved_xmms[slot] = cand;
+            ts.saved_xmm_cnt = slot + 1usize;
+            _ = out.push(alloc: alloc, value: .XmmStore128(
+                base: machir.phys_vreg(reg: ctx.spill_base),
+                disp: ctx.emerg_xmm_off[slot],
+                src: machir.phys_xmm_vreg(xmm: cand),
+            ))?;
+            return .Ok(cand);
+        }
+        i++;
+    }
+    return .Ok(14u8);
+}
+
+function flush_temp_scope(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *const TempScope,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const sb = machir.phys_vreg(reg: ctx.spill_base);
+    var i = ts.saved_gpr_cnt;
+    for (i > 0usize) {
+        i--;
+        _ = out.push(alloc: alloc, value: .MovLoad(dst: machir.phys_vreg(reg: ts.saved_gprs[i]), base: sb, disp: ctx.emerg_gpr_off[i], size: 8u8))?;
+    }
+    i = ts.saved_xmm_cnt;
+    for (i > 0usize) {
+        i--;
+        _ = out.push(alloc: alloc, value: .XmmLoad128(dst: machir.phys_xmm_vreg(xmm: ts.saved_xmms[i]), base: sb, disp: ctx.emerg_xmm_off[i]))?;
+    }
+    return .Ok(());
+}
+
+function load_gpr_op(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    v: UInt32,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<UInt32, mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok(v); }
+    const r = ctx.reg_at(v: v, pos: pos);
+    if (r != machir.REG_NONE) { return .Ok(machir.phys_vreg(reg: r)); }
+    const tr = acquire_temp_gpr(alloc: alloc, ctx: ctx, ts: ts, out: out)?;
+    if (ctx.is_remat(v: v)) {
+        emit_remat_to_reg(alloc: alloc, ctx: ctx, v: v, dst_reg: tr, out: out)?;
+    } else {
+        _ = out.push(alloc: alloc, value: .MovLoad(dst: machir.phys_vreg(reg: tr), base: machir.phys_vreg(reg: ctx.spill_base), disp: ctx.spill_of(v: v), size: 8u8))?;
+    }
+    return .Ok(machir.phys_vreg(reg: tr));
+}
+
+function load_gpr_into_reg(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    dst_reg: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (ctx.is_remat(v: v)) {
+        return emit_remat_to_reg(alloc: alloc, ctx: ctx, v: v, dst_reg: dst_reg, out: out);
+    }
+    _ = out.push(alloc: alloc, value: .MovLoad(dst: machir.phys_vreg(reg: dst_reg), base: machir.phys_vreg(reg: ctx.spill_base), disp: ctx.spill_of(v: v), size: 8u8))?;
+    return .Ok(());
+}
+
+function prepare_dst_gpr(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    v: UInt32,
+    dpos: Int32,
+    reuse_temp: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<(UInt32, Bool), mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok((v, false)); }
+    const r = ctx.reg_at(v: v, pos: dpos);
+    if (r != machir.REG_NONE) { return .Ok((machir.phys_vreg(reg: r), false)); }
+    if (reuse_temp != machir.REG_NONE) { return .Ok((machir.phys_vreg(reg: reuse_temp), true)); }
+    const tr = acquire_temp_gpr(alloc: alloc, ctx: ctx, ts: ts, out: out)?;
+    return .Ok((machir.phys_vreg(reg: tr), true));
+}
+
+function finish_dst_gpr(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    pd: UInt32,
+    need_store: Bool,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (need_store && ctx.has_spill(v: v)) {
+        _ = out.push(alloc: alloc, value: .MovStore(base: machir.phys_vreg(reg: ctx.spill_base), disp: ctx.spill_of(v: v), src: pd, size: 8u8))?;
+    }
+    return .Ok(());
+}
+
+function prepare_rmw_gpr(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    v: UInt32,
+    pos: Int32,
+    avoid_reg: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<(UInt32, UInt8), mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok((v, machir.phys_of(v: v))); }
+    const r_in = ctx.reg_at(v: v, pos: pos);
+    const r_out = ctx.reg_at(v: v, pos: pos + 1i32);
+    if (r_in != machir.REG_NONE) {
+        return .Ok((machir.phys_vreg(reg: r_in), r_out));
+    }
+    if (r_out != machir.REG_NONE && r_out != avoid_reg) {
+        load_gpr_into_reg(alloc: alloc, ctx: ctx, v: v, dst_reg: r_out, out: out)?;
+        return .Ok((machir.phys_vreg(reg: r_out), r_out));
+    }
+    const tr = acquire_temp_gpr(alloc: alloc, ctx: ctx, ts: ts, out: out)?;
+    load_gpr_into_reg(alloc: alloc, ctx: ctx, v: v, dst_reg: tr, out: out)?;
+    return .Ok((machir.phys_vreg(reg: tr), r_out));
+}
+
+function finish_rmw_gpr(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    work_pd: UInt32,
+    r_out: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok(()); }
+    if (r_out == machir.REG_NONE) {
+        if (ctx.has_spill(v: v)) {
+            _ = out.push(alloc: alloc, value: .MovStore(base: machir.phys_vreg(reg: ctx.spill_base), disp: ctx.spill_of(v: v), src: work_pd, size: 8u8))?;
+        }
+    } else if (machir.phys_of(v: work_pd) != r_out) {
+        _ = out.push(alloc: alloc, value: .MovRR(dst: machir.phys_vreg(reg: r_out), src: work_pd, size: 8u8))?;
+    }
+    return .Ok(());
+}
+
+function load_xmm_op(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    v: UInt32,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<UInt32, mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok(v); }
+    const r = ctx.reg_at(v: v, pos: pos);
+    if (r != machir.REG_NONE) { return .Ok(machir.phys_xmm_vreg(xmm: r)); }
+    const tx = acquire_temp_xmm(alloc: alloc, ctx: ctx, ts: ts, out: out)?;
+    if (ctx.is_remat(v: v)) {
+        emit_remat_to_reg(alloc: alloc, ctx: ctx, v: v, dst_reg: tx, out: out)?;
+    } else {
+        emit_xmm_spill_load(alloc: alloc, ctx: ctx, v: v, dst_xmm: tx, soff: ctx.spill_of(v: v), out: out)?;
+    }
+    return .Ok(machir.phys_xmm_vreg(xmm: tx));
+}
+
+function prepare_dst_xmm(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    v: UInt32,
+    dpos: Int32,
+    reuse_temp: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<(UInt32, Bool), mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok((v, false)); }
+    const r = ctx.reg_at(v: v, pos: dpos);
+    if (r != machir.REG_NONE) { return .Ok((machir.phys_xmm_vreg(xmm: r), false)); }
+    if (reuse_temp != machir.REG_NONE) { return .Ok((machir.phys_xmm_vreg(xmm: reuse_temp), true)); }
+    const tx = acquire_temp_xmm(alloc: alloc, ctx: ctx, ts: ts, out: out)?;
+    return .Ok((machir.phys_xmm_vreg(xmm: tx), true));
+}
+
+function finish_dst_xmm(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    pd: UInt32,
+    need_store: Bool,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (need_store && ctx.has_spill(v: v)) {
+        return emit_xmm_spill_store(alloc: alloc, ctx: ctx, v: v, src_xmm: machir.phys_of(v: pd), soff: ctx.spill_of(v: v), out: out);
+    }
+    return .Ok(());
+}
+
+function prepare_rmw_xmm(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    v: UInt32,
+    pos: Int32,
+    avoid_xmm: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<(UInt32, UInt8), mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok((v, machir.phys_of(v: v))); }
+    const r_in = ctx.reg_at(v: v, pos: pos);
+    const r_out = ctx.reg_at(v: v, pos: pos + 1i32);
+    if (r_in != machir.REG_NONE) {
+        return .Ok((machir.phys_xmm_vreg(xmm: r_in), r_out));
+    }
+    const target_x = if (r_out != machir.REG_NONE && r_out != avoid_xmm) {
+        r_out
+    } else {
+        acquire_temp_xmm(alloc: alloc, ctx: ctx, ts: ts, out: out)?
+    };
+    if (ctx.is_remat(v: v)) {
+        emit_remat_to_reg(alloc: alloc, ctx: ctx, v: v, dst_reg: target_x, out: out)?;
+    } else {
+        emit_xmm_spill_load(alloc: alloc, ctx: ctx, v: v, dst_xmm: target_x, soff: ctx.spill_of(v: v), out: out)?;
+    }
+    return .Ok((machir.phys_xmm_vreg(xmm: target_x), r_out));
+}
+
+function finish_rmw_xmm(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    v: UInt32,
+    work_pd: UInt32,
+    r_out: UInt8,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (machir.is_phys(v: v)) { return .Ok(()); }
+    if (r_out == machir.REG_NONE) {
+        if (ctx.has_spill(v: v)) {
+            return emit_xmm_spill_store(alloc: alloc, ctx: ctx, v: v, src_xmm: machir.phys_of(v: work_pd), soff: ctx.spill_of(v: v), out: out);
+        }
+    } else if (machir.phys_of(v: work_pd) != r_out) {
+        _ = out.push(alloc: alloc, value: .XmmMovRR(dst: machir.phys_xmm_vreg(xmm: r_out), src: work_pd))?;
+    }
+    return .Ok(());
+}
+
+function make_alu_rr(op_kind: UInt8, pd: UInt32, ps: UInt32, sz: UInt8): machir.MachInst {
+    if (op_kind == 0u8) { return .AddRR(dst: pd, src: ps, size: sz); }
+    if (op_kind == 1u8) { return .SubRR(dst: pd, src: ps, size: sz); }
+    if (op_kind == 2u8) { return .IMulRR(dst: pd, src: ps, size: sz); }
+    if (op_kind == 3u8) { return .AndRR(dst: pd, src: ps, size: sz); }
+    if (op_kind == 4u8) { return .OrRR(dst: pd, src: ps, size: sz); }
+    return .XorRR(dst: pd, src: ps, size: sz);
+}
+
+function make_alu_rm(op_kind: UInt8, pd: UInt32, sbase: UInt32, soff: Int32, sz: UInt8): machir.MachInst {
+    if (op_kind == 0u8) { return .AddRM(dst: pd, base: sbase, disp: soff, size: sz); }
+    if (op_kind == 1u8) { return .SubRM(dst: pd, base: sbase, disp: soff, size: sz); }
+    if (op_kind == 2u8) { return .IMulRM(dst: pd, base: sbase, disp: soff, size: sz); }
+    if (op_kind == 3u8) { return .AndRM(dst: pd, base: sbase, disp: soff, size: sz); }
+    if (op_kind == 4u8) { return .OrRM(dst: pd, base: sbase, disp: soff, size: sz); }
+    return .XorRM(dst: pd, base: sbase, disp: soff, size: sz);
+}
+
+function rewrite_alu_binop(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    op_kind: UInt8,
+    d: UInt32,
+    s: UInt32,
+    sz: UInt8,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const sr = ctx.reg_at(v: s, pos: pos);
+    if (sr == machir.REG_NONE && !ctx.is_remat(v: s) && ctx.has_spill(v: s) && (op_kind != 2u8 || sz >= 2u8)) {
+        const (pd, r_out) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+        _ = out.push(alloc: alloc, value: make_alu_rm(op_kind: op_kind, pd: pd, sbase: machir.phys_vreg(reg: ctx.spill_base), soff: ctx.spill_of(v: s), sz: sz))?;
+        return finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: r_out, out: out);
+    }
+    const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+    const (pd, r_out) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.phys_of(v: ps), out: out)?;
+    _ = out.push(alloc: alloc, value: make_alu_rr(op_kind: op_kind, pd: pd, ps: ps, sz: sz))?;
+    return finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: r_out, out: out);
+}
+
+function rewrite_cmp_or_test(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    is_test: Bool,
+    l: UInt32,
+    r: UInt32,
+    sz: UInt8,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (!is_test) {
+        const lr = ctx.reg_at(v: l, pos: pos);
+        const rr = ctx.reg_at(v: r, pos: pos);
+        const sb = machir.phys_vreg(reg: ctx.spill_base);
+        if (lr != machir.REG_NONE && rr == machir.REG_NONE && !ctx.is_remat(v: r) && ctx.has_spill(v: r)) {
+            _ = out.push(alloc: alloc, value: .CmpRM(lhs: machir.phys_vreg(reg: lr), base: sb, disp: ctx.spill_of(v: r), size: sz))?;
+            return .Ok(());
+        }
+        if (lr == machir.REG_NONE && !ctx.is_remat(v: l) && ctx.has_spill(v: l) && (rr != machir.REG_NONE || ctx.is_remat(v: r))) {
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .CmpMR(base: sb, disp: ctx.spill_of(v: l), rhs: pr, size: sz))?;
+            return .Ok(());
+        }
+    }
+    const pl = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: l, pos: pos, out: out)?;
+    const pr = if (r == l) { pl } else { load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)? };
+    const mi: machir.MachInst = if (is_test) { .TestRR(lhs: pl, rhs: pr, size: sz) } else { .CmpRR(lhs: pl, rhs: pr, size: sz) };
+    _ = out.push(alloc: alloc, value: mi)?;
+    return .Ok(());
+}
+
+function rewrite_mov_rr(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    d: UInt32,
+    s: UInt32,
+    sz: UInt8,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const dpos = pos + 1i32;
+    const dr = ctx.reg_at(v: d, pos: dpos);
+    const sr = ctx.reg_at(v: s, pos: pos);
+    const sb = machir.phys_vreg(reg: ctx.spill_base);
+    if (dr != machir.REG_NONE && sr != machir.REG_NONE) {
+        if (dr != sr || sz == 4u8) {
+            _ = out.push(alloc: alloc, value: .MovRR(dst: machir.phys_vreg(reg: dr), src: machir.phys_vreg(reg: sr), size: sz))?;
+        }
+        return .Ok(());
+    }
+    if (dr != machir.REG_NONE && sr == machir.REG_NONE) {
+        if (ctx.is_remat(v: s) && sz == 8u8) {
+            return emit_remat_to_reg(alloc: alloc, ctx: ctx, v: s, dst_reg: dr, out: out);
+        }
+        if (!ctx.is_remat(v: s) && ctx.has_spill(v: s)) {
+            _ = out.push(alloc: alloc, value: .MovLoad(dst: machir.phys_vreg(reg: dr), base: sb, disp: ctx.spill_of(v: s), size: sz))?;
+            return .Ok(());
+        }
+    }
+    if (dr == machir.REG_NONE && sr != machir.REG_NONE && sz == 8u8) {
+        if (ctx.has_spill(v: d)) {
+            _ = out.push(alloc: alloc, value: .MovStore(base: sb, disp: ctx.spill_of(v: d), src: machir.phys_vreg(reg: sr), size: 8u8))?;
+        }
+        return .Ok(());
+    }
+    if (dr == machir.REG_NONE && !ctx.has_spill(v: d)) { return .Ok(()); }
+    const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+    const reuse = if (!machir.is_phys(v: s) && sr == machir.REG_NONE) { machir.phys_of(v: ps) } else { machir.REG_NONE };
+    const (pd, need_st) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse, out: out)?;
+    if (pd != ps || sz == 4u8) {
+        _ = out.push(alloc: alloc, value: .MovRR(dst: pd, src: ps, size: sz))?;
+    }
+    return finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: need_st, out: out);
+}
+
+function reuse_if_spilled_gpr(ctx: *const RewriteCtx, v: UInt32, pos: Int32, loaded: UInt32): UInt8 {
+    if (!machir.is_phys(v: v) && ctx.reg_at(v: v, pos: pos) == machir.REG_NONE) {
+        return machir.phys_of(v: loaded);
+    }
+    return machir.REG_NONE;
+}
+
+function reuse_two_spilled_gpr(ctx: *const RewriteCtx, v0: UInt32, p0: UInt32, v1: UInt32, p1: UInt32, pos: Int32): UInt8 {
+    const r0 = reuse_if_spilled_gpr(ctx: ctx, v: v0, pos: pos, loaded: p0);
+    if (r0 != machir.REG_NONE) { return r0; }
+    return reuse_if_spilled_gpr(ctx: ctx, v: v1, pos: pos, loaded: p1);
+}
+
+function is_dead_remat_def(ctx: *const RewriteCtx, d: UInt32, dpos: Int32): Bool {
+    return !machir.is_phys(v: d) && ctx.reg_at(v: d, pos: dpos) == machir.REG_NONE && !ctx.has_spill(v: d);
+}
+
+function rewrite_mem_and_addr_inst(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Bool, mem.AllocError> {
+    const dpos = pos + 1i32;
+    switch (inst) {
+        case .MovRR(dst: d, src: s, size: sz): { rewrite_mov_rr(alloc: alloc, ctx: ctx, ts: ts, d: d, s: s, sz: sz, pos: pos, out: out)?; }
+        case .MovImm(dst: d, imm: imm, size: sz): {
+            if (is_dead_remat_def(ctx: ctx, d: d, dpos: dpos)) { return .Ok(true); }
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovImm(dst: pd, imm: imm, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .LeaStack(dst: d, rbp_off: off): {
+            if (is_dead_remat_def(ctx: ctx, d: d, dpos: dpos)) { return .Ok(true); }
+            const (sbase, eff_off) = ctx.resolve_stack_slot(off: off);
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .LeaMem(dst: pd, base: sbase, disp: eff_off))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .LeaRipSym(dst: d, sym: sym): {
+            if (is_dead_remat_def(ctx: ctx, d: d, dpos: dpos)) { return .Ok(true); }
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .LeaRipSym(dst: pd, sym: sym))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .LeaMem(dst: d, base: b, disp: disp): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: b, pos: pos, loaded: pb), out: out)?;
+            _ = out.push(alloc: alloc, value: .LeaMem(dst: pd, base: pb, disp: disp))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovLoadStack(dst: d, rbp_off: off, size: sz): {
+            const (sbase, eff_off) = ctx.resolve_stack_slot(off: off);
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovLoad(dst: pd, base: sbase, disp: eff_off, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovStoreStack(rbp_off: off, src: s, size: sz): {
+            const (sbase, eff_off) = ctx.resolve_stack_slot(off: off);
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovStore(base: sbase, disp: eff_off, src: ps, size: sz))?;
+        }
+        case .MovLoad(dst: d, base: b, disp: disp, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: b, pos: pos, loaded: pb), out: out)?;
+            _ = out.push(alloc: alloc, value: .MovLoad(dst: pd, base: pb, disp: disp, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovLoadIdx(dst: d, base: b, idx: ix, scale: sc, disp: disp, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const pix = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: ix, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_two_spilled_gpr(ctx: ctx, v0: b, p0: pb, v1: ix, p1: pix, pos: pos), out: out)?;
+            _ = out.push(alloc: alloc, value: .MovLoadIdx(dst: pd, base: pb, idx: pix, scale: sc, disp: disp, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .LeaIdx(dst: d, base: b, idx: ix, scale: sc, disp: disp, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const pix = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: ix, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_two_spilled_gpr(ctx: ctx, v0: b, p0: pb, v1: ix, p1: pix, pos: pos), out: out)?;
+            _ = out.push(alloc: alloc, value: .LeaIdx(dst: pd, base: pb, idx: pix, scale: sc, disp: disp, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovStore(base: b, disp: disp, src: s, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovStore(base: pb, disp: disp, src: ps, size: sz))?;
+        }
+        case .MovStoreIdx(base: b, idx: ix, scale: sc, disp: disp, src: s, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const pix = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: ix, pos: pos, out: out)?;
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovStoreIdx(base: pb, idx: pix, scale: sc, disp: disp, src: ps, size: sz))?;
+        }
+        default: { return .Ok(false); }
+    }
+    return .Ok(true);
+}
+
+function rewrite_gpr_alu_inst(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Bool, mem.AllocError> {
+    const dpos = pos + 1i32;
+    switch (inst) {
+        case .AddRR(dst: d, src: s, size: sz): { rewrite_alu_binop(alloc: alloc, ctx: ctx, ts: ts, op_kind: 0u8, d: d, s: s, sz: sz, pos: pos, out: out)?; }
+        case .SubRR(dst: d, src: s, size: sz): { rewrite_alu_binop(alloc: alloc, ctx: ctx, ts: ts, op_kind: 1u8, d: d, s: s, sz: sz, pos: pos, out: out)?; }
+        case .IMulRR(dst: d, src: s, size: sz): { rewrite_alu_binop(alloc: alloc, ctx: ctx, ts: ts, op_kind: 2u8, d: d, s: s, sz: sz, pos: pos, out: out)?; }
+        case .AndRR(dst: d, src: s, size: sz): { rewrite_alu_binop(alloc: alloc, ctx: ctx, ts: ts, op_kind: 3u8, d: d, s: s, sz: sz, pos: pos, out: out)?; }
+        case .OrRR(dst: d, src: s, size: sz): { rewrite_alu_binop(alloc: alloc, ctx: ctx, ts: ts, op_kind: 4u8, d: d, s: s, sz: sz, pos: pos, out: out)?; }
+        case .XorRR(dst: d, src: s, size: sz): { rewrite_alu_binop(alloc: alloc, ctx: ctx, ts: ts, op_kind: 5u8, d: d, s: s, sz: sz, pos: pos, out: out)?; }
+        case .IMulImm(dst: d, src: s, imm: imm, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .IMulImm(dst: pd, src: ps, imm: imm, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .CmovCC(cc: cc, dst: d, src: s, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, r_out) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.phys_of(v: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .CmovCC(cc: cc, dst: pd, src: ps, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: r_out, out: out)?;
+        }
+        case .CmpRR(lhs: l, rhs: r, size: sz): { rewrite_cmp_or_test(alloc: alloc, ctx: ctx, ts: ts, is_test: false, l: l, r: r, sz: sz, pos: pos, out: out)?; }
+        case .TestRR(lhs: l, rhs: r, size: sz): { rewrite_cmp_or_test(alloc: alloc, ctx: ctx, ts: ts, is_test: true, l: l, r: r, sz: sz, pos: pos, out: out)?; }
+        case .CmpImm(lhs: l, imm: imm, size: sz): {
+            if (ctx.reg_at(v: l, pos: pos) == machir.REG_NONE && !ctx.is_remat(v: l) && ctx.has_spill(v: l)) {
+                _ = out.push(alloc: alloc, value: .CmpMemImm(base: machir.phys_vreg(reg: ctx.spill_base), disp: ctx.spill_of(v: l), imm: imm, size: sz))?;
+            } else {
+                const pl = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: l, pos: pos, out: out)?;
+                _ = out.push(alloc: alloc, value: .CmpImm(lhs: pl, imm: imm, size: sz))?;
+            }
+        }
+        case .SetCC(cc: cc, dst: d): {
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .SetCC(cc: cc, dst: pd))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovZX(dst: d, src: s, src_size: ssz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .MovZX(dst: pd, src: ps, src_size: ssz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovSX(dst: d, src: s, src_size: ssz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .MovSX(dst: pd, src: ps, src_size: ssz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .PopcntRR(dst: d, src: s, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .PopcntRR(dst: pd, src: ps, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .BsfRR(dst: d, src: s, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .BsfRR(dst: pd, src: ps, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .BsrRR(dst: d, src: s, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .BsrRR(dst: pd, src: ps, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        default: { return .Ok(false); }
+    }
+    return .Ok(true);
+}
+
+function rewrite_unary_rmw_gpr(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Bool, mem.AllocError> {
+    switch (inst) {
+        case .NegR(dst: d, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .NegR(dst: pd, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .NotR(dst: d, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .NotR(dst: pd, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .BswapR(dst: d, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .BswapR(dst: pd, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .ShlCL(dst: d, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_RCX, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShlCL(dst: pd, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .ShrCL(dst: d, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_RCX, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShrCL(dst: pd, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .SarCL(dst: d, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_RCX, out: out)?;
+            _ = out.push(alloc: alloc, value: .SarCL(dst: pd, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .AddImm(dst: d, imm: imm, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .AddImm(dst: pd, imm: imm, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .SubImm(dst: d, imm: imm, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .SubImm(dst: pd, imm: imm, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .AndImm(dst: d, imm: imm, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .AndImm(dst: pd, imm: imm, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .OrImm(dst: d, imm: imm, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .OrImm(dst: pd, imm: imm, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .XorImm(dst: d, imm: imm, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XorImm(dst: pd, imm: imm, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .ShlImm(dst: d, count: c, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShlImm(dst: pd, count: c, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .ShrImm(dst: d, count: c, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .ShrImm(dst: pd, count: c, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        case .SarImm(dst: d, count: c, size: sz): {
+            const (pd, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_reg: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .SarImm(dst: pd, count: c, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+        }
+        default: { return .Ok(false); }
+    }
+    return .Ok(true);
+}
+
+function rewrite_ctrl_and_atomic_inst(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Bool, mem.AllocError> {
+    const dpos = pos + 1i32;
+    switch (inst) {
+        case .IDivR(divisor: r, size: sz): {
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .IDivR(divisor: pr, size: sz))?;
+        }
+        case .DivR(divisor: r, size: sz): {
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .DivR(divisor: pr, size: sz))?;
+        }
+        case .MulR(src: r, size: sz): {
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .MulR(src: pr, size: sz))?;
+        }
+        case .IMulR(src: r, size: sz): {
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .IMulR(src: pr, size: sz))?;
+        }
+        case .CallReg(reg: r): {
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .CallReg(reg: pr))?;
+        }
+        case .TailJmpReg(reg: r, cfi_hash: ch): {
+            const p11 = machir.phys_vreg(reg: machir.REG_R11);
+            if (ctx.reg_at(v: r, pos: pos) == machir.REG_NONE) {
+                load_gpr_into_reg(alloc: alloc, ctx: ctx, v: r, dst_reg: machir.REG_R11, out: out)?;
+            } else {
+                const pr = machir.phys_vreg(reg: ctx.reg_at(v: r, pos: pos));
+                if (pr != p11) { _ = out.push(alloc: alloc, value: .MovRR(dst: p11, src: pr, size: 8u8))?; }
+            }
+            _ = out.push(alloc: alloc, value: .TailJmpReg(reg: p11, cfi_hash: ch))?;
+        }
+        case .PushVReg(src: s): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .PushR(reg: machir.phys_of(v: ps)))?;
+        }
+        case .LoadTlsTpoff(dst: d, sym: sym): {
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .LoadTlsTpoff(dst: pd, sym: sym))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .LockXadd(base: b, src: s, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (ps, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, avoid_reg: machir.phys_of(v: pb), out: out)?;
+            _ = out.push(alloc: alloc, value: .LockXadd(base: pb, src: ps, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: s, work_pd: ps, r_out: ro, out: out)?;
+        }
+        case .LockXchg(base: b, src: s, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (ps, ro) = prepare_rmw_gpr(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, avoid_reg: machir.phys_of(v: pb), out: out)?;
+            _ = out.push(alloc: alloc, value: .LockXchg(base: pb, src: ps, size: sz))?;
+            finish_rmw_gpr(alloc: alloc, ctx: ctx, v: s, work_pd: ps, r_out: ro, out: out)?;
+        }
+        case .LockCmpXchg(base: b, src: s, size: sz): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .LockCmpXchg(base: pb, src: ps, size: sz))?;
+        }
+        default: { return .Ok(false); }
+    }
+    return .Ok(true);
+}
+
+function rewrite_xmm_mov_and_mem(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Bool, mem.AllocError> {
+    const dpos = pos + 1i32;
+    switch (inst) {
+        case .XmmMovRR(dst: d, src: s): {
+            const dr = ctx.reg_at(v: d, pos: dpos);
+            const sr = ctx.reg_at(v: s, pos: pos);
+            if (dr != machir.REG_NONE && sr != machir.REG_NONE) {
+                if (dr != sr) { _ = out.push(alloc: alloc, value: .XmmMovRR(dst: machir.phys_xmm_vreg(xmm: dr), src: machir.phys_xmm_vreg(xmm: sr)))?; }
+            } else if (dr != machir.REG_NONE && sr == machir.REG_NONE) {
+                if (ctx.is_remat(v: s)) { emit_remat_to_reg(alloc: alloc, ctx: ctx, v: s, dst_reg: dr, out: out)?; }
+                else { emit_xmm_spill_load(alloc: alloc, ctx: ctx, v: s, dst_xmm: dr, soff: ctx.spill_of(v: s), out: out)?; }
+            } else if (dr == machir.REG_NONE && sr != machir.REG_NONE) {
+                emit_xmm_spill_store(alloc: alloc, ctx: ctx, v: d, src_xmm: sr, soff: ctx.spill_of(v: d), out: out)?;
+            } else if (ctx.has_spill(v: d)) {
+                const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+                emit_xmm_spill_store(alloc: alloc, ctx: ctx, v: d, src_xmm: machir.phys_of(v: ps), soff: ctx.spill_of(v: d), out: out)?;
+            }
+        }
+        case .XmmLoad(dst: d, base: b, disp: disp, is_f32: f32): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmLoad(dst: pd, base: pb, disp: disp, is_f32: f32))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .XmmLoadIdx(dst: d, base: b, idx: ix, scale: sc, disp: disp, is_f32: f32): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const pix = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: ix, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmLoadIdx(dst: pd, base: pb, idx: pix, scale: sc, disp: disp, is_f32: f32))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .XmmStore(base: b, disp: disp, src: s, is_f32: f32): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmStore(base: pb, disp: disp, src: ps, is_f32: f32))?;
+        }
+        case .XmmStoreIdx(base: b, idx: ix, scale: sc, disp: disp, src: s, is_f32: f32): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const pix = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: ix, pos: pos, out: out)?;
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmStoreIdx(base: pb, idx: pix, scale: sc, disp: disp, src: ps, is_f32: f32))?;
+        }
+        case .XmmLoad128(dst: d, base: b, disp: disp): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmLoad128(dst: pd, base: pb, disp: disp))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .XmmStore128(base: b, disp: disp, src: s): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmStore128(base: pb, disp: disp, src: ps))?;
+        }
+        case .XmmLoadStack(dst: d, rbp_off: off, is_f32: f32): {
+            const (sbase, eff_off) = ctx.resolve_stack_slot(off: off);
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmLoad(dst: pd, base: sbase, disp: eff_off, is_f32: f32))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .XmmStoreStack(rbp_off: off, src: s, is_f32: f32): {
+            const (sbase, eff_off) = ctx.resolve_stack_slot(off: off);
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmStore(base: sbase, disp: eff_off, src: ps, is_f32: f32))?;
+        }
+        default: { return .Ok(false); }
+    }
+    return .Ok(true);
+}
+
+function rewrite_xmm_binop(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    fop: UInt8,
+    d: UInt32,
+    s: UInt32,
+    f32: Bool,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (ctx.reg_at(v: s, pos: pos) == machir.REG_NONE && !ctx.is_remat(v: s) && ctx.has_spill(v: s) && !ctx.is_v128(v: s)) {
+        const (pd, ro) = prepare_rmw_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_xmm: machir.REG_NONE, out: out)?;
+        _ = out.push(alloc: alloc, value: .XmmBinOpRM(op: fop, dst: pd, base: machir.phys_vreg(reg: ctx.spill_base), disp: ctx.spill_of(v: s), is_f32: f32))?;
+        return finish_rmw_xmm(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out);
+    }
+    const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+    const (pd, ro) = prepare_rmw_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_xmm: machir.phys_of(v: ps), out: out)?;
+    _ = out.push(alloc: alloc, value: .XmmBinOp(op: fop, dst: pd, src: ps, is_f32: f32))?;
+    return finish_rmw_xmm(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out);
+}
+
+function rewrite_xmm_alu_and_fpu(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Bool, mem.AllocError> {
+    const dpos = pos + 1i32;
+    switch (inst) {
+        case .XmmXorRR(dst: d, src: s): {
+            if (d == s) {
+                if (is_dead_remat_def(ctx: ctx, d: d, dpos: dpos)) { return .Ok(true); }
+                const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+                _ = out.push(alloc: alloc, value: .XmmXorRR(dst: pd, src: pd))?;
+                finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+            } else {
+                const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+                const (pd, ro) = prepare_rmw_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, pos: pos, avoid_xmm: machir.phys_of(v: ps), out: out)?;
+                _ = out.push(alloc: alloc, value: .XmmXorRR(dst: pd, src: ps))?;
+                finish_rmw_xmm(alloc: alloc, ctx: ctx, v: d, work_pd: pd, r_out: ro, out: out)?;
+            }
+        }
+        case .XmmBinOp(op: fop, dst: d, src: s, is_f32: f32): {
+            rewrite_xmm_binop(alloc: alloc, ctx: ctx, ts: ts, fop: fop, d: d, s: s, f32: f32, pos: pos, out: out)?;
+        }
+        case .XmmCmp(cc: cc, dst: d, lhs: l, rhs: r, is_f32: f32): {
+            const pl = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: l, pos: pos, out: out)?;
+            const pr = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmCmp(cc: cc, dst: pd, lhs: pl, rhs: pr, is_f32: f32))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .XmmConvIntToFloat(dst: d, src: s, is_f32: f32, signed: sgn): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmConvIntToFloat(dst: pd, src: ps, is_f32: f32, signed: sgn))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .XmmConvFloatToInt(dst: d, src: s, is_f32: f32, signed: sgn): {
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmConvFloatToInt(dst: pd, src: ps, is_f32: f32, signed: sgn))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .XmmConvFloatToFloat(dst: d, src: s, src_is_f32: sf32): {
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .XmmConvFloatToFloat(dst: pd, src: ps, src_is_f32: sf32))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovGprToXmmV(dst: d, src: s, is_f32: f32): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovGprToXmmV(dst: pd, src: ps, is_f32: f32))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovXmmToGprV(dst: d, src: s, is_f32: f32): {
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovXmmToGprV(dst: pd, src: ps, is_f32: f32))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MovGprToXmm(xmm: x, src: s, is_f32: f32): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovGprToXmm(xmm: x, src: ps, is_f32: f32))?;
+        }
+        case .MovXmmToGpr(dst: d, xmm: x, is_f32: f32): {
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .MovXmmToGpr(dst: pd, xmm: x, is_f32: f32))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .FpuBinOp(op: fop, dst: d, lhs: l, rhs: r, is_f32: f32): {
+            const pl = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: l, pos: pos, out: out)?;
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: l, pos: pos, loaded: pl), out: out)?;
+            _ = out.push(alloc: alloc, value: .FpuBinOp(op: fop, dst: pd, lhs: pl, rhs: pr, is_f32: f32))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .FpuCmp(cc: cc, dst: d, lhs: l, rhs: r, is_f32: f32): {
+            const pl = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: l, pos: pos, out: out)?;
+            const pr = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: r, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: l, pos: pos, loaded: pl), out: out)?;
+            _ = out.push(alloc: alloc, value: .FpuCmp(cc: cc, dst: pd, lhs: pl, rhs: pr, is_f32: f32))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .FpuConv(kind: k, dst: d, src: s): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .FpuConv(kind: k, dst: pd, src: ps))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        default: { return .Ok(false); }
+    }
+    return .Ok(true);
+}
+
+function rewrite_v3_and_jtbl_inst(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    ts: *TempScope,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Bool, mem.AllocError> {
+    const dpos = pos + 1i32;
+    switch (inst) {
+        case .TzcntRR(dst: d, src: s, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .TzcntRR(dst: pd, src: ps, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .LzcntRR(dst: d, src: s, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .LzcntRR(dst: pd, src: ps, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .AndnRRR(dst: d, src1: a, src2: b, size: sz): {
+            const pa = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: a, pos: pos, out: out)?;
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_two_spilled_gpr(ctx: ctx, v0: a, p0: pa, v1: b, p1: pb, pos: pos), out: out)?;
+            _ = out.push(alloc: alloc, value: .AndnRRR(dst: pd, src1: pa, src2: pb, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .ShlxRRR(dst: d, src: a, cnt: b, size: sz): {
+            const pa = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: a, pos: pos, out: out)?;
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_two_spilled_gpr(ctx: ctx, v0: a, p0: pa, v1: b, p1: pb, pos: pos), out: out)?;
+            _ = out.push(alloc: alloc, value: .ShlxRRR(dst: pd, src: pa, cnt: pb, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .ShrxRRR(dst: d, src: a, cnt: b, size: sz): {
+            const pa = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: a, pos: pos, out: out)?;
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_two_spilled_gpr(ctx: ctx, v0: a, p0: pa, v1: b, p1: pb, pos: pos), out: out)?;
+            _ = out.push(alloc: alloc, value: .ShrxRRR(dst: pd, src: pa, cnt: pb, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .SarxRRR(dst: d, src: a, cnt: b, size: sz): {
+            const pa = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: a, pos: pos, out: out)?;
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_two_spilled_gpr(ctx: ctx, v0: a, p0: pa, v1: b, p1: pb, pos: pos), out: out)?;
+            _ = out.push(alloc: alloc, value: .SarxRRR(dst: pd, src: pa, cnt: pb, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .MulxRRR(dst_hi: d, dst_lo: _, src: s, size: sz): {
+            const ps = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_gpr(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: reuse_if_spilled_gpr(ctx: ctx, v: s, pos: pos, loaded: ps), out: out)?;
+            _ = out.push(alloc: alloc, value: .MulxRRR(dst_hi: pd, dst_lo: pd, src: ps, size: sz))?;
+            finish_dst_gpr(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .VpxorYmm(dst: d, src1: a, src2: b): {
+            if (d == a && a == b) {
+                if (is_dead_remat_def(ctx: ctx, d: d, dpos: dpos)) { return .Ok(true); }
+                const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+                _ = out.push(alloc: alloc, value: .VpxorYmm(dst: pd, src1: pd, src2: pd))?;
+                finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+            } else {
+                const pa = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: a, pos: pos, out: out)?;
+                const pb = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+                const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+                _ = out.push(alloc: alloc, value: .VpxorYmm(dst: pd, src1: pa, src2: pb))?;
+                finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+            }
+        }
+        case .VmovdquLoadYmm(dst: d, base: b, disp: disp): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const (pd, ns) = prepare_dst_xmm(alloc: alloc, ctx: ctx, ts: ts, v: d, dpos: dpos, reuse_temp: machir.REG_NONE, out: out)?;
+            _ = out.push(alloc: alloc, value: .VmovdquLoadYmm(dst: pd, base: pb, disp: disp))?;
+            finish_dst_xmm(alloc: alloc, ctx: ctx, v: d, pd: pd, need_store: ns, out: out)?;
+        }
+        case .VmovdquStoreYmm(base: b, disp: disp, src: s): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const ps = load_xmm_op(alloc: alloc, ctx: ctx, ts: ts, v: s, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .VmovdquStoreYmm(base: pb, disp: disp, src: ps))?;
+        }
+        case .JmpTable(base: b, idx: ix, table_id: tid): {
+            const pb = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: b, pos: pos, out: out)?;
+            const pix = load_gpr_op(alloc: alloc, ctx: ctx, ts: ts, v: ix, pos: pos, out: out)?;
+            _ = out.push(alloc: alloc, value: .JmpTable(base: pb, idx: pix, table_id: tid))?;
+        }
+        default: { return .Ok(false); }
+    }
+    return .Ok(true);
+}
+
+function rewrite_inst(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    inst: machir.MachInst,
+    pos: Int32,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (inst is .DefVReg(_)) { return .Ok(()); }
+    var ts = init_temp_scope(ctx: ctx, inst: inst, pos: pos);
+    var handled = rewrite_mem_and_addr_inst(alloc: alloc, ctx: ctx, ts: &ts, inst: inst, pos: pos, out: out)?;
+    if (!handled) { handled = rewrite_gpr_alu_inst(alloc: alloc, ctx: ctx, ts: &ts, inst: inst, pos: pos, out: out)?; }
+    if (!handled) { handled = rewrite_unary_rmw_gpr(alloc: alloc, ctx: ctx, ts: &ts, inst: inst, pos: pos, out: out)?; }
+    if (!handled) { handled = rewrite_ctrl_and_atomic_inst(alloc: alloc, ctx: ctx, ts: &ts, inst: inst, pos: pos, out: out)?; }
+    if (!handled) { handled = rewrite_xmm_mov_and_mem(alloc: alloc, ctx: ctx, ts: &ts, inst: inst, pos: pos, out: out)?; }
+    if (!handled) { handled = rewrite_xmm_alu_and_fpu(alloc: alloc, ctx: ctx, ts: &ts, inst: inst, pos: pos, out: out)?; }
+    if (!handled) { handled = rewrite_v3_and_jtbl_inst(alloc: alloc, ctx: ctx, ts: &ts, inst: inst, pos: pos, out: out)?; }
+    if (!handled) { _ = out.push(alloc: alloc, value: inst)?; }
+    return flush_temp_scope(alloc: alloc, ctx: ctx, ts: &ts, out: out);
+}
+
+type LocMove struct {
+    vreg: UInt32
+    is_fp: Bool
+    from_reg: UInt8
+    to_reg: UInt8
+    spill_off: Int32
+}
+
+type IntraSplitMove struct {
+    pos: Int32
+    vreg: UInt32
+    is_fp: Bool
+    from_reg: UInt8
+    to_reg: UInt8
+}
+
+function intra_move_less(a: IntraSplitMove, b: IntraSplitMove): Bool {
+    if (a.pos != b.pos) { return a.pos < b.pos; }
+    return a.vreg < b.vreg;
+}
+
+function sift_intra_moves(s: []IntraSplitMove, root_in: USize, lim: USize) {
+    var root = root_in;
+    for (true) {
+        const left = root * 2usize + 1usize;
+        if (left >= lim) { break; }
+        var largest = left;
+        const right = left + 1usize;
+        if (right < lim && intra_move_less(a: s[left], b: s[right])) { largest = right; }
+        if (!intra_move_less(a: s[root], b: s[largest])) { break; }
+        const tmp = s[root];
+        s[root] = s[largest];
+        s[largest] = tmp;
+        root = largest;
+    }
+}
+
+function sort_intra_moves(s: []IntraSplitMove) {
+    const n = len(value: s);
+    if (n <= 1usize) { return; }
+    var start = n / 2usize;
+    for (start > 0usize) {
+        start--;
+        sift_intra_moves(s: s, root_in: start, lim: n);
+    }
+    var end = n - 1usize;
+    for (end > 0usize) {
+        const tmp0 = s[0usize];
+        s[0usize] = s[end];
+        s[end] = tmp0;
+        sift_intra_moves(s: s, root_in: 0usize, lim: end);
+        end--;
+    }
+}
+
+function emit_single_loc_move(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    m: LocMove,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    if (m.from_reg == m.to_reg) { return .Ok(()); }
+    const is_rem = ctx.is_remat(v: m.vreg);
+    if (m.to_reg == machir.REG_NONE) {
+        if (is_rem || m.spill_off == NO_SPILL_OFF) { return .Ok(()); }
+        if (m.is_fp) {
+            return emit_xmm_spill_store(alloc: alloc, ctx: ctx, v: m.vreg, src_xmm: m.from_reg, soff: m.spill_off, out: out);
+        }
+        _ = out.push(alloc: alloc, value: .MovStore(base: machir.phys_vreg(reg: ctx.spill_base), disp: m.spill_off, src: machir.phys_vreg(reg: m.from_reg), size: 8u8))?;
+        return .Ok(());
+    }
+    if (m.from_reg == machir.REG_NONE) {
+        if (is_rem) {
+            return emit_remat_to_reg(alloc: alloc, ctx: ctx, v: m.vreg, dst_reg: m.to_reg, out: out);
+        }
+        if (m.is_fp) {
+            return emit_xmm_spill_load(alloc: alloc, ctx: ctx, v: m.vreg, dst_xmm: m.to_reg, soff: m.spill_off, out: out);
+        }
+        _ = out.push(alloc: alloc, value: .MovLoad(dst: machir.phys_vreg(reg: m.to_reg), base: machir.phys_vreg(reg: ctx.spill_base), disp: m.spill_off, size: 8u8))?;
+        return .Ok(());
+    }
+    if (m.is_fp) {
+        _ = out.push(alloc: alloc, value: .XmmMovRR(dst: machir.phys_xmm_vreg(xmm: m.to_reg), src: machir.phys_xmm_vreg(xmm: m.from_reg)))?;
+    } else {
+        _ = out.push(alloc: alloc, value: .MovRR(dst: machir.phys_vreg(reg: m.to_reg), src: machir.phys_vreg(reg: m.from_reg), size: 8u8))?;
+    }
+    return .Ok(());
+}
+
+function find_unblocked_loc_move(work: []const LocMove, done: []const Bool): USize {
+    const mcount = len(value: work);
+    var i = 0usize;
+    for (i < mcount) {
+        if (!done[i]) {
+            const mi = work[i];
+            var blocked = false;
+            if (mi.to_reg != machir.REG_NONE) {
+                var j = 0usize;
+                for (j < mcount) {
+                    if (j != i && !done[j] && work[j].is_fp == mi.is_fp && work[j].from_reg == mi.to_reg) {
+                        blocked = true;
+                        break;
+                    }
+                    j++;
+                }
+            }
+            if (!blocked) { return i; }
+        }
+        i++;
+    }
+    return mcount;
+}
+
+function break_loc_move_cycle_with_swap(
+    alloc: mem.Allocator,
+    work: []LocMove,
+    done: *collections.Vec<Bool>,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const mcount = len(value: work);
+    var cyc = 0usize;
+    for (cyc < mcount) {
+        if (!done.as_slice()[cyc] && work[cyc].from_reg != machir.REG_NONE && work[cyc].to_reg != machir.REG_NONE) {
+            break;
+        }
+        cyc++;
+    }
+    const mc = work[cyc];
+    const a = mc.from_reg;
+    const b = mc.to_reg;
+    if (mc.is_fp) {
+        const pa = machir.phys_xmm_vreg(xmm: a);
+        const pb = machir.phys_xmm_vreg(xmm: b);
+        _ = out.push(alloc: alloc, value: .XmmXorRR(dst: pa, src: pb))?;
+        _ = out.push(alloc: alloc, value: .XmmXorRR(dst: pb, src: pa))?;
+        _ = out.push(alloc: alloc, value: .XmmXorRR(dst: pa, src: pb))?;
+    } else {
+        _ = out.push(alloc: alloc, value: .XchgRR(a: machir.phys_vreg(reg: a), b: machir.phys_vreg(reg: b), size: 8u8))?;
+    }
+    _ = done.set(index: cyc, value: true);
+    var u = 0usize;
+    for (u < mcount) {
+        if (!done.as_slice()[u] && work[u].is_fp == mc.is_fp) {
+            if (work[u].from_reg == b) { work[u].from_reg = a; }
+            else if (work[u].from_reg == a) { work[u].from_reg = b; }
+        }
+        u++;
+    }
+    return .Ok(());
+}
+
+function emit_parallel_loc_moves(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    moves: []const LocMove,
+    out: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const mcount = len(value: moves);
+    if (mcount == 0usize) { return .Ok(()); }
+    if (mcount == 1usize) {
+        return emit_single_loc_move(alloc: alloc, ctx: ctx, m: moves[0usize], out: out);
+    }
+    var work = collections.vec_empty<LocMove>();
+    defer work.deinit(alloc: alloc);
+    _ = work.extend_from_slice(alloc: alloc, slice: moves)?;
+    var done = collections.vec_empty<Bool>();
+    defer done.deinit(alloc: alloc);
+    _ = done.resize(alloc: alloc, new_len: mcount, fill: false)?;
+
+    var remaining = mcount;
+    for (remaining > 0usize) {
+        const picked = find_unblocked_loc_move(work: work.as_slice(), done: done.as_slice());
+        if (picked < mcount) {
+            emit_single_loc_move(alloc: alloc, ctx: ctx, m: work.as_slice()[picked], out: out)?;
+            _ = done.set(index: picked, value: true);
+            remaining--;
+        } else {
+            break_loc_move_cycle_with_swap(alloc: alloc, work: work.as_mut_slice(), done: &done, out: out)?;
+            remaining--;
+        }
+    }
+    return .Ok(());
+}
+
+function push_unique_even_pt(alloc: mem.Allocator, pts: *collections.Vec<Int32>, pt: Int32): result.Result<Void, mem.AllocError> {
+    if ((pt & 1i32) != 0i32) { return .Ok(()); }
+    var i = 0usize;
+    for (i < pts.len()) {
+        if (pts.as_slice()[i] == pt) { return .Ok(()); }
+        i++;
+    }
+    _ = pts.push(alloc: alloc, value: pt)?;
+    return .Ok(());
+}
+
+function collect_vreg_intra_splits(
+    alloc: mem.Allocator,
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    vi: USize,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    cand_pts: *collections.Vec<Int32>,
+    intra_moves: *collections.Vec<IntraSplitMove>,
+): result.Result<Void, mem.AllocError> {
+    cand_pts.clear();
+    var ci = child_off[vi];
+    const c_e = child_off[vi + 1usize];
+    for (ci < c_e) {
+        const civ = lv.ivs.as_slice()[USize(value: child_list[ci])];
+        const cr = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: civ);
+        var cri = 0usize;
+        for (cri < len(value: cr)) {
+            push_unique_even_pt(alloc: alloc, pts: cand_pts, pt: cr[cri].start)?;
+            push_unique_even_pt(alloc: alloc, pts: cand_pts, pt: cr[cri].end)?;
+            cri++;
+        }
+        ci++;
+    }
+    const orig_sl = orig_ranges_of(lv: lv, vi: vi);
+    const v = UInt32.truncate(value: vi);
+    const is_fp_v = mf.is_fp_vreg(v: v);
+    var pi = 0usize;
+    for (pi < cand_pts.len()) {
+        const bpos = cand_pts.as_slice()[pi];
+        const blk_idx = liveness.find_block_for_pos(bstart_sl: lv.bb_start.as_slice(), bend_sl: lv.bb_end.as_slice(), nb: lv.nb, pos: bpos);
+        if (blk_idx < lv.nb && bpos > lv.bb_start.as_slice()[blk_idx] && bpos < lv.bb_end.as_slice()[blk_idx]) {
+            if (liveness.ranges_contain_pos(ranges: orig_sl, pos: bpos - 1i32) && liveness.ranges_contain_pos(ranges: orig_sl, pos: bpos)) {
+                const r_prev = assigned_reg_for_vreg_at(vreg: v, pos: bpos - 1i32, child_off: child_off, child_list: child_list, ivs: lv.ivs.as_slice(), ranges_pool: lv.ranges_pool.as_slice());
+                const r_next = assigned_reg_for_vreg_at(vreg: v, pos: bpos, child_off: child_off, child_list: child_list, ivs: lv.ivs.as_slice(), ranges_pool: lv.ranges_pool.as_slice());
+                if (r_prev != r_next) {
+                    _ = intra_moves.push(alloc: alloc, value: IntraSplitMove(pos: bpos, vreg: v, is_fp: is_fp_v, from_reg: r_prev, to_reg: r_next))?;
+                }
+            }
+        }
+        pi++;
+    }
+    return .Ok(());
+}
+
+function build_all_intra_split_moves(
+    alloc: mem.Allocator,
+    mf: *const machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    child_off: []const USize,
+    child_list: []const UInt32,
+    needs_spill: []const Bool,
+    intra_moves: *collections.Vec<IntraSplitMove>,
+): result.Result<Void, mem.AllocError> {
+    var cand_pts = collections.vec_empty<Int32>();
+    defer cand_pts.deinit(alloc: alloc);
+    var vi = 0usize;
+    for (vi < lv.nv) {
+        const c_s = child_off[vi];
+        const c_e = child_off[vi + 1usize];
+        const is_rem = bundles.is_rematerializable(lv: lv, vi: vi);
+        if ((c_e - c_s) > 1usize || ((needs_spill[vi] || is_rem) && c_e > c_s)) {
+            collect_vreg_intra_splits(alloc: alloc, mf: mf, lv: lv, vi: vi, child_off: child_off, child_list: child_list, cand_pts: &cand_pts, intra_moves: intra_moves)?;
+        }
+        vi++;
+    }
+    sort_intra_moves(s: intra_moves.as_mut_slice());
+    return .Ok(());
+}
+
+function rewrite_func_blocks(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    ctx: *const RewriteCtx,
+    intra_moves: []const IntraSplitMove,
+    jcc_orig_pos: *collections.Vec<Int32>,
+): result.Result<Void, mem.AllocError> {
+    var im_cursor = 0usize;
+    const im_len = len(value: intra_moves);
+    var batch = collections.vec_empty<LocMove>();
+    defer batch.deinit(alloc: alloc);
+
+    var bi = 0usize;
+    for (bi < ctx.nb) {
+        var new_insts = collections.vec_empty<machir.MachInst>();
+        errdefer new_insts.deinit(alloc: alloc);
+        var cur_pos = ctx.bb_start[bi];
+        const old_len = mf.blocks.as_slice()[bi].insts.len();
+        var ii = 0usize;
+        for (ii < old_len) {
+            if (im_cursor < im_len && intra_moves[im_cursor].pos == cur_pos) {
+                batch.clear();
+                for (im_cursor < im_len && intra_moves[im_cursor].pos == cur_pos) {
+                    const im = intra_moves[im_cursor];
+                    _ = batch.push(alloc: alloc, value: LocMove(
+                        vreg: im.vreg, is_fp: im.is_fp, from_reg: im.from_reg, to_reg: im.to_reg,
+                        spill_off: ctx.spill_of(v: im.vreg),
+                    ))?;
+                    im_cursor++;
+                }
+                emit_parallel_loc_moves(alloc: alloc, ctx: ctx, moves: batch.as_slice(), out: &new_insts)?;
+            }
+            const inst = mf.blocks.as_slice()[bi].insts.as_slice()[ii];
+            if (inst is .Jcc) { _ = jcc_orig_pos.push(alloc: alloc, value: cur_pos)?; }
+            rewrite_inst(alloc: alloc, ctx: ctx, inst: inst, pos: cur_pos, out: &new_insts)?;
+            cur_pos += 2i32;
+            ii++;
+        }
+        if let .Some(blk) = mf.blocks.get_mut_ptr(index: bi) {
+            blk.insts.deinit(alloc: alloc);
+            blk.insts = new_insts;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+function collect_edge_loc_moves_sparse(
+    alloc: mem.Allocator,
+    ctx: *const RewriteCtx,
+    pred_end_pos: Int32,
+    succ_start_pos: Int32,
+    succ_bb: USize,
+    out: *collections.Vec<LocMove>,
+): result.Result<Void, mem.AllocError> {
+    out.clear();
+    var li = ctx.bb_live_in_off[succ_bb];
+    const le = ctx.bb_live_in_off[succ_bb + 1usize];
+    for (li < le) {
+        const v = ctx.bb_live_in_vregs[li];
+        const r_from = ctx.reg_at(v: v, pos: pred_end_pos);
+        const r_to = ctx.reg_at(v: v, pos: succ_start_pos);
+        if (r_from != r_to) {
+            _ = out.push(alloc: alloc, value: LocMove(
+                vreg: v,
+                is_fp: ctx.is_fp_vreg(v: v),
+                from_reg: r_from,
+                to_reg: r_to,
+                spill_off: ctx.spill_of(v: v),
+            ))?;
+        }
+        li++;
+    }
+    return .Ok(());
+}
+
+function insert_insts_at(
+    alloc: mem.Allocator,
+    vec: *collections.Vec<machir.MachInst>,
+    idx: USize,
+    extra: []const machir.MachInst,
+): result.Result<Void, mem.AllocError> {
+    const k = len(value: extra);
+    if (k == 0usize) { return .Ok(()); }
+    const old_n = vec.len();
+    var i = 0usize;
+    for (i < k) { _ = vec.push(alloc: alloc, value: .Nop)?; i++; }
+    const s = vec.as_mut_slice();
+    var pos = old_n;
+    for (pos > idx) {
+        pos--;
+        s[pos + k] = s[pos];
+    }
+    i = 0usize;
+    for (i < k) { s[idx + i] = extra[i]; i++; }
+    return .Ok(());
+}
+
+function add_jmptable_succ_preds(mf: *const machir.MachFunc, nb: USize, tid: UInt32, sc: *USize, pred_counts: *collections.Vec<USize>) {
+    const tid_u = USize(value: tid);
+    if (tid_u >= mf.jump_tables.len()) { return; }
+    const tgts = mf.jump_tables.as_slice()[tid_u].targets.as_slice();
+    var ti = 0usize;
+    for (ti < len(value: tgts)) {
+        const tu = USize(value: tgts[ti]);
+        if (tu < nb) {
+            sc.* = sc.* + 1usize;
+            _ = pred_counts.set(index: tu, value: pred_counts.as_slice()[tu] + 1usize);
+        }
+        ti++;
+    }
+}
+
+function count_block_preds_and_succs(
+    mf: *const machir.MachFunc,
+    nb: USize,
+    pred_counts: *collections.Vec<USize>,
+    succ_counts: *collections.Vec<USize>,
+) {
+    var p = 0usize;
+    for (p < nb) {
+        const insts = mf.blocks.as_slice()[p].insts.as_slice();
+        var falls = true;
+        var sc = 0usize;
+        var ii = 0usize;
+        for (ii < len(value: insts)) {
+            switch (insts[ii]) {
+                case .Jmp(target_bb: t): {
+                    if (USize(value: t) < nb) { sc++; _ = pred_counts.set(index: USize(value: t), value: pred_counts.as_slice()[USize(value: t)] + 1usize); }
+                    falls = false;
+                }
+                case .Jcc(cc: _, target_bb: t): {
+                    if (USize(value: t) < nb) { sc++; _ = pred_counts.set(index: USize(value: t), value: pred_counts.as_slice()[USize(value: t)] + 1usize); }
+                }
+                case .JmpTable(base: _, idx: _, table_id: tid): {
+                    add_jmptable_succ_preds(mf: mf, nb: nb, tid: tid, sc: &sc, pred_counts: pred_counts);
+                    falls = false;
+                }
+                case .Ret, .Ud2, .TailJmpSym(_), .TailJmpReg(_, _): { falls = false; }
+                default: {}
+            }
+            ii++;
+        }
+        if (falls && p + 1usize < nb) {
+            sc++;
+            _ = pred_counts.set(index: p + 1usize, value: pred_counts.as_slice()[p + 1usize] + 1usize);
+        }
+        _ = succ_counts.set(index: p, value: sc);
+        p++;
+    }
+}
+
+function place_jcc_edge_moves(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    p: USize,
+    ii: USize,
+    cc: machir.CondCode,
+    tb: UInt32,
+    pred_counts: []const USize,
+    seq_insts: []const machir.MachInst,
+): result.Result<Void, mem.AllocError> {
+    const tbu = USize(value: tb);
+    if (tbu > 0usize && pred_counts[tbu] == 1usize) {
+        const s_insts = mf.blocks.as_slice()[tbu].insts.as_slice();
+        const ins_at = if (len(value: s_insts) > 0usize && (s_insts[0usize] is .Endbr64)) { 1usize } else { 0usize };
+        if let .Some(sblk) = mf.blocks.get_mut_ptr(index: tbu) {
+            insert_insts_at(alloc: alloc, vec: &sblk.insts, idx: ins_at, extra: seq_insts)?;
+        }
+        return .Ok(());
+    }
+    const tramp_bb = mf.add_block(alloc: alloc)?;
+    if let .Some(tblk) = mf.blocks.get_mut_ptr(index: USize(value: tramp_bb)) {
+        _ = tblk.insts.extend_from_slice(alloc: alloc, slice: seq_insts)?;
+        _ = tblk.insts.push(alloc: alloc, value: .Jmp(target_bb: tb))?;
+    }
+    if let .Some(pblk) = mf.blocks.get_mut_ptr(index: p) {
+        _ = pblk.insts.set(index: ii, value: .Jcc(cc: cc, target_bb: tramp_bb));
+    }
+    return .Ok(());
+}
+
+function resolve_block_tail_edge(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    ctx: *const RewriteCtx,
+    p: USize,
+    sc: USize,
+    pred_counts: []const USize,
+    edge_moves: *collections.Vec<LocMove>,
+    seq_insts: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const nb = ctx.nb;
+    const plen = mf.blocks.as_slice()[p].insts.len();
+    var has_tail_jmp = false;
+    var tail_target: USize = nb;
+    var falls = true;
+    if (plen > 0usize) {
+        switch (mf.blocks.as_slice()[p].insts.as_slice()[plen - 1usize]) {
+            case .Jmp(target_bb: t): { has_tail_jmp = true; tail_target = USize(value: t); falls = false; }
+            case .Ret, .Ud2, .TailJmpSym(_), .TailJmpReg(_, _), .JmpTable(_, _, _): { falls = false; }
+            default: {}
+        }
+    }
+    if (falls && p + 1usize < nb) { tail_target = p + 1usize; }
+    if (tail_target >= nb) { return .Ok(()); }
+
+    collect_edge_loc_moves_sparse(
+        alloc: alloc, ctx: ctx,
+        pred_end_pos: ctx.bb_end[p] - 1i32,
+        succ_start_pos: ctx.bb_start[tail_target],
+        succ_bb: tail_target, out: edge_moves,
+    )?;
+    if (edge_moves.len() == 0usize) { return .Ok(()); }
+    seq_insts.clear();
+    emit_parallel_loc_moves(alloc: alloc, ctx: ctx, moves: edge_moves.as_slice(), out: seq_insts)?;
+    if (sc == 1usize || has_tail_jmp || falls) {
+        const ins_at = if (has_tail_jmp) { plen - 1usize } else { plen };
+        if let .Some(pblk) = mf.blocks.get_mut_ptr(index: p) {
+            insert_insts_at(alloc: alloc, vec: &pblk.insts, idx: ins_at, extra: seq_insts.as_slice())?;
+        }
+    } else if (tail_target > 0usize && pred_counts[tail_target] == 1usize) {
+        const s_insts = mf.blocks.as_slice()[tail_target].insts.as_slice();
+        const ins_at = if (len(value: s_insts) > 0usize && (s_insts[0usize] is .Endbr64)) { 1usize } else { 0usize };
+        if let .Some(sblk) = mf.blocks.get_mut_ptr(index: tail_target) {
+            insert_insts_at(alloc: alloc, vec: &sblk.insts, idx: ins_at, extra: seq_insts.as_slice())?;
+        }
+    }
+    return .Ok(());
+}
+
+function redirect_jmptable_target(mf: *machir.MachFunc, tid_u: USize, from_bb: UInt32, to_bb: UInt32, start_k: USize, n_entries: USize) {
+    if let .Some(jt) = mf.jump_tables.get_mut_ptr(index: tid_u) {
+        var m = start_k;
+        for (m < n_entries) {
+            if (jt.targets.as_slice()[m] == from_bb) {
+                _ = jt.targets.set(index: m, value: to_bb);
+            }
+            m++;
+        }
+    }
+}
+
+function resolve_jmptable_tail_edges(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    ctx: *const RewriteCtx,
+    p: USize,
+    edge_moves: *collections.Vec<LocMove>,
+    seq_insts: *collections.Vec<machir.MachInst>,
+): result.Result<Void, mem.AllocError> {
+    const plen = mf.blocks.as_slice()[p].insts.len();
+    if (plen == 0usize) { return .Ok(()); }
+    if let .JmpTable(base: _, idx: _, table_id: tid) = mf.blocks.as_slice()[p].insts.as_slice()[plen - 1usize] {
+        const tid_u = USize(value: tid);
+        if (tid_u >= mf.jump_tables.len()) { return .Ok(()); }
+        const n_entries = mf.jump_tables.as_slice()[tid_u].targets.len();
+        const pred_end_pos = ctx.bb_end[p] - 1i32;
+        var k = 0usize;
+        for (k < n_entries) {
+            const tb = mf.jump_tables.as_slice()[tid_u].targets.as_slice()[k];
+            const tbu = USize(value: tb);
+            if (tbu < ctx.nb) {
+                collect_edge_loc_moves_sparse(
+                    alloc: alloc, ctx: ctx, pred_end_pos: pred_end_pos,
+                    succ_start_pos: ctx.bb_start[tbu], succ_bb: tbu, out: edge_moves,
+                )?;
+                if (edge_moves.len() > 0usize) {
+                    seq_insts.clear();
+                    emit_parallel_loc_moves(alloc: alloc, ctx: ctx, moves: edge_moves.as_slice(), out: seq_insts)?;
+                    const tramp_bb = mf.add_block(alloc: alloc)?;
+                    if let .Some(tblk) = mf.blocks.get_mut_ptr(index: USize(value: tramp_bb)) {
+                        _ = tblk.insts.extend_from_slice(alloc: alloc, slice: seq_insts.as_slice())?;
+                        _ = tblk.insts.push(alloc: alloc, value: .Jmp(target_bb: tb))?;
+                    }
+                    redirect_jmptable_target(mf: mf, tid_u: tid_u, from_bb: tb, to_bb: tramp_bb, start_k: k, n_entries: n_entries);
+                }
+            }
+            k++;
+        }
+    }
+    return .Ok(());
+}
+
+function resolve_cfg_edge_moves(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    ctx: *const RewriteCtx,
+    jcc_orig_pos: []const Int32,
+): result.Result<Void, mem.AllocError> {
+    const nb = ctx.nb;
+    if (nb <= 1usize) { return .Ok(()); }
+    var pred_counts = collections.vec_empty<USize>();
+    defer pred_counts.deinit(alloc: alloc);
+    _ = pred_counts.resize(alloc: alloc, new_len: nb, fill: 0usize)?;
+    var succ_counts = collections.vec_empty<USize>();
+    defer succ_counts.deinit(alloc: alloc);
+    _ = succ_counts.resize(alloc: alloc, new_len: nb, fill: 0usize)?;
+    count_block_preds_and_succs(mf: mf, nb: nb, pred_counts: &pred_counts, succ_counts: &succ_counts);
+
+    var edge_moves = collections.vec_empty<LocMove>();
+    defer edge_moves.deinit(alloc: alloc);
+    var seq_insts = collections.vec_empty<machir.MachInst>();
+    defer seq_insts.deinit(alloc: alloc);
+    var jcc_cursor = 0usize;
+
+    var p = 0usize;
+    for (p < nb) {
+        const pred_end_pos = ctx.bb_end[p] - 1i32;
+        var ii = 0usize;
+        for (ii < mf.blocks.as_slice()[p].insts.len()) {
+            if let .Jcc(cc: cc, target_bb: tb) = mf.blocks.as_slice()[p].insts.as_slice()[ii] {
+                const jpos = if (jcc_cursor < len(value: jcc_orig_pos)) { jcc_orig_pos[jcc_cursor] } else { pred_end_pos };
+                jcc_cursor++;
+                const tbu = USize(value: tb);
+                if (tbu < nb) {
+                    collect_edge_loc_moves_sparse(
+                        alloc: alloc, ctx: ctx, pred_end_pos: jpos,
+                        succ_start_pos: ctx.bb_start[tbu], succ_bb: tbu, out: &edge_moves,
+                    )?;
+                    if (edge_moves.len() > 0usize) {
+                        seq_insts.clear();
+                        emit_parallel_loc_moves(alloc: alloc, ctx: ctx, moves: edge_moves.as_slice(), out: &seq_insts)?;
+                        place_jcc_edge_moves(alloc: alloc, mf: mf, p: p, ii: ii, cc: cc, tb: tb, pred_counts: pred_counts.as_slice(), seq_insts: seq_insts.as_slice())?;
+                    }
+                }
+            }
+            ii++;
+        }
+        resolve_block_tail_edge(
+            alloc: alloc, mf: mf, ctx: ctx, p: p, sc: succ_counts.as_slice()[p],
+            pred_counts: pred_counts.as_slice(), edge_moves: &edge_moves, seq_insts: &seq_insts,
+        )?;
+        resolve_jmptable_tail_edges(
+            alloc: alloc, mf: mf, ctx: ctx, p: p, edge_moves: &edge_moves, seq_insts: &seq_insts,
+        )?;
+        p++;
+    }
+    return .Ok(());
+}
+
+package function spill_and_rewrite_func(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    lv: *const liveness.FuncLiveness,
+    needs_spill: *collections.Vec<Bool>,
+): result.Result<Void, mem.AllocError> {
+    var child_off = collections.vec_empty<USize>();
+    defer child_off.deinit(alloc: alloc);
+    var child_list = collections.vec_empty<UInt32>();
+    defer child_list.deinit(alloc: alloc);
+    build_assigned_children_csr(alloc: alloc, lv: lv, child_off: &child_off, child_list: &child_list)?;
+
+    var is_128 = collections.vec_empty<Bool>();
+    defer is_128.deinit(alloc: alloc);
+    var is_256 = collections.vec_empty<Bool>();
+    defer is_256.deinit(alloc: alloc);
+    detect_v128_vregs(alloc: alloc, mf: mf, nv: lv.nv, is_128: &is_128, is_256: &is_256)?;
+
+    verify_needs_spill(lv: lv, child_off: child_off.as_slice(), child_list: child_list.as_slice(), needs_spill: needs_spill);
+
+    var vreg_spill_off = collections.vec_empty<Int32>();
+    defer vreg_spill_off.deinit(alloc: alloc);
+    const reserve_lazy_canary = mf.frame_size == 0u64 && mf.allow_canary;
+    const frame_seed: UInt64 = if (reserve_lazy_canary) { 8u64 } else { mf.frame_size };
+    const (colored_frame, has_128_spill) = color_spill_slots(
+        alloc: alloc, lv: lv, needs_spill: needs_spill.as_slice(),
+        is_128: is_128.as_slice(), is_256: is_256.as_slice(),
+        frame_in: frame_seed, vreg_spill_off: &vreg_spill_off,
+    )?;
+
+    var gpr_live_at = collections.vec_empty<UInt16>();
+    defer gpr_live_at.deinit(alloc: alloc);
+    var xmm_live_at = collections.vec_empty<UInt16>();
+    defer xmm_live_at.deinit(alloc: alloc);
+    build_inst_live_masks(alloc: alloc, mf: mf, lv: lv, gpr_live_at: &gpr_live_at, xmm_live_at: &xmm_live_at)?;
+
+    const (max_eg, max_ex) = prescan_temps_for_func(
+        mf: mf, lv: lv, child_off: child_off.as_slice(), child_list: child_list.as_slice(),
+        gpr_live_at: gpr_live_at.as_slice(), xmm_live_at: xmm_live_at.as_slice(),
+    );
+    var cur_frame = colored_frame;
+    if (reserve_lazy_canary) {
+        if (colored_frame > 8u64 || max_eg > 0usize || max_ex > 0usize) {
+            mf.needs_canary = true;
+        } else {
+            cur_frame = 0u64;
+            mf.needs_canary = false;
+        }
+    }
+    const fl = finalize_frame_layout(
+        mf: mf, lv: lv, cur_frame_in: cur_frame, has_128_spill: has_128_spill,
+        max_eg: max_eg, max_ex: max_ex, vreg_spill_off: &vreg_spill_off,
+    );
+
+    var intra_moves = collections.vec_empty<IntraSplitMove>();
+    defer intra_moves.deinit(alloc: alloc);
+    build_all_intra_split_moves(
+        alloc: alloc, mf: mf, lv: lv, child_off: child_off.as_slice(),
+        child_list: child_list.as_slice(), needs_spill: needs_spill.as_slice(), intra_moves: &intra_moves,
+    )?;
+
+    const ctx = RewriteCtx(
+        nb: lv.nb,
+        omit_fp: lv.omit_fp,
+        use_rbx_frame_base: mf.use_rbx_frame_base,
+        callee_saved_mask: mf.callee_saved_mask,
+        vreg_is_fp: mf.vreg_is_fp.as_slice(),
+        bb_start: lv.bb_start.as_slice(),
+        bb_end: lv.bb_end.as_slice(),
+        ivs: lv.ivs.as_slice(),
+        ranges_pool: lv.ranges_pool.as_slice(),
+        remats: lv.remats.as_slice(),
+        bb_live_in_off: lv.bb_live_in_off.as_slice(),
+        bb_live_in_vregs: lv.bb_live_in_vregs.as_slice(),
+        child_off: child_off.as_slice(),
+        child_list: child_list.as_slice(),
+        vreg_spill_off: vreg_spill_off.as_slice(),
+        is_128: is_128.as_slice(),
+        is_256: is_256.as_slice(),
+        gpr_live_at: gpr_live_at.as_slice(),
+        xmm_live_at: xmm_live_at.as_slice(),
+        frame_size: mf.frame_size,
+        sp_frame_top: mf.sp_frame_top,
+        saved_count: fl.saved_count,
+        saved_shift: fl.saved_shift,
+        dynamic_align: fl.dynamic_align,
+        spill_base: fl.spill_base,
+        emerg_gpr_off: fl.emerg_gpr_off,
+        emerg_xmm_off: fl.emerg_xmm_off,
+    );
+
+    var jcc_orig_pos = collections.vec_empty<Int32>();
+    defer jcc_orig_pos.deinit(alloc: alloc);
+    rewrite_func_blocks(alloc: alloc, mf: mf, ctx: &ctx, intra_moves: intra_moves.as_slice(), jcc_orig_pos: &jcc_orig_pos)?;
+    return resolve_cfg_edge_moves(alloc: alloc, mf: mf, ctx: &ctx, jcc_orig_pos: jcc_orig_pos.as_slice());
+}

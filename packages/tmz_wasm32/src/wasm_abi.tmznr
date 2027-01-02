@@ -1,0 +1,774 @@
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_front;
+import tmz_middle;
+
+public type WasmAbiKind enum {
+    Zero,
+    Scalar(ty: tmz_middle.ir.IrTy),
+    Memory(size: UInt32, align: UInt16),
+}
+
+public function classify_wasm_ty(ty: tmz_middle.ir.IrTy): WasmAbiKind {
+    switch (ty) {
+        case .Void: { return .Zero; }
+        case .Aggregate(size: sz, align: al, abi_classes: _): {
+            if (sz == 0u32) { return .Zero; }
+            if (sz == 1u32) { return .Scalar(ty: .I8); }
+            if (sz == 2u32) { return .Scalar(ty: .I16); }
+            if (sz == 4u32) { return .Scalar(ty: .I32); }
+            const eff_al: UInt16 = if (al < 4u16) { 4u16 } else { al };
+            return .Memory(size: sz, align: eff_al);
+        }
+        default: { return .Scalar(ty: ty); }
+    }
+}
+
+function func_has_any_aggregate(f: *const tmz_middle.ir.IrFunc): Bool {
+    if (f.ret_ty is .Aggregate(_, _, _)) { return true; }
+    var pi = 0usize;
+    for (pi < f.param_tys.len()) {
+        if (f.param_tys.as_slice()[pi] is .Aggregate(_, _, _)) { return true; }
+        pi++;
+    }
+    var ii = 0usize;
+    for (ii < f.insts.len()) {
+        const inst = f.insts.as_slice()[ii];
+        if (!inst.dead) {
+            if (inst.ty is .Aggregate(_, _, _)) { return true; }
+            if ((inst.op is .AggZero) || (inst.op is .AggInsert(_, _, _)) || (inst.op is .AggExtract(_, _))) {
+                return true;
+            }
+            if let .Store(addr: _, val: _, val_ty: vt, is_volatile: _) = inst.op {
+                if (vt is .Aggregate(_, _, _)) { return true; }
+            }
+        }
+        ii++;
+    }
+    return false;
+}
+
+type WasmAbiCtx struct {
+    alloc: mem.Allocator
+    f: *tmz_middle.ir.IrFunc
+    orig_ret_ty: tmz_middle.ir.IrTy
+    ret_abi: WasmAbiKind
+    sret_ptr_val: UInt32
+    orig_inst_ty: collections.Vec<tmz_middle.ir.IrTy>
+    agg_addr: collections.Vec<UInt32>
+}
+
+function push_seq_inst(
+    f: *tmz_middle.ir.IrFunc,
+    alloc: mem.Allocator,
+    seq: *collections.Vec<UInt32>,
+    ty: tmz_middle.ir.IrTy,
+    op: tmz_middle.ir.IrOp,
+): result.Result<UInt32, mem.AllocError> {
+    const id = UInt32.truncate(value: f.insts.len());
+    _ = f.insts.push(alloc: alloc, value: tmz_middle.ir.IrInst(id: id, ty: ty, op: op, dead: false))?;
+    _ = seq.push(alloc: alloc, value: id)?;
+    return .Ok(id);
+}
+
+function add_off_seq(
+    f: *tmz_middle.ir.IrFunc,
+    alloc: mem.Allocator,
+    seq: *collections.Vec<UInt32>,
+    base: UInt32,
+    off: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    if (off == 0u32) { return .Ok(base); }
+    const c = push_seq_inst(f: f, alloc: alloc, seq: seq, ty: .I32, op: .ConstInt(val: UInt64(value: off)))?;
+    return push_seq_inst(f: f, alloc: alloc, seq: seq, ty: .Ptr, op: .Add(a: base, b: c));
+}
+
+function alloc_agg_slot(f: *tmz_middle.ir.IrFunc, alloc: mem.Allocator, ty: tmz_middle.ir.IrTy): result.Result<UInt32, mem.AllocError> {
+    const sz = ty.size_bytes_for(ptr_size: 4u8);
+    const al = ty.align_bytes_for(ptr_size: 4u8);
+    const eff_sz = if (sz == 0u64) { 4u64 } else { sz };
+    const eff_al = if (al < 4u64) { 4u64 } else { al };
+    return f.add_slot(alloc: alloc, size: eff_sz, align: eff_al, is_sret: false);
+}
+
+function mark_dead(f: *tmz_middle.ir.IrFunc, vid: UInt32) {
+    if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: vid)) {
+        ip.dead = true;
+    }
+}
+
+function set_ty_op(f: *tmz_middle.ir.IrFunc, vid: UInt32, ty: tmz_middle.ir.IrTy, op: tmz_middle.ir.IrOp) {
+    if let .Some(ip) = f.insts.get_mut_ptr(index: USize(value: vid)) {
+        ip.ty = ty;
+        ip.op = op;
+    }
+}
+
+function ensure_agg_cap(ctx: *WasmAbiCtx, vid: UInt32): result.Result<Void, mem.AllocError> {
+    if (USize(value: vid) >= ctx.agg_addr.len()) {
+        _ = ctx.agg_addr.resize(alloc: ctx.alloc, new_len: ctx.f.insts.len(), fill: tmz_middle.ir.NO_VAL)?;
+    }
+    return .Ok(());
+}
+
+function push_wasm_param_meta(f: *tmz_middle.ir.IrFunc, alloc: mem.Allocator, ty: tmz_middle.ir.IrTy, ext: UInt8): result.Result<Void, mem.AllocError> {
+    _ = f.param_tys.push(alloc: alloc, value: ty)?;
+    _ = f.param_mem_sizes.push(alloc: alloc, value: 0u32)?;
+    _ = f.param_mem_aligns.push(alloc: alloc, value: 4u16)?;
+    _ = f.param_exts.push(alloc: alloc, value: ext)?;
+    return .Ok(());
+}
+
+function lower_extern_wasm_sig(alloc: mem.Allocator, f: *tmz_middle.ir.IrFunc): result.Result<Void, mem.AllocError> {
+    var old_params = collections.vec_empty<tmz_middle.ir.IrTy>();
+    defer old_params.deinit(alloc: alloc);
+    _ = old_params.extend_from_slice(alloc: alloc, slice: f.param_tys.as_slice())?;
+    var old_exts = collections.vec_empty<UInt8>();
+    defer old_exts.deinit(alloc: alloc);
+    _ = old_exts.extend_from_slice(alloc: alloc, slice: f.param_exts.as_slice())?;
+    f.param_tys.clear();
+    f.param_mem_sizes.clear();
+    f.param_mem_aligns.clear();
+    f.param_exts.clear();
+
+    switch (classify_wasm_ty(ty: f.ret_ty)) {
+        case .Zero: { f.ret_ty = .Void; f.ret_ty2 = .Void; }
+        case .Scalar(ty: t): { f.ret_ty = t; f.ret_ty2 = .Void; }
+        case .Memory(size: _, align: _): {
+            f.has_sret = true;
+            f.ret_ty = .Ptr;
+            f.ret_ty2 = .Void;
+            push_wasm_param_meta(f: f, alloc: alloc, ty: .Ptr, ext: tmz_middle.ir.EXT_NONE)?;
+        }
+    }
+    var pi = 0usize;
+    for (pi < old_params.len()) {
+        const oty = old_params.as_slice()[pi];
+        const oext = if (pi < old_exts.len() && !(oty is .Aggregate(_, _, _))) { old_exts.as_slice()[pi] } else { tmz_middle.ir.EXT_NONE };
+        switch (classify_wasm_ty(ty: oty)) {
+            case .Zero: {}
+            case .Scalar(ty: t): { push_wasm_param_meta(f: f, alloc: alloc, ty: t, ext: oext)?; }
+            case .Memory(size: _, align: _): { push_wasm_param_meta(f: f, alloc: alloc, ty: .Ptr, ext: tmz_middle.ir.EXT_NONE)?; }
+        }
+        pi++;
+    }
+    return .Ok(());
+}
+
+function lower_one_entry_param_wasm(
+    ctx: *WasmAbiCtx,
+    oty: tmz_middle.ir.IrTy,
+    oext: UInt8,
+    ovid: UInt32,
+    new_pidx: *UInt32,
+    param_seq: *collections.Vec<UInt32>,
+    store_seq: *collections.Vec<UInt32>,
+    addr_seq: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    switch (classify_wasm_ty(ty: oty)) {
+        case .Zero: {
+            if (ovid != tmz_middle.ir.NO_VAL) { mark_dead(f: ctx.f, vid: ovid); }
+        }
+        case .Scalar(ty: t): {
+            const eff_ext = if (oty is .Aggregate(_, _, _)) { tmz_middle.ir.EXT_NONE } else { oext };
+            push_wasm_param_meta(f: ctx.f, alloc: ctx.alloc, ty: t, ext: eff_ext)?;
+            const pval = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: param_seq, ty: t, op: .FuncParam(param_idx: new_pidx.*))?;
+            new_pidx.* += 1u32;
+            if (ovid != tmz_middle.ir.NO_VAL) {
+                if (oty is .Aggregate(_, _, _)) {
+                    const sl = alloc_agg_slot(f: ctx.f, alloc: ctx.alloc, ty: oty)?;
+                    const addr = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: addr_seq, ty: .Ptr, op: .StackAddr(slot: sl, offset: 0i32))?;
+                    _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: store_seq, ty: .Void, op: .Store(addr: addr, val: pval, val_ty: t, is_volatile: false))?;
+                    ensure_agg_cap(ctx: ctx, vid: ovid)?;
+                    _ = ctx.agg_addr.set(index: USize(value: ovid), value: addr);
+                    mark_dead(f: ctx.f, vid: ovid);
+                } else {
+                    set_ty_op(f: ctx.f, vid: ovid, ty: t, op: .Copy(val: pval));
+                }
+            }
+        }
+        case .Memory(size: _, align: _): {
+            push_wasm_param_meta(f: ctx.f, alloc: ctx.alloc, ty: .Ptr, ext: tmz_middle.ir.EXT_NONE)?;
+            const pptr = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: param_seq, ty: .Ptr, op: .FuncParam(param_idx: new_pidx.*))?;
+            new_pidx.* += 1u32;
+            if (ovid != tmz_middle.ir.NO_VAL) {
+                ensure_agg_cap(ctx: ctx, vid: ovid)?;
+                _ = ctx.agg_addr.set(index: USize(value: ovid), value: pptr);
+                mark_dead(f: ctx.f, vid: ovid);
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function lower_entry_params_wasm(
+    ctx: *WasmAbiCtx,
+    param_seq: *collections.Vec<UInt32>,
+    store_seq: *collections.Vec<UInt32>,
+    addr_seq: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var old_params = collections.vec_empty<tmz_middle.ir.IrTy>();
+    defer old_params.deinit(alloc: ctx.alloc);
+    _ = old_params.extend_from_slice(alloc: ctx.alloc, slice: ctx.f.param_tys.as_slice())?;
+    var old_exts = collections.vec_empty<UInt8>();
+    defer old_exts.deinit(alloc: ctx.alloc);
+    _ = old_exts.extend_from_slice(alloc: ctx.alloc, slice: ctx.f.param_exts.as_slice())?;
+    ctx.f.param_tys.clear();
+    ctx.f.param_mem_sizes.clear();
+    ctx.f.param_mem_aligns.clear();
+    ctx.f.param_exts.clear();
+
+    var old_pinsts = collections.vec_empty<UInt32>();
+    defer old_pinsts.deinit(alloc: ctx.alloc);
+    _ = old_pinsts.resize(alloc: ctx.alloc, new_len: old_params.len(), fill: tmz_middle.ir.NO_VAL)?;
+    for (const vid in ctx.f.blocks.as_slice()[0usize].insts.as_slice()) {
+        if (!ctx.f.insts.as_slice()[USize(value: vid)].dead) {
+            if let .FuncParam(param_idx: pidx) = ctx.f.insts.as_slice()[USize(value: vid)].op {
+                if (USize(value: pidx) < old_pinsts.len()) {
+                    _ = old_pinsts.set(index: USize(value: pidx), value: vid);
+                }
+            }
+        }
+    }
+
+    var new_pidx = 0u32;
+    switch (ctx.ret_abi) {
+        case .Memory(size: _, align: _): {
+            ctx.f.has_sret = true;
+            ctx.f.ret_ty = .Ptr;
+            ctx.f.ret_ty2 = .Void;
+            push_wasm_param_meta(f: ctx.f, alloc: ctx.alloc, ty: .Ptr, ext: tmz_middle.ir.EXT_NONE)?;
+            ctx.sret_ptr_val = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: param_seq, ty: .Ptr, op: .FuncParam(param_idx: 0u32))?;
+            new_pidx = 1u32;
+        }
+        case .Scalar(ty: t): { ctx.f.ret_ty = t; ctx.f.ret_ty2 = .Void; }
+        case .Zero: { ctx.f.ret_ty = .Void; ctx.f.ret_ty2 = .Void; }
+    }
+
+    var opi = 0usize;
+    for (opi < old_params.len()) {
+        const oext = if (opi < old_exts.len()) { old_exts.as_slice()[opi] } else { tmz_middle.ir.EXT_NONE };
+        lower_one_entry_param_wasm(
+            ctx: ctx, oty: old_params.as_slice()[opi], oext: oext, ovid: old_pinsts.as_slice()[opi],
+            new_pidx: &new_pidx, param_seq: param_seq, store_seq: store_seq, addr_seq: addr_seq,
+        )?;
+        opi++;
+    }
+    return .Ok(());
+}
+
+function ensure_val_agg_slot(ctx: *WasmAbiCtx, vid: UInt32, ty: tmz_middle.ir.IrTy, entry_prefix: *collections.Vec<UInt32>): result.Result<Void, mem.AllocError> {
+    if (!(ty is .Aggregate(_, _, _)) || ty.size_bytes_for(ptr_size: 4u8) == 0u64) { return .Ok(()); }
+    ensure_agg_cap(ctx: ctx, vid: vid)?;
+    if (ctx.agg_addr.as_slice()[USize(value: vid)] != tmz_middle.ir.NO_VAL) { return .Ok(()); }
+    const sl = alloc_agg_slot(f: ctx.f, alloc: ctx.alloc, ty: ty)?;
+    const pa = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: entry_prefix, ty: .Ptr, op: .StackAddr(slot: sl, offset: 0i32))?;
+    _ = ctx.agg_addr.set(index: USize(value: vid), value: pa);
+    return .Ok(());
+}
+
+function propagate_agg_copies_wasm(ctx: *WasmAbiCtx, ni: USize) {
+    var changed = true;
+    for (changed) {
+        changed = false;
+        var i = 0usize;
+        for (i < ni) {
+            if (!ctx.f.insts.as_slice()[i].dead && (ctx.orig_inst_ty.as_slice()[i] is .Aggregate(_, _, _))) {
+                if let .Copy(val: sv) = ctx.f.insts.as_slice()[i].op {
+                    const sa = ctx.agg_addr.as_slice()[USize(value: sv)];
+                    if (sa != tmz_middle.ir.NO_VAL && ctx.agg_addr.as_slice()[i] != sa) {
+                        _ = ctx.agg_addr.set(index: i, value: sa);
+                        changed = true;
+                    }
+                }
+            }
+            i++;
+        }
+    }
+}
+
+function assign_agg_backing_addrs(ctx: *WasmAbiCtx, entry_prefix: *collections.Vec<UInt32>): result.Result<Void, mem.AllocError> {
+    const ni = ctx.orig_inst_ty.len();
+    var bi = 0usize;
+    for (bi < ctx.f.blocks.len()) {
+        for (const pv in ctx.f.blocks.as_slice()[bi].params.as_slice()) {
+            ensure_val_agg_slot(ctx: ctx, vid: pv, ty: ctx.orig_inst_ty.as_slice()[USize(value: pv)], entry_prefix: entry_prefix)?;
+        }
+        for (const vid in ctx.f.blocks.as_slice()[bi].insts.as_slice()) {
+            const inst = ctx.f.insts.as_slice()[USize(value: vid)];
+            if (!inst.dead && !(inst.op is .Copy(_))) {
+                ensure_val_agg_slot(ctx: ctx, vid: vid, ty: ctx.orig_inst_ty.as_slice()[USize(value: vid)], entry_prefix: entry_prefix)?;
+            }
+        }
+        bi++;
+    }
+    propagate_agg_copies_wasm(ctx: ctx, ni: ni);
+    return .Ok(());
+}
+
+function lower_one_call_arg_wasm(
+    ctx: *WasmAbiCtx,
+    seq: *collections.Vec<UInt32>,
+    av: UInt32,
+    in_ext: UInt64,
+    new_args: *collections.Vec<UInt32>,
+    new_ext_mask: *UInt64,
+): result.Result<Void, mem.AllocError> {
+    const aty = ctx.orig_inst_ty.as_slice()[USize(value: av)];
+    if (!(aty is .Aggregate(_, _, _))) {
+        const pos = new_args.len();
+        if (pos < 32usize) {
+            new_ext_mask.* = new_ext_mask.* | ((in_ext & 3u64) << UInt64(value: pos * 2usize));
+        }
+        _ = new_args.push(alloc: ctx.alloc, value: av)?;
+        return .Ok(());
+    }
+    const aaddr = ctx.agg_addr.as_slice()[USize(value: av)];
+    switch (classify_wasm_ty(ty: aty)) {
+        case .Zero: {}
+        case .Scalar(ty: lt): {
+            const w = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: lt, op: .Load(addr: aaddr, is_volatile: false))?;
+            _ = new_args.push(alloc: ctx.alloc, value: w)?;
+        }
+        case .Memory(size: sz, align: _): {
+            const csl = alloc_agg_slot(f: ctx.f, alloc: ctx.alloc, ty: aty)?;
+            const caddr = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Ptr, op: .StackAddr(slot: csl, offset: 0i32))?;
+            _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: caddr, src: aaddr, size: UInt64(value: sz)))?;
+            _ = new_args.push(alloc: ctx.alloc, value: caddr)?;
+        }
+    }
+    return .Ok(());
+}
+
+function lower_call_inst_wasm(
+    ctx: *WasmAbiCtx,
+    seq: *collections.Vec<UInt32>,
+    vid: UInt32,
+    is_indirect: Bool,
+    csym: UInt32,
+    cptr: UInt32,
+    ar: tmz_front.ast.IdxRange,
+): result.Result<Void, mem.AllocError> {
+    const oret = ctx.orig_inst_ty.as_slice()[USize(value: vid)];
+    const rabi = classify_wasm_ty(ty: oret);
+    var new_args = collections.vec_empty<UInt32>();
+    defer new_args.deinit(alloc: ctx.alloc);
+
+    const orig_ext_mask = ctx.f.get_inst_arg_exts(vid: vid);
+    var new_ext_mask = 0u64;
+    if (rabi is .Memory(_, _)) {
+        _ = new_args.push(alloc: ctx.alloc, value: ctx.agg_addr.as_slice()[USize(value: vid)])?;
+    }
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        const av = ctx.f.arg_pool.as_slice()[USize(value: ar.start) + k];
+        const k_ext = if (k < 32usize) { (orig_ext_mask >> UInt64(value: k * 2usize)) & 3u64 } else { 0u64 };
+        lower_one_call_arg_wasm(ctx: ctx, seq: seq, av: av, in_ext: k_ext, new_args: &new_args, new_ext_mask: &new_ext_mask)?;
+        k++;
+    }
+    ctx.f.set_inst_arg_exts(alloc: ctx.alloc, vid: vid, val: new_ext_mask)?;
+    const nar = ctx.f.push_args(alloc: ctx.alloc, vals: new_args.as_slice())?;
+    const call_op: tmz_middle.ir.IrOp = if (is_indirect) {
+        tmz_middle.ir.IrOp.IndirectCall(callee_ptr: cptr, args: nar)
+    } else {
+        tmz_middle.ir.IrOp.Call(callee_sym: csym, args: nar)
+    };
+    if (!(oret is .Aggregate(_, _, _))) {
+        set_ty_op(f: ctx.f, vid: vid, ty: oret, op: call_op);
+        _ = seq.push(alloc: ctx.alloc, value: vid)?;
+        return .Ok(());
+    }
+    const daddr = ctx.agg_addr.as_slice()[USize(value: vid)];
+    switch (rabi) {
+        case .Zero: {
+            set_ty_op(f: ctx.f, vid: vid, ty: .Void, op: call_op);
+            _ = seq.push(alloc: ctx.alloc, value: vid)?;
+        }
+        case .Memory(size: _, align: _): {
+            set_ty_op(f: ctx.f, vid: vid, ty: .Ptr, op: call_op);
+            _ = seq.push(alloc: ctx.alloc, value: vid)?;
+        }
+        case .Scalar(ty: lt): {
+            set_ty_op(f: ctx.f, vid: vid, ty: lt, op: call_op);
+            _ = seq.push(alloc: ctx.alloc, value: vid)?;
+            _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .Store(addr: daddr, val: vid, val_ty: lt, is_volatile: false))?;
+        }
+    }
+    return .Ok(());
+}
+
+function lower_agg_insert_wasm(
+    ctx: *WasmAbiCtx,
+    seq: *collections.Vec<UInt32>,
+    vid: UInt32,
+    oty: tmz_middle.ir.IrTy,
+    base: UInt32,
+    fv: UInt32,
+    off: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const daddr = ctx.agg_addr.as_slice()[USize(value: vid)];
+    const baddr = ctx.agg_addr.as_slice()[USize(value: base)];
+    const sz = oty.size_bytes_for(ptr_size: 4u8);
+    if (daddr != baddr && sz > 0u64) {
+        _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: daddr, src: baddr, size: sz))?;
+    }
+    const faddr = add_off_seq(f: ctx.f, alloc: ctx.alloc, seq: seq, base: daddr, off: off)?;
+    const fv_ty = ctx.orig_inst_ty.as_slice()[USize(value: fv)];
+    if (fv_ty is .Aggregate(_, _, _)) {
+        const fsz = fv_ty.size_bytes_for(ptr_size: 4u8);
+        if (fsz > 0u64) {
+            _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: faddr, src: ctx.agg_addr.as_slice()[USize(value: fv)], size: fsz))?;
+        }
+    } else {
+        _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .Store(addr: faddr, val: fv, val_ty: fv_ty, is_volatile: false))?;
+    }
+    mark_dead(f: ctx.f, vid: vid);
+    return .Ok(());
+}
+
+function lower_agg_mem_or_select_wasm(
+    ctx: *WasmAbiCtx,
+    seq: *collections.Vec<UInt32>,
+    vid: UInt32,
+    oty: tmz_middle.ir.IrTy,
+    op: tmz_middle.ir.IrOp,
+): result.Result<Void, mem.AllocError> {
+    switch (op) {
+        case .Load(addr: a, is_volatile: _): {
+            if (oty is .Aggregate(_, _, _)) {
+                const sz = oty.size_bytes_for(ptr_size: 4u8);
+                if (sz > 0u64) {
+                    _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: ctx.agg_addr.as_slice()[USize(value: vid)], src: a, size: sz))?;
+                }
+                mark_dead(f: ctx.f, vid: vid);
+            } else {
+                _ = seq.push(alloc: ctx.alloc, value: vid)?;
+            }
+        }
+        case .Store(addr: a, val: v, val_ty: vt, is_volatile: _): {
+            if (vt is .Aggregate(_, _, _)) {
+                const sz = vt.size_bytes_for(ptr_size: 4u8);
+                if (sz > 0u64) {
+                    _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: a, src: ctx.agg_addr.as_slice()[USize(value: v)], size: sz))?;
+                }
+                mark_dead(f: ctx.f, vid: vid);
+            } else {
+                _ = seq.push(alloc: ctx.alloc, value: vid)?;
+            }
+        }
+        case .Select(cond: c, tval: tv, fval: fv): {
+            if (oty is .Aggregate(_, _, _)) {
+                const sz = oty.size_bytes_for(ptr_size: 4u8);
+                if (sz > 0u64) {
+                    const chosen = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Ptr, op: .Select(cond: c, tval: ctx.agg_addr.as_slice()[USize(value: tv)], fval: ctx.agg_addr.as_slice()[USize(value: fv)]))?;
+                    _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: ctx.agg_addr.as_slice()[USize(value: vid)], src: chosen, size: sz))?;
+                }
+                mark_dead(f: ctx.f, vid: vid);
+            } else {
+                _ = seq.push(alloc: ctx.alloc, value: vid)?;
+            }
+        }
+        default: { _ = seq.push(alloc: ctx.alloc, value: vid)?; }
+    }
+    return .Ok(());
+}
+
+function lower_body_inst_wasm(ctx: *WasmAbiCtx, seq: *collections.Vec<UInt32>, vid: UInt32): result.Result<Void, mem.AllocError> {
+    const inst = ctx.f.insts.as_slice()[USize(value: vid)];
+    if (inst.dead || (inst.op is .FuncParam(_)) || (inst.op is .SlotLive(_)) || (inst.op is .SlotDead(_))) {
+        if ((inst.op is .SlotLive(_)) || (inst.op is .SlotDead(_))) { mark_dead(f: ctx.f, vid: vid); }
+        return .Ok(());
+    }
+    const oty = ctx.orig_inst_ty.as_slice()[USize(value: vid)];
+    switch (inst.op) {
+        case .AggZero: {
+            const sz = oty.size_bytes_for(ptr_size: 4u8);
+            if (sz > 0u64) {
+                const zb = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .I8, op: .ConstInt(val: 0u64))?;
+                _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemSet(dst: ctx.agg_addr.as_slice()[USize(value: vid)], fill_byte: zb, size: sz))?;
+            }
+            mark_dead(f: ctx.f, vid: vid);
+        }
+        case .AggInsert(agg: base, val: fv, offset: off): {
+            return lower_agg_insert_wasm(ctx: ctx, seq: seq, vid: vid, oty: oty, base: base, fv: fv, off: off);
+        }
+        case .AggExtract(agg: base, offset: off): {
+            const saddr = add_off_seq(f: ctx.f, alloc: ctx.alloc, seq: seq, base: ctx.agg_addr.as_slice()[USize(value: base)], off: off)?;
+            if (oty is .Aggregate(_, _, _)) {
+                const sz = oty.size_bytes_for(ptr_size: 4u8);
+                if (sz > 0u64) {
+                    _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: ctx.agg_addr.as_slice()[USize(value: vid)], src: saddr, size: sz))?;
+                }
+                mark_dead(f: ctx.f, vid: vid);
+            } else {
+                set_ty_op(f: ctx.f, vid: vid, ty: oty, op: .Load(addr: saddr, is_volatile: false));
+                _ = seq.push(alloc: ctx.alloc, value: vid)?;
+            }
+        }
+        case .Copy(val: _): {
+            if (oty is .Aggregate(_, _, _)) { mark_dead(f: ctx.f, vid: vid); }
+            else { _ = seq.push(alloc: ctx.alloc, value: vid)?; }
+        }
+        case .Call(callee_sym: cs, args: ar): {
+            return lower_call_inst_wasm(ctx: ctx, seq: seq, vid: vid, is_indirect: false, csym: cs, cptr: tmz_middle.ir.NO_VAL, ar: ar);
+        }
+        case .IndirectCall(callee_ptr: cp, args: ar): {
+            return lower_call_inst_wasm(ctx: ctx, seq: seq, vid: vid, is_indirect: true, csym: 0u32, cptr: cp, ar: ar);
+        }
+        default: {
+            return lower_agg_mem_or_select_wasm(ctx: ctx, seq: seq, vid: vid, oty: oty, op: inst.op);
+        }
+    }
+    return .Ok(());
+}
+
+function block_had_agg_params(ctx: *const WasmAbiCtx, bb: UInt32, orig_bp: []const collections.Vec<UInt32>): Bool {
+    const bu = USize(value: bb);
+    if (bu >= len(value: orig_bp)) { return false; }
+    for (const pv in orig_bp[bu].as_slice()) {
+        if (ctx.orig_inst_ty.as_slice()[USize(value: pv)] is .Aggregate(_, _, _)) { return true; }
+    }
+    return false;
+}
+
+function emit_edge_agg_copies(
+    ctx: *WasmAbiCtx,
+    seq: *collections.Vec<UInt32>,
+    target_bb: UInt32,
+    ar: tmz_front.ast.IdxRange,
+    orig_bp: []const collections.Vec<UInt32>,
+): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    const bu = USize(value: target_bb);
+    if (bu >= len(value: orig_bp) || ar.count == 0u32) { return .Ok(ar); }
+    const bps = orig_bp[bu].as_slice();
+    var kept = collections.vec_empty<UInt32>();
+    defer kept.deinit(alloc: ctx.alloc);
+    var i = 0usize;
+    for (i < USize(value: ar.count) && i < len(value: bps)) {
+        const av = ctx.f.arg_pool.as_slice()[USize(value: ar.start) + i];
+        const pv = bps[i];
+        const pty = ctx.orig_inst_ty.as_slice()[USize(value: pv)];
+        if (pty is .Aggregate(_, _, _)) {
+            const sz = pty.size_bytes_for(ptr_size: 4u8);
+            const da = ctx.agg_addr.as_slice()[USize(value: pv)];
+            const sa = ctx.agg_addr.as_slice()[USize(value: av)];
+            if (sz > 0u64 && da != sa) {
+                _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: da, src: sa, size: sz))?;
+            }
+        } else {
+            _ = kept.push(alloc: ctx.alloc, value: av)?;
+        }
+        i++;
+    }
+    return ctx.f.push_args(alloc: ctx.alloc, vals: kept.as_slice());
+}
+
+function emit_agg_trampoline_wasm(
+    ctx: *WasmAbiCtx,
+    target_bb: UInt32,
+    ar: tmz_front.ast.IdxRange,
+    orig_bp: []const collections.Vec<UInt32>,
+): result.Result<UInt32, mem.AllocError> {
+    const tramp = ctx.f.add_block(alloc: ctx.alloc)?;
+    var seq = collections.vec_empty<UInt32>();
+    defer seq.deinit(alloc: ctx.alloc);
+    const nar = emit_edge_agg_copies(ctx: ctx, seq: &seq, target_bb: target_bb, ar: ar, orig_bp: orig_bp)?;
+    if let .Some(tb) = ctx.f.blocks.get_mut_ptr(index: USize(value: tramp)) {
+        _ = tb.insts.extend_from_slice(alloc: ctx.alloc, slice: seq.as_slice())?;
+        tb.term = .Jmp(target: target_bb, args: nar);
+    }
+    return .Ok(tramp);
+}
+
+function lower_ret_term_wasm(ctx: *WasmAbiCtx, bi: USize, seq: *collections.Vec<UInt32>, v1: UInt32): result.Result<Void, mem.AllocError> {
+    if (v1 == tmz_middle.ir.NO_VAL || !(ctx.orig_ret_ty is .Aggregate(_, _, _))) { return .Ok(()); }
+    const saddr = ctx.agg_addr.as_slice()[USize(value: v1)];
+    switch (ctx.ret_abi) {
+        case .Zero: {
+            if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) { bp.term = .Ret(val: tmz_middle.ir.NO_VAL, val2: tmz_middle.ir.NO_VAL); }
+        }
+        case .Scalar(ty: lt): {
+            const rv = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: lt, op: .Load(addr: saddr, is_volatile: false))?;
+            if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) { bp.term = .Ret(val: rv, val2: tmz_middle.ir.NO_VAL); }
+        }
+        case .Memory(size: sz, align: _): {
+            if (saddr != ctx.sret_ptr_val && sz > 0u32) {
+                _ = push_seq_inst(f: ctx.f, alloc: ctx.alloc, seq: seq, ty: .Void, op: .MemCopy(dst: ctx.sret_ptr_val, src: saddr, size: UInt64(value: sz)))?;
+            }
+            if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) { bp.term = .Ret(val: ctx.sret_ptr_val, val2: tmz_middle.ir.NO_VAL); }
+        }
+    }
+    return .Ok(());
+}
+
+function lower_switch_term_wasm(
+    ctx: *WasmAbiCtx,
+    bi: USize,
+    d: UInt32,
+    cr: tmz_front.ast.IdxRange,
+    db: UInt32,
+    da: tmz_front.ast.IdxRange,
+    orig_bp: []const collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var empty_a: [0usize]UInt32 = [0usize]UInt32{};
+    const no_a = ctx.f.push_args(alloc: ctx.alloc, vals: empty_a[0usize:0usize])?;
+    var k = 0usize;
+    for (k < USize(value: cr.count)) {
+        const cidx = USize(value: cr.start) + k;
+        const sc = ctx.f.switch_cases.as_slice()[cidx];
+        if (block_had_agg_params(ctx: ctx, bb: sc.target_bb, orig_bp: orig_bp)) {
+            const ntb = emit_agg_trampoline_wasm(ctx: ctx, target_bb: sc.target_bb, ar: sc.args, orig_bp: orig_bp)?;
+            if let .Some(scp) = ctx.f.switch_cases.get_mut_ptr(index: cidx) { scp.target_bb = ntb; scp.args = no_a; }
+        }
+        k++;
+    }
+    if (block_had_agg_params(ctx: ctx, bb: db, orig_bp: orig_bp)) {
+        const ndb = emit_agg_trampoline_wasm(ctx: ctx, target_bb: db, ar: da, orig_bp: orig_bp)?;
+        if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) { bp.term = .SwitchInt(discr: d, cases: cr, default_bb: ndb, default_args: no_a); }
+    }
+    return .Ok(());
+}
+
+function lower_block_term_wasm(
+    ctx: *WasmAbiCtx,
+    bi: USize,
+    seq: *collections.Vec<UInt32>,
+    orig_bp: []const collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const term = ctx.f.blocks.as_slice()[bi].term;
+    var empty_a: [0usize]UInt32 = [0usize]UInt32{};
+    switch (term) {
+        case .Jmp(target: t, args: ar): {
+            const nar = emit_edge_agg_copies(ctx: ctx, seq: seq, target_bb: t, ar: ar, orig_bp: orig_bp)?;
+            if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) { bp.term = .Jmp(target: t, args: nar); }
+        }
+        case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+            const t_agg = block_had_agg_params(ctx: ctx, bb: tb, orig_bp: orig_bp);
+            const e_agg = block_had_agg_params(ctx: ctx, bb: eb, orig_bp: orig_bp);
+            if (!t_agg && !e_agg) { return .Ok(()); }
+            const no_a = ctx.f.push_args(alloc: ctx.alloc, vals: empty_a[0usize:0usize])?;
+            const ntb = if (t_agg) { emit_agg_trampoline_wasm(ctx: ctx, target_bb: tb, ar: ta, orig_bp: orig_bp)? } else { tb };
+            const neb = if (e_agg) { emit_agg_trampoline_wasm(ctx: ctx, target_bb: eb, ar: ea, orig_bp: orig_bp)? } else { eb };
+            if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) {
+                bp.term = .Br(cond: c, then_bb: ntb, then_args: if (t_agg) { no_a } else { ta }, else_bb: neb, else_args: if (e_agg) { no_a } else { ea });
+            }
+        }
+        case .SwitchInt(discr: d, cases: cr, default_bb: db, default_args: da): {
+            return lower_switch_term_wasm(ctx: ctx, bi: bi, d: d, cr: cr, db: db, da: da, orig_bp: orig_bp);
+        }
+        case .Ret(val: v1, val2: _): { return lower_ret_term_wasm(ctx: ctx, bi: bi, seq: seq, v1: v1); }
+        default: {}
+    }
+    return .Ok(());
+}
+
+function strip_agg_block_params_wasm(ctx: *WasmAbiCtx, orig_bp: []const collections.Vec<UInt32>) {
+    var bi = 0usize;
+    for (bi < len(value: orig_bp)) {
+        if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) { bp.params.clear(); }
+        var k = 0usize;
+        for (k < orig_bp[bi].len()) {
+            const pv = orig_bp[bi].as_slice()[k];
+            if (ctx.orig_inst_ty.as_slice()[USize(value: pv)] is .Aggregate(_, _, _)) {
+                mark_dead(f: ctx.f, vid: pv);
+            } else if let .Some(bp) = ctx.f.blocks.get_mut_ptr(index: bi) {
+                const np_idx = UInt32.truncate(value: bp.params.len());
+                set_ty_op(f: ctx.f, vid: pv, ty: ctx.orig_inst_ty.as_slice()[USize(value: pv)], op: .BlockParam(block_id: UInt32.truncate(value: bi), param_idx: np_idx));
+                _ = bp.params.push(alloc: ctx.alloc, value: pv).unwrap_or(fallback: 0usize);
+            }
+            k++;
+        }
+        bi++;
+    }
+}
+
+public function lower_func_wasm_abi(alloc: mem.Allocator, f: *tmz_middle.ir.IrFunc): result.Result<Void, mem.AllocError> {
+    if (f.is_extern) { return lower_extern_wasm_sig(alloc: alloc, f: f); }
+    if (f.blocks.len() == 0usize) { return .Ok(()); }
+    if (!func_has_any_aggregate(f: f)) {
+        tmz_middle.ir_slot_color.pass_strip_slot_markers(f: f);
+        return .Ok(());
+    }
+
+    var orig_tys = collections.vec_empty<tmz_middle.ir.IrTy>();
+    errdefer orig_tys.deinit(alloc: alloc);
+    var i = 0usize;
+    for (i < f.insts.len()) { _ = orig_tys.push(alloc: alloc, value: f.insts.as_slice()[i].ty)?; i++; }
+
+    var ctx = WasmAbiCtx(
+        alloc: alloc, f: f, orig_ret_ty: f.ret_ty, ret_abi: classify_wasm_ty(ty: f.ret_ty),
+        sret_ptr_val: tmz_middle.ir.NO_VAL, orig_inst_ty: orig_tys,
+        agg_addr: collections.vec_empty<UInt32>(),
+    );
+    defer {
+        ctx.orig_inst_ty.deinit(alloc: alloc);
+        ctx.agg_addr.deinit(alloc: alloc);
+    }
+    _ = ctx.agg_addr.resize(alloc: alloc, new_len: f.insts.len(), fill: tmz_middle.ir.NO_VAL)?;
+
+    var entry_addr_seq = collections.vec_empty<UInt32>();
+    defer entry_addr_seq.deinit(alloc: alloc);
+    var param_seq = collections.vec_empty<UInt32>();
+    defer param_seq.deinit(alloc: alloc);
+    var param_store_seq = collections.vec_empty<UInt32>();
+    defer param_store_seq.deinit(alloc: alloc);
+
+    lower_entry_params_wasm(ctx: &ctx, param_seq: &param_seq, store_seq: &param_store_seq, addr_seq: &entry_addr_seq)?;
+    assign_agg_backing_addrs(ctx: &ctx, entry_prefix: &entry_addr_seq)?;
+
+    var orig_bp = collections.vec_empty<collections.Vec<UInt32>>();
+    defer {
+        var bpi = 0usize;
+        for (bpi < orig_bp.len()) {
+            if let .Some(ob) = orig_bp.get_mut_ptr(index: bpi) { ob.deinit(alloc: alloc); }
+            bpi++;
+        }
+        orig_bp.deinit(alloc: alloc);
+    }
+    const orig_nb = f.blocks.len();
+    var bi = 0usize;
+    for (bi < orig_nb) {
+        var pv = collections.vec_empty<UInt32>();
+        _ = pv.extend_from_slice(alloc: alloc, slice: f.blocks.as_slice()[bi].params.as_slice())?;
+        _ = orig_bp.push(alloc: alloc, value: pv)?;
+        bi++;
+    }
+    strip_agg_block_params_wasm(ctx: &ctx, orig_bp: orig_bp.as_slice());
+
+    bi = 0usize;
+    for (bi < orig_nb) {
+        var orig_insts = collections.vec_empty<UInt32>();
+        defer orig_insts.deinit(alloc: alloc);
+        _ = orig_insts.extend_from_slice(alloc: alloc, slice: f.blocks.as_slice()[bi].insts.as_slice())?;
+
+        var seq = collections.vec_empty<UInt32>();
+        defer seq.deinit(alloc: alloc);
+        if (bi == 0usize) {
+            _ = seq.extend_from_slice(alloc: alloc, slice: param_seq.as_slice())?;
+            _ = seq.extend_from_slice(alloc: alloc, slice: entry_addr_seq.as_slice())?;
+            _ = seq.extend_from_slice(alloc: alloc, slice: param_store_seq.as_slice())?;
+        }
+        for (const vid in orig_insts.as_slice()) {
+            lower_body_inst_wasm(ctx: &ctx, seq: &seq, vid: vid)?;
+        }
+        lower_block_term_wasm(ctx: &ctx, bi: bi, seq: &seq, orig_bp: orig_bp.as_slice())?;
+        if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+            bp.insts.clear();
+            _ = bp.insts.extend_from_slice(alloc: alloc, slice: seq.as_slice())?;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+public function pass_wasm_abi_lower(alloc: mem.Allocator, ir_mod: *tmz_middle.ir.IrModule): result.Result<Void, mem.AllocError> {
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        if let .Some(fp) = ir_mod.funcs.get_mut_ptr(index: fi) {
+            lower_func_wasm_abi(alloc: alloc, f: fp)?;
+        }
+        fi++;
+    }
+    return .Ok(());
+}

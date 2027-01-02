@@ -1004,8 +1004,7 @@ function lower_checked_shift_into(
     dest: mir.MirPlace,
     span: tmz_core.source.Span,
 ): result.Result<Void, mem.AllocError> {
-    var bw: UInt64 = 64u64;
-    if let .Int(bits: bbits, signed: _, is_ptr_sized: _) = b.prog.types.get(id: lty) { bw = UInt64(value: bbits); }
+    const bw: UInt64 = UInt64(value: b.eff_int_bits(ty: lty));
     const rloc = b.new_scoped_temp(alloc: alloc, ty: rty, span: span)?;
     b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: rloc, ty: rty), rval: .Use(op: rhs))))?;
     const lt_bw = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
@@ -1190,7 +1189,7 @@ function lower_trap_builtin_into(
     aops: []const mir.MirOperand,
     span: tmz_core.source.Span,
 ): result.Result<Void, mem.AllocError> {
-    if (len(value: aops) >= 1usize) {
+    if (len(value: aops) >= 1usize && (b.lay.target.os is .Linux)) {
         const raw_msg_op = aops[0usize];
         const msg_op = switch (raw_msg_op) {
             case .Move(place: pl): mir.MirOperand.Copy(place: pl)
@@ -1270,6 +1269,22 @@ function lower_primitive_method_into(
 ): result.Result<Void, mem.AllocError> {
     if (dest.local == mir.NO_LOCAL) { return .Ok(()); }
     const mstr = b.interner.get(id: prim_method_name);
+    if (mstr == "count_ones" || mstr == "leading_zeros" || mstr == "trailing_zeros" || mstr == "byte_swap") {
+        const bid: tmz_sema.symbols.BuiltinId = if (mstr == "count_ones") {
+            .Ctpop
+        } else if (mstr == "leading_zeros") {
+            .Ctlz
+        } else if (mstr == "trailing_zeros") {
+            .Cttz
+        } else {
+            .Bswap
+        };
+        const ops_r = b.fn_out.push_ops(alloc: alloc, ops: aops[0usize:1usize])?;
+        return b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: dest,
+            rval: .Builtin(bid: bid, args: ops_r, type_arg: ety),
+        )));
+    }
     const rv: mir.MirRvalue = if (mstr == "truncate") {
         .Cast(operand: aops[0usize], to_ty: ety, kind: 1u8)
     } else if (mstr == "bit_cast" || mstr == "to_bits" || mstr == "from_bits") {
@@ -1347,11 +1362,66 @@ function lower_ctor_call_into(
     return .Ok(());
 }
 
+function promote_c_vararg_op(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    op: mir.MirOperand,
+    arg_ty: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<mir.MirOperand, mem.AllocError> {
+    var base_ty = arg_ty;
+    for (true) {
+        if let .Distinct(def_id: _, underlying: u, type_args: _) = b.prog.types.get(id: base_ty) {
+            base_ty = u;
+        } else {
+            break;
+        }
+    }
+    var prom_ty = tmz_sema.types.TY_INVALID;
+    switch (b.prog.types.get(id: base_ty)) {
+        case .Bool: { prom_ty = tmz_sema.types.TY_I32; }
+        case .Int(bits: bits, signed: _, is_ptr_sized: ips): {
+            if (!ips && bits < 32u8) { prom_ty = tmz_sema.types.TY_I32; }
+        }
+        case .Float(bits: bits): {
+            if (bits == 32u8) { prom_ty = tmz_sema.types.TY_F64; }
+        }
+        default: {}
+    }
+    if (prom_ty == tmz_sema.types.TY_INVALID) { return .Ok(op); }
+    const tmp = b.new_scoped_temp(alloc: alloc, ty: prom_ty, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: mir.MirPlace.of_local(local: tmp, ty: prom_ty),
+        rval: .Cast(operand: op, to_ty: prom_ty, kind: 0u8),
+    )))?;
+    return .Ok(.Move(place: mir.MirPlace.of_local(local: tmp, ty: prom_ty)));
+}
+
+function promote_varargs_slice_if_needed(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    args_r: tmz_front.ast.IdxRange,
+    fixed_count: USize,
+    aops: *collections.Vec<mir.MirOperand>,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    var k = fixed_count;
+    for (k < aops.len() && k < USize(value: args_r.count)) {
+        const a = b.prog.modules.as_slice()[USize(value: b.mod_id)].ast.args.as_slice()[USize(value: args_r.start) + k];
+        const aty = b.expr_ty(alloc: alloc, expr_idx: a.value)?;
+        const prom = promote_c_vararg_op(b: b, alloc: alloc, op: aops.as_slice()[k], arg_ty: aty, span: span)?;
+        _ = aops.set(index: k, value: prom);
+        k++;
+    }
+    return .Ok(());
+}
+
 function lower_indirect_call_into(
     b: *mir_build.FuncBuilder,
     alloc: mem.Allocator,
     expr_idx: UInt32,
     c_idx: UInt32,
+    args_r: tmz_front.ast.IdxRange,
     aops: []const mir.MirOperand,
     call_dst: mir.MirPlace,
     has_d: Bool,
@@ -1380,7 +1450,16 @@ function lower_indirect_call_into(
         return .Ok(());
     }
     const cval = lower_expr(b: b, alloc: alloc, expr_idx: c_idx)?;
-    const ops_r = b.fn_out.push_ops(alloc: alloc, ops: aops)?;
+    var ind_ops = collections.vec_empty<mir.MirOperand>();
+    defer ind_ops.deinit(alloc: alloc);
+    _ = ind_ops.extend_from_slice(alloc: alloc, slice: aops)?;
+    const cty = b.expr_ty(alloc: alloc, expr_idx: c_idx)?;
+    if let .Func(params: fpr, ret: _, is_variadic: iv, is_closure: _) = b.prog.types.get(id: cty) {
+        if (iv) {
+            promote_varargs_slice_if_needed(b: b, alloc: alloc, args_r: args_r, fixed_count: USize(value: fpr.count), aops: &ind_ops, span: span)?;
+        }
+    }
+    const ops_r = b.fn_out.push_ops(alloc: alloc, ops: ind_ops.as_slice())?;
     const next_bb = b.fn_out.add_block(alloc: alloc)?;
     b.terminate(term: mir.MirTerm(span: span, kind: .IndirectCall(
         callee_op: cval, args: ops_r, dest: call_dst, has_dest: has_d, next_bb: next_bb,
@@ -1426,17 +1505,31 @@ function try_lower_special_call_into(
         return .Ok(true);
     }
     if (cinfo.kind is .DynMethod && has_dyn_recv) {
+        var dyn_dst = call_dst;
+        var dyn_hd = has_d;
+        if (!dyn_hd && ety != tmz_sema.types.TY_VOID && ety != tmz_sema.types.TY_NEVER) {
+            const tmp = b.new_scoped_temp(alloc: alloc, ty: ety, span: span)?;
+            dyn_dst = mir.MirPlace.of_local(local: tmp, ty: ety);
+            dyn_hd = true;
+        }
         const ops_r = b.fn_out.push_ops(alloc: alloc, ops: aops)?;
         const next_bb = b.fn_out.add_block(alloc: alloc)?;
         b.terminate(term: mir.MirTerm(span: span, kind: .DynCall(
             receiver: dyn_recv, trait_def: cinfo.trait_def_id, vtable_slot: cinfo.vtable_slot,
-            args: ops_r, dest: call_dst, has_dest: has_d, next_bb: next_bb,
+            args: ops_r, dest: dyn_dst, has_dest: dyn_hd, next_bb: next_bb,
         )));
         b.cur_bb = next_bb;
         return .Ok(true);
     }
     if (cinfo.kind is .Indirect) {
-        lower_indirect_call_into(b: b, alloc: alloc, expr_idx: expr_idx, c_idx: c_idx, aops: aops, call_dst: call_dst, has_d: has_d, span: span)?;
+        var ind_dst = call_dst;
+        var ind_hd = has_d;
+        if (!ind_hd && ety != tmz_sema.types.TY_VOID && ety != tmz_sema.types.TY_NEVER) {
+            const tmp = b.new_scoped_temp(alloc: alloc, ty: ety, span: span)?;
+            ind_dst = mir.MirPlace.of_local(local: tmp, ty: ety);
+            ind_hd = true;
+        }
+        lower_indirect_call_into(b: b, alloc: alloc, expr_idx: expr_idx, c_idx: c_idx, args_r: args_r, aops: aops, call_dst: ind_dst, has_d: ind_hd, span: span)?;
         return .Ok(true);
     }
     return .Ok(false);
@@ -1477,9 +1570,20 @@ function lower_call_expr_into(
         }
     }
 
-    const ops_r = b.fn_out.push_ops(alloc: alloc, ops: aops.as_slice())?;
     const map_key = (UInt64(value: b.inst_id) << 32u64) | UInt64(value: expr_idx);
     if let .Some(callee_inst) = b.unit.call_targets.get(key: map_key) {
+        if (USize(value: callee_inst) < b.unit.instances.len()) {
+            const cfdef_id = b.unit.instances.as_slice()[USize(value: callee_inst)].func_def_id;
+            const cfd = &b.prog.funcs.as_slice()[USize(value: cfdef_id)];
+            if (cfd.sym_id != tmz_sema.symbols.NO_SYM) {
+                if let .Func(params: fpr, ret: _, is_variadic: iv, is_closure: _) = b.prog.types.get(id: b.prog.symbols.as_slice()[USize(value: cfd.sym_id)].ty) {
+                    if (iv && aops.len() == USize(value: args_r.count)) {
+                        promote_varargs_slice_if_needed(b: b, alloc: alloc, args_r: args_r, fixed_count: USize(value: fpr.count), aops: &aops, span: span)?;
+                    }
+                }
+            }
+        }
+        const ops_r = b.fn_out.push_ops(alloc: alloc, ops: aops.as_slice())?;
         const next_bb = b.fn_out.add_block(alloc: alloc)?;
         b.terminate(term: mir.MirTerm(span: span, kind: .Call(
             callee_inst: callee_inst, args: ops_r, dest: call_dst, has_dest: has_d, next_bb: next_bb,
@@ -1509,14 +1613,27 @@ function try_lower_builtin_target_selector_into(
     const mstr = b.interner.get(id: m);
     if (mstr == "pointer_width") {
         if (dest.local != mir.NO_LOCAL) {
-            b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: dest, rval: .Use(op: .ConstInt(val: 64u64, ty: tmz_sema.types.TY_USIZE)))))?;
+            b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: dest, rval: .Use(op: .ConstInt(val: b.lay.ptr_size * 8u64, ty: tmz_sema.types.TY_USIZE)))))?;
         }
         return .Ok(true);
     }
     if (mstr == "arch" || mstr == "os") {
         var ttag: UInt16 = 0u16;
         if let .Enum(def_id: edid, type_args: _) = b.prog.types.get(id: ety) {
-            const want = if (mstr == "arch") { "X86_64" } else { "Linux" };
+            const arch_s: []const Byte = switch (b.lay.target.arch) {
+                case .X86_64: "X86_64"
+                case .Arm64: "Arm64"
+                case .Wasm32: "Wasm32"
+            };
+            const os_s: []const Byte = switch (b.lay.target.os) {
+                case .Linux: "Linux"
+                case .Freestanding: "Freestanding"
+                case .Wasi: "Wasi"
+                case .UEFI: "UEFI"
+                case .MacOS: "MacOS"
+                case .Windows: "Windows"
+            };
+            const want: []const Byte = if (mstr == "arch") { arch_s } else { os_s };
             const vars = b.prog.enum_variants(def_id: edid);
             var vi = 0usize;
             for (vi < len(value: vars)) {
@@ -1658,8 +1775,7 @@ function lower_unary_expr_into(
     if (op is .Neg && b.prog.types.is_signed_int(id: ety)) {
         const op_expr = b.prog.modules.as_slice()[USize(value: b.mod_id)].ast.exprs.as_slice()[USize(value: op_idx)];
         if let .IntLit(val: lit_v, suffix: _) = op_expr.kind {
-            var bits: UInt8 = 64u8;
-            if let .Int(bits: bbits, signed: _, is_ptr_sized: _) = b.prog.types.get(id: ety) { bits = bbits; }
+            const bits: UInt8 = b.eff_int_bits(ty: ety);
             const int_min: UInt64 = 1u64 << UInt64(value: bits - 1u8);
             if (lit_v == int_min) {
                 if (dest.local != mir.NO_LOCAL) {

@@ -4,10 +4,140 @@ import std.option;
 import std.result;
 import tmz_core;
 import tmz_middle;
+import tmz_x86_64.isel_ext;
 import tmz_x86_64.machir;
 
 function is_sse_ty(ty: tmz_middle.ir.IrTy): Bool {
-    return (ty is .F32) || (ty is .F64);
+    return (ty is .F32) || (ty is .F64) || (ty is .V128);
+}
+
+function align_up_usize(val: USize, al: USize): USize {
+    const a = if (al == 0usize) { 8usize } else { al };
+    return (val + a - 1usize) & (0xffffffffffffffffusize ^ (a - 1usize));
+}
+
+function byval_inst_align(irf: *const tmz_middle.ir.IrFunc, av: UInt32): USize {
+    const aux = irf.get_inst_aux(vid: av);
+    return if (aux < 8u32) { 8usize } else { USize(value: aux) };
+}
+
+function emit_caller_stack_alloc(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    bb: UInt32,
+    total_bytes: Int32,
+    emit_stack_clash: Bool,
+): result.Result<Void, mem.AllocError> {
+    if (total_bytes <= 0i32) { return .Ok(()); }
+    if (!emit_stack_clash || total_bytes < 4096i32) {
+        return mf.emit(alloc: alloc, bb: bb, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: total_bytes, size: 8u8));
+    }
+    var rem = total_bytes;
+    for (rem >= 4096i32) {
+        mf.emit(alloc: alloc, bb: bb, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: 4096i32, size: 8u8))?;
+        mf.emit(alloc: alloc, bb: bb, inst: .StackClashProbeRsp)?;
+        rem -= 4096i32;
+    }
+    if (rem > 0i32) {
+        mf.emit(alloc: alloc, bb: bb, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: rem, size: 8u8))?;
+        mf.emit(alloc: alloc, bb: bb, inst: .StackClashProbeRsp)?;
+    }
+    return .Ok(());
+}
+
+function emit_ext_gpr_move(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    bb: UInt32,
+    dst_vreg: UInt32,
+    src_vreg: UInt32,
+    src_sz: UInt8,
+    ext_code: UInt8,
+): result.Result<Void, mem.AllocError> {
+    if (ext_code == tmz_middle.ir.EXT_BOOL) {
+        mf.emit(alloc: alloc, bb: bb, inst: .MovZX(dst: dst_vreg, src: src_vreg, src_size: 1u8))?;
+        return mf.emit(alloc: alloc, bb: bb, inst: .AndImm(dst: dst_vreg, imm: 1i32, size: 4u8));
+    }
+    if (ext_code == tmz_middle.ir.EXT_ZEXT && src_sz < 4u8) {
+        return mf.emit(alloc: alloc, bb: bb, inst: .MovZX(dst: dst_vreg, src: src_vreg, src_size: src_sz));
+    }
+    if (ext_code == tmz_middle.ir.EXT_SEXT && src_sz < 4u8) {
+        return mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: dst_vreg, src: src_vreg, src_size: src_sz));
+    }
+    return mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst_vreg, src: src_vreg, size: 8u8));
+}
+
+function copy_byval_to_caller_stack(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    bb: UInt32,
+    src_vr: UInt32,
+    cur_off: Int32,
+    total_sz: USize,
+): result.Result<Void, mem.AllocError> {
+    var off = 0usize;
+    for (off < total_sz) {
+        const rem = total_sz - off;
+        const chunk: UInt8 = if (rem >= 8usize) { 8u8 } else if (rem >= 4usize) { 4u8 } else if (rem >= 2usize) { 2u8 } else { 1u8 };
+        const r_scratch = mf.alloc_vreg();
+        mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: r_scratch, base: src_vr, disp: Int32.truncate(value: off), size: chunk))?;
+        mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: cur_off + Int32.truncate(value: off), src: r_scratch, size: chunk))?;
+        off += USize(value: chunk);
+    }
+    return .Ok(());
+}
+
+function emit_sysv_stack_args_pass(
+    alloc: mem.Allocator,
+    irf: *const tmz_middle.ir.IrFunc,
+    mf: *machir.MachFunc,
+    val_to_vreg: []const UInt32,
+    bb: UInt32,
+    astart: USize,
+    acount: USize,
+    arg_ext_mask: UInt64,
+): result.Result<Void, mem.AllocError> {
+    var gpr_lim = 0usize;
+    var xmm_lim = 0usize;
+    var stk_off = 0usize;
+    var si_arg = 0usize;
+    for (si_arg < acount) {
+        const av = irf.arg_pool.as_slice()[astart + si_arg];
+        const ainst = irf.insts.as_slice()[USize(value: av)];
+        const ext_c: UInt8 = if (si_arg < 32usize) { UInt8.truncate(value: (arg_ext_mask >> UInt64(value: si_arg * 2usize)) & 3u64) } else { 0u8 };
+        if let .ByVal(addr: _, size: bsz) = ainst.op {
+            const al = byval_inst_align(irf: irf, av: av);
+            stk_off = align_up_usize(val: stk_off, al: al);
+            copy_byval_to_caller_stack(alloc: alloc, mf: mf, bb: bb, src_vr: val_to_vreg[USize(value: av)], cur_off: Int32.truncate(value: stk_off), total_sz: USize(value: bsz))?;
+            stk_off = align_up_usize(val: stk_off + USize(value: bsz), al: 8usize);
+        } else if (is_sse_ty(ty: ainst.ty)) {
+            if (xmm_lim < 8usize) {
+                xmm_lim++;
+            } else if (ainst.ty is .V128) {
+                stk_off = align_up_usize(val: stk_off, al: 16usize);
+                mf.emit(alloc: alloc, bb: bb, inst: .XmmStore128(base: machir.phys_vreg(reg: machir.REG_RSP), disp: Int32.truncate(value: stk_off), src: val_to_vreg[USize(value: av)]))?;
+                stk_off += 16usize;
+            } else {
+                stk_off = align_up_usize(val: stk_off, al: 8usize);
+                mf.emit(alloc: alloc, bb: bb, inst: .XmmStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: Int32.truncate(value: stk_off), src: val_to_vreg[USize(value: av)], is_f32: ainst.ty is .F32))?;
+                stk_off += 8usize;
+            }
+        } else if (gpr_lim < 6usize) {
+            gpr_lim++;
+        } else {
+            stk_off = align_up_usize(val: stk_off, al: 8usize);
+            var s_vr = val_to_vreg[USize(value: av)];
+            if (ext_c != tmz_middle.ir.EXT_NONE) {
+                const ext_vr = mf.alloc_vreg();
+                emit_ext_gpr_move(alloc: alloc, mf: mf, bb: bb, dst_vreg: ext_vr, src_vreg: s_vr, src_sz: ir_ty_size(ty: ainst.ty), ext_code: ext_c)?;
+                s_vr = ext_vr;
+            }
+            mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: Int32.truncate(value: stk_off), src: s_vr, size: 8u8))?;
+            stk_off += 8usize;
+        }
+        si_arg++;
+    }
+    return .Ok(());
 }
 
 function emit_sysv_call_args(
@@ -18,71 +148,50 @@ function emit_sysv_call_args(
     bb: UInt32,
     ar_start: UInt32,
     ar_count: UInt32,
+    arg_ext_mask: UInt64,
     set_al_for_vararg: Bool,
+    emit_stack_clash: Bool,
+    indirect_cp_vreg: UInt32,
 ): result.Result<Int32, mem.AllocError> {
     const astart = USize(value: ar_start);
     const acount = USize(value: ar_count);
     var gpr_cnt = 0usize;
     var xmm_cnt = 0usize;
-    var stack_words = 0usize;
+    var stk_off = 0usize;
+    var max_arg_al = 16usize;
     var ci_cnt = 0usize;
     for (ci_cnt < acount) {
         const av = irf.arg_pool.as_slice()[astart + ci_cnt];
         const ainst = irf.insts.as_slice()[USize(value: av)];
         if let .ByVal(addr: _, size: bsz) = ainst.op {
-            stack_words += (USize(value: bsz) + 7usize) / 8usize;
+            const al = byval_inst_align(irf: irf, av: av);
+            if (al > max_arg_al) { max_arg_al = al; }
+            stk_off = align_up_usize(val: stk_off, al: al);
+            stk_off = align_up_usize(val: stk_off + USize(value: bsz), al: 8usize);
         } else if (is_sse_ty(ty: ainst.ty)) {
-            if (xmm_cnt < 8usize) { xmm_cnt++; } else { stack_words++; }
+            if (xmm_cnt < 8usize) {
+                xmm_cnt++;
+            } else {
+                const sz = if (ainst.ty is .V128) { 16usize } else { 8usize };
+                stk_off = align_up_usize(val: stk_off, al: sz) + sz;
+            }
+        } else if (gpr_cnt < 6usize) {
+            gpr_cnt++;
         } else {
-            if (gpr_cnt < 6usize) { gpr_cnt++; } else { stack_words++; }
+            stk_off = align_up_usize(val: stk_off, al: 8usize) + 8usize;
         }
         ci_cnt++;
     }
 
     var total_bytes: Int32 = 0i32;
-    if (stack_words > 0usize) {
-        const need_pad = (stack_words & 1usize) != 0usize;
-        total_bytes = Int32.truncate(value: (stack_words + if (need_pad) { 1usize } else { 0usize }) * 8usize);
-        mf.emit(alloc: alloc, bb: bb, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: total_bytes, size: 8u8))?;
-
-        var gpr_lim = 0usize;
-        var xmm_lim = 0usize;
-        var cur_off: Int32 = 0i32;
-        var si_arg = 0usize;
-        for (si_arg < acount) {
-            const av = irf.arg_pool.as_slice()[astart + si_arg];
-            const ainst = irf.insts.as_slice()[USize(value: av)];
-            if let .ByVal(addr: _, size: bsz) = ainst.op {
-                const src_vr = val_to_vreg[USize(value: av)];
-                const total_sz = USize(value: bsz);
-                var off = 0usize;
-                for (off < total_sz) {
-                    const rem = total_sz - off;
-                    const chunk: UInt8 = if (rem >= 8usize) { 8u8 } else if (rem >= 4usize) { 4u8 } else if (rem >= 2usize) { 2u8 } else { 1u8 };
-                    const r_scratch = mf.alloc_vreg();
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: r_scratch, base: src_vr, disp: Int32.truncate(value: off), size: chunk))?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: cur_off + Int32.truncate(value: off), src: r_scratch, size: chunk))?;
-                    off += USize(value: chunk);
-                }
-                const nwords = (total_sz + 7usize) / 8usize;
-                cur_off += Int32.truncate(value: nwords * 8usize);
-            } else if (is_sse_ty(ty: ainst.ty)) {
-                if (xmm_lim < 8usize) {
-                    xmm_lim++;
-                } else {
-                    mf.emit(alloc: alloc, bb: bb, inst: .XmmStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: cur_off, src: val_to_vreg[USize(value: av)], is_f32: ainst.ty is .F32))?;
-                    cur_off += 8i32;
-                }
-            } else {
-                if (gpr_lim < 6usize) {
-                    gpr_lim++;
-                } else {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: cur_off, src: val_to_vreg[USize(value: av)], size: 8u8))?;
-                    cur_off += 8i32;
-                }
-            }
-            si_arg++;
+    if (stk_off > 0usize) {
+        if (UInt64(value: max_arg_al) > mf.max_stack_align) {
+            mf.max_stack_align = UInt64(value: max_arg_al);
         }
+        mf.has_call_stack_adj = true;
+        total_bytes = Int32.truncate(value: align_up_usize(val: stk_off, al: max_arg_al));
+        emit_caller_stack_alloc(alloc: alloc, mf: mf, bb: bb, total_bytes: total_bytes, emit_stack_clash: emit_stack_clash)?;
+        emit_sysv_stack_args_pass(alloc: alloc, irf: irf, mf: mf, val_to_vreg: val_to_vreg, bb: bb, astart: astart, acount: acount, arg_ext_mask: arg_ext_mask)?;
     }
 
     var xi = 0usize;
@@ -102,13 +211,18 @@ function emit_sysv_call_args(
         const av = irf.arg_pool.as_slice()[astart + ai_g];
         const ainst = irf.insts.as_slice()[USize(value: av)];
         if (!(ainst.op is .ByVal(_, _)) && !is_sse_ty(ty: ainst.ty)) {
-            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: abi_arg_reg(idx: gi)), src: val_to_vreg[USize(value: av)], size: 8u8))?;
+            const ext_c: UInt8 = if (ai_g < 32usize) { UInt8.truncate(value: (arg_ext_mask >> UInt64(value: ai_g * 2usize)) & 3u64) } else { 0u8 };
+            emit_ext_gpr_move(alloc: alloc, mf: mf, bb: bb, dst_vreg: machir.phys_vreg(reg: abi_arg_reg(idx: gi)), src_vreg: val_to_vreg[USize(value: av)], src_sz: ir_ty_size(ty: ainst.ty), ext_code: ext_c)?;
             gi++;
         }
         ai_g++;
     }
+    if (indirect_cp_vreg != tmz_middle.ir.NO_VAL) {
+        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_R11), src: indirect_cp_vreg, size: 8u8))?;
+    }
     if (set_al_for_vararg) {
-        mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: UInt64(value: xmm_cnt), size: 4u8))?;
+        const al_val = if (xmm_cnt > 8usize) { 8usize } else { xmm_cnt };
+        mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: UInt64(value: al_val), size: 4u8))?;
     }
     return .Ok(total_bytes);
 }
@@ -165,13 +279,76 @@ public function select_module(
     emit_stack_clash: Bool,
     emit_canary: Bool,
 ): result.Result<machir.MachModule, mem.AllocError> {
+    return select_module_cpu(
+        alloc: alloc, ir_mod: ir_mod, interner: interner,
+        emit_cet: emit_cet, emit_stack_clash: emit_stack_clash,
+        emit_canary: emit_canary, cpu_level: .Baseline,
+    );
+}
+
+function classify_func_entry_ibt(irf: *const tmz_middle.ir.IrFunc, emit_cet: Bool): machir.EntryIbtKind {
+    if (!emit_cet) { return .None; }
+    const nm = irf.link_name.as_bytes();
+    if (nm == "std.start.crash_sigreturn" || nm == "std__start__crash_sigreturn") {
+        return .None;
+    }
+    if (irf.is_c_abi) { return .RawEndbr64; }
+    if (!irf.is_addr_taken) { return .None; }
+    if (irf.cfi_type_hash == 0u32) { return .RawEndbr64; }
+    return .FineIbt(hash: irf.cfi_type_hash);
+}
+
+function build_fineibt_sym_vec(
+    alloc: mem.Allocator,
+    ir_mod: *const tmz_middle.ir.IrModule,
+    interner: *tmz_core.intern.Interner,
+    emit_cet: Bool,
+    out: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    if (!emit_cet) { return .Ok(()); }
+    var stub_name = collections.String.init();
+    defer stub_name.deinit(alloc: alloc);
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        const irf = &ir_mod.funcs.as_slice()[fi];
+        if (!irf.is_extern && (classify_func_entry_ibt(irf: irf, emit_cet: emit_cet) is .FineIbt(_))) {
+            const orig_id = interner.intern(alloc: alloc, s: irf.link_name.as_bytes())?;
+            stub_name.clear();
+            _ = stub_name.push_str(alloc: alloc, text: "__fineibt_")?;
+            _ = stub_name.push_str(alloc: alloc, text: irf.link_name.as_bytes())?;
+            const stub_id = interner.intern(alloc: alloc, s: stub_name.as_bytes())?;
+            const oidx = USize(value: orig_id);
+            if (oidx >= out.len()) {
+                _ = out.resize(alloc: alloc, new_len: oidx + 1usize, fill: 0xffffffffu32)?;
+            }
+            _ = out.set(index: oidx, value: stub_id);
+        }
+        fi++;
+    }
+    return .Ok(());
+}
+
+public function select_module_cpu(
+    alloc: mem.Allocator,
+    ir_mod: *const tmz_middle.ir.IrModule,
+    interner: *tmz_core.intern.Interner,
+    emit_cet: Bool,
+    emit_stack_clash: Bool,
+    emit_canary: Bool,
+    cpu_level: tmz_core.target.X86CpuLevel,
+): result.Result<machir.MachModule, mem.AllocError> {
     var mmod = machir.MachModule.init();
     errdefer mmod.deinit(alloc: alloc);
     mmod.emit_cet = emit_cet;
     mmod.emit_stack_clash = emit_stack_clash;
     mmod.emit_canary = emit_canary;
+    mmod.cpu_level = cpu_level;
     mmod.entry_sym = collections.String.from_bytes(alloc: alloc, bytes: ir_mod.entry_sym.as_bytes())?;
     mmod.entry_kind = ir_mod.entry_kind;
+
+    var fineibt_syms = collections.vec_empty<UInt32>();
+    defer fineibt_syms.deinit(alloc: alloc);
+    build_fineibt_sym_vec(alloc: alloc, ir_mod: ir_mod, interner: interner, emit_cet: emit_cet, out: &fineibt_syms)?;
 
     if (ir_mod.entry_sym.len() > 0usize) {
         const start_fn = build_linux_start_func(
@@ -203,7 +380,12 @@ public function select_module(
     for (fi < ir_mod.funcs.len()) {
         const irf = &ir_mod.funcs.as_slice()[fi];
         if (!irf.is_extern) {
-            const mf = select_func(alloc: alloc, ir_mod: ir_mod, irf: irf, interner: interner, emit_cet: emit_cet, emit_canary: emit_canary)?;
+            const mf = select_func(
+                alloc: alloc, ir_mod: ir_mod, irf: irf, interner: interner,
+                emit_cet: emit_cet, emit_stack_clash: emit_stack_clash,
+                emit_canary: emit_canary, cpu_level: cpu_level,
+                fineibt_syms: fineibt_syms.as_slice(),
+            )?;
             _ = mmod.funcs.push(alloc: alloc, value: mf)?;
         }
         fi++;
@@ -218,11 +400,11 @@ function build_addr_stub_func(
     interner: *tmz_core.intern.Interner,
     emit_cet: Bool,
 ): result.Result<machir.MachFunc, mem.AllocError> {
+    _ = emit_cet;
     var mf = machir.MachFunc.init(alloc: alloc, name: fn_name)?;
     errdefer mf.deinit(alloc: alloc);
     mf.is_naked = true;
     const bb0 = mf.add_block(alloc: alloc)?;
-    if (emit_cet) { mf.emit(alloc: alloc, bb: bb0, inst: .Endbr64)?; }
     const sym = interner.intern(alloc: alloc, s: target_sym)?;
     mf.emit(alloc: alloc, bb: bb0, inst: .LeaRipSym(dst: machir.phys_vreg(reg: machir.REG_RAX), sym: sym))?;
     mf.emit(alloc: alloc, bb: bb0, inst: .Ret)?;
@@ -234,11 +416,11 @@ function build_get_init_sp_func(
     interner: *tmz_core.intern.Interner,
     emit_cet: Bool,
 ): result.Result<machir.MachFunc, mem.AllocError> {
+    _ = emit_cet;
     var mf = machir.MachFunc.init(alloc: alloc, name: "__tmznr_get_init_sp")?;
     errdefer mf.deinit(alloc: alloc);
     mf.is_naked = true;
     const bb0 = mf.add_block(alloc: alloc)?;
-    if (emit_cet) { mf.emit(alloc: alloc, bb: bb0, inst: .Endbr64)?; }
     const sp_sym = interner.intern(alloc: alloc, s: "__tmznr_init_sp")?;
     mf.emit(alloc: alloc, bb: bb0, inst: .LeaRipSym(dst: machir.phys_vreg(reg: machir.REG_RAX), sym: sp_sym))?;
     mf.emit(alloc: alloc, bb: bb0, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_RAX), disp: 0i32, size: 8u8))?;
@@ -256,7 +438,6 @@ function build_clone_thread_func(
     const bb_entry = mf.add_block(alloc: alloc)?;
     const bb_child = mf.add_block(alloc: alloc)?;
     const bb_parent = mf.add_block(alloc: alloc)?;
-    if (emit_cet) { mf.emit(alloc: alloc, bb: bb_entry, inst: .Endbr64)?; }
     mf.emit(alloc: alloc, bb: bb_entry, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 0xfffffffffffffff0u64, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_entry, inst: .AndRR(dst: machir.phys_vreg(reg: machir.REG_RSI), src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_entry, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSI), imm: 16i32, size: 8u8))?;
@@ -274,6 +455,9 @@ function build_clone_thread_func(
     mf.emit(alloc: alloc, bb: bb_child, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RAX), base: machir.phys_vreg(reg: machir.REG_RSP), disp: 0i32, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_child, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RDI), base: machir.phys_vreg(reg: machir.REG_RSP), disp: 8i32, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_child, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: 16i32, size: 8u8))?;
+    if (emit_cet) {
+        mf.emit(alloc: alloc, bb: bb_child, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_R10), imm: UInt64(value: tmz_middle.ir.cfi_hash_thread_entry(ptr_size: 8u8)), size: 4u8))?;
+    }
     mf.emit(alloc: alloc, bb: bb_child, inst: .CallReg(reg: machir.phys_vreg(reg: machir.REG_RAX)))?;
     mf.emit(alloc: alloc, bb: bb_child, inst: .XorRR(dst: machir.phys_vreg(reg: machir.REG_RDI), src: machir.phys_vreg(reg: machir.REG_RDI), size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_child, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 60u64, size: 8u8))?;
@@ -288,11 +472,11 @@ function build_stack_chk_fail_func(
     alloc: mem.Allocator,
     emit_cet: Bool,
 ): result.Result<machir.MachFunc, mem.AllocError> {
+    _ = emit_cet;
     var mf = machir.MachFunc.init(alloc: alloc, name: "__stack_chk_fail")?;
     errdefer mf.deinit(alloc: alloc);
     mf.is_naked = true;
     const bb0 = mf.add_block(alloc: alloc)?;
-    if (emit_cet) { mf.emit(alloc: alloc, bb: bb0, inst: .Endbr64)?; }
     mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RDI), imm: 134u64, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb0, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 231u64, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb0, inst: .Syscall)?;
@@ -306,11 +490,11 @@ function build_runtime_trap_func(
     msg: []const Byte,
     emit_cet: Bool,
 ): result.Result<machir.MachFunc, mem.AllocError> {
+    _ = emit_cet;
     var mf = machir.MachFunc.init(alloc: alloc, name: fn_name)?;
     errdefer mf.deinit(alloc: alloc);
     mf.is_naked = true;
     const bb0 = mf.add_block(alloc: alloc)?;
-    if (emit_cet) { mf.emit(alloc: alloc, bb: bb0, inst: .Endbr64)?; }
     const mlen = len(value: msg);
     const frame_bytes = Int32.truncate(value: ((mlen + 15usize) / 16usize) * 16usize);
     mf.emit(alloc: alloc, bb: bb0, inst: .SubImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: frame_bytes, size: 8u8))?;
@@ -469,6 +653,9 @@ function build_linux_start_func(
     mf.emit(alloc: alloc, bb: bb_auxv_loop, inst: .Jcc(cc: .NE, target_bb: bb_auxv_next))?;
     mf.emit(alloc: alloc, bb: bb_auxv_loop, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_RCX), base: machir.phys_vreg(reg: machir.REG_RBX), disp: 8i32, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_auxv_loop, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_R14), base: machir.phys_vreg(reg: machir.REG_RCX), disp: 0i32, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_auxv_loop, inst: .XorRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_auxv_loop, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RCX), disp: 0i32, src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_auxv_loop, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RCX), disp: 8i32, src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_auxv_loop, inst: .Jmp(target_bb: bb_canary_set))?;
 
     mf.emit(alloc: alloc, bb: bb_auxv_next, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RBX), imm: 16i32, size: 8u8))?;
@@ -493,12 +680,16 @@ function build_linux_start_func(
     mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .CmpImm(lhs: machir.phys_vreg(reg: machir.REG_R12), imm: 8i32, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .Jcc(cc: .B, target_bb: bb_getrand_loop))?;
     mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .MovLoad(dst: machir.phys_vreg(reg: machir.REG_R14), base: machir.phys_vreg(reg: machir.REG_RSP), disp: 0i32, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .XorRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: 0i32, src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_RSP), disp: 8i32, src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: 16i32, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_getrand_loop, inst: .Jmp(target_bb: bb_canary_set))?;
 
     mf.emit(alloc: alloc, bb: bb_canary_set, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 0xffffffffffffff00u64, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_canary_set, inst: .AndRR(dst: machir.phys_vreg(reg: machir.REG_R14), src: machir.phys_vreg(reg: machir.REG_RAX), size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_canary_set, inst: .MovStore(base: machir.phys_vreg(reg: machir.REG_R13), disp: 0x28i32, src: machir.phys_vreg(reg: machir.REG_R14), size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb_canary_set, inst: .XorRR(dst: machir.phys_vreg(reg: machir.REG_R14), src: machir.phys_vreg(reg: machir.REG_R14), size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_canary_set, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RAX), imm: 158u64, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_canary_set, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_RDI), imm: 0x1002u64, size: 8u8))?;
     mf.emit(alloc: alloc, bb: bb_canary_set, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RSI), src: machir.phys_vreg(reg: machir.REG_R13), size: 8u8))?;
@@ -598,132 +789,11 @@ function bump_use(uses: *collections.Vec<UInt32>, v: UInt32) {
     }
 }
 
-type AddrFold enum {
-    None,
-    Stack(rbp_off: Int32),
-    BaseDisp(base_vid: UInt32, disp: Int32),
-    BaseIdx(base_vid: UInt32, idx_vid: UInt32, scale: UInt8),
-}
-
-function is_64bit_ir_ty(ty: tmz_middle.ir.IrTy): Bool {
-    return (ty is .I64) || (ty is .Ptr);
-}
-
-function match_addr_fold(
-    irf: *const tmz_middle.ir.IrFunc,
-    slot_offsets: []const Int32,
-    use_count: []const UInt32,
-    addr: UInt32,
-    allow_idx: Bool,
-): AddrFold {
-    if (addr == tmz_middle.ir.NO_VAL || USize(value: addr) >= irf.insts.len()) { return .None; }
-    const ainst = irf.insts.as_slice()[USize(value: addr)];
-    if (ainst.dead) { return .None; }
-    switch (ainst.op) {
-        case .StackAddr(slot: sl, offset: off): {
-            return .Stack(rbp_off: slot_offsets[USize(value: sl)] + off);
-        }
-        case .Add(a: x, b: y): {
-            if (use_count[USize(value: addr)] == 1u32) {
-                if let .Some(d) = get_const_i32(irf: irf, v: y) {
-                    if let .StackAddr(slot: sl, offset: off) = irf.insts.as_slice()[USize(value: x)].op {
-                        return .Stack(rbp_off: slot_offsets[USize(value: sl)] + off + d);
-                    }
-                    return .BaseDisp(base_vid: x, disp: d);
-                }
-                if let .Some(d) = get_const_i32(irf: irf, v: x) {
-                    if let .StackAddr(slot: sl, offset: off) = irf.insts.as_slice()[USize(value: y)].op {
-                        return .Stack(rbp_off: slot_offsets[USize(value: sl)] + off + d);
-                    }
-                    return .BaseDisp(base_vid: y, disp: d);
-                }
-                if (allow_idx && is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: x)].ty) && is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: y)].ty)) {
-                    if (use_count[USize(value: y)] == 1u32) {
-                        const yinst = irf.insts.as_slice()[USize(value: y)];
-                        if let .Mul(a: ix, b: cv) = yinst.op {
-                            if (is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: ix)].ty)) {
-                                if let .Some(s) = get_const_u64(irf: irf, v: cv) {
-                                    if (s == 1u64 || s == 2u64 || s == 4u64 || s == 8u64) {
-                                        return .BaseIdx(base_vid: x, idx_vid: ix, scale: UInt8.truncate(value: s));
-                                    }
-                                }
-                            }
-                        } else if let .Shl(a: ix, b: cv) = yinst.op {
-                            if (is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: ix)].ty)) {
-                                if let .Some(sh) = get_const_u64(irf: irf, v: cv) {
-                                    if (sh >= 1u64 && sh <= 3u64) {
-                                        return .BaseIdx(base_vid: x, idx_vid: ix, scale: UInt8.truncate(value: 1u64 << sh));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return .BaseIdx(base_vid: x, idx_vid: y, scale: 1u8);
-                }
-            }
-            return .None;
-        }
-        default: { return .None; }
+function is_fold_skippable_op(op: tmz_middle.ir.IrOp, cpu_level: tmz_core.target.X86CpuLevel): Bool {
+    if ((op is .ConstInt(_)) || (op is .StackAddr(_, _)) || (op is .Add(_, _)) || (op is .Mul(_, _)) || (op is .Shl(_, _))) {
+        return true;
     }
-}
-
-function record_addr_fold_uses(
-    irf: *const tmz_middle.ir.IrFunc,
-    use_count: []const UInt32,
-    folded_uses: *collections.Vec<UInt32>,
-    addr: UInt32,
-    allow_idx: Bool,
-) {
-    if (addr == tmz_middle.ir.NO_VAL || USize(value: addr) >= irf.insts.len()) { return; }
-    const ainst = irf.insts.as_slice()[USize(value: addr)];
-    if (ainst.dead) { return; }
-    switch (ainst.op) {
-        case .StackAddr(slot: _, offset: _): {
-            bump_use(uses: folded_uses, v: addr);
-        }
-        case .Add(a: x, b: y): {
-            if (use_count[USize(value: addr)] == 1u32) {
-                if let .Some(_) = get_const_i32(irf: irf, v: y) {
-                    bump_use(uses: folded_uses, v: addr);
-                    bump_use(uses: folded_uses, v: y);
-                    if (irf.insts.as_slice()[USize(value: x)].op is .StackAddr(_, _)) {
-                        bump_use(uses: folded_uses, v: x);
-                    }
-                } else if let .Some(_) = get_const_i32(irf: irf, v: x) {
-                    bump_use(uses: folded_uses, v: addr);
-                    bump_use(uses: folded_uses, v: x);
-                    if (irf.insts.as_slice()[USize(value: y)].op is .StackAddr(_, _)) {
-                        bump_use(uses: folded_uses, v: y);
-                    }
-                } else if (allow_idx && is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: x)].ty) && is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: y)].ty)) {
-                    bump_use(uses: folded_uses, v: addr);
-                    if (use_count[USize(value: y)] == 1u32) {
-                        const yinst = irf.insts.as_slice()[USize(value: y)];
-                        if let .Mul(a: ix, b: cv) = yinst.op {
-                            if (is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: ix)].ty)) {
-                                if let .Some(s) = get_const_u64(irf: irf, v: cv) {
-                                    if (s == 1u64 || s == 2u64 || s == 4u64 || s == 8u64) {
-                                        bump_use(uses: folded_uses, v: y);
-                                        bump_use(uses: folded_uses, v: cv);
-                                    }
-                                }
-                            }
-                        } else if let .Shl(a: ix, b: cv) = yinst.op {
-                            if (is_64bit_ir_ty(ty: irf.insts.as_slice()[USize(value: ix)].ty)) {
-                                if let .Some(sh) = get_const_u64(irf: irf, v: cv) {
-                                    if (sh >= 1u64 && sh <= 3u64) {
-                                        bump_use(uses: folded_uses, v: y);
-                                        bump_use(uses: folded_uses, v: cv);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        default: {}
-    }
+    return cpu_level.has_bmi2_avx2() && (op is .BitNot(_));
 }
 
 function has_active_edge_copies(
@@ -871,6 +941,7 @@ function emit_edge_copies(
 function compute_isel_use_and_fold(
     irf: *const tmz_middle.ir.IrFunc,
     ninst: USize,
+    cpu_level: tmz_core.target.X86CpuLevel,
     use_count: *collections.Vec<UInt32>,
     folded_uses: *collections.Vec<UInt32>,
     def_bb: *collections.Vec<UInt32>,
@@ -997,10 +1068,12 @@ function compute_isel_use_and_fold(
             if (inst.dead) { ii++; continue; }
             switch (inst.op) {
                 case .Load(addr: a, is_volatile: _): {
-                    record_addr_fold_uses(irf: irf, use_count: use_count.as_slice(), folded_uses: folded_uses, addr: a, allow_idx: true);
+                    const can_idx = !(inst.ty is .V128);
+                    isel_ext.record_addr_fold_uses_v2(irf: irf, use_count: use_count.as_slice(), folded_uses: folded_uses, addr: a, allow_idx: can_idx);
                 }
-                case .Store(addr: a, val: _, val_ty: _, is_volatile: _): {
-                    record_addr_fold_uses(irf: irf, use_count: use_count.as_slice(), folded_uses: folded_uses, addr: a, allow_idx: false);
+                case .Store(addr: a, val: _, val_ty: vt, is_volatile: _): {
+                    const can_idx = !(vt is .V128);
+                    isel_ext.record_addr_fold_uses_v2(irf: irf, use_count: use_count.as_slice(), folded_uses: folded_uses, addr: a, allow_idx: can_idx);
                 }
                 default: {}
             }
@@ -1022,11 +1095,22 @@ function compute_isel_use_and_fold(
                 continue;
             }
             switch (inst.op) {
-                case .Add(a: a, b: b), .And(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b): {
+                case .Add(a: a, b: b), .Or(a: a, b: b), .Xor(a: a, b: b): {
                     if (get_const_i32(irf: irf, v: b).is_some()) {
                         bump_use(uses: folded_uses, v: b);
                     } else if (get_const_i32(irf: irf, v: a).is_some()) {
                         bump_use(uses: folded_uses, v: a);
+                    }
+                }
+                case .And(a: a, b: b): {
+                    if (get_const_i32(irf: irf, v: b).is_some()) {
+                        bump_use(uses: folded_uses, v: b);
+                    } else if (get_const_i32(irf: irf, v: a).is_some()) {
+                        bump_use(uses: folded_uses, v: a);
+                    } else if let .Some((not_vid, _, _)) = isel_ext.match_andn_bitnot_operand(irf: irf, cpu_level: cpu_level, sz: ir_ty_size(ty: inst.ty), a: a, b: b) {
+                        if (use_count.as_slice()[USize(value: not_vid)] == 1u32) {
+                            bump_use(uses: folded_uses, v: not_vid);
+                        }
                     }
                 }
                 case .CheckedAdd(a: a, b: b, signed: _): {
@@ -1065,6 +1149,11 @@ function compute_isel_use_and_fold(
                         else if (msz >= 2u8 && get_const_i32(irf: irf, v: a).is_some()) { bump_use(uses: folded_uses, v: a); }
                     }
                 }
+                case .SDiv(a: _, b: b), .SRem(a: _, b: b): {
+                    if (isel_ext.match_signed_pow2_divisor(irf: irf, v: b, sz: ir_ty_size(ty: inst.ty)).is_some()) {
+                        bump_use(uses: folded_uses, v: b);
+                    }
+                }
                 case .UDiv(a: _, b: b): {
                     if let .Some(cv) = get_const_u64(irf: irf, v: b) {
                         if (is_pow2_u64(v: cv)) { bump_use(uses: folded_uses, v: b); }
@@ -1076,7 +1165,8 @@ function compute_isel_use_and_fold(
                     }
                 }
                 case .MemSet(dst: _, fill_byte: fb, size: msz): {
-                    if (msz <= 128u64 || (msz & 7u64) == 0u64) {
+                    const max_fast = if (cpu_level.has_bmi2_avx2()) { 256u64 } else { 128u64 };
+                    if (msz <= max_fast || (msz & 7u64) == 0u64) {
                         if let .Some(cv) = get_const_u64(irf: irf, v: fb) {
                             if (cv == 0u64) { bump_use(uses: folded_uses, v: fb); }
                         }
@@ -1090,13 +1180,132 @@ function compute_isel_use_and_fold(
     }
 }
 
+function compute_param_reg_or_stack_pos(
+    irf: *const tmz_middle.ir.IrFunc,
+    pidx: UInt32,
+): (USize, USize, USize) {
+    var gpr_i = 0usize;
+    var xmm_i = 0usize;
+    var stk_off = 0usize;
+    const p_lim = USize(value: pidx);
+    var pk = 0usize;
+    for (pk < p_lim && pk < irf.param_tys.len()) {
+        const pmsz = irf.param_mem_size(pidx: UInt32.truncate(value: pk));
+        const pk_ty = irf.param_tys.as_slice()[pk];
+        if (pmsz > 0u32) {
+            const al = USize(value: irf.param_mem_align(pidx: UInt32.truncate(value: pk)));
+            stk_off = align_up_usize(val: align_up_usize(val: stk_off, al: al) + USize(value: pmsz), al: 8usize);
+        } else if (is_sse_ty(ty: pk_ty)) {
+            if (xmm_i < 8usize) {
+                xmm_i++;
+            } else {
+                const ssz = if (pk_ty is .V128) { 16usize } else { 8usize };
+                stk_off = align_up_usize(val: stk_off, al: ssz) + ssz;
+            }
+        } else if (gpr_i < 6usize) {
+            gpr_i++;
+        } else {
+            stk_off = align_up_usize(val: stk_off, al: 8usize) + 8usize;
+        }
+        pk++;
+    }
+    return (gpr_i, xmm_i, stk_off);
+}
+
+function emit_func_param_isel(
+    alloc: mem.Allocator,
+    irf: *const tmz_middle.ir.IrFunc,
+    mf: *machir.MachFunc,
+    bb: UInt32,
+    pidx: UInt32,
+    dst: UInt32,
+    ty: tmz_middle.ir.IrTy,
+    sz: UInt8,
+): result.Result<Void, mem.AllocError> {
+    const (gpr_i, xmm_i, stk_off0) = compute_param_reg_or_stack_pos(irf: irf, pidx: pidx);
+    var stk_off = stk_off0;
+    const my_msz = irf.param_mem_size(pidx: pidx);
+    if (my_msz > 0u32) {
+        const al = USize(value: irf.param_mem_align(pidx: pidx));
+        stk_off = align_up_usize(val: stk_off, al: al);
+        return mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: dst, rbp_off: Int32.truncate(value: 16usize + stk_off)));
+    }
+    if (is_sse_ty(ty: ty)) {
+        if (xmm_i < 8usize) {
+            return mf.emit(alloc: alloc, bb: bb, inst: .XmmMovRR(dst: dst, src: machir.phys_xmm_vreg(xmm: UInt8.truncate(value: xmm_i))));
+        }
+        if (ty is .V128) {
+            stk_off = align_up_usize(val: stk_off, al: 16usize);
+            const addr_vr = mf.alloc_vreg();
+            mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: addr_vr, rbp_off: Int32.truncate(value: 16usize + stk_off)))?;
+            return mf.emit(alloc: alloc, bb: bb, inst: .XmmLoad128(dst: dst, base: addr_vr, disp: 0i32));
+        }
+        stk_off = align_up_usize(val: stk_off, al: 8usize);
+        return mf.emit(alloc: alloc, bb: bb, inst: .XmmLoadStack(dst: dst, rbp_off: Int32.truncate(value: 16usize + stk_off), is_f32: ty is .F32));
+    }
+    if (gpr_i < 6usize) {
+        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: abi_arg_reg(idx: gpr_i)), size: sz))?;
+    } else {
+        stk_off = align_up_usize(val: stk_off, al: 8usize);
+        mf.emit(alloc: alloc, bb: bb, inst: .MovLoadStack(dst: dst, rbp_off: Int32.truncate(value: 16usize + stk_off), size: sz))?;
+    }
+    if (irf.is_c_abi && irf.param_ext(pidx: pidx) == tmz_middle.ir.EXT_BOOL) {
+        mf.emit(alloc: alloc, bb: bb, inst: .AndImm(dst: dst, imm: 1i32, size: 1u8))?;
+    }
+    return .Ok(());
+}
+
+function emit_swar_ctpop_isel(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    bb: UInt32,
+    dst: UInt32,
+    av: UInt32,
+    sz: UInt8,
+): result.Result<Void, mem.AllocError> {
+    const x = mf.alloc_vreg();
+    if (sz < 8u8) {
+        mf.emit(alloc: alloc, bb: bb, inst: .MovZX(dst: x, src: av, src_size: sz))?;
+    } else {
+        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: x, src: av, size: 8u8))?;
+    }
+    const t = mf.alloc_vreg();
+    const m1 = mf.alloc_vreg();
+    const m2 = mf.alloc_vreg();
+    const m4 = mf.alloc_vreg();
+    const h01 = mf.alloc_vreg();
+    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: t, src: x, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .ShrImm(dst: t, count: 1u8, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: m1, imm: 0x5555555555555555u64, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .AndRR(dst: t, src: m1, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .SubRR(dst: x, src: t, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: t, src: x, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .ShrImm(dst: t, count: 2u8, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: m2, imm: 0x3333333333333333u64, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .AndRR(dst: x, src: m2, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .AndRR(dst: t, src: m2, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .AddRR(dst: x, src: t, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: t, src: x, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .ShrImm(dst: t, count: 4u8, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .AddRR(dst: x, src: t, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: m4, imm: 0x0f0f0f0f0f0f0f0fu64, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .AndRR(dst: x, src: m4, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: h01, imm: 0x0101010101010101u64, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .IMulRR(dst: x, src: h01, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: bb, inst: .ShrImm(dst: x, count: 56u8, size: 8u8))?;
+    return mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: x, size: sz));
+}
+
 function select_func(
     alloc: mem.Allocator,
     ir_mod: *const tmz_middle.ir.IrModule,
     irf: *const tmz_middle.ir.IrFunc,
     interner: *tmz_core.intern.Interner,
     emit_cet: Bool,
+    emit_stack_clash: Bool,
     emit_canary: Bool,
+    cpu_level: tmz_core.target.X86CpuLevel,
+    fineibt_syms: []const UInt32,
 ): result.Result<machir.MachFunc, mem.AllocError> {
     var mf = machir.MachFunc.init(alloc: alloc, name: irf.link_name.as_bytes())?;
     errdefer mf.deinit(alloc: alloc);
@@ -1112,7 +1321,18 @@ function select_func(
         return .Ok(mf);
     }
 
-    var cur_off: UInt64 = if (emit_canary) { 8u64 } else { 0u64 };
+    mf.entry_ibt = classify_func_entry_ibt(irf: irf, emit_cet: emit_cet);
+    mf.allow_canary = emit_canary;
+    var has_live_slot = false;
+    var lsi = 0usize;
+    for (lsi < irf.slots.len()) {
+        if (!irf.slots.as_slice()[lsi].is_dead) {
+            has_live_slot = true;
+            break;
+        }
+        lsi++;
+    }
+    var cur_off: UInt64 = if (emit_canary && has_live_slot) { 8u64 } else { 0u64 };
     var si = 0usize;
     for (si < irf.slots.len()) {
         const sl = irf.slots.as_slice()[si];
@@ -1127,7 +1347,7 @@ function select_func(
         si++;
     }
     mf.frame_size = (cur_off + 15u64) & (0xffffffffffffffffu64 ^ 15u64);
-    mf.needs_canary = emit_canary && cur_off > 8u64;
+    mf.needs_canary = emit_canary && has_live_slot && cur_off > 8u64;
 
     const ninst = irf.insts.len();
     var val_to_vreg = collections.vec_empty<UInt32>();
@@ -1141,24 +1361,36 @@ function select_func(
     var fused_icmp = collections.vec_empty<Bool>();
     defer fused_icmp.deinit(alloc: alloc);
 
-    var vi = 0usize;
-    for (vi < ninst) {
-        const vr = mf.alloc_vreg();
-        if (is_sse_ty(ty: irf.insts.as_slice()[vi].ty)) {
-            mf.mark_vreg_fp(alloc: alloc, v: vr)?;
-        }
-        _ = val_to_vreg.push(alloc: alloc, value: vr)?;
-        vi++;
-    }
     _ = use_count.resize(alloc: alloc, new_len: ninst, fill: 0u32)?;
     _ = folded_uses.resize(alloc: alloc, new_len: ninst, fill: 0u32)?;
     _ = def_bb.resize(alloc: alloc, new_len: ninst, fill: 0xffffffffu32)?;
     _ = fused_icmp.resize(alloc: alloc, new_len: ninst, fill: false)?;
 
     compute_isel_use_and_fold(
-        irf: irf, ninst: ninst, use_count: &use_count,
+        irf: irf, ninst: ninst, cpu_level: cpu_level, use_count: &use_count,
         folded_uses: &folded_uses, def_bb: &def_bb, fused_icmp: &fused_icmp,
     );
+
+    var vi = 0usize;
+    for (vi < ninst) {
+        const vinst = irf.insts.as_slice()[vi];
+        const uc = use_count.as_slice()[vi];
+        const all_f = folded_uses.as_slice()[vi] >= uc;
+        const unused_call = uc == 0u32 && ((vinst.op is .Call(_, _)) || (vinst.op is .IndirectCall(_, _)));
+        const skip_vr = vinst.dead || (vinst.ty is .Void) || fused_icmp.as_slice()[vi]
+            || (all_f && is_fold_skippable_op(op: vinst.op, cpu_level: cpu_level))
+            || unused_call;
+        if (skip_vr) {
+            _ = val_to_vreg.push(alloc: alloc, value: 0xffffffffu32)?;
+        } else {
+            const vr = mf.alloc_vreg();
+            if (is_sse_ty(ty: vinst.ty)) {
+                mf.mark_vreg_fp(alloc: alloc, v: vr)?;
+            }
+            _ = val_to_vreg.push(alloc: alloc, value: vr)?;
+        }
+        vi++;
+    }
 
     var bi = 0usize;
     for (bi < irf.blocks.len()) {
@@ -1170,9 +1402,6 @@ function select_func(
     for (bi < irf.blocks.len()) {
         const blk = &irf.blocks.as_slice()[bi];
         const bb = UInt32.truncate(value: bi);
-        if (bi == 0usize && emit_cet) {
-            mf.emit(alloc: alloc, bb: bb, inst: .Endbr64)?;
-        }
         var pi_bp = 0usize;
         for (pi_bp < blk.params.len()) {
             const pvid = blk.params.as_slice()[pi_bp];
@@ -1197,7 +1426,7 @@ function select_func(
             const inst = irf.insts.as_slice()[USize(value: vid)];
             if (inst.dead || fused_icmp.as_slice()[USize(value: vid)]) { ii++; continue; }
             const all_folded = folded_uses.as_slice()[USize(value: vid)] >= use_count.as_slice()[USize(value: vid)];
-            if (all_folded && (inst.op is .ConstInt(_) || inst.op is .StackAddr(_, _) || inst.op is .Add(_, _) || inst.op is .Mul(_, _) || inst.op is .Shl(_, _))) {
+            if (all_folded && is_fold_skippable_op(op: inst.op, cpu_level: cpu_level)) {
                 ii++;
                 continue;
             }
@@ -1218,7 +1447,13 @@ function select_func(
                     }
                 }
                 case .ConstSym(sym_name: s): {
-                    mf.emit(alloc: alloc, bb: bb, inst: .LeaRipSym(dst: dst, sym: s))?;
+                    const su = USize(value: s);
+                    const eff_s = if (su < len(value: fineibt_syms) && fineibt_syms[su] != 0xffffffffu32) {
+                        fineibt_syms[su]
+                    } else {
+                        s
+                    };
+                    mf.emit(alloc: alloc, bb: bb, inst: .LeaRipSym(dst: dst, sym: eff_s))?;
                 }
                 case .TlsAddr(sym_name: s): {
                     mf.emit(alloc: alloc, bb: bb, inst: .LoadTlsTpoff(dst: dst, sym: s))?;
@@ -1233,41 +1468,7 @@ function select_func(
                     mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: dst, rbp_off: base_off + off))?;
                 }
                 case .FuncParam(param_idx: pidx): {
-                    var gpr_i = 0usize;
-                    var xmm_i = 0usize;
-                    var stk_i = 0usize;
-                    const p_lim = USize(value: pidx);
-                    var pk = 0usize;
-                    for (pk < p_lim && pk < irf.param_tys.len()) {
-                        const pmsz = irf.param_mem_size(pidx: UInt32.truncate(value: pk));
-                        if (pmsz > 0u32) {
-                            stk_i += (USize(value: pmsz) + 7usize) / 8usize;
-                        } else if (is_sse_ty(ty: irf.param_tys.as_slice()[pk])) {
-                            if (xmm_i < 8usize) { xmm_i++; } else { stk_i++; }
-                        } else {
-                            if (gpr_i < 6usize) { gpr_i++; } else { stk_i++; }
-                        }
-                        pk++;
-                    }
-                    const my_msz = irf.param_mem_size(pidx: pidx);
-                    if (my_msz > 0u32) {
-                        const stack_disp = Int32.truncate(value: 16usize + stk_i * 8usize);
-                        mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: dst, rbp_off: stack_disp))?;
-                    } else if (is_sse_ty(ty: inst.ty)) {
-                        if (xmm_i < 8usize) {
-                            mf.emit(alloc: alloc, bb: bb, inst: .XmmMovRR(dst: dst, src: machir.phys_xmm_vreg(xmm: UInt8.truncate(value: xmm_i))))?;
-                        } else {
-                            const stack_disp = Int32.truncate(value: 16usize + stk_i * 8usize);
-                            mf.emit(alloc: alloc, bb: bb, inst: .XmmLoad(dst: dst, base: machir.phys_vreg(reg: machir.REG_RBP), disp: stack_disp, is_f32: inst.ty is .F32))?;
-                        }
-                    } else {
-                        if (gpr_i < 6usize) {
-                            mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: abi_arg_reg(idx: gpr_i)), size: sz))?;
-                        } else {
-                            const stack_disp = Int32.truncate(value: 16usize + stk_i * 8usize);
-                            mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: dst, base: machir.phys_vreg(reg: machir.REG_RBP), disp: stack_disp, size: sz))?;
-                        }
-                    }
+                    emit_func_param_isel(alloc: alloc, irf: irf, mf: &mf, bb: bb, pidx: pidx, dst: dst, ty: inst.ty, sz: sz)?;
                 }
                 case .ByVal(addr: ba, size: _): {
                     mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: ba)], size: 8u8))?;
@@ -1275,30 +1476,39 @@ function select_func(
                 case .Load(addr: a, is_volatile: _): {
                     const is_fp = is_sse_ty(ty: inst.ty);
                     const f32 = inst.ty is .F32;
-                    switch (match_addr_fold(irf: irf, slot_offsets: mf.slot_offsets.as_slice(), use_count: use_count.as_slice(), addr: a, allow_idx: true)) {
+                    const can_idx = !(inst.ty is .V128);
+                    switch (isel_ext.match_addr_fold_v2(irf: irf, slot_offsets: mf.slot_offsets.as_slice(), use_count: use_count.as_slice(), addr: a, allow_idx: can_idx)) {
                         case .Stack(rbp_off: roff): {
-                            if (is_fp) {
+                            if (inst.ty is .V128) {
+                                const avr = mf.alloc_vreg();
+                                mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: avr, rbp_off: roff))?;
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmLoad128(dst: dst, base: avr, disp: 0i32))?;
+                            } else if (is_fp) {
                                 mf.emit(alloc: alloc, bb: bb, inst: .XmmLoadStack(dst: dst, rbp_off: roff, is_f32: f32))?;
                             } else {
                                 mf.emit(alloc: alloc, bb: bb, inst: .MovLoadStack(dst: dst, rbp_off: roff, size: sz))?;
                             }
                         }
                         case .BaseDisp(base_vid: bv, disp: disp): {
-                            if (is_fp) {
+                            if (inst.ty is .V128) {
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmLoad128(dst: dst, base: val_to_vreg.as_slice()[USize(value: bv)], disp: disp))?;
+                            } else if (is_fp) {
                                 mf.emit(alloc: alloc, bb: bb, inst: .XmmLoad(dst: dst, base: val_to_vreg.as_slice()[USize(value: bv)], disp: disp, is_f32: f32))?;
                             } else {
                                 mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: dst, base: val_to_vreg.as_slice()[USize(value: bv)], disp: disp, size: sz))?;
                             }
                         }
-                        case .BaseIdx(base_vid: bv, idx_vid: iv, scale: sc): {
+                        case .BaseIdx(base_vid: bv, idx_vid: iv, scale: sc, disp: disp): {
                             if (is_fp) {
-                                mf.emit(alloc: alloc, bb: bb, inst: .XmmLoadIdx(dst: dst, base: val_to_vreg.as_slice()[USize(value: bv)], idx: val_to_vreg.as_slice()[USize(value: iv)], scale: sc, is_f32: f32))?;
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmLoadIdx(dst: dst, base: val_to_vreg.as_slice()[USize(value: bv)], idx: val_to_vreg.as_slice()[USize(value: iv)], scale: sc, disp: disp, is_f32: f32))?;
                             } else {
-                                mf.emit(alloc: alloc, bb: bb, inst: .MovLoadIdx(dst: dst, base: val_to_vreg.as_slice()[USize(value: bv)], idx: val_to_vreg.as_slice()[USize(value: iv)], scale: sc, size: sz))?;
+                                mf.emit(alloc: alloc, bb: bb, inst: .MovLoadIdx(dst: dst, base: val_to_vreg.as_slice()[USize(value: bv)], idx: val_to_vreg.as_slice()[USize(value: iv)], scale: sc, disp: disp, size: sz))?;
                             }
                         }
                         case .None: {
-                            if (is_fp) {
+                            if (inst.ty is .V128) {
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmLoad128(dst: dst, base: val_to_vreg.as_slice()[USize(value: a)], disp: 0i32))?;
+                            } else if (is_fp) {
                                 mf.emit(alloc: alloc, bb: bb, inst: .XmmLoad(dst: dst, base: val_to_vreg.as_slice()[USize(value: a)], disp: 0i32, is_f32: f32))?;
                             } else {
                                 mf.emit(alloc: alloc, bb: bb, inst: .MovLoad(dst: dst, base: val_to_vreg.as_slice()[USize(value: a)], disp: 0i32, size: sz))?;
@@ -1311,23 +1521,39 @@ function select_func(
                     const sreg = val_to_vreg.as_slice()[USize(value: v)];
                     const is_fp = is_sse_ty(ty: vt);
                     const f32 = vt is .F32;
-                    switch (match_addr_fold(irf: irf, slot_offsets: mf.slot_offsets.as_slice(), use_count: use_count.as_slice(), addr: a, allow_idx: false)) {
+                    const can_idx = !(vt is .V128);
+                    switch (isel_ext.match_addr_fold_v2(irf: irf, slot_offsets: mf.slot_offsets.as_slice(), use_count: use_count.as_slice(), addr: a, allow_idx: can_idx)) {
                         case .Stack(rbp_off: roff): {
-                            if (is_fp) {
+                            if (vt is .V128) {
+                                const avr = mf.alloc_vreg();
+                                mf.emit(alloc: alloc, bb: bb, inst: .LeaStack(dst: avr, rbp_off: roff))?;
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmStore128(base: avr, disp: 0i32, src: sreg))?;
+                            } else if (is_fp) {
                                 mf.emit(alloc: alloc, bb: bb, inst: .XmmStoreStack(rbp_off: roff, src: sreg, is_f32: f32))?;
                             } else {
                                 mf.emit(alloc: alloc, bb: bb, inst: .MovStoreStack(rbp_off: roff, src: sreg, size: vsz))?;
                             }
                         }
                         case .BaseDisp(base_vid: bv, disp: disp): {
-                            if (is_fp) {
+                            if (vt is .V128) {
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmStore128(base: val_to_vreg.as_slice()[USize(value: bv)], disp: disp, src: sreg))?;
+                            } else if (is_fp) {
                                 mf.emit(alloc: alloc, bb: bb, inst: .XmmStore(base: val_to_vreg.as_slice()[USize(value: bv)], disp: disp, src: sreg, is_f32: f32))?;
                             } else {
                                 mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: val_to_vreg.as_slice()[USize(value: bv)], disp: disp, src: sreg, size: vsz))?;
                             }
                         }
-                        default: {
+                        case .BaseIdx(base_vid: bv, idx_vid: iv, scale: sc, disp: disp): {
                             if (is_fp) {
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmStoreIdx(base: val_to_vreg.as_slice()[USize(value: bv)], idx: val_to_vreg.as_slice()[USize(value: iv)], scale: sc, disp: disp, src: sreg, is_f32: f32))?;
+                            } else {
+                                mf.emit(alloc: alloc, bb: bb, inst: .MovStoreIdx(base: val_to_vreg.as_slice()[USize(value: bv)], idx: val_to_vreg.as_slice()[USize(value: iv)], scale: sc, disp: disp, src: sreg, size: vsz))?;
+                            }
+                        }
+                        case .None: {
+                            if (vt is .V128) {
+                                mf.emit(alloc: alloc, bb: bb, inst: .XmmStore128(base: val_to_vreg.as_slice()[USize(value: a)], disp: 0i32, src: sreg))?;
+                            } else if (is_fp) {
                                 mf.emit(alloc: alloc, bb: bb, inst: .XmmStore(base: val_to_vreg.as_slice()[USize(value: a)], disp: 0i32, src: sreg, is_f32: f32))?;
                             } else {
                                 mf.emit(alloc: alloc, bb: bb, inst: .MovStore(base: val_to_vreg.as_slice()[USize(value: a)], disp: 0i32, src: sreg, size: vsz))?;
@@ -1339,6 +1565,10 @@ function select_func(
                     if (msz > 0u64) {
                         const dreg = val_to_vreg.as_slice()[USize(value: d)];
                         const sreg = val_to_vreg.as_slice()[USize(value: s)];
+                        if (isel_ext.try_emit_avx2_memcpy(alloc: alloc, mf: &mf, bb: bb, dreg: dreg, sreg: sreg, msz: msz, cpu_level: cpu_level)?) {
+                            ii++;
+                            continue;
+                        }
                         if (msz <= 128u64) {
                             var off: Int32 = 0i32;
                             var rem = msz;
@@ -1394,11 +1624,14 @@ function select_func(
                 case .MemSet(dst: d, fill_byte: fb, size: msz): {
                     if (msz > 0u64) {
                         var used_fast_zero = false;
-                        if (msz <= 128u64 || (msz & 7u64) == 0u64) {
+                        const max_fast = if (cpu_level.has_bmi2_avx2()) { 256u64 } else { 128u64 };
+                        if (msz <= max_fast || (msz & 7u64) == 0u64) {
                             if let .Some(cv) = get_const_u64(irf: irf, v: fb) {
                                 if (cv == 0u64) {
                                     const dreg = val_to_vreg.as_slice()[USize(value: d)];
-                                    if (msz <= 128u64) {
+                                    if (isel_ext.try_emit_avx2_zero_memset(alloc: alloc, mf: &mf, bb: bb, dreg: dreg, msz: msz, cpu_level: cpu_level)?) {
+                                        used_fast_zero = true;
+                                    } else if (msz <= 128u64) {
                                         const zreg = mf.alloc_vreg();
                                         mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: zreg, imm: 0u64, size: 8u8))?;
                                         var zoff: Int32 = 0i32;
@@ -1454,7 +1687,7 @@ function select_func(
                         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: b)], size: sz))?;
                         if (imm != 0i32) { mf.emit(alloc: alloc, bb: bb, inst: .AddImm(dst: dst, imm: imm, size: sz))?; }
                     } else if (sz == 4u8 || sz == 8u8) {
-                        mf.emit(alloc: alloc, bb: bb, inst: .LeaIdx(dst: dst, base: val_to_vreg.as_slice()[USize(value: a)], idx: val_to_vreg.as_slice()[USize(value: b)], scale: 1u8, size: sz))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .LeaIdx(dst: dst, base: val_to_vreg.as_slice()[USize(value: a)], idx: val_to_vreg.as_slice()[USize(value: b)], scale: 1u8, disp: 0i32, size: sz))?;
                     } else {
                         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .AddRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: b)], size: sz))?;
@@ -1570,9 +1803,14 @@ function select_func(
                     }
                 }
                 case .UMulHi(a: a, b: b): {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: val_to_vreg.as_slice()[USize(value: a)], size: 8u8))?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .MulR(src: val_to_vreg.as_slice()[USize(value: b)], size: 8u8))?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RDX), size: 8u8))?;
+                    if (cpu_level.has_bmi2_avx2()) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RDX), src: val_to_vreg.as_slice()[USize(value: a)], size: 8u8))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .MulxRRR(dst_hi: dst, dst_lo: dst, src: val_to_vreg.as_slice()[USize(value: b)], size: 8u8))?;
+                    } else {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: val_to_vreg.as_slice()[USize(value: a)], size: 8u8))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .MulR(src: val_to_vreg.as_slice()[USize(value: b)], size: 8u8))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RDX), size: 8u8))?;
+                    }
                 }
                 case .SMulHi(a: a, b: b): {
                     mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: val_to_vreg.as_slice()[USize(value: a)], size: 8u8))?;
@@ -1581,19 +1819,21 @@ function select_func(
                 }
                 case .SDiv(a: a, b: b): {
                     var av = val_to_vreg.as_slice()[USize(value: a)];
-                    var bv = val_to_vreg.as_slice()[USize(value: b)];
-                    if (sz < 8u8) {
-                        const a_ext = mf.alloc_vreg();
-                        const b_ext = mf.alloc_vreg();
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: a_ext, src: av, src_size: sz))?;
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: b_ext, src: bv, src_size: sz))?;
-                        av = a_ext;
-                        bv = b_ext;
+                    if (!isel_ext.try_emit_sdiv_pow2(alloc: alloc, irf: irf, mf: &mf, bb: bb, dst: dst, av: av, b_vid: b, sz: sz)?) {
+                        var bv = val_to_vreg.as_slice()[USize(value: b)];
+                        if (sz < 8u8) {
+                            const a_ext = mf.alloc_vreg();
+                            const b_ext = mf.alloc_vreg();
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: a_ext, src: av, src_size: sz))?;
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: b_ext, src: bv, src_size: sz))?;
+                            av = a_ext;
+                            bv = b_ext;
+                        }
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: av, size: 8u8))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .CQO)?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .IDivR(divisor: bv, size: 8u8))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RAX), size: sz))?;
                     }
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: av, size: 8u8))?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .CQO)?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .IDivR(divisor: bv, size: 8u8))?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RAX), size: sz))?;
                 }
                 case .UDiv(a: a, b: b): {
                     var emitted_pow2 = false;
@@ -1628,19 +1868,21 @@ function select_func(
                 }
                 case .SRem(a: a, b: b): {
                     var av = val_to_vreg.as_slice()[USize(value: a)];
-                    var bv = val_to_vreg.as_slice()[USize(value: b)];
-                    if (sz < 8u8) {
-                        const a_ext = mf.alloc_vreg();
-                        const b_ext = mf.alloc_vreg();
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: a_ext, src: av, src_size: sz))?;
-                        mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: b_ext, src: bv, src_size: sz))?;
-                        av = a_ext;
-                        bv = b_ext;
+                    if (!isel_ext.try_emit_srem_pow2(alloc: alloc, irf: irf, mf: &mf, bb: bb, dst: dst, av: av, b_vid: b, sz: sz)?) {
+                        var bv = val_to_vreg.as_slice()[USize(value: b)];
+                        if (sz < 8u8) {
+                            const a_ext = mf.alloc_vreg();
+                            const b_ext = mf.alloc_vreg();
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: a_ext, src: av, src_size: sz))?;
+                            mf.emit(alloc: alloc, bb: bb, inst: .MovSX(dst: b_ext, src: bv, src_size: sz))?;
+                            av = a_ext;
+                            bv = b_ext;
+                        }
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: av, size: 8u8))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .CQO)?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .IDivR(divisor: bv, size: 8u8))?;
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RDX), size: sz))?;
                     }
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: av, size: 8u8))?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .CQO)?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .IDivR(divisor: bv, size: 8u8))?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: machir.phys_vreg(reg: machir.REG_RDX), size: sz))?;
                 }
                 case .URem(a: a, b: b): {
                     var emitted_pow2 = false;
@@ -1679,6 +1921,8 @@ function select_func(
                     } else if let .Some(imm) = get_const_i32(irf: irf, v: a) {
                         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: b)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .AndImm(dst: dst, imm: imm, size: sz))?;
+                    } else if let .Some((_, x_vid, y_vid)) = isel_ext.match_andn_bitnot_operand(irf: irf, cpu_level: cpu_level, sz: sz, a: a, b: b) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .AndnRRR(dst: dst, src1: val_to_vreg.as_slice()[USize(value: x_vid)], src2: val_to_vreg.as_slice()[USize(value: y_vid)], size: sz))?;
                     } else {
                         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .AndRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: b)], size: sz))?;
@@ -1709,28 +1953,37 @@ function select_func(
                     }
                 }
                 case .Shl(a: a, b: b): {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                     if let .Some(cv) = get_const_u64(irf: irf, v: b) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .ShlImm(dst: dst, count: UInt8.truncate(value: cv & 63u64), size: sz))?;
+                    } else if (cpu_level.has_bmi2_avx2() && (sz == 4u8 || sz == 8u8)) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .ShlxRRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], cnt: val_to_vreg.as_slice()[USize(value: b)], size: sz))?;
                     } else {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RCX), src: val_to_vreg.as_slice()[USize(value: b)], size: 8u8))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .ShlCL(dst: dst, size: sz))?;
                     }
                 }
                 case .LShr(a: a, b: b): {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                     if let .Some(cv) = get_const_u64(irf: irf, v: b) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .ShrImm(dst: dst, count: UInt8.truncate(value: cv & 63u64), size: sz))?;
+                    } else if (cpu_level.has_bmi2_avx2() && (sz == 4u8 || sz == 8u8)) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .ShrxRRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], cnt: val_to_vreg.as_slice()[USize(value: b)], size: sz))?;
                     } else {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RCX), src: val_to_vreg.as_slice()[USize(value: b)], size: 8u8))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .ShrCL(dst: dst, size: sz))?;
                     }
                 }
                 case .AShr(a: a, b: b): {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                     if let .Some(cv) = get_const_u64(irf: irf, v: b) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .SarImm(dst: dst, count: UInt8.truncate(value: cv & 63u64), size: sz))?;
+                    } else if (cpu_level.has_bmi2_avx2() && (sz == 4u8 || sz == 8u8)) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .SarxRRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], cnt: val_to_vreg.as_slice()[USize(value: b)], size: sz))?;
                     } else {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RCX), src: val_to_vreg.as_slice()[USize(value: b)], size: 8u8))?;
                         mf.emit(alloc: alloc, bb: bb, inst: .SarCL(dst: dst, size: sz))?;
                     }
@@ -1742,6 +1995,24 @@ function select_func(
                 case .BitNot(a: a): {
                     mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
                     mf.emit(alloc: alloc, bb: bb, inst: .NotR(dst: dst, size: sz))?;
+                }
+                case .Bswap(a: a): {
+                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)], size: sz))?;
+                    if (sz >= 2u8) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .BswapR(dst: dst, size: sz))?;
+                    }
+                }
+                case .Ctpop(a: a): {
+                    const av = val_to_vreg.as_slice()[USize(value: a)];
+                    if (!isel_ext.emit_ctpop_v2_or_swar(alloc: alloc, mf: &mf, bb: bb, dst: dst, av: av, sz: sz, cpu_level: cpu_level)?) {
+                        emit_swar_ctpop_isel(alloc: alloc, mf: &mf, bb: bb, dst: dst, av: av, sz: sz)?;
+                    }
+                }
+                case .Cttz(a: a): {
+                    isel_ext.emit_cttz_v3_or_base(alloc: alloc, mf: &mf, bb: bb, dst: dst, av: val_to_vreg.as_slice()[USize(value: a)], sz: sz, cpu_level: cpu_level)?;
+                }
+                case .Ctlz(a: a): {
+                    isel_ext.emit_ctlz_v3_or_base(alloc: alloc, mf: &mf, bb: bb, dst: dst, av: val_to_vreg.as_slice()[USize(value: a)], sz: sz, cpu_level: cpu_level)?;
                 }
                 case .FAdd(a: a, b: b): {
                     mf.emit(alloc: alloc, bb: bb, inst: .XmmMovRR(dst: dst, src: val_to_vreg.as_slice()[USize(value: a)]))?;
@@ -1897,12 +2168,19 @@ function select_func(
                     }
                 }
                 case .Call(callee_sym: csym, args: ar): {
-                    const stack_bytes = emit_sysv_call_args(alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(), bb: bb, ar_start: ar.start, ar_count: ar.count, set_al_for_vararg: true)?;
+                    const is_var = irf.is_inst_variadic(vid: vid);
+                    const ext_m = irf.get_inst_arg_exts(vid: vid);
+                    const stack_bytes = emit_sysv_call_args(
+                        alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(),
+                        bb: bb, ar_start: ar.start, ar_count: ar.count, arg_ext_mask: ext_m,
+                        set_al_for_vararg: is_var, emit_stack_clash: emit_stack_clash,
+                        indirect_cp_vreg: tmz_middle.ir.NO_VAL,
+                    )?;
                     mf.emit(alloc: alloc, bb: bb, inst: .CallSym(sym: csym))?;
                     if (stack_bytes > 0i32) {
                         mf.emit(alloc: alloc, bb: bb, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: stack_bytes, size: 8u8))?;
                     }
-                    if (!(inst.ty is .Void)) {
+                    if (!(inst.ty is .Void) && dst != 0xffffffffu32) {
                         if (is_sse_ty(ty: inst.ty)) {
                             mf.emit(alloc: alloc, bb: bb, inst: .XmmMovRR(dst: dst, src: machir.phys_xmm_vreg(xmm: 0u8)))?;
                         } else {
@@ -1911,12 +2189,26 @@ function select_func(
                     }
                 }
                 case .IndirectCall(callee_ptr: cp, args: ar): {
-                    const stack_bytes = emit_sysv_call_args(alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(), bb: bb, ar_start: ar.start, ar_count: ar.count, set_al_for_vararg: false)?;
-                    mf.emit(alloc: alloc, bb: bb, inst: .CallReg(reg: val_to_vreg.as_slice()[USize(value: cp)]))?;
+                    const is_var = irf.is_inst_variadic(vid: vid);
+                    const ext_m = irf.get_inst_arg_exts(vid: vid);
+                    const cfi_h = if (emit_cet) { irf.get_inst_aux(vid: vid) } else { 0u32 };
+                    const use_r11 = is_var || cfi_h != 0u32;
+                    const cp_vr = val_to_vreg.as_slice()[USize(value: cp)];
+                    const stack_bytes = emit_sysv_call_args(
+                        alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(),
+                        bb: bb, ar_start: ar.start, ar_count: ar.count, arg_ext_mask: ext_m,
+                        set_al_for_vararg: is_var, emit_stack_clash: emit_stack_clash,
+                        indirect_cp_vreg: if (use_r11) { cp_vr } else { tmz_middle.ir.NO_VAL },
+                    )?;
+                    if (cfi_h != 0u32) {
+                        mf.emit(alloc: alloc, bb: bb, inst: .MovImm(dst: machir.phys_vreg(reg: machir.REG_R10), imm: UInt64(value: cfi_h), size: 4u8))?;
+                    }
+                    const call_reg = if (use_r11) { machir.phys_vreg(reg: machir.REG_R11) } else { cp_vr };
+                    mf.emit(alloc: alloc, bb: bb, inst: .CallReg(reg: call_reg))?;
                     if (stack_bytes > 0i32) {
                         mf.emit(alloc: alloc, bb: bb, inst: .AddImm(dst: machir.phys_vreg(reg: machir.REG_RSP), imm: stack_bytes, size: 8u8))?;
                     }
-                    if (!(inst.ty is .Void)) {
+                    if (!(inst.ty is .Void) && dst != 0xffffffffu32) {
                         if (is_sse_ty(ty: inst.ty)) {
                             mf.emit(alloc: alloc, bb: bb, inst: .XmmMovRR(dst: dst, src: machir.phys_xmm_vreg(xmm: 0u8)))?;
                         } else {
@@ -2025,7 +2317,9 @@ function select_func(
                     }
                 }
                 if (v1 != tmz_middle.ir.NO_VAL && !first_sse) {
-                    mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_RAX), src: val_to_vreg.as_slice()[USize(value: v1)], size: 8u8))?;
+                    const t1 = irf.insts.as_slice()[USize(value: v1)].ty;
+                    const rext = if (v2 == tmz_middle.ir.NO_VAL) { irf.ret_ext } else { tmz_middle.ir.EXT_NONE };
+                    emit_ext_gpr_move(alloc: alloc, mf: &mf, bb: bb, dst_vreg: machir.phys_vreg(reg: machir.REG_RAX), src_vreg: val_to_vreg.as_slice()[USize(value: v1)], src_sz: ir_ty_size(ty: t1), ext_code: rext)?;
                 }
                 if (v2 != tmz_middle.ir.NO_VAL) {
                     const t2 = irf.insts.as_slice()[USize(value: v2)].ty;
@@ -2038,20 +2332,31 @@ function select_func(
             }
             case .SwitchInt(discr: d, cases: cr, default_bb: db, default_args: da): {
                 emit_switch_int_isel(
-                    alloc: alloc, mf: &mf, bb: bb, irf: irf,
+                    alloc: alloc, mf: &mf, bb: bb, irf: irf, interner: interner,
                     val_to_vreg: val_to_vreg.as_slice(),
                     discr: d, cases_start: cr.start, cases_count: cr.count,
                     default_bb: db, default_start: da.start, default_count: da.count,
                 )?;
             }
             case .TailCall(callee_sym: csym, args: ar): {
-                _ = emit_sysv_call_args(alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(), bb: bb, ar_start: ar.start, ar_count: ar.count, set_al_for_vararg: false)?;
+                _ = emit_sysv_call_args(
+                    alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(),
+                    bb: bb, ar_start: ar.start, ar_count: ar.count, arg_ext_mask: blk.tail_arg_exts,
+                    set_al_for_vararg: blk.tail_is_variadic, emit_stack_clash: emit_stack_clash,
+                    indirect_cp_vreg: tmz_middle.ir.NO_VAL,
+                )?;
                 mf.emit(alloc: alloc, bb: bb, inst: .TailJmpSym(sym: csym))?;
             }
             case .IndirectTailCall(callee_ptr: cp, args: ar): {
-                _ = emit_sysv_call_args(alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(), bb: bb, ar_start: ar.start, ar_count: ar.count, set_al_for_vararg: false)?;
-                mf.emit(alloc: alloc, bb: bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_R11), src: val_to_vreg.as_slice()[USize(value: cp)], size: 8u8))?;
-                mf.emit(alloc: alloc, bb: bb, inst: .TailJmpReg(reg: machir.phys_vreg(reg: machir.REG_R11)))?;
+                const cp_vr = val_to_vreg.as_slice()[USize(value: cp)];
+                _ = emit_sysv_call_args(
+                    alloc: alloc, irf: irf, mf: &mf, val_to_vreg: val_to_vreg.as_slice(),
+                    bb: bb, ar_start: ar.start, ar_count: ar.count, arg_ext_mask: blk.tail_arg_exts,
+                    set_al_for_vararg: blk.tail_is_variadic, emit_stack_clash: emit_stack_clash,
+                    indirect_cp_vreg: cp_vr,
+                )?;
+                const t_cfi = if (emit_cet) { blk.tail_cfi_hash } else { 0u32 };
+                mf.emit(alloc: alloc, bb: bb, inst: .TailJmpReg(reg: machir.phys_vreg(reg: machir.REG_R11), cfi_hash: t_cfi))?;
             }
             case .Unreachable: {
                 mf.emit(alloc: alloc, bb: bb, inst: .Ud2)?;
@@ -2096,10 +2401,72 @@ function sort_switch_cases_copy(cases: []tmz_middle.ir.IrSwitchCase) {
     }
 }
 
+function emit_switch_jump_table(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    irf: *const tmz_middle.ir.IrFunc,
+    interner: *tmz_core.intern.Interner,
+    val_to_vreg: []const UInt32,
+    cur_bb: UInt32,
+    dvreg: UInt32,
+    dsz: UInt8,
+    sorted: []const tmz_middle.ir.IrSwitchCase,
+    lo: USize,
+    hi: USize,
+    def_actual: UInt32,
+): result.Result<Void, mem.AllocError> {
+    const min_v = sorted[lo].val;
+    const max_v = sorted[hi - 1usize].val;
+    const span = max_v - min_v;
+    const n_entries = USize(value: span + 1u64);
+
+    const idx_vr = mf.alloc_vreg();
+    if (dsz < 8u8) {
+        mf.emit(alloc: alloc, bb: cur_bb, inst: .MovZX(dst: idx_vr, src: dvreg, src_size: dsz))?;
+    } else {
+        mf.emit(alloc: alloc, bb: cur_bb, inst: .MovRR(dst: idx_vr, src: dvreg, size: 8u8))?;
+    }
+    if (min_v != 0u64) {
+        if (fits_i32(v: min_v)) {
+            mf.emit(alloc: alloc, bb: cur_bb, inst: .SubImm(dst: idx_vr, imm: Int32.truncate(value: Int64.bit_cast(value: min_v)), size: 8u8))?;
+        } else {
+            const min_vr = mf.alloc_vreg();
+            mf.emit(alloc: alloc, bb: cur_bb, inst: .MovImm(dst: min_vr, imm: min_v, size: 8u8))?;
+            mf.emit(alloc: alloc, bb: cur_bb, inst: .SubRR(dst: idx_vr, src: min_vr, size: 8u8))?;
+        }
+    }
+    mf.emit(alloc: alloc, bb: cur_bb, inst: .CmpImm(lhs: idx_vr, imm: Int32.truncate(value: span), size: 8u8))?;
+    mf.emit(alloc: alloc, bb: cur_bb, inst: .Jcc(cc: .A, target_bb: def_actual))?;
+
+    const tid = UInt32.truncate(value: mf.jump_tables.len());
+    var jtbl_name = isel_ext.format_jtbl_sym_name(alloc: alloc, fn_name: mf.name.as_bytes(), tid: tid)?;
+    errdefer jtbl_name.deinit(alloc: alloc);
+    const jtbl_sym = interner.intern(alloc: alloc, s: jtbl_name.as_bytes())?;
+
+    var tgts = collections.vec_empty<UInt32>();
+    errdefer tgts.deinit(alloc: alloc);
+    _ = tgts.resize(alloc: alloc, new_len: n_entries, fill: def_actual)?;
+    var i = lo;
+    for (i < hi) {
+        const sc = sorted[i];
+        const tgt = emit_switch_target_edge(alloc: alloc, mf: mf, irf: irf, val_to_vreg: val_to_vreg, target_bb: sc.target_bb, ar_start: sc.args.start, ar_count: sc.args.count)?;
+        _ = tgts.set(index: USize(value: sc.val - min_v), value: tgt);
+        i++;
+    }
+    _ = mf.jump_tables.push(alloc: alloc, value: machir.MachJumpTable(sym_name: jtbl_name, targets: tgts))?;
+
+    const disp_bb = mf.add_block(alloc: alloc)?;
+    mf.emit(alloc: alloc, bb: cur_bb, inst: .Jmp(target_bb: disp_bb))?;
+    mf.emit(alloc: alloc, bb: disp_bb, inst: .MovRR(dst: machir.phys_vreg(reg: machir.REG_R11), src: idx_vr, size: 8u8))?;
+    mf.emit(alloc: alloc, bb: disp_bb, inst: .LeaRipSym(dst: machir.phys_vreg(reg: machir.REG_R10), sym: jtbl_sym))?;
+    return mf.emit(alloc: alloc, bb: disp_bb, inst: .JmpTable(base: machir.phys_vreg(reg: machir.REG_R10), idx: machir.phys_vreg(reg: machir.REG_R11), table_id: tid));
+}
+
 function emit_switch_bst_rec(
     alloc: mem.Allocator,
     mf: *machir.MachFunc,
     irf: *const tmz_middle.ir.IrFunc,
+    interner: *tmz_core.intern.Interner,
     val_to_vreg: []const UInt32,
     cur_bb: UInt32,
     dvreg: UInt32,
@@ -2112,6 +2479,12 @@ function emit_switch_bst_rec(
     if (lo >= hi) {
         mf.emit(alloc: alloc, bb: cur_bb, inst: .Jmp(target_bb: def_actual))?;
         return .Ok(());
+    }
+    if (isel_ext.should_use_jump_table(sorted: sorted, lo: lo, hi: hi)) {
+        return emit_switch_jump_table(
+            alloc: alloc, mf: mf, irf: irf, interner: interner, val_to_vreg: val_to_vreg,
+            cur_bb: cur_bb, dvreg: dvreg, dsz: dsz, sorted: sorted, lo: lo, hi: hi, def_actual: def_actual,
+        );
     }
     if (hi - lo <= 3usize) {
         var i = lo;
@@ -2146,8 +2519,8 @@ function emit_switch_bst_rec(
     mf.emit(alloc: alloc, bb: cur_bb, inst: .Jcc(cc: .E, target_bb: tgt))?;
     mf.emit(alloc: alloc, bb: cur_bb, inst: .Jcc(cc: .B, target_bb: left_bb))?;
     mf.emit(alloc: alloc, bb: cur_bb, inst: .Jmp(target_bb: right_bb))?;
-    emit_switch_bst_rec(alloc: alloc, mf: mf, irf: irf, val_to_vreg: val_to_vreg, cur_bb: left_bb, dvreg: dvreg, dsz: dsz, sorted: sorted, lo: lo, hi: mid, def_actual: def_actual)?;
-    return emit_switch_bst_rec(alloc: alloc, mf: mf, irf: irf, val_to_vreg: val_to_vreg, cur_bb: right_bb, dvreg: dvreg, dsz: dsz, sorted: sorted, lo: mid + 1usize, hi: hi, def_actual: def_actual);
+    emit_switch_bst_rec(alloc: alloc, mf: mf, irf: irf, interner: interner, val_to_vreg: val_to_vreg, cur_bb: left_bb, dvreg: dvreg, dsz: dsz, sorted: sorted, lo: lo, hi: mid, def_actual: def_actual)?;
+    return emit_switch_bst_rec(alloc: alloc, mf: mf, irf: irf, interner: interner, val_to_vreg: val_to_vreg, cur_bb: right_bb, dvreg: dvreg, dsz: dsz, sorted: sorted, lo: mid + 1usize, hi: hi, def_actual: def_actual);
 }
 
 function emit_switch_int_isel(
@@ -2155,6 +2528,7 @@ function emit_switch_int_isel(
     mf: *machir.MachFunc,
     bb: UInt32,
     irf: *const tmz_middle.ir.IrFunc,
+    interner: *tmz_core.intern.Interner,
     val_to_vreg: []const UInt32,
     discr: UInt32,
     cases_start: UInt32,
@@ -2170,14 +2544,20 @@ function emit_switch_int_isel(
     }
     const dvreg = val_to_vreg[USize(value: discr)];
     const dsz = ir_ty_size(ty: irf.insts.as_slice()[USize(value: discr)].ty);
+    const ty_mask: UInt64 = if (dsz == 1u8) { 0xffu64 } else if (dsz == 2u8) { 0xffffu64 } else if (dsz == 4u8) { 0xffffffffu64 } else { 0xffffffffffffffffu64 };
     var sorted = collections.vec_empty<tmz_middle.ir.IrSwitchCase>();
     defer sorted.deinit(alloc: alloc);
     const cs = USize(value: cases_start);
     const cc = USize(value: cases_count);
     _ = sorted.extend_from_slice(alloc: alloc, slice: irf.switch_cases.as_slice()[cs:cs + cc])?;
+    var mi = 0usize;
+    for (mi < sorted.len()) {
+        sorted.as_mut_slice()[mi].val = sorted.as_slice()[mi].val & ty_mask;
+        mi++;
+    }
     sort_switch_cases_copy(cases: sorted.as_mut_slice());
     return emit_switch_bst_rec(
-        alloc: alloc, mf: mf, irf: irf, val_to_vreg: val_to_vreg,
+        alloc: alloc, mf: mf, irf: irf, interner: interner, val_to_vreg: val_to_vreg,
         cur_bb: bb, dvreg: dvreg, dsz: dsz, sorted: sorted.as_slice(),
         lo: 0usize, hi: sorted.len(), def_actual: def_actual,
     );

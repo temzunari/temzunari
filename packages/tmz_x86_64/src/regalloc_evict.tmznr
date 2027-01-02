@@ -1,0 +1,767 @@
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_x86_64.machir;
+import tmz_x86_64.regalloc_bundles as bundles;
+import tmz_x86_64.regalloc_liveness as liveness;
+
+const MAX_SPLITS_PER_VREG: UInt8 = 24u8;
+
+function iv_less(isl: []const liveness.LiveInterval, a: UInt32, b: UInt32): Bool {
+    const ia = isl[USize(value: a)];
+    const ib = isl[USize(value: b)];
+    if (ia.start != ib.start) { return ia.start < ib.start; }
+    if (ia.weight != ib.weight) { return ia.weight > ib.weight; }
+    return a < b;
+}
+
+package function unhandled_push(
+    heap: *collections.Vec<UInt32>,
+    alloc: mem.Allocator,
+    isl: []const liveness.LiveInterval,
+    iv_idx: UInt32,
+): result.Result<Void, mem.AllocError> {
+    _ = heap.push(alloc: alloc, value: iv_idx)?;
+    const s = heap.as_mut_slice();
+    var idx = len(value: s) - 1usize;
+    for (idx > 0usize) {
+        const parent = (idx - 1usize) / 2usize;
+        if (!iv_less(isl: isl, a: s[idx], b: s[parent])) { break; }
+        const tmp = s[parent];
+        s[parent] = s[idx];
+        s[idx] = tmp;
+        idx = parent;
+    }
+    return .Ok(());
+}
+
+package function unhandled_pop(heap: *collections.Vec<UInt32>, isl: []const liveness.LiveInterval): UInt32 {
+    const n = heap.len();
+    const top = heap.as_slice()[0usize];
+    const last = heap.pop().expect(message: "non-empty unhandled");
+    if (n <= 1usize) { return top; }
+    const s = heap.as_mut_slice();
+    const m = len(value: s);
+    s[0usize] = last;
+    var idx = 0usize;
+    for (idx * 2usize + 1usize < m) {
+        const left = idx * 2usize + 1usize;
+        const right = left + 1usize;
+        var smallest = left;
+        if (right < m && iv_less(isl: isl, a: s[right], b: s[left])) {
+            smallest = right;
+        }
+        if (!iv_less(isl: isl, a: s[smallest], b: s[idx])) { break; }
+        const tmp = s[idx];
+        s[idx] = s[smallest];
+        s[smallest] = tmp;
+        idx = smallest;
+    }
+    return top;
+}
+
+function vreg_has_use_in_range(v_positions: []const Int32, lo: Int32, hi_excl: Int32): Bool {
+    if (hi_excl <= lo || len(value: v_positions) == 0usize) { return false; }
+    const idx = liveness.lower_bound_i32(arr: v_positions, target: lo);
+    return idx < len(value: v_positions) && v_positions[idx] < hi_excl;
+}
+
+function make_child_interval(
+    lv: *const liveness.FuncLiveness,
+    base_iv: liveness.LiveInterval,
+    rbase: USize,
+    rcnt: USize,
+    hint_reg: UInt8,
+): liveness.LiveInterval {
+    const c_slice = lv.ranges_pool.as_slice()[rbase : rbase + rcnt];
+    const c_start = c_slice[0usize].start;
+    const c_end = c_slice[rcnt - 1usize].end - 1i32;
+    const c_forb = liveness.compute_ranges_forbidden_mask(
+        ranges: c_slice,
+        bstart_sl: lv.bb_start.as_slice(),
+        bend_sl: lv.bb_end.as_slice(),
+        nb: lv.nb,
+        clobbers: if (base_iv.is_fp) { lv.xmm_clobbers.as_slice() } else { lv.gpr_clobbers.as_slice() },
+        bb_clob_off: if (base_iv.is_fp) { lv.xmm_bb_clob_off.as_slice() } else { lv.gpr_bb_clob_off.as_slice() },
+    );
+    const c_crosses = liveness.ranges_cross_any_call(ranges: c_slice, call_positions: lv.call_positions.as_slice());
+    const c_weight = bundles.compute_density_weight(lv: lv, vreg: base_iv.vreg, ranges: c_slice);
+    return liveness.LiveInterval(
+        vreg: base_iv.vreg,
+        is_fp: base_iv.is_fp,
+        start: c_start,
+        end: c_end,
+        range_start: UInt32.truncate(value: rbase),
+        range_count: UInt32.truncate(value: rcnt),
+        members_start: 0u32,
+        members_count: 1u32,
+        weight: c_weight,
+        crosses_call: c_crosses,
+        forbidden_mask: c_forb,
+        hint_reg: hint_reg,
+        hint_vreg: base_iv.hint_vreg,
+        assigned: machir.REG_NONE,
+    );
+}
+
+package function split_interval_around_calls(
+    alloc: mem.Allocator,
+    lv: *liveness.FuncLiveness,
+    iv_idx: USize,
+    out_children: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    out_children.clear();
+    const base_iv = lv.ivs.as_slice()[iv_idx];
+    const vpos = lv.vreg_positions(vi: USize(value: base_iv.vreg));
+    var orig_ranges = collections.vec_empty<liveness.LiveRange>();
+    defer orig_ranges.deinit(alloc: alloc);
+    _ = orig_ranges.extend_from_slice(alloc: alloc, slice: liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: base_iv))?;
+
+    var cur_rbase = lv.ranges_pool.len();
+    var ri = 0usize;
+    for (ri < orig_ranges.len()) {
+        const r = orig_ranges.as_slice()[ri];
+        var rs = r.start;
+        for (rs < r.end) {
+            const ci = liveness.lower_bound_i32(arr: lv.call_positions.as_slice(), target: rs);
+            if (ci < lv.call_positions.len() && lv.call_positions.as_slice()[ci] < r.end) {
+                const cp = lv.call_positions.as_slice()[ci];
+                if (lv.ranges_pool.len() > cur_rbase || vreg_has_use_in_range(v_positions: vpos, lo: rs, hi_excl: cp)) {
+                    liveness.push_live_range(alloc: alloc, pool: &lv.ranges_pool, base_len: cur_rbase, s: rs, e: cp)?;
+                }
+                if (lv.ranges_pool.len() > cur_rbase) {
+                    const cnt = lv.ranges_pool.len() - cur_rbase;
+                    const child = make_child_interval(lv: lv, base_iv: base_iv, rbase: cur_rbase, rcnt: cnt, hint_reg: base_iv.hint_reg);
+                    const cid = UInt32.truncate(value: lv.ivs.len());
+                    _ = lv.ivs.push(alloc: alloc, value: child)?;
+                    _ = out_children.push(alloc: alloc, value: cid)?;
+                    cur_rbase = lv.ranges_pool.len();
+                }
+                const ui = liveness.lower_bound_i32(arr: vpos, target: cp + 2i32);
+                rs = if (ui < len(value: vpos) && vpos[ui] < r.end) { vpos[ui] } else { r.end };
+            } else {
+                liveness.push_live_range(alloc: alloc, pool: &lv.ranges_pool, base_len: cur_rbase, s: rs, e: r.end)?;
+                rs = r.end;
+            }
+        }
+        ri++;
+    }
+    if (lv.ranges_pool.len() > cur_rbase) {
+        const cnt = lv.ranges_pool.len() - cur_rbase;
+        const child = make_child_interval(lv: lv, base_iv: base_iv, rbase: cur_rbase, rcnt: cnt, hint_reg: base_iv.hint_reg);
+        const cid = UInt32.truncate(value: lv.ivs.len());
+        _ = lv.ivs.push(alloc: alloc, value: child)?;
+        _ = out_children.push(alloc: alloc, value: cid)?;
+    }
+    if let .Some(piv) = lv.ivs.get_mut_ptr(index: iv_idx) {
+        piv.assigned = machir.REG_NONE;
+        piv.range_count = 0u32;
+        piv.end = -1i32;
+    }
+    return .Ok(());
+}
+
+function choose_optimal_split_pos(
+    lv: *const liveness.FuncLiveness,
+    iv: liveness.LiveInterval,
+    conflict_pos: Int32,
+): Int32 {
+    const raw_split = conflict_pos & 0x7ffffffei32;
+    if (raw_split <= iv.start + 2i32 || lv.nb == 0usize) {
+        return raw_split;
+    }
+    var b0 = liveness.find_block_for_pos(bstart_sl: lv.bb_start.as_slice(), bend_sl: lv.bb_end.as_slice(), nb: lv.nb, pos: iv.start);
+    if (b0 >= lv.nb) { b0 = 0usize; }
+    var b1 = liveness.find_block_for_pos(bstart_sl: lv.bb_start.as_slice(), bend_sl: lv.bb_end.as_slice(), nb: lv.nb, pos: raw_split);
+    if (b1 >= lv.nb) { b1 = lv.nb - 1usize; }
+    const start_d = lv.bb_depth.as_slice()[b0];
+    var b = b0 + 1usize;
+    for (b <= b1) {
+        if (lv.is_loop_header.as_slice()[b] && lv.bb_depth.as_slice()[b] > start_d) {
+            const hdr_p = lv.bb_start.as_slice()[b];
+            if (hdr_p > iv.start && hdr_p <= raw_split) {
+                return hdr_p;
+            }
+        }
+        b++;
+    }
+    return raw_split;
+}
+
+function build_tail_ranges_from(
+    alloc: mem.Allocator,
+    pool: *collections.Vec<liveness.LiveRange>,
+    orig_ranges: []const liveness.LiveRange,
+    tail_start: Int32,
+): result.Result<(USize, USize), mem.AllocError> {
+    const tail_base = pool.len();
+    var ri = 0usize;
+    for (ri < len(value: orig_ranges)) {
+        const r = orig_ranges[ri];
+        if (r.end > tail_start) {
+            const ts = if (r.start > tail_start) { r.start } else { tail_start };
+            liveness.push_live_range(alloc: alloc, pool: pool, base_len: tail_base, s: ts, e: r.end)?;
+        }
+        ri++;
+    }
+    return .Ok((tail_base, pool.len() - tail_base));
+}
+
+package function split_evicted_interval(
+    alloc: mem.Allocator,
+    lv: *liveness.FuncLiveness,
+    ev_idx: USize,
+    split_pos: Int32,
+    resume_from: Int32,
+    can_spawn_tail: Bool,
+): result.Result<UInt32, mem.AllocError> {
+    const ev = lv.ivs.as_slice()[ev_idx];
+    const vpos = lv.vreg_positions(vi: USize(value: ev.vreg));
+    var orig_ranges = collections.vec_empty<liveness.LiveRange>();
+    defer orig_ranges.deinit(alloc: alloc);
+    _ = orig_ranges.extend_from_slice(alloc: alloc, slice: liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: ev))?;
+
+    const head_base = lv.ranges_pool.len();
+    var ri = 0usize;
+    for (ri < orig_ranges.len()) {
+        const r = orig_ranges.as_slice()[ri];
+        if (r.start >= split_pos) { break; }
+        const he = if (r.end < split_pos) { r.end } else { split_pos };
+        liveness.push_live_range(alloc: alloc, pool: &lv.ranges_pool, base_len: head_base, s: r.start, e: he)?;
+        ri++;
+    }
+    const head_cnt = lv.ranges_pool.len() - head_base;
+    if (head_cnt > 0usize) {
+        const h_slice = lv.ranges_pool.as_slice()[head_base : head_base + head_cnt];
+        const h_w = bundles.compute_density_weight(lv: lv, vreg: ev.vreg, ranges: h_slice);
+        if let .Some(eiv) = lv.ivs.get_mut_ptr(index: ev_idx) {
+            eiv.range_start = UInt32.truncate(value: head_base);
+            eiv.range_count = UInt32.truncate(value: head_cnt);
+            eiv.end = h_slice[head_cnt - 1usize].end - 1i32;
+            eiv.weight = h_w;
+        }
+    } else if let .Some(eiv) = lv.ivs.get_mut_ptr(index: ev_idx) {
+        eiv.assigned = machir.REG_NONE;
+        eiv.range_count = 0u32;
+        eiv.end = -1i32;
+    }
+    if (!can_spawn_tail) { return .Ok(liveness.NO_VREG); }
+
+    const min_tail = if (resume_from > split_pos + 2i32) { resume_from } else { split_pos + 2i32 };
+    const ui = liveness.lower_bound_i32(arr: vpos, target: min_tail);
+    if (ui >= len(value: vpos)) { return .Ok(liveness.NO_VREG); }
+    const tail_start = vpos[ui] & 0x7ffffffei32;
+    if (tail_start <= split_pos) { return .Ok(liveness.NO_VREG); }
+
+    const (tail_base, tail_cnt) = build_tail_ranges_from(alloc: alloc, pool: &lv.ranges_pool, orig_ranges: orig_ranges.as_slice(), tail_start: tail_start)?;
+    if (tail_cnt == 0usize) { return .Ok(liveness.NO_VREG); }
+    if (tail_cnt == 1usize && !bundles.is_rematerializable(lv: lv, vi: USize(value: ev.vreg))) {
+        const tr0 = lv.ranges_pool.as_slice()[tail_base];
+        if (tr0.end - tr0.start <= 1i32) {
+            return .Ok(liveness.NO_VREG);
+        }
+    }
+
+    const hint_r = if (ev.assigned != machir.REG_NONE) { ev.assigned } else { ev.hint_reg };
+    const tail_iv = make_child_interval(lv: lv, base_iv: ev, rbase: tail_base, rcnt: tail_cnt, hint_reg: hint_r);
+    const tail_id = UInt32.truncate(value: lv.ivs.len());
+    _ = lv.ivs.push(alloc: alloc, value: tail_iv)?;
+    return .Ok(tail_id);
+}
+
+function is_reg_legal_for_iv(
+    lv: *const liveness.FuncLiveness,
+    is_fp: Bool,
+    crosses: Bool,
+    forbidden: UInt16,
+    reg: UInt8,
+): Bool {
+    if (reg >= 16u8) { return false; }
+    if (!is_fp && (reg == machir.REG_RSP || (!lv.omit_fp && reg == machir.REG_RBP))) {
+        return false;
+    }
+    const bit = 1u16 << UInt16(value: reg);
+    if ((forbidden & bit) != 0u16) { return false; }
+    if (!is_fp && crosses && (liveness.callee_saved_mask_for(omit_fp: lv.omit_fp) & bit) == 0u16) {
+        return false;
+    }
+    return true;
+}
+
+function compute_active_blocked_mask(
+    lv: *const liveness.FuncLiveness,
+    act: *collections.Vec<UInt32>,
+    cur_start: Int32,
+    cur_ranges: []const liveness.LiveRange,
+): UInt16 {
+    var blocked: UInt16 = 0u16;
+    var ai = 0usize;
+    for (ai < act.len()) {
+        const aid = act.as_slice()[ai];
+        const aiv = lv.ivs.as_slice()[USize(value: aid)];
+        if (aiv.range_count == 0u32 || aiv.assigned == machir.REG_NONE) {
+            _ = act.swap_remove(index: ai);
+        } else {
+            if (aiv.end >= cur_start) {
+                const ar = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: aiv);
+                if (liveness.ranges_intersect(a: cur_ranges, b: ar)) {
+                    blocked = blocked | (1u16 << UInt16(value: aiv.assigned));
+                }
+            }
+            ai++;
+        }
+    }
+    return blocked;
+}
+
+function pick_free_register(
+    lv: *const liveness.FuncLiveness,
+    cur_iv: liveness.LiveInterval,
+    forbidden: UInt16,
+    blocked_mask: UInt16,
+): UInt8 {
+    var pref = cur_iv.hint_reg;
+    if (pref == machir.REG_NONE && cur_iv.hint_vreg != liveness.NO_VREG && USize(value: cur_iv.hint_vreg) < lv.ivs.len()) {
+        pref = lv.ivs.as_slice()[USize(value: cur_iv.hint_vreg)].assigned;
+    }
+    if (pref != machir.REG_NONE && is_reg_legal_for_iv(lv: lv, is_fp: cur_iv.is_fp, crosses: cur_iv.crosses_call, forbidden: forbidden, reg: pref)) {
+        if ((blocked_mask & (1u16 << UInt16(value: pref))) == 0u16) {
+            return pref;
+        }
+    }
+    if (cur_iv.is_fp) {
+        var ri = 0usize;
+        for (ri < 16usize) {
+            const cand = liveness.ALLOC_XMM_ALL[ri];
+            if (is_reg_legal_for_iv(lv: lv, is_fp: true, crosses: cur_iv.crosses_call, forbidden: forbidden, reg: cand)
+                && (blocked_mask & (1u16 << UInt16(value: cand))) == 0u16)
+            {
+                return cand;
+            }
+            ri++;
+        }
+        return machir.REG_NONE;
+    }
+    const gcnt = liveness.gpr_alloc_count(omit_fp: lv.omit_fp);
+    var gi = 0usize;
+    for (gi < gcnt) {
+        const cand = liveness.ALLOC_GPR_OMIT_FP[gi];
+        if (is_reg_legal_for_iv(lv: lv, is_fp: false, crosses: cur_iv.crosses_call, forbidden: forbidden, reg: cand)
+            && (blocked_mask & (1u16 << UInt16(value: cand))) == 0u16)
+        {
+            return cand;
+        }
+        gi++;
+    }
+    return machir.REG_NONE;
+}
+
+type EvictChoice struct {
+    best_reg: UInt8
+    max_weight: UInt32
+    farthest_free_reg: UInt8
+    farthest_free_pos: Int32
+}
+
+function tally_active_conflict_costs(
+    lv: *const liveness.FuncLiveness,
+    act: []const UInt32,
+    cur_start: Int32,
+    cur_ranges: []const liveness.LiveRange,
+    reg_max_w: []UInt32,
+    reg_sum_w: []UInt64,
+    reg_first_pos: []Int32,
+) {
+    var ai = 0usize;
+    for (ai < len(value: act)) {
+        const aiv = lv.ivs.as_slice()[USize(value: act[ai])];
+        const r = aiv.assigned;
+        if (r < 16u8 && aiv.range_count > 0u32 && aiv.end >= cur_start) {
+            const ar = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: aiv);
+            const fpos = liveness.first_intersection_pos(a: cur_ranges, b: ar);
+            if (fpos < 0x7fffffffi32) {
+                const ri = USize(value: r);
+                if (aiv.weight > reg_max_w[ri]) { reg_max_w[ri] = aiv.weight; }
+                reg_sum_w[ri] += UInt64(value: aiv.weight);
+                if (fpos < reg_first_pos[ri]) { reg_first_pos[ri] = fpos; }
+            }
+        }
+        ai++;
+    }
+}
+
+function evaluate_eviction_candidates(
+    lv: *const liveness.FuncLiveness,
+    act: []const UInt32,
+    cur_iv: liveness.LiveInterval,
+    cur_ranges: []const liveness.LiveRange,
+    forbidden: UInt16,
+): EvictChoice {
+    var reg_max_w: [16usize]UInt32 = [16usize]UInt32{0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32,0u32};
+    var reg_sum_w: [16usize]UInt64 = [16usize]UInt64{0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64};
+    var reg_first_pos: [16usize]Int32 = [16usize]Int32{
+        0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,
+        0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,
+        0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,
+        0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,0x7fffffffi32,
+    };
+    tally_active_conflict_costs(
+        lv: lv, act: act, cur_start: cur_iv.start, cur_ranges: cur_ranges,
+        reg_max_w: reg_max_w[0usize:16usize], reg_sum_w: reg_sum_w[0usize:16usize], reg_first_pos: reg_first_pos[0usize:16usize],
+    );
+
+    var best_reg = machir.REG_NONE;
+    var best_max = 0xffffffffu32;
+    var best_sum = 0xffffffffffffffffu64;
+    var far_reg = machir.REG_NONE;
+    var far_pos = -1i32;
+
+    const cnt = if (cur_iv.is_fp) { 16usize } else { liveness.gpr_alloc_count(omit_fp: lv.omit_fp) };
+    var idx = 0usize;
+    for (idx < cnt) {
+        const cand = if (cur_iv.is_fp) { liveness.ALLOC_XMM_ALL[idx] } else { liveness.ALLOC_GPR_OMIT_FP[idx] };
+        if (is_reg_legal_for_iv(lv: lv, is_fp: cur_iv.is_fp, crosses: cur_iv.crosses_call, forbidden: forbidden, reg: cand)) {
+            const ci = USize(value: cand);
+            if (reg_max_w[ci] < best_max || (reg_max_w[ci] == best_max && reg_sum_w[ci] < best_sum)) {
+                best_max = reg_max_w[ci];
+                best_sum = reg_sum_w[ci];
+                best_reg = cand;
+            }
+            if (reg_first_pos[ci] > far_pos) {
+                far_pos = reg_first_pos[ci];
+                far_reg = cand;
+            }
+        }
+        idx++;
+    }
+    return EvictChoice(best_reg: best_reg, max_weight: best_max, farthest_free_reg: far_reg, farthest_free_pos: far_pos);
+}
+
+function evict_single_victim_interval(
+    alloc: mem.Allocator,
+    lv: *liveness.FuncLiveness,
+    act: *collections.Vec<UInt32>,
+    unhandled: *collections.Vec<UInt32>,
+    needs_spill: *collections.Vec<Bool>,
+    split_counts: *collections.Vec<UInt8>,
+    vid: UInt32,
+    split_p: Int32,
+    cur_end: Int32,
+): result.Result<Void, mem.AllocError> {
+    const viv = lv.ivs.as_slice()[USize(value: vid)];
+    const ov = USize(value: viv.vreg);
+    _ = needs_spill.set(index: ov, value: true);
+    if (split_p > viv.start) {
+        const sc = split_counts.as_slice()[ov];
+        const allow_tail = sc < MAX_SPLITS_PER_VREG;
+        if (allow_tail) { _ = split_counts.set(index: ov, value: sc + 1u8); }
+        const tail_id = split_evicted_interval(
+            alloc: alloc, lv: lv, ev_idx: USize(value: vid),
+            split_pos: split_p, resume_from: cur_end + 1i32, can_spawn_tail: allow_tail,
+        )?;
+        if (lv.ivs.as_slice()[USize(value: vid)].range_count > 0u32) {
+            _ = act.push(alloc: alloc, value: vid)?;
+        }
+        if (tail_id != liveness.NO_VREG) {
+            unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: tail_id)?;
+        }
+        return .Ok(());
+    }
+    if let .Some(eiv) = lv.ivs.get_mut_ptr(index: USize(value: vid)) {
+        eiv.assigned = machir.REG_NONE;
+    }
+    const sc = split_counts.as_slice()[ov];
+    if (sc < MAX_SPLITS_PER_VREG && viv.end > cur_end + 1i32) {
+        _ = split_counts.set(index: ov, value: sc + 1u8);
+        const tail_id = split_evicted_interval(
+            alloc: alloc, lv: lv, ev_idx: USize(value: vid),
+            split_pos: viv.start, resume_from: cur_end + 1i32, can_spawn_tail: true,
+        )?;
+        if let .Some(eiv2) = lv.ivs.get_mut_ptr(index: USize(value: vid)) {
+            eiv2.assigned = machir.REG_NONE;
+            eiv2.range_count = 0u32;
+            eiv2.end = -1i32;
+        }
+        if (tail_id != liveness.NO_VREG) {
+            unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: tail_id)?;
+        }
+    }
+    return .Ok(());
+}
+
+function evict_all_on_reg(
+    alloc: mem.Allocator,
+    lv: *liveness.FuncLiveness,
+    act: *collections.Vec<UInt32>,
+    unhandled: *collections.Vec<UInt32>,
+    needs_spill: *collections.Vec<Bool>,
+    split_counts: *collections.Vec<UInt8>,
+    evict_reg: UInt8,
+    cur_iv: liveness.LiveInterval,
+): result.Result<Void, mem.AllocError> {
+    var victims = collections.vec_empty<UInt32>();
+    defer victims.deinit(alloc: alloc);
+    const init_cur_ranges = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: cur_iv);
+    var ai = 0usize;
+    for (ai < act.len()) {
+        const aid = act.as_slice()[ai];
+        const aiv = lv.ivs.as_slice()[USize(value: aid)];
+        if (aiv.assigned == evict_reg && aiv.range_count > 0u32 && aiv.end >= cur_iv.start) {
+            const ar = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: aiv);
+            if (liveness.ranges_intersect(a: init_cur_ranges, b: ar)) {
+                _ = victims.push(alloc: alloc, value: aid)?;
+                _ = act.swap_remove(index: ai);
+                continue;
+            }
+        }
+        ai++;
+    }
+
+    var keep_act = collections.vec_empty<UInt32>();
+    defer keep_act.deinit(alloc: alloc);
+    var unb_out = collections.vec_empty<UInt32>();
+    defer unb_out.deinit(alloc: alloc);
+
+    var vi = 0usize;
+    for (vi < victims.len()) {
+        const vid = victims.as_slice()[vi];
+        const viv = lv.ivs.as_slice()[USize(value: vid)];
+        const cur_r = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: cur_iv);
+        const vr = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: viv);
+        const fpos = liveness.first_intersection_pos(a: cur_r, b: vr);
+        const split_p = choose_optimal_split_pos(lv: lv, iv: viv, conflict_pos: fpos);
+        if (viv.members_count > 1u32) {
+            keep_act.clear();
+            unb_out.clear();
+            bundles.unbundle_to_single_intervals(
+                alloc: alloc, lv: lv, bundle_idx: USize(value: vid),
+                keep_reg: evict_reg, split_pos: split_p,
+                out_active: &keep_act, out_unhandled: &unb_out,
+            )?;
+            _ = act.extend_from_slice(alloc: alloc, slice: keep_act.as_slice())?;
+            push_all_unhandled(unhandled: unhandled, alloc: alloc, lv: lv, ids: unb_out.as_slice())?;
+        } else {
+            evict_single_victim_interval(
+                alloc: alloc, lv: lv, act: act, unhandled: unhandled,
+                needs_spill: needs_spill, split_counts: split_counts,
+                vid: vid, split_p: split_p, cur_end: cur_iv.end,
+            )?;
+        }
+        vi++;
+    }
+    return .Ok(());
+}
+
+function push_all_unhandled(
+    unhandled: *collections.Vec<UInt32>,
+    alloc: mem.Allocator,
+    lv: *const liveness.FuncLiveness,
+    ids: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < len(value: ids)) {
+        unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: ids[i])?;
+        i++;
+    }
+    return .Ok(());
+}
+
+function split_blocked_cur_interval(
+    alloc: mem.Allocator,
+    lv: *liveness.FuncLiveness,
+    iv_id: UInt32,
+    choice: EvictChoice,
+    unhandled: *collections.Vec<UInt32>,
+    needs_spill: *collections.Vec<Bool>,
+    split_counts: *collections.Vec<UInt8>,
+    split_tmp: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const cur_iv = lv.ivs.as_slice()[USize(value: iv_id)];
+    const ov = USize(value: cur_iv.vreg);
+    _ = needs_spill.set(index: ov, value: true);
+
+    if (cur_iv.crosses_call) {
+        split_interval_around_calls(alloc: alloc, lv: lv, iv_idx: USize(value: iv_id), out_children: split_tmp)?;
+        var si = 0usize;
+        for (si < split_tmp.len()) {
+            unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: split_tmp.as_slice()[si])?;
+            si++;
+        }
+        return .Ok(());
+    }
+
+    const sc = split_counts.as_slice()[ov];
+    if (sc >= MAX_SPLITS_PER_VREG) { return .Ok(()); }
+
+    if (choice.farthest_free_reg != machir.REG_NONE && choice.farthest_free_pos > cur_iv.start + 1i32) {
+        _ = split_counts.set(index: ov, value: sc + 1u8);
+        const split_p = choose_optimal_split_pos(lv: lv, iv: cur_iv, conflict_pos: choice.farthest_free_pos);
+        if (split_p > cur_iv.start) {
+            const tail_id = split_evicted_interval(
+                alloc: alloc, lv: lv, ev_idx: USize(value: iv_id),
+                split_pos: split_p, resume_from: split_p + 2i32, can_spawn_tail: true,
+            )?;
+            if (lv.ivs.as_slice()[USize(value: iv_id)].range_count > 0u32) {
+                if let .Some(hiv) = lv.ivs.get_mut_ptr(index: USize(value: iv_id)) {
+                    hiv.hint_reg = choice.farthest_free_reg;
+                }
+                unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: iv_id)?;
+            }
+            if (tail_id != liveness.NO_VREG) {
+                unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: tail_id)?;
+            }
+            return .Ok(());
+        }
+    }
+
+    _ = split_counts.set(index: ov, value: sc + 1u8);
+    const split_p = cur_iv.start & 0x7ffffffei32;
+    const tail_id = split_evicted_interval(
+        alloc: alloc, lv: lv, ev_idx: USize(value: iv_id),
+        split_pos: split_p, resume_from: split_p + 4i32, can_spawn_tail: true,
+    )?;
+    if let .Some(civ) = lv.ivs.get_mut_ptr(index: USize(value: iv_id)) {
+        civ.assigned = machir.REG_NONE;
+        civ.range_count = 0u32;
+        civ.end = -1i32;
+    }
+    if (tail_id != liveness.NO_VREG) {
+        unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: tail_id)?;
+    }
+    return .Ok(());
+}
+
+function record_callee_saved_if_needed(mf: *machir.MachFunc, omit_fp: Bool, is_fp: Bool, reg: UInt8) {
+    if (is_fp || reg >= 16u8) { return; }
+    const bit = 1u16 << UInt16(value: reg);
+    if ((liveness.callee_saved_mask_for(omit_fp: omit_fp) & bit) != 0u16) {
+        mf.callee_saved_mask = mf.callee_saved_mask | bit;
+    }
+}
+
+function seed_initial_unhandled(
+    alloc: mem.Allocator,
+    lv: *liveness.FuncLiveness,
+    unhandled: *collections.Vec<UInt32>,
+    needs_spill: *collections.Vec<Bool>,
+    split_tmp: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var vi = 0usize;
+    for (vi < lv.ivs.len()) {
+        const iv0 = lv.ivs.as_slice()[vi];
+        if (iv0.range_count > 0u32 && iv0.end >= iv0.start) {
+            if (iv0.is_fp && iv0.crosses_call) {
+                _ = needs_spill.set(index: USize(value: iv0.vreg), value: true);
+                split_interval_around_calls(alloc: alloc, lv: lv, iv_idx: vi, out_children: split_tmp)?;
+                push_all_unhandled(unhandled: unhandled, alloc: alloc, lv: lv, ids: split_tmp.as_slice())?;
+            } else {
+                unhandled_push(heap: unhandled, alloc: alloc, isl: lv.ivs.as_slice(), iv_idx: UInt32.truncate(value: vi))?;
+            }
+        }
+        vi++;
+    }
+    return .Ok(());
+}
+
+function handle_evict_or_split(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    lv: *liveness.FuncLiveness,
+    iv_id: UInt32,
+    cur_iv: liveness.LiveInterval,
+    cur_ranges: []const liveness.LiveRange,
+    forbidden: UInt16,
+    act_ptr: *collections.Vec<UInt32>,
+    unhandled: *collections.Vec<UInt32>,
+    needs_spill: *collections.Vec<Bool>,
+    split_counts: *collections.Vec<UInt8>,
+    split_tmp: *collections.Vec<UInt32>,
+    unb_act: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    if (cur_iv.members_count > 1u32) {
+        unb_act.clear();
+        split_tmp.clear();
+        bundles.unbundle_to_single_intervals(
+            alloc: alloc, lv: lv, bundle_idx: USize(value: iv_id),
+            keep_reg: machir.REG_NONE, split_pos: cur_iv.start,
+            out_active: unb_act, out_unhandled: split_tmp,
+        )?;
+        return push_all_unhandled(unhandled: unhandled, alloc: alloc, lv: lv, ids: split_tmp.as_slice());
+    }
+    const choice = evaluate_eviction_candidates(lv: lv, act: act_ptr.as_slice(), cur_iv: cur_iv, cur_ranges: cur_ranges, forbidden: forbidden);
+    if (choice.best_reg != machir.REG_NONE && choice.max_weight < cur_iv.weight) {
+        evict_all_on_reg(
+            alloc: alloc, lv: lv, act: act_ptr, unhandled: unhandled,
+            needs_spill: needs_spill, split_counts: split_counts,
+            evict_reg: choice.best_reg, cur_iv: cur_iv,
+        )?;
+        record_callee_saved_if_needed(mf: mf, omit_fp: lv.omit_fp, is_fp: cur_iv.is_fp, reg: choice.best_reg);
+        if let .Some(ivp) = lv.ivs.get_mut_ptr(index: USize(value: iv_id)) { ivp.assigned = choice.best_reg; }
+        _ = act_ptr.push(alloc: alloc, value: iv_id)?;
+        return .Ok(());
+    }
+    return split_blocked_cur_interval(
+        alloc: alloc, lv: lv, iv_id: iv_id, choice: choice,
+        unhandled: unhandled, needs_spill: needs_spill,
+        split_counts: split_counts, split_tmp: split_tmp,
+    );
+}
+
+package function run_bundle_evicting_allocator(
+    alloc: mem.Allocator,
+    mf: *machir.MachFunc,
+    lv: *liveness.FuncLiveness,
+    needs_spill: *collections.Vec<Bool>,
+): result.Result<Void, mem.AllocError> {
+    _ = needs_spill.resize(alloc: alloc, new_len: lv.nv, fill: false)?;
+    var split_counts = collections.vec_empty<UInt8>();
+    defer split_counts.deinit(alloc: alloc);
+    _ = split_counts.resize(alloc: alloc, new_len: lv.nv, fill: 0u8)?;
+    var unhandled = collections.vec_empty<UInt32>();
+    defer unhandled.deinit(alloc: alloc);
+    var split_tmp = collections.vec_empty<UInt32>();
+    defer split_tmp.deinit(alloc: alloc);
+    var unb_act = collections.vec_empty<UInt32>();
+    defer unb_act.deinit(alloc: alloc);
+
+    seed_initial_unhandled(alloc: alloc, lv: lv, unhandled: &unhandled, needs_spill: needs_spill, split_tmp: &split_tmp)?;
+
+    var active_gpr = collections.vec_empty<UInt32>();
+    defer active_gpr.deinit(alloc: alloc);
+    var active_xmm = collections.vec_empty<UInt32>();
+    defer active_xmm.deinit(alloc: alloc);
+
+    for (unhandled.len() > 0usize) {
+        const iv_id = unhandled_pop(heap: &unhandled, isl: lv.ivs.as_slice());
+        const cur_iv = lv.ivs.as_slice()[USize(value: iv_id)];
+        if (cur_iv.range_count == 0u32 || cur_iv.end < cur_iv.start) { continue; }
+        if (cur_iv.is_fp && cur_iv.crosses_call) {
+            _ = needs_spill.set(index: USize(value: cur_iv.vreg), value: true);
+            continue;
+        }
+        const forbidden = if (!cur_iv.is_fp && mf.use_rbx_frame_base) {
+            cur_iv.forbidden_mask | (1u16 << UInt16(value: machir.REG_RBX))
+        } else {
+            cur_iv.forbidden_mask
+        };
+        const act_ptr: *collections.Vec<UInt32> = if (cur_iv.is_fp) { &active_xmm } else { &active_gpr };
+        const cur_ranges = liveness.interval_ranges(pool: lv.ranges_pool.as_slice(), iv: cur_iv);
+        const blocked_mask = compute_active_blocked_mask(lv: lv, act: act_ptr, cur_start: cur_iv.start, cur_ranges: cur_ranges);
+        const chosen = pick_free_register(lv: lv, cur_iv: cur_iv, forbidden: forbidden, blocked_mask: blocked_mask);
+
+        if (chosen != machir.REG_NONE) {
+            record_callee_saved_if_needed(mf: mf, omit_fp: lv.omit_fp, is_fp: cur_iv.is_fp, reg: chosen);
+            if let .Some(ivp) = lv.ivs.get_mut_ptr(index: USize(value: iv_id)) { ivp.assigned = chosen; }
+            _ = act_ptr.push(alloc: alloc, value: iv_id)?;
+        } else {
+            handle_evict_or_split(
+                alloc: alloc, mf: mf, lv: lv, iv_id: iv_id, cur_iv: cur_iv, cur_ranges: cur_ranges,
+                forbidden: forbidden, act_ptr: act_ptr, unhandled: &unhandled, needs_spill: needs_spill,
+                split_counts: &split_counts, split_tmp: &split_tmp, unb_act: &unb_act,
+            )?;
+        }
+    }
+
+    bundles.expand_assigned_bundles_to_vreg_intervals(alloc: alloc, lv: lv)?;
+    return .Ok(());
+}
