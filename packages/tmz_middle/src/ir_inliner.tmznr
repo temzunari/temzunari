@@ -1,0 +1,1083 @@
+import std.collections;
+import std.mem;
+import std.result;
+import std.slices;
+import tmz_core;
+import tmz_front;
+import tmz_middle.ir;
+import tmz_middle.ir_opt;
+import tmz_middle.ir_sccp;
+import tmz_middle.ir_sroa;
+
+type CallGraph struct {
+    sym_to_fi: collections.HashMap<UInt32, USize>
+    edge_offs: collections.Vec<USize>
+    edge_dsts: collections.Vec<USize>
+    call_counts: collections.Vec<USize>
+    addr_taken: collections.Vec<Bool>
+    scc_id: collections.Vec<USize>
+    scc_order: collections.Vec<USize>
+}
+
+implement CallGraph {
+    function init(): CallGraph {
+        return CallGraph(
+            sym_to_fi: collections.hashmap_with_seed<UInt32, USize>(seed: 0x494e4c5f53434332u64),
+            edge_offs: collections.vec_empty<USize>(),
+            edge_dsts: collections.vec_empty<USize>(),
+            call_counts: collections.vec_empty<USize>(),
+            addr_taken: collections.vec_empty<Bool>(),
+            scc_id: collections.vec_empty<USize>(),
+            scc_order: collections.vec_empty<USize>(),
+        );
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.sym_to_fi.deinit(alloc: alloc);
+        self.edge_offs.deinit(alloc: alloc);
+        self.edge_dsts.deinit(alloc: alloc);
+        self.call_counts.deinit(alloc: alloc);
+        self.addr_taken.deinit(alloc: alloc);
+        self.scc_id.deinit(alloc: alloc);
+        self.scc_order.deinit(alloc: alloc);
+    }
+}
+
+function same_or_word_ty(a: ir.IrTy, b: ir.IrTy): Bool {
+    if (a.eq(other: b)) { return true; }
+    return ((a is .I64) && (b is .Ptr)) || ((a is .Ptr) && (b is .I64));
+}
+
+function has_mem_params(f: *const ir.IrFunc): Bool {
+    var i = 0usize;
+    for (i < f.param_mem_sizes.len()) {
+        if (f.param_mem_sizes.as_slice()[i] > 0u32) { return true; }
+        i++;
+    }
+    return false;
+}
+
+function func_has_ret_and_no_tailcall(f: *const ir.IrFunc): Bool {
+    var has_ret = false;
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        switch (f.blocks.as_slice()[bi].term) {
+            case .Ret(_, _): { has_ret = true; }
+            case .TailCall(_, _), .IndirectTailCall(_, _): { return false; }
+            default: {}
+        }
+        bi++;
+    }
+    return has_ret;
+}
+
+function scan_func_calls_and_refs(
+    cg: *CallGraph,
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+    out_callees: *collections.Vec<USize>,
+): result.Result<Void, mem.AllocError> {
+    out_callees.clear();
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const blk = &f.blocks.as_slice()[bi];
+        for (const vid in blk.insts.as_slice()) {
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (!inst.dead) {
+                switch (inst.op) {
+                    case .Call(callee_sym: cs, args: _): {
+                        if let .Some(cfi) = cg.sym_to_fi.get(key: cs) {
+                            cg.call_counts.as_mut_slice()[cfi] += 1usize;
+                            _ = out_callees.push(alloc: alloc, value: cfi)?;
+                        }
+                    }
+                    case .ConstSym(sym_name: s), .TlsAddr(sym_name: s): {
+                        if let .Some(cfi) = cg.sym_to_fi.get(key: s) {
+                            cg.addr_taken.as_mut_slice()[cfi] = true;
+                        }
+                    }
+                    default: {}
+                }
+            }
+        }
+        if let .TailCall(callee_sym: cs, args: _) = blk.term {
+            if let .Some(cfi) = cg.sym_to_fi.get(key: cs) {
+                cg.call_counts.as_mut_slice()[cfi] += 1usize;
+                _ = out_callees.push(alloc: alloc, value: cfi)?;
+            }
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+function mark_global_reloc_addr_taken(
+    cg: *CallGraph,
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+) {
+    if (ir_mod.entry_sym.len() > 0usize) {
+        if let .Some(esid) = interner.lookup(s: ir_mod.entry_sym.as_bytes()) {
+            if let .Some(efi) = cg.sym_to_fi.get(key: esid) {
+                cg.addr_taken.as_mut_slice()[efi] = true;
+            }
+        }
+    }
+    var gi = 0usize;
+    for (gi < ir_mod.globals.len()) {
+        const g = &ir_mod.globals.as_slice()[gi];
+        var ri = 0usize;
+        for (ri < g.relocs.len()) {
+            if let .Some(tsid) = interner.lookup(s: g.relocs.as_slice()[ri].target_sym.as_bytes()) {
+                if let .Some(tfi) = cg.sym_to_fi.get(key: tsid) {
+                    cg.addr_taken.as_mut_slice()[tfi] = true;
+                }
+            }
+            ri++;
+        }
+        gi++;
+    }
+}
+
+type TarjanState struct {
+    index_counter: USize
+    scc_counter: USize
+    indices: collections.Vec<USize>
+    lowlink: collections.Vec<USize>
+    on_stack: collections.Vec<Bool>
+    tarjan_stk: collections.Vec<USize>
+    dfs_node: collections.Vec<USize>
+    dfs_edge: collections.Vec<USize>
+}
+
+implement TarjanState {
+    function init(alloc: mem.Allocator, n: USize): result.Result<TarjanState, mem.AllocError> {
+        var ind = collections.vec_empty<USize>();
+        errdefer ind.deinit(alloc: alloc);
+        _ = ind.resize(alloc: alloc, new_len: n, fill: 0xffffffffffffffffusize)?;
+        var low = collections.vec_empty<USize>();
+        errdefer low.deinit(alloc: alloc);
+        _ = low.resize(alloc: alloc, new_len: n, fill: 0xffffffffffffffffusize)?;
+        var ons = collections.vec_empty<Bool>();
+        errdefer ons.deinit(alloc: alloc);
+        _ = ons.resize(alloc: alloc, new_len: n, fill: false)?;
+        return .Ok(TarjanState(
+            index_counter: 0usize,
+            scc_counter: 0usize,
+            indices: ind,
+            lowlink: low,
+            on_stack: ons,
+            tarjan_stk: collections.vec_empty<USize>(),
+            dfs_node: collections.vec_empty<USize>(),
+            dfs_edge: collections.vec_empty<USize>(),
+        ));
+    }
+
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.indices.deinit(alloc: alloc);
+        self.lowlink.deinit(alloc: alloc);
+        self.on_stack.deinit(alloc: alloc);
+        self.tarjan_stk.deinit(alloc: alloc);
+        self.dfs_node.deinit(alloc: alloc);
+        self.dfs_edge.deinit(alloc: alloc);
+    }
+}
+
+function tarjan_enter(st: *TarjanState, cg: *const CallGraph, alloc: mem.Allocator, v: USize): result.Result<Void, mem.AllocError> {
+    st.indices.as_mut_slice()[v] = st.index_counter;
+    st.lowlink.as_mut_slice()[v] = st.index_counter;
+    st.index_counter += 1usize;
+    _ = st.tarjan_stk.push(alloc: alloc, value: v)?;
+    st.on_stack.as_mut_slice()[v] = true;
+    _ = st.dfs_node.push(alloc: alloc, value: v)?;
+    _ = st.dfs_edge.push(alloc: alloc, value: cg.edge_offs.as_slice()[v])?;
+    return .Ok(());
+}
+
+function tarjan_pop_scc(st: *TarjanState, cg: *CallGraph, alloc: mem.Allocator, root: USize): result.Result<Void, mem.AllocError> {
+    const sid = st.scc_counter;
+    st.scc_counter += 1usize;
+    for (st.tarjan_stk.len() > 0usize) {
+        const w = st.tarjan_stk.pop().expect(message: "tarjan_stk");
+        st.on_stack.as_mut_slice()[w] = false;
+        cg.scc_id.as_mut_slice()[w] = sid;
+        _ = cg.scc_order.push(alloc: alloc, value: w)?;
+        if (w == root) { break; }
+    }
+    return .Ok(());
+}
+
+function tarjan_step(st: *TarjanState, cg: *CallGraph, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+    const top = st.dfs_node.len() - 1usize;
+    const u = st.dfs_node.as_slice()[top];
+    const ei = st.dfs_edge.as_slice()[top];
+    if (ei < cg.edge_offs.as_slice()[u + 1usize]) {
+        st.dfs_edge.as_mut_slice()[top] = ei + 1usize;
+        const w = cg.edge_dsts.as_slice()[ei];
+        if (st.indices.as_slice()[w] == 0xffffffffffffffffusize) {
+            tarjan_enter(st: st, cg: cg, alloc: alloc, v: w)?;
+        } else if (st.on_stack.as_slice()[w] && st.indices.as_slice()[w] < st.lowlink.as_slice()[u]) {
+            st.lowlink.as_mut_slice()[u] = st.indices.as_slice()[w];
+        }
+        return .Ok(());
+    }
+    _ = st.dfs_node.pop();
+    _ = st.dfs_edge.pop();
+    if (st.lowlink.as_slice()[u] == st.indices.as_slice()[u]) {
+        tarjan_pop_scc(st: st, cg: cg, alloc: alloc, root: u)?;
+    }
+    if (st.dfs_node.len() > 0usize) {
+        const parent = st.dfs_node.as_slice()[st.dfs_node.len() - 1usize];
+        if (st.lowlink.as_slice()[u] < st.lowlink.as_slice()[parent]) {
+            st.lowlink.as_mut_slice()[parent] = st.lowlink.as_slice()[u];
+        }
+    }
+    return .Ok(());
+}
+
+function compute_tarjan_sccs(cg: *CallGraph, alloc: mem.Allocator, fcount: USize): result.Result<Void, mem.AllocError> {
+    _ = cg.scc_id.resize(alloc: alloc, new_len: fcount, fill: 0usize)?;
+    var st = TarjanState.init(alloc: alloc, n: fcount)?;
+    defer st.deinit(alloc: alloc);
+
+    var start = 0usize;
+    for (start < fcount) {
+        if (st.indices.as_slice()[start] == 0xffffffffffffffffusize) {
+            tarjan_enter(st: &st, cg: cg, alloc: alloc, v: start)?;
+            for (st.dfs_node.len() > 0usize) {
+                tarjan_step(st: &st, cg: cg, alloc: alloc)?;
+            }
+        }
+        start++;
+    }
+    return .Ok(());
+}
+
+function build_call_graph(
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+): result.Result<CallGraph, mem.AllocError> {
+    var cg = CallGraph.init();
+    errdefer cg.deinit(alloc: alloc);
+    const fcount = ir_mod.funcs.len();
+    _ = cg.call_counts.resize(alloc: alloc, new_len: fcount, fill: 0usize)?;
+    _ = cg.addr_taken.resize(alloc: alloc, new_len: fcount, fill: false)?;
+
+    var fi = 0usize;
+    for (fi < fcount) {
+        if let .Some(sid) = interner.lookup(s: ir_mod.funcs.as_slice()[fi].link_name.as_bytes()) {
+            _ = cg.sym_to_fi.insert(alloc: alloc, key: sid, value: fi)?;
+        }
+        fi++;
+    }
+    mark_global_reloc_addr_taken(cg: &cg, ir_mod: ir_mod, interner: interner);
+
+    var tmp = collections.vec_empty<USize>();
+    defer tmp.deinit(alloc: alloc);
+    _ = cg.edge_offs.push(alloc: alloc, value: 0usize)?;
+    fi = 0usize;
+    for (fi < fcount) {
+        const f = &ir_mod.funcs.as_slice()[fi];
+        if (!f.is_extern && f.blocks.len() > 0usize) {
+            scan_func_calls_and_refs(cg: &cg, alloc: alloc, f: f, out_callees: &tmp)?;
+            _ = cg.edge_dsts.extend_from_slice(alloc: alloc, slice: tmp.as_slice())?;
+        }
+        _ = cg.edge_offs.push(alloc: alloc, value: cg.edge_dsts.len())?;
+        fi++;
+    }
+    compute_tarjan_sccs(cg: &cg, alloc: alloc, fcount: fcount)?;
+    return .Ok(cg);
+}
+
+function inst_inline_weight(op: ir.IrOp): USize {
+    return switch (op) {
+        case .ConstInt(_), .ConstFloat(_), .ConstSym(_), .ConstData(_), .TlsAddr(_),
+             .StackAddr(_, _), .FuncParam(_), .BlockParam(_, _), .Copy(_), .Nop,
+             .SlotLive(_), .SlotDead(_), .AggZero: 0usize
+        case .AggExtract(_, _), .AggInsert(_, _, _), .ZExt(_), .SExt(_), .Trunc(_), .BitCast(_),
+             .Add(_, _), .Sub(_, _), .And(_, _), .Or(_, _), .Xor(_, _),
+             .Shl(_, _), .LShr(_, _), .AShr(_, _), .Neg(_), .BitNot(_), .FNeg(_), .ICmp(_, _, _): 1usize
+        case .Load(_, _), .Store(_, _, _, _), .Mul(_, _), .UMulHi(_, _), .SMulHi(_, _),
+             .CheckedAdd(_, _, _), .CheckedSub(_, _, _), .CheckedMul(_, _, _),
+             .Select(_, _, _), .FAdd(_, _), .FSub(_, _), .FMul(_, _), .FCmp(_, _, _),
+             .IntToFloat(_, _), .FloatToInt(_, _), .FloatConv(_): 2usize
+        case .SDiv(_, _), .UDiv(_, _), .SRem(_, _), .URem(_, _), .FDiv(_, _),
+             .MemCopy(_, _, _), .MemSet(_, _, _), .AtomicLoad(_, _), .AtomicStore(_, _, _),
+             .AtomicRmw(_, _, _, _), .AtomicCmpXchg(_, _, _, _), .AtomicFence(_): 4usize
+        case .Call(_, _), .IndirectCall(_, _), .Syscall(_): 6usize
+        case .ByVal(_, _), .ExtractRet2(_), .Trap(_): 2usize
+    };
+}
+
+function compute_callee_cost_and_loop(f: *const ir.IrFunc): (USize, Bool) {
+    var cost = 0usize;
+    var has_loop = false;
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const blk = &f.blocks.as_slice()[bi];
+        for (const vid in blk.insts.as_slice()) {
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (!inst.dead) { cost += inst_inline_weight(op: inst.op); }
+        }
+        switch (blk.term) {
+            case .Jmp(target: t, args: _): { if (USize(value: t) <= bi) { has_loop = true; } }
+            case .Br(cond: _, then_bb: tb, then_args: _, else_bb: eb, else_args: _): {
+                cost += 2usize;
+                if (USize(value: tb) <= bi || USize(value: eb) <= bi) { has_loop = true; }
+            }
+            case .SwitchInt(discr: _, cases: cr, default_bb: db, default_args: _): {
+                cost += 3usize;
+                if (USize(value: db) <= bi) { has_loop = true; }
+                var ci = 0usize;
+                for (ci < USize(value: cr.count)) {
+                    if (USize(value: f.switch_cases.as_slice()[USize(value: cr.start) + ci].target_bb) <= bi) { has_loop = true; }
+                    ci++;
+                }
+            }
+            default: {}
+        }
+        bi++;
+    }
+    return (cost, has_loop);
+}
+
+function is_callee_structurally_inlineable(f: *const ir.IrFunc): Bool {
+    if (f.is_extern || f.is_noinline || f.has_sret || !(f.ret_ty2 is .Void) || has_mem_params(f: f)) {
+        return false;
+    }
+    if (f.blocks.len() == 0usize || f.blocks.len() > 64usize) { return false; }
+    return func_has_ret_and_no_tailcall(f: f);
+}
+
+function count_const_call_args(caller: *const ir.IrFunc, ar: tmz_front.ast.IdxRange): USize {
+    var bonus_args = 0usize;
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        const av = ir_opt.resolve_copy(f: caller, v: caller.arg_pool.as_slice()[USize(value: ar.start) + k]);
+        if (av != ir.NO_VAL && USize(value: av) < caller.insts.len()) {
+            switch (caller.insts.as_slice()[USize(value: av)].op) {
+                case .ConstInt(_), .ConstFloat(_), .ConstSym(_), .ConstData(_), .StackAddr(_, _): { bonus_args++; }
+                default: {}
+            }
+        }
+        k++;
+    }
+    return bonus_args;
+}
+
+function callee_has_agg_sig(callee: *const ir.IrFunc): Bool {
+    if (callee.ret_ty is .Aggregate(_, _, _)) { return true; }
+    var i = 0usize;
+    for (i < callee.param_tys.len()) {
+        if (callee.param_tys.as_slice()[i] is .Aggregate(_, _, _)) { return true; }
+        i++;
+    }
+    return false;
+}
+
+function func_has_self_edge(cg: *const CallGraph, fi: USize): Bool {
+    var ei = cg.edge_offs.as_slice()[fi];
+    const eend = cg.edge_offs.as_slice()[fi + 1usize];
+    for (ei < eend) {
+        if (cg.edge_dsts.as_slice()[ei] == fi) { return true; }
+        ei++;
+    }
+    return false;
+}
+
+function should_inline_callsite(
+    cg: *const CallGraph,
+    ir_mod: *const ir.IrModule,
+    caller_fi: USize,
+    callee_fi: USize,
+    call_inst: ir.IrInst,
+    ar: tmz_front.ast.IdxRange,
+): Bool {
+    if (caller_fi == callee_fi || cg.scc_id.as_slice()[caller_fi] == cg.scc_id.as_slice()[callee_fi] || func_has_self_edge(cg: cg, fi: callee_fi)) {
+        return false;
+    }
+    const caller = &ir_mod.funcs.as_slice()[caller_fi];
+    const callee = &ir_mod.funcs.as_slice()[callee_fi];
+    if (!is_callee_structurally_inlineable(f: callee)) { return false; }
+    if (USize(value: ar.count) != callee.param_tys.len() || !same_or_word_ty(a: call_inst.ty, b: callee.ret_ty)) {
+        return false;
+    }
+    var pi = 0usize;
+    for (pi < callee.param_tys.len()) {
+        const av = caller.arg_pool.as_slice()[USize(value: ar.start) + pi];
+        if (!same_or_word_ty(a: caller.insts.as_slice()[USize(value: av)].ty, b: callee.param_tys.as_slice()[pi])) {
+            return false;
+        }
+        pi++;
+    }
+    const (cost, has_loop) = compute_callee_cost_and_loop(f: callee);
+    if (!callee.is_inline && caller.insts.len() > 4096usize && cost > 12usize) {
+        return false;
+    }
+    var budget: USize = if (callee.is_inline) { 220usize } else { 52usize };
+    const single_internal = !cg.addr_taken.as_slice()[callee_fi] && cg.call_counts.as_slice()[callee_fi] <= 1usize;
+    if (single_internal) { budget += 85usize; }
+    budget += count_const_call_args(caller: caller, ar: ar) * 8usize;
+    if (callee_has_agg_sig(callee: callee)) { budget += 18usize; }
+    if (has_loop && !callee.is_inline && !single_internal && budget > 22usize) {
+        budget -= 20usize;
+    }
+    return cost <= budget;
+}
+
+function remap_val(map: []const UInt32, v: UInt32): UInt32 {
+    if (v == ir.NO_VAL || USize(value: v) >= len(value: map)) { return ir.NO_VAL; }
+    return map[USize(value: v)];
+}
+
+function remap_arg_range(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    callee: *const ir.IrFunc,
+    ar: tmz_front.ast.IdxRange,
+    val_map: []const UInt32,
+): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    if (ar.count == 0u32) { return .Ok(tmz_front.ast.IdxRange.empty()); }
+    var nargs = collections.vec_empty<UInt32>();
+    defer nargs.deinit(alloc: alloc);
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        const ov = callee.arg_pool.as_slice()[USize(value: ar.start) + k];
+        _ = nargs.push(alloc: alloc, value: remap_val(map: val_map, v: ov))?;
+        k++;
+    }
+    return caller.push_args(alloc: alloc, vals: nargs.as_slice());
+}
+
+function clone_op_for_inline(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    callee: *const ir.IrFunc,
+    op: ir.IrOp,
+    val_map: []const UInt32,
+    slot_map: []const UInt32,
+    call_args: []const UInt32,
+): result.Result<ir.IrOp, mem.AllocError> {
+    switch (op) {
+        case .ConstInt(val: v): { return .Ok(.ConstInt(val: v)); }
+        case .ConstFloat(bits: b): { return .Ok(.ConstFloat(bits: b)); }
+        case .ConstSym(sym_name: s): { return .Ok(.ConstSym(sym_name: s)); }
+        case .TlsAddr(sym_name: s): { return .Ok(.TlsAddr(sym_name: s)); }
+        case .ConstData(rodata_idx: r): { return .Ok(.ConstData(rodata_idx: r)); }
+        case .StackAddr(slot: sl, offset: off): { return .Ok(.StackAddr(slot: slot_map[USize(value: sl)], offset: off)); }
+        case .BlockParam(block_id: b, param_idx: p): { return .Ok(.BlockParam(block_id: b, param_idx: p)); }
+        case .FuncParam(param_idx: pi): { return .Ok(.Copy(val: call_args[USize(value: pi)])); }
+        case .Load(addr: a, is_volatile: vol): { return .Ok(.Load(addr: remap_val(map: val_map, v: a), is_volatile: vol)); }
+        case .Store(addr: a, val: v, val_ty: vt, is_volatile: vol): { return .Ok(.Store(addr: remap_val(map: val_map, v: a), val: remap_val(map: val_map, v: v), val_ty: vt, is_volatile: vol)); }
+        case .MemCopy(dst: d, src: s, size: sz): { return .Ok(.MemCopy(dst: remap_val(map: val_map, v: d), src: remap_val(map: val_map, v: s), size: sz)); }
+        case .MemSet(dst: d, fill_byte: fb, size: sz): { return .Ok(.MemSet(dst: remap_val(map: val_map, v: d), fill_byte: remap_val(map: val_map, v: fb), size: sz)); }
+        case .Add(a: a, b: b): { return .Ok(.Add(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Sub(a: a, b: b): { return .Ok(.Sub(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Mul(a: a, b: b): { return .Ok(.Mul(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .UMulHi(a: a, b: b): { return .Ok(.UMulHi(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .SMulHi(a: a, b: b): { return .Ok(.SMulHi(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .SDiv(a: a, b: b): { return .Ok(.SDiv(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .UDiv(a: a, b: b): { return .Ok(.UDiv(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .SRem(a: a, b: b): { return .Ok(.SRem(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .URem(a: a, b: b): { return .Ok(.URem(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .CheckedAdd(a: a, b: b, signed: s): { return .Ok(.CheckedAdd(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b), signed: s)); }
+        case .CheckedSub(a: a, b: b, signed: s): { return .Ok(.CheckedSub(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b), signed: s)); }
+        case .CheckedMul(a: a, b: b, signed: s): { return .Ok(.CheckedMul(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b), signed: s)); }
+        case .And(a: a, b: b): { return .Ok(.And(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Or(a: a, b: b): { return .Ok(.Or(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Xor(a: a, b: b): { return .Ok(.Xor(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Shl(a: a, b: b): { return .Ok(.Shl(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .LShr(a: a, b: b): { return .Ok(.LShr(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .AShr(a: a, b: b): { return .Ok(.AShr(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .Neg(a: a): { return .Ok(.Neg(a: remap_val(map: val_map, v: a))); }
+        case .BitNot(a: a): { return .Ok(.BitNot(a: remap_val(map: val_map, v: a))); }
+        case .FAdd(a: a, b: b): { return .Ok(.FAdd(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FSub(a: a, b: b): { return .Ok(.FSub(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FMul(a: a, b: b): { return .Ok(.FMul(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FDiv(a: a, b: b): { return .Ok(.FDiv(a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FNeg(a: a): { return .Ok(.FNeg(a: remap_val(map: val_map, v: a))); }
+        case .ICmp(pred: p, a: a, b: b): { return .Ok(.ICmp(pred: p, a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .FCmp(pred: p, a: a, b: b): { return .Ok(.FCmp(pred: p, a: remap_val(map: val_map, v: a), b: remap_val(map: val_map, v: b))); }
+        case .ZExt(a: a): { return .Ok(.ZExt(a: remap_val(map: val_map, v: a))); }
+        case .SExt(a: a): { return .Ok(.SExt(a: remap_val(map: val_map, v: a))); }
+        case .Trunc(a: a): { return .Ok(.Trunc(a: remap_val(map: val_map, v: a))); }
+        case .IntToFloat(a: a, signed: s): { return .Ok(.IntToFloat(a: remap_val(map: val_map, v: a), signed: s)); }
+        case .FloatToInt(a: a, signed: s): { return .Ok(.FloatToInt(a: remap_val(map: val_map, v: a), signed: s)); }
+        case .FloatConv(a: a): { return .Ok(.FloatConv(a: remap_val(map: val_map, v: a))); }
+        case .BitCast(a: a): { return .Ok(.BitCast(a: remap_val(map: val_map, v: a))); }
+        case .Select(cond: c, tval: t, fval: fv): { return .Ok(.Select(cond: remap_val(map: val_map, v: c), tval: remap_val(map: val_map, v: t), fval: remap_val(map: val_map, v: fv))); }
+        case .AggZero: { return .Ok(.AggZero); }
+        case .AggExtract(agg: a, offset: off): { return .Ok(.AggExtract(agg: remap_val(map: val_map, v: a), offset: off)); }
+        case .AggInsert(agg: a, val: v, offset: off): { return .Ok(.AggInsert(agg: remap_val(map: val_map, v: a), val: remap_val(map: val_map, v: v), offset: off)); }
+        case .SlotLive(slot: sl): { return .Ok(.SlotLive(slot: slot_map[USize(value: sl)])); }
+        case .SlotDead(slot: sl): { return .Ok(.SlotDead(slot: slot_map[USize(value: sl)])); }
+        case .AtomicLoad(addr: a, order: o): { return .Ok(.AtomicLoad(addr: remap_val(map: val_map, v: a), order: o)); }
+        case .AtomicStore(addr: a, val: v, order: o): { return .Ok(.AtomicStore(addr: remap_val(map: val_map, v: a), val: remap_val(map: val_map, v: v), order: o)); }
+        case .AtomicRmw(rmw_op: ro, addr: a, val: v, order: o): { return .Ok(.AtomicRmw(rmw_op: ro, addr: remap_val(map: val_map, v: a), val: remap_val(map: val_map, v: v), order: o)); }
+        case .AtomicCmpXchg(addr: a, expected: e, desired: d, order: o): { return .Ok(.AtomicCmpXchg(addr: remap_val(map: val_map, v: a), expected: remap_val(map: val_map, v: e), desired: remap_val(map: val_map, v: d), order: o)); }
+        case .AtomicFence(order: o): { return .Ok(.AtomicFence(order: o)); }
+        case .Call(callee_sym: cs, args: ar): {
+            return .Ok(.Call(callee_sym: cs, args: remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: ar, val_map: val_map)?));
+        }
+        case .IndirectCall(callee_ptr: cp, args: ar): {
+            return .Ok(.IndirectCall(callee_ptr: remap_val(map: val_map, v: cp), args: remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: ar, val_map: val_map)?));
+        }
+        case .ByVal(addr: a, size: sz): { return .Ok(.ByVal(addr: remap_val(map: val_map, v: a), size: sz)); }
+        case .ExtractRet2(call_val: cv): { return .Ok(.ExtractRet2(call_val: remap_val(map: val_map, v: cv))); }
+        case .Syscall(args: ar): {
+            return .Ok(.Syscall(args: remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: ar, val_map: val_map)?));
+        }
+        case .Trap(code: c): { return .Ok(.Trap(code: c)); }
+        case .Copy(val: v): { return .Ok(.Copy(val: remap_val(map: val_map, v: v))); }
+        case .Nop: { return .Ok(.Nop); }
+    }
+}
+
+function clone_callee_slots(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    callee: *const ir.IrFunc,
+    slot_map: *collections.Vec<UInt32>,
+    live_cloned_slots: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    slot_map.clear();
+    live_cloned_slots.clear();
+    var si = 0usize;
+    for (si < callee.slots.len()) {
+        const csl = callee.slots.as_slice()[si];
+        const sz = if (csl.size == 0u64) { 8u64 } else { csl.size };
+        const nsl = caller.add_slot(alloc: alloc, size: sz, align: csl.align, is_sret: false)?;
+        if (csl.is_dead) {
+            caller.slots.as_mut_slice()[USize(value: nsl)].is_dead = true;
+        } else {
+            _ = live_cloned_slots.push(alloc: alloc, value: nsl)?;
+        }
+        _ = slot_map.push(alloc: alloc, value: nsl)?;
+        si++;
+    }
+    return .Ok(());
+}
+
+function emit_slot_markers_for_list(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    bb: UInt32,
+    slots: []const UInt32,
+    is_live: Bool,
+): result.Result<Void, mem.AllocError> {
+    var i = 0usize;
+    for (i < len(value: slots)) {
+        const op: ir.IrOp = if (is_live) { ir.IrOp.SlotLive(slot: slots[i]) } else { ir.IrOp.SlotDead(slot: slots[i]) };
+        _ = caller.emit(alloc: alloc, bb: bb, ty: .Void, op: op)?;
+        i++;
+    }
+    return .Ok(());
+}
+
+function splice_single_block_callee(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    callee: *const ir.IrFunc,
+    cur_bb: UInt32,
+    call_vid: UInt32,
+    call_args: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    var slot_map = collections.vec_empty<UInt32>();
+    defer slot_map.deinit(alloc: alloc);
+    var live_slots = collections.vec_empty<UInt32>();
+    defer live_slots.deinit(alloc: alloc);
+    clone_callee_slots(alloc: alloc, caller: caller, callee: callee, slot_map: &slot_map, live_cloned_slots: &live_slots)?;
+    emit_slot_markers_for_list(alloc: alloc, caller: caller, bb: cur_bb, slots: live_slots.as_slice(), is_live: true)?;
+
+    var val_map = collections.vec_empty<UInt32>();
+    defer val_map.deinit(alloc: alloc);
+    _ = val_map.resize(alloc: alloc, new_len: callee.insts.len(), fill: ir.NO_VAL)?;
+
+    for (const cvid in callee.blocks.as_slice()[0usize].insts.as_slice()) {
+        const orig = callee.insts.as_slice()[USize(value: cvid)];
+        if (!orig.dead) {
+            const nop = clone_op_for_inline(alloc: alloc, caller: caller, callee: callee, op: orig.op, val_map: val_map.as_slice(), slot_map: slot_map.as_slice(), call_args: call_args)?;
+            const nvid = caller.emit(alloc: alloc, bb: cur_bb, ty: orig.ty, op: nop)?;
+            val_map.as_mut_slice()[USize(value: cvid)] = nvid;
+        }
+    }
+    emit_slot_markers_for_list(alloc: alloc, caller: caller, bb: cur_bb, slots: live_slots.as_slice(), is_live: false)?;
+
+    if let .Ret(val: rv, val2: _) = callee.blocks.as_slice()[0usize].term {
+        if (rv != ir.NO_VAL && !(callee.ret_ty is .Void)) {
+            caller.insts.as_mut_slice()[USize(value: call_vid)].op = .Copy(val: remap_val(map: val_map.as_slice(), v: rv));
+            _ = caller.blocks.as_mut_slice()[USize(value: cur_bb)].insts.push(alloc: alloc, value: call_vid)?;
+            return .Ok(());
+        }
+    }
+    caller.insts.as_mut_slice()[USize(value: call_vid)].dead = true;
+    return .Ok(());
+}
+
+function clone_callee_term_to_caller(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    callee: *const ir.IrFunc,
+    cterm: ir.IrTerm,
+    target_bb: UInt32,
+    cont_bb: UInt32,
+    has_ret_param: Bool,
+    blk_map: []const UInt32,
+    val_map: []const UInt32,
+    live_slots: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    switch (cterm) {
+        case .Jmp(target: t, args: ar): {
+            const nar = remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: ar, val_map: val_map)?;
+            caller.blocks.as_mut_slice()[USize(value: target_bb)].term = .Jmp(target: blk_map[USize(value: t)], args: nar);
+        }
+        case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+            const nta = remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: ta, val_map: val_map)?;
+            const nea = remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: ea, val_map: val_map)?;
+            caller.blocks.as_mut_slice()[USize(value: target_bb)].term = .Br(
+                cond: remap_val(map: val_map, v: c),
+                then_bb: blk_map[USize(value: tb)], then_args: nta,
+                else_bb: blk_map[USize(value: eb)], else_args: nea,
+            );
+        }
+        case .SwitchInt(discr: d, cases: cr, default_bb: db, default_args: da): {
+            var ncases = collections.vec_empty<ir.IrSwitchCase>();
+            defer ncases.deinit(alloc: alloc);
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                const sc = callee.switch_cases.as_slice()[USize(value: cr.start) + ci];
+                const sca = remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: sc.args, val_map: val_map)?;
+                _ = ncases.push(alloc: alloc, value: ir.IrSwitchCase(val: sc.val, target_bb: blk_map[USize(value: sc.target_bb)], args: sca))?;
+                ci++;
+            }
+            const ncr = caller.push_switch_cases(alloc: alloc, items: ncases.as_slice())?;
+            const nda = remap_arg_range(alloc: alloc, caller: caller, callee: callee, ar: da, val_map: val_map)?;
+            caller.blocks.as_mut_slice()[USize(value: target_bb)].term = .SwitchInt(
+                discr: remap_val(map: val_map, v: d), cases: ncr, default_bb: blk_map[USize(value: db)], default_args: nda,
+            );
+        }
+        case .Ret(val: rv, val2: _): {
+            emit_slot_markers_for_list(alloc: alloc, caller: caller, bb: target_bb, slots: live_slots, is_live: false)?;
+            var rar = tmz_front.ast.IdxRange.empty();
+            if (has_ret_param && rv != ir.NO_VAL) {
+                var one: [1usize]UInt32 = [1usize]UInt32{remap_val(map: val_map, v: rv)};
+                rar = caller.push_args(alloc: alloc, vals: one[0usize:1usize])?;
+            }
+            caller.blocks.as_mut_slice()[USize(value: target_bb)].term = .Jmp(target: cont_bb, args: rar);
+        }
+        default: {
+            caller.blocks.as_mut_slice()[USize(value: target_bb)].term = .Unreachable;
+        }
+    }
+    return .Ok(());
+}
+
+function splice_multi_block_callee(
+    alloc: mem.Allocator,
+    caller: *ir.IrFunc,
+    callee: *const ir.IrFunc,
+    cur_bb: UInt32,
+    call_vid: UInt32,
+    call_args: []const UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    var slot_map = collections.vec_empty<UInt32>();
+    defer slot_map.deinit(alloc: alloc);
+    var live_slots = collections.vec_empty<UInt32>();
+    defer live_slots.deinit(alloc: alloc);
+    clone_callee_slots(alloc: alloc, caller: caller, callee: callee, slot_map: &slot_map, live_cloned_slots: &live_slots)?;
+
+    const c_bcount = callee.blocks.len();
+    var blk_map = collections.vec_empty<UInt32>();
+    defer blk_map.deinit(alloc: alloc);
+    var cbi = 0usize;
+    for (cbi < c_bcount) {
+        _ = blk_map.push(alloc: alloc, value: caller.add_block(alloc: alloc)?)?;
+        cbi++;
+    }
+    const cont_bb = caller.add_block(alloc: alloc)?;
+    caller.blocks.as_mut_slice()[USize(value: cur_bb)].term = .Jmp(target: blk_map.as_slice()[0usize], args: tmz_front.ast.IdxRange.empty());
+
+    const has_ret_param = !(callee.ret_ty is .Void);
+    if (has_ret_param) {
+        caller.insts.as_mut_slice()[USize(value: call_vid)].op = .BlockParam(block_id: cont_bb, param_idx: 0u32);
+        _ = caller.blocks.as_mut_slice()[USize(value: cont_bb)].params.push(alloc: alloc, value: call_vid)?;
+    } else {
+        caller.insts.as_mut_slice()[USize(value: call_vid)].dead = true;
+    }
+
+    var val_map = collections.vec_empty<UInt32>();
+    defer val_map.deinit(alloc: alloc);
+    _ = val_map.resize(alloc: alloc, new_len: callee.insts.len(), fill: ir.NO_VAL)?;
+
+    emit_slot_markers_for_list(alloc: alloc, caller: caller, bb: blk_map.as_slice()[0usize], slots: live_slots.as_slice(), is_live: true)?;
+    cbi = 0usize;
+    for (cbi < c_bcount) {
+        const tbb = blk_map.as_slice()[cbi];
+        for (const pvid in callee.blocks.as_slice()[cbi].params.as_slice()) {
+            const npv = caller.add_block_param(alloc: alloc, bb: tbb, ty: callee.insts.as_slice()[USize(value: pvid)].ty)?;
+            val_map.as_mut_slice()[USize(value: pvid)] = npv;
+        }
+        for (const cvid in callee.blocks.as_slice()[cbi].insts.as_slice()) {
+            const orig = callee.insts.as_slice()[USize(value: cvid)];
+            if (!orig.dead) {
+                const nvid = caller.emit(alloc: alloc, bb: tbb, ty: orig.ty, op: .Nop)?;
+                val_map.as_mut_slice()[USize(value: cvid)] = nvid;
+            }
+        }
+        cbi++;
+    }
+
+    cbi = 0usize;
+    for (cbi < c_bcount) {
+        const tbb = blk_map.as_slice()[cbi];
+        for (const cvid in callee.blocks.as_slice()[cbi].insts.as_slice()) {
+            const orig = callee.insts.as_slice()[USize(value: cvid)];
+            if (!orig.dead) {
+                const nvid = val_map.as_slice()[USize(value: cvid)];
+                caller.insts.as_mut_slice()[USize(value: nvid)].op = clone_op_for_inline(
+                    alloc: alloc, caller: caller, callee: callee, op: orig.op,
+                    val_map: val_map.as_slice(), slot_map: slot_map.as_slice(), call_args: call_args,
+                )?;
+            }
+        }
+        clone_callee_term_to_caller(
+            alloc: alloc, caller: caller, callee: callee, cterm: callee.blocks.as_slice()[cbi].term,
+            target_bb: tbb, cont_bb: cont_bb, has_ret_param: has_ret_param,
+            blk_map: blk_map.as_slice(), val_map: val_map.as_slice(), live_slots: live_slots.as_slice(),
+        )?;
+        cbi++;
+    }
+    return .Ok(cont_bb);
+}
+
+function match_inlineable_call_inst(
+    cg: *const CallGraph,
+    ir_mod: *const ir.IrModule,
+    caller_fi: USize,
+    inst: ir.IrInst,
+): (USize, tmz_front.ast.IdxRange) {
+    if (!inst.dead) {
+        if let .Call(callee_sym: cs, args: ar) = inst.op {
+            if let .Some(cfi) = cg.sym_to_fi.get(key: cs) {
+                if (should_inline_callsite(cg: cg, ir_mod: ir_mod, caller_fi: caller_fi, callee_fi: cfi, call_inst: inst, ar: ar)) {
+                    return (cfi, ar);
+                }
+            }
+        }
+    }
+    return (ir_mod.funcs.len(), tmz_front.ast.IdxRange.empty());
+}
+
+function count_selected_calls_in_block(
+    cg: *const CallGraph,
+    ir_mod: *const ir.IrModule,
+    caller_fi: USize,
+    bi: USize,
+    max_remaining: USize,
+): USize {
+    var count = 0usize;
+    const caller_ro = &ir_mod.funcs.as_slice()[caller_fi];
+    const binsts = caller_ro.blocks.as_slice()[bi].insts.as_slice();
+    var ii = 0usize;
+    for (ii < len(value: binsts) && count < max_remaining) {
+        const (cfi, _) = match_inlineable_call_inst(cg: cg, ir_mod: ir_mod, caller_fi: caller_fi, inst: caller_ro.insts.as_slice()[USize(value: binsts[ii])]);
+        if (cfi < ir_mod.funcs.len()) { count++; }
+        ii++;
+    }
+    return count;
+}
+
+function inline_calls_in_block_linear(
+    alloc: mem.Allocator,
+    cg: *const CallGraph,
+    ir_mod: *ir.IrModule,
+    caller_fi: USize,
+    bi: USize,
+    max_remaining: USize,
+): result.Result<USize, mem.AllocError> {
+    if (count_selected_calls_in_block(cg: cg, ir_mod: ir_mod, caller_fi: caller_fi, bi: bi, max_remaining: max_remaining) == 0usize) {
+        return .Ok(0usize);
+    }
+
+    var orig_insts = collections.vec_empty<UInt32>();
+    defer orig_insts.deinit(alloc: alloc);
+    _ = orig_insts.extend_from_slice(alloc: alloc, slice: ir_mod.funcs.as_slice()[caller_fi].blocks.as_slice()[bi].insts.as_slice())?;
+    const orig_term = ir_mod.funcs.as_slice()[caller_fi].blocks.as_slice()[bi].term;
+    ir_mod.funcs.as_mut_slice()[caller_fi].blocks.as_mut_slice()[bi].insts.clear();
+
+    var cur_bb = UInt32.truncate(value: bi);
+    var done = 0usize;
+    var cargs = collections.vec_empty<UInt32>();
+    defer cargs.deinit(alloc: alloc);
+
+    var ii = 0usize;
+    for (ii < orig_insts.len()) {
+        const vid = orig_insts.as_slice()[ii];
+        const inst = ir_mod.funcs.as_slice()[caller_fi].insts.as_slice()[USize(value: vid)];
+        const (target_cfi, call_ar) = if (done < max_remaining) {
+            match_inlineable_call_inst(cg: cg, ir_mod: ir_mod, caller_fi: caller_fi, inst: inst)
+        } else {
+            (ir_mod.funcs.len(), tmz_front.ast.IdxRange.empty())
+        };
+        if (target_cfi >= ir_mod.funcs.len()) {
+            _ = ir_mod.funcs.as_mut_slice()[caller_fi].blocks.as_mut_slice()[USize(value: cur_bb)].insts.push(alloc: alloc, value: vid)?;
+        } else {
+            cargs.clear();
+            const ap = ir_mod.funcs.as_slice()[caller_fi].arg_pool.as_slice();
+            _ = cargs.extend_from_slice(alloc: alloc, slice: ap[USize(value: call_ar.start):USize(value: call_ar.start) + USize(value: call_ar.count)])?;
+            const single_ret_blk = ir_mod.funcs.as_slice()[target_cfi].blocks.len() == 1usize
+                && (ir_mod.funcs.as_slice()[target_cfi].blocks.as_slice()[0usize].term is .Ret(_, _));
+            const funcs_ptr = ir_mod.funcs.as_mut_slice();
+            const caller_ptr: *ir.IrFunc = &funcs_ptr[caller_fi];
+            const callee_ptr: *const ir.IrFunc = &funcs_ptr[target_cfi];
+            if (single_ret_blk) {
+                splice_single_block_callee(alloc: alloc, caller: caller_ptr, callee: callee_ptr, cur_bb: cur_bb, call_vid: vid, call_args: cargs.as_slice())?;
+            } else {
+                cur_bb = splice_multi_block_callee(alloc: alloc, caller: caller_ptr, callee: callee_ptr, cur_bb: cur_bb, call_vid: vid, call_args: cargs.as_slice())?;
+            }
+            done++;
+        }
+        ii++;
+    }
+    ir_mod.funcs.as_mut_slice()[caller_fi].blocks.as_mut_slice()[USize(value: cur_bb)].term = orig_term;
+    return .Ok(done);
+}
+
+public function pass_inline(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+): result.Result<USize, mem.AllocError> {
+    if (ir_mod.funcs.len() <= 1usize) { return .Ok(0usize); }
+    var cg = build_call_graph(alloc: alloc, ir_mod: ir_mod, interner: interner)?;
+    defer cg.deinit(alloc: alloc);
+
+    var total_inlines = 0usize;
+    var oi = 0usize;
+    for (oi < cg.scc_order.len()) {
+        const caller_fi = cg.scc_order.as_slice()[oi];
+        if (!ir_mod.funcs.as_slice()[caller_fi].is_extern && ir_mod.funcs.as_slice()[caller_fi].blocks.len() > 0usize) {
+            const orig_nb = ir_mod.funcs.as_slice()[caller_fi].blocks.len();
+            var fn_inlines = 0usize;
+            var bi = 0usize;
+            for (bi < orig_nb && fn_inlines < 48usize) {
+                const n = inline_calls_in_block_linear(
+                    alloc: alloc, cg: &cg, ir_mod: ir_mod,
+                    caller_fi: caller_fi, bi: bi, max_remaining: 48usize - fn_inlines,
+                )?;
+                fn_inlines += n;
+                bi++;
+            }
+            if (fn_inlines > 0usize) {
+                total_inlines += fn_inlines;
+                const caller_mut: *ir.IrFunc = &ir_mod.funcs.as_mut_slice()[caller_fi];
+                _ = ir_sroa.pass_sroa(alloc: alloc, f: caller_mut)?;
+                _ = ir_sccp.pass_sccp(alloc: alloc, f: caller_mut)?;
+                ir_opt.pass_dce(alloc: alloc, f: caller_mut)?;
+            }
+        }
+        oi++;
+    }
+    return .Ok(total_inlines);
+}
+
+type ReachWork struct {
+    fn_map: collections.HashMap<UInt32, USize>
+    gl_map: collections.HashMap<UInt32, USize>
+    fn_reach: collections.Vec<Bool>
+    gl_reach: collections.Vec<Bool>
+    fn_wl: collections.Vec<USize>
+    gl_wl: collections.Vec<USize>
+}
+
+implement ReachWork {
+    function deinit(self: *Self, alloc: mem.Allocator) {
+        self.fn_map.deinit(alloc: alloc);
+        self.gl_map.deinit(alloc: alloc);
+        self.fn_reach.deinit(alloc: alloc);
+        self.gl_reach.deinit(alloc: alloc);
+        self.fn_wl.deinit(alloc: alloc);
+        self.gl_wl.deinit(alloc: alloc);
+    }
+}
+
+function enqueue_sym_reach(rw: *ReachWork, alloc: mem.Allocator, sid: UInt32): result.Result<Void, mem.AllocError> {
+    if let .Some(fi) = rw.fn_map.get(key: sid) {
+        if (!rw.fn_reach.as_slice()[fi]) {
+            rw.fn_reach.as_mut_slice()[fi] = true;
+            _ = rw.fn_wl.push(alloc: alloc, value: fi)?;
+        }
+    }
+    if let .Some(gi) = rw.gl_map.get(key: sid) {
+        if (!rw.gl_reach.as_slice()[gi]) {
+            rw.gl_reach.as_mut_slice()[gi] = true;
+            _ = rw.gl_wl.push(alloc: alloc, value: gi)?;
+        }
+    }
+    return .Ok(());
+}
+
+function scan_reachable_func(rw: *ReachWork, alloc: mem.Allocator, f: *const ir.IrFunc): result.Result<Void, mem.AllocError> {
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const blk = &f.blocks.as_slice()[bi];
+        for (const vid in blk.insts.as_slice()) {
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (!inst.dead) {
+                switch (inst.op) {
+                    case .Call(callee_sym: s, args: _), .ConstSym(sym_name: s), .TlsAddr(sym_name: s): {
+                        enqueue_sym_reach(rw: rw, alloc: alloc, sid: s)?;
+                    }
+                    default: {}
+                }
+            }
+        }
+        if let .TailCall(callee_sym: s, args: _) = blk.term {
+            enqueue_sym_reach(rw: rw, alloc: alloc, sid: s)?;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+function find_func_idx_by_link_name(ir_mod: *const ir.IrModule, name: []const Byte): USize {
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        if (ir_mod.funcs.as_slice()[fi].link_name.as_bytes() == name) { return fi; }
+        fi++;
+    }
+    return ir_mod.funcs.len();
+}
+
+function drain_reach_worklists(
+    rw: *ReachWork,
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+): result.Result<Void, mem.AllocError> {
+    for (rw.fn_wl.len() > 0usize || rw.gl_wl.len() > 0usize) {
+        if (rw.fn_wl.len() > 0usize) {
+            const cur_f = rw.fn_wl.pop().expect(message: "fn_wl");
+            scan_reachable_func(rw: rw, alloc: alloc, f: &ir_mod.funcs.as_slice()[cur_f])?;
+        } else {
+            const cur_g = rw.gl_wl.pop().expect(message: "gl_wl");
+            const g = &ir_mod.globals.as_slice()[cur_g];
+            var ri = 0usize;
+            for (ri < g.relocs.len()) {
+                const tbytes = g.relocs.as_slice()[ri].target_sym.as_bytes();
+                if let .Some(tsid) = interner.lookup(s: tbytes) {
+                    enqueue_sym_reach(rw: rw, alloc: alloc, sid: tsid)?;
+                } else {
+                    const tfi = find_func_idx_by_link_name(ir_mod: ir_mod, name: tbytes);
+                    if (tfi < ir_mod.funcs.len() && !rw.fn_reach.as_slice()[tfi]) {
+                        rw.fn_reach.as_mut_slice()[tfi] = true;
+                        _ = rw.fn_wl.push(alloc: alloc, value: tfi)?;
+                    }
+                }
+                ri++;
+            }
+        }
+    }
+    return .Ok(());
+}
+
+function is_root_func_name(fname: []const Byte, entry_sym: []const Byte): Bool {
+    return fname == entry_sym || !slices.starts_with(haystack: fname, prefix: "tmznr__");
+}
+
+function is_root_global_name(gname: []const Byte): Bool {
+    if (slices.starts_with(haystack: gname, prefix: "__tmz_")) { return true; }
+    return !slices.starts_with(haystack: gname, prefix: "tmznr__")
+        && !slices.starts_with(haystack: gname, prefix: "__tmznr_");
+}
+
+function sweep_unreachable_globals(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    gl_reach: []const Bool,
+): result.Result<Void, mem.AllocError> {
+    var kept_g = collections.vec_empty<ir.GlobalData>();
+    errdefer kept_g.deinit(alloc: alloc);
+    var gi = 0usize;
+    for (gi < ir_mod.globals.len()) {
+        if (gl_reach[gi]) {
+            _ = kept_g.push(alloc: alloc, value: ir_mod.globals.as_slice()[gi])?;
+        } else {
+            ir_mod.globals.as_mut_slice()[gi].deinit(alloc: alloc);
+        }
+        gi++;
+    }
+    ir_mod.globals.deinit(alloc: alloc);
+    ir_mod.globals = kept_g;
+    return .Ok(());
+}
+
+public function pass_gc_dead_internal_funcs(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+): result.Result<USize, mem.AllocError> {
+    if (!has_interner || ir_mod.entry_sym.len() == 0usize || ir_mod.funcs.len() <= 1usize) {
+        return .Ok(0usize);
+    }
+    const fcount = ir_mod.funcs.len();
+    const gcount = ir_mod.globals.len();
+    var rw = ReachWork(
+        fn_map: collections.hashmap_with_seed<UInt32, USize>(seed: 0x47435f464e5f3031u64),
+        gl_map: collections.hashmap_with_seed<UInt32, USize>(seed: 0x47435f474c5f3032u64),
+        fn_reach: collections.vec_empty<Bool>(),
+        gl_reach: collections.vec_empty<Bool>(),
+        fn_wl: collections.vec_empty<USize>(),
+        gl_wl: collections.vec_empty<USize>(),
+    );
+    defer rw.deinit(alloc: alloc);
+    _ = rw.fn_reach.resize(alloc: alloc, new_len: fcount, fill: false)?;
+    _ = rw.gl_reach.resize(alloc: alloc, new_len: gcount, fill: false)?;
+
+    var has_entry = false;
+    var fi = 0usize;
+    for (fi < fcount) {
+        const fname = ir_mod.funcs.as_slice()[fi].link_name.as_bytes();
+        if (fname == ir_mod.entry_sym.as_bytes()) { has_entry = true; }
+        if let .Some(sid) = interner.lookup(s: fname) { _ = rw.fn_map.insert(alloc: alloc, key: sid, value: fi)?; }
+        if (!ir_mod.funcs.as_slice()[fi].is_extern && is_root_func_name(fname: fname, entry_sym: ir_mod.entry_sym.as_bytes())) {
+            rw.fn_reach.as_mut_slice()[fi] = true;
+            _ = rw.fn_wl.push(alloc: alloc, value: fi)?;
+        }
+        fi++;
+    }
+    if (!has_entry) { return .Ok(0usize); }
+
+    var gi = 0usize;
+    for (gi < gcount) {
+        const gname = ir_mod.globals.as_slice()[gi].sym_name.as_bytes();
+        if let .Some(sid) = interner.lookup(s: gname) { _ = rw.gl_map.insert(alloc: alloc, key: sid, value: gi)?; }
+        if (is_root_global_name(gname: gname)) {
+            rw.gl_reach.as_mut_slice()[gi] = true;
+            _ = rw.gl_wl.push(alloc: alloc, value: gi)?;
+        }
+        gi++;
+    }
+
+    drain_reach_worklists(rw: &rw, alloc: alloc, ir_mod: ir_mod, interner: interner)?;
+    sweep_unreachable_globals(alloc: alloc, ir_mod: ir_mod, gl_reach: rw.gl_reach.as_slice())?;
+
+    var removed = 0usize;
+    var kept = collections.vec_empty<ir.IrFunc>();
+    errdefer kept.deinit(alloc: alloc);
+    fi = 0usize;
+    for (fi < fcount) {
+        if (rw.fn_reach.as_slice()[fi]) {
+            _ = kept.push(alloc: alloc, value: ir_mod.funcs.as_slice()[fi])?;
+        } else {
+            ir_mod.funcs.as_mut_slice()[fi].deinit(alloc: alloc);
+            removed++;
+        }
+        fi++;
+    }
+    ir_mod.funcs.deinit(alloc: alloc);
+    ir_mod.funcs = kept;
+    return .Ok(removed);
+}

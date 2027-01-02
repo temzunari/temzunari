@@ -1,0 +1,1988 @@
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import std.testing;
+import tmz_core;
+import tmz_front;
+import tmz_middle.ir;
+import tmz_middle.ir_opt;
+import tmz_middle.ir_sccp;
+import tmz_middle.ir_verify;
+
+const NO_EC: UInt32 = 0xffffffffu32;
+
+type AeClass struct {
+    nodes: [4usize]UInt32
+    count: UInt8
+    best_val: UInt32
+    best_cost: UInt16
+}
+
+type GvnEntry struct {
+    tag: UInt8
+    ty_tag: UInt8
+    extra: UInt32
+    a_ec: UInt32
+    b_ec: UInt32
+    c_ec: UInt32
+    eclass_id: UInt32
+}
+
+type AddrBaseKind enum {
+    Unknown,
+    Stack,
+    Sym,
+    Rodata,
+}
+
+type CanonAddr struct {
+    kind: AddrBaseKind
+    base_id: UInt32
+    offset: Int64
+}
+
+type MemFact struct {
+    addr: CanonAddr
+    size: UInt64
+    ty: ir.IrTy
+    val: UInt32
+    def_bb: UInt32
+}
+
+type AeClassUndo struct {
+    ec_id: UInt32
+    prev: AeClass
+}
+
+type ValEcUndo struct {
+    vid: UInt32
+    prev_ec: UInt32
+}
+
+type AeCtx struct {
+    alloc: mem.Allocator
+    ir_mod: *const ir.IrModule
+    interner: *const tmz_core.intern.Interner
+    has_interner: Bool
+    f: *ir.IrFunc
+    eclasses: collections.Vec<AeClass>
+    val_ec: collections.Vec<UInt32>
+    ec_undo: collections.Vec<AeClassUndo>
+    val_ec_undo: collections.Vec<ValEcUndo>
+    gvn_table: collections.Vec<GvnEntry>
+    mem_facts: collections.Vec<MemFact>
+    pred_counts: collections.Vec<USize>
+    slot_escaped: collections.Vec<Bool>
+    slot_store_cnt: collections.Vec<USize>
+    slot_single_bb: collections.Vec<UInt32>
+    dom_offs: collections.Vec<USize>
+    dom_kids: collections.Vec<UInt32>
+    folds: USize
+}
+
+implement AeCtx {
+    function deinit(self: *Self) {
+        self.eclasses.deinit(alloc: self.alloc);
+        self.val_ec.deinit(alloc: self.alloc);
+        self.ec_undo.deinit(alloc: self.alloc);
+        self.val_ec_undo.deinit(alloc: self.alloc);
+        self.gvn_table.deinit(alloc: self.alloc);
+        self.mem_facts.deinit(alloc: self.alloc);
+        self.pred_counts.deinit(alloc: self.alloc);
+        self.slot_escaped.deinit(alloc: self.alloc);
+        self.slot_store_cnt.deinit(alloc: self.alloc);
+        self.slot_single_bb.deinit(alloc: self.alloc);
+        self.dom_offs.deinit(alloc: self.alloc);
+        self.dom_kids.deinit(alloc: self.alloc);
+    }
+}
+
+function ty_code(ty: ir.IrTy): UInt8 {
+    return switch (ty) {
+        case .Void: 0u8
+        case .I8: 1u8
+        case .I16: 2u8
+        case .I32: 3u8
+        case .I64: 4u8
+        case .F32: 5u8
+        case .F64: 6u8
+        case .Ptr: 7u8
+        case .V128: 8u8
+        case .Aggregate(_, _, _): 255u8
+    };
+}
+
+function same_word_or_eq(a: ir.IrTy, b: ir.IrTy): Bool {
+    if (a.eq(other: b)) { return true; }
+    return ((a is .I64) && (b is .Ptr)) || ((a is .Ptr) && (b is .I64));
+}
+
+function op_cost(op: ir.IrOp): UInt16 {
+    return switch (op) {
+        case .ConstInt(_), .ConstFloat(_): 0u16
+        case .FuncParam(_), .BlockParam(_, _), .StackAddr(_, _), .ConstSym(_), .ConstData(_), .TlsAddr(_): 1u16
+        case .Add(_, _), .Sub(_, _), .And(_, _), .Or(_, _), .Xor(_, _),
+             .Shl(_, _), .LShr(_, _), .AShr(_, _), .Neg(_), .BitNot(_), .FNeg(_),
+             .ZExt(_), .SExt(_), .Trunc(_), .BitCast(_): 2u16
+        case .Mul(_, _), .ICmp(_, _, _), .FCmp(_, _, _), .Select(_, _, _): 4u16
+        case .CheckedAdd(_, _, _), .CheckedSub(_, _, _), .CheckedMul(_, _, _),
+             .FAdd(_, _), .FSub(_, _), .FMul(_, _), .UMulHi(_, _), .SMulHi(_, _): 6u16
+        default: 20u16
+    };
+}
+
+function pred_code(p: ir.CmpPred): UInt32 {
+    return switch (p) {
+        case .Eq: 1u32
+        case .Ne: 2u32
+        case .SLt: 3u32
+        case .SLe: 4u32
+        case .SGt: 5u32
+        case .SGe: 6u32
+        case .ULt: 7u32
+        case .ULe: 8u32
+        case .UGt: 9u32
+        case .UGe: 10u32
+    };
+}
+
+function swap_cmp_pred(p: ir.CmpPred): ir.CmpPred {
+    return switch (p) {
+        case .Eq: .Eq
+        case .Ne: .Ne
+        case .SLt: .SGt
+        case .SLe: .SGe
+        case .SGt: .SLt
+        case .SGe: .SLe
+        case .ULt: .UGt
+        case .ULe: .UGe
+        case .UGt: .ULt
+        case .UGe: .ULe
+    };
+}
+
+function set_val_ec_scoped(ctx: *AeCtx, vid: UInt32, ec: UInt32): result.Result<Void, mem.AllocError> {
+    const vu = USize(value: vid);
+    if (vu >= ctx.val_ec.len()) { return .Ok(()); }
+    const old = ctx.val_ec.as_slice()[vu];
+    if (old == ec) { return .Ok(()); }
+    _ = ctx.val_ec_undo.push(alloc: ctx.alloc, value: ValEcUndo(vid: vid, prev_ec: old))?;
+    ctx.val_ec.as_mut_slice()[vu] = ec;
+    return .Ok(());
+}
+
+function ensure_eclass(ctx: *AeCtx, v: UInt32): result.Result<UInt32, mem.AllocError> {
+    const rv = ir_opt.resolve_copy(f: ctx.f, v: v);
+    if (rv == ir.NO_VAL || USize(value: rv) >= ctx.val_ec.len()) { return .Ok(NO_EC); }
+    const existing = ctx.val_ec.as_slice()[USize(value: rv)];
+    if (existing != NO_EC) { return .Ok(existing); }
+    const id = UInt32.truncate(value: ctx.eclasses.len());
+    const c = op_cost(op: ctx.f.insts.as_slice()[USize(value: rv)].op);
+    _ = ctx.eclasses.push(alloc: ctx.alloc, value: AeClass(
+        nodes: [4usize]UInt32{rv, ir.NO_VAL, ir.NO_VAL, ir.NO_VAL},
+        count: 1u8,
+        best_val: rv,
+        best_cost: c,
+    ))?;
+    set_val_ec_scoped(ctx: ctx, vid: rv, ec: id)?;
+    return .Ok(id);
+}
+
+function best_rep_for_ty(ctx: *AeCtx, v: UInt32, want_ty: ir.IrTy): UInt32 {
+    const rv = ir_opt.resolve_copy(f: ctx.f, v: v);
+    if (rv == ir.NO_VAL || USize(value: rv) >= ctx.val_ec.len()) { return rv; }
+    const ec = ctx.val_ec.as_slice()[USize(value: rv)];
+    if (ec == NO_EC) { return rv; }
+    const cls = ctx.eclasses.as_slice()[USize(value: ec)];
+    if (want_ty is .Void) { return cls.best_val; }
+    if (ctx.f.insts.as_slice()[USize(value: cls.best_val)].ty.eq(other: want_ty)) {
+        return cls.best_val;
+    }
+    var i = 0usize;
+    for (i < USize(value: cls.count)) {
+        const nv = cls.nodes[i];
+        if (ctx.f.insts.as_slice()[USize(value: nv)].ty.eq(other: want_ty)) { return nv; }
+        i++;
+    }
+    return rv;
+}
+
+function best_rep(ctx: *AeCtx, v: UInt32): UInt32 {
+    const rv = ir_opt.resolve_copy(f: ctx.f, v: v);
+    if (rv == ir.NO_VAL || USize(value: rv) >= ctx.f.insts.len()) { return rv; }
+    return best_rep_for_ty(ctx: ctx, v: rv, want_ty: ctx.f.insts.as_slice()[USize(value: rv)].ty);
+}
+
+function eclass_contains_val(cls: AeClass, vid: UInt32): Bool {
+    var i = 0usize;
+    for (i < USize(value: cls.count)) {
+        if (cls.nodes[i] == vid) { return true; }
+        i++;
+    }
+    return false;
+}
+
+function attach_val_to_eclass(ctx: *AeCtx, vid: UInt32, ec: UInt32): result.Result<Void, mem.AllocError> {
+    set_val_ec_scoped(ctx: ctx, vid: vid, ec: ec)?;
+    if (USize(value: ec) >= ctx.eclasses.len()) { return .Ok(()); }
+    const prev_cls = ctx.eclasses.as_slice()[USize(value: ec)];
+    const c = op_cost(op: ctx.f.insts.as_slice()[USize(value: vid)].op);
+    const has_vid = eclass_contains_val(cls: prev_cls, vid: vid);
+    const can_add = !has_vid && prev_cls.count < 4u8;
+    const better = c < prev_cls.best_cost;
+    if (!can_add && !better) { return .Ok(()); }
+    _ = ctx.ec_undo.push(alloc: ctx.alloc, value: AeClassUndo(ec_id: ec, prev: prev_cls))?;
+    if let .Some(cp) = ctx.eclasses.get_mut_ptr(index: USize(value: ec)) {
+        if (can_add) {
+            cp.nodes[USize(value: cp.count)] = vid;
+            cp.count += 1u8;
+        }
+        if (better) {
+            cp.best_cost = c;
+            cp.best_val = vid;
+        }
+    }
+    return .Ok(());
+}
+
+function lookup_gvn(ctx: *const AeCtx, tag: UInt8, ty_tag: UInt8, extra: UInt32, a_ec: UInt32, b_ec: UInt32, c_ec: UInt32): UInt32 {
+    const tbl = ctx.gvn_table.as_slice();
+    var i = len(value: tbl);
+    for (i > 0usize) {
+        i--;
+        const e = tbl[i];
+        if (e.tag == tag && e.ty_tag == ty_tag && e.extra == extra && e.a_ec == a_ec && e.b_ec == b_ec && e.c_ec == c_ec) {
+            return e.eclass_id;
+        }
+    }
+    return NO_EC;
+}
+
+function insert_gvn(ctx: *AeCtx, tag: UInt8, ty_tag: UInt8, extra: UInt32, a_ec: UInt32, b_ec: UInt32, c_ec: UInt32, ec: UInt32): result.Result<Void, mem.AllocError> {
+    if (ty_tag == 255u8 || ec == NO_EC) { return .Ok(()); }
+    _ = ctx.gvn_table.push(alloc: ctx.alloc, value: GvnEntry(
+        tag: tag, ty_tag: ty_tag, extra: extra, a_ec: a_ec, b_ec: b_ec, c_ec: c_ec, eclass_id: ec,
+    ))?;
+    return .Ok(());
+}
+
+function get_const_int(ctx: *AeCtx, v: UInt32): option.Option<UInt64> {
+    const r = best_rep(ctx: ctx, v: v);
+    if (r == ir.NO_VAL || USize(value: r) >= ctx.f.insts.len()) { return .None; }
+    const inst = ctx.f.insts.as_slice()[USize(value: r)];
+    if let .ConstInt(val: c) = inst.op {
+        return .Some(ir_opt.mask_ir_int(val: c, ty: inst.ty));
+    }
+    return .None;
+}
+
+function get_const_float(ctx: *AeCtx, v: UInt32): option.Option<UInt64> {
+    const r = best_rep(ctx: ctx, v: v);
+    if (r == ir.NO_VAL || USize(value: r) >= ctx.f.insts.len()) { return .None; }
+    const inst = ctx.f.insts.as_slice()[USize(value: r)];
+    if let .ConstFloat(bits: b) = inst.op {
+        return .Some(ir_sccp.mask_float_bits(bits: b, ty: inst.ty));
+    }
+    return .None;
+}
+
+function canonicalize_addr(ctx: *AeCtx, addr_v: UInt32): CanonAddr {
+    var cur = best_rep(ctx: ctx, v: addr_v);
+    var acc_off = 0i64;
+    var depth = 0usize;
+    for (cur != ir.NO_VAL && USize(value: cur) < ctx.f.insts.len() && depth < 8usize) {
+        switch (ctx.f.insts.as_slice()[USize(value: cur)].op) {
+            case .StackAddr(slot: sl, offset: off): {
+                return CanonAddr(kind: .Stack, base_id: sl, offset: Int64(value: off) + acc_off);
+            }
+            case .ConstSym(sym_name: s): {
+                return CanonAddr(kind: .Sym, base_id: s, offset: acc_off);
+            }
+            case .ConstData(rodata_idx: r): {
+                return CanonAddr(kind: .Rodata, base_id: r, offset: acc_off);
+            }
+            case .Add(a: a, b: b): {
+                if let .Some(cb) = get_const_int(ctx: ctx, v: b) {
+                    acc_off = acc_off + Int64.bit_cast(value: cb);
+                    cur = best_rep(ctx: ctx, v: a);
+                    depth++;
+                } else if let .Some(ca) = get_const_int(ctx: ctx, v: a) {
+                    acc_off = acc_off + Int64.bit_cast(value: ca);
+                    cur = best_rep(ctx: ctx, v: b);
+                    depth++;
+                } else {
+                    break;
+                }
+            }
+            case .Sub(a: a, b: b): {
+                if let .Some(cb) = get_const_int(ctx: ctx, v: b) {
+                    acc_off = acc_off - Int64.bit_cast(value: cb);
+                    cur = best_rep(ctx: ctx, v: a);
+                    depth++;
+                } else {
+                    break;
+                }
+            }
+            default: { break; }
+        }
+    }
+    return CanonAddr(kind: .Unknown, base_id: cur, offset: acc_off);
+}
+
+function read_le_bytes_scalar(bytes: []const Byte, off: UInt64, sz: UInt64): option.Option<UInt64> {
+    if (sz != 1u64 && sz != 2u64 && sz != 4u64 && sz != 8u64) { return .None; }
+    const total = UInt64(value: len(value: bytes));
+    if (off > total || sz > total - off) { return .None; }
+    const base = USize.truncate(value: off);
+    var acc = 0u64;
+    var k = 0usize;
+    for (k < USize.truncate(value: sz)) {
+        acc = acc | (UInt64(value: bytes[base + k]) << UInt64(value: k * 8usize));
+        k++;
+    }
+    return .Some(acc);
+}
+
+function write_loaded_const_bits(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, bits: UInt64): Bool {
+    if (ty.is_int()) {
+        ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: ir_opt.mask_ir_int(val: bits, ty: ty));
+        return true;
+    }
+    if (ty.is_float()) {
+        ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstFloat(bits: ir_sccp.mask_float_bits(bits: bits, ty: ty));
+        return true;
+    }
+    return false;
+}
+
+function try_fold_global_data_load(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, g: *const ir.GlobalData, uoff: UInt64): Bool {
+    const sz = ty.size_bytes();
+    if (g.is_mut || g.is_thread_local || uoff > g.size || sz > g.size - uoff) { return false; }
+    var ri = 0usize;
+    for (ri < g.relocs.len()) {
+        const gr = &g.relocs.as_slice()[ri];
+        if (gr.offset == uoff && gr.addend == 0i64 && sz == 8u64 && (ty is .Ptr)) {
+            if let .Some(tsym) = ctx.interner.lookup(s: gr.target_sym.as_bytes()) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstSym(sym_name: tsym);
+                return true;
+            }
+            return false;
+        }
+        if (gr.offset < uoff + sz && gr.offset + 8u64 > uoff) { return false; }
+        ri++;
+    }
+    var bits = 0u64;
+    if (g.init_bytes.len() > 0usize) {
+        if let .Some(b) = read_le_bytes_scalar(bytes: g.init_bytes.as_slice(), off: uoff, sz: sz) {
+            bits = b;
+        } else {
+            return false;
+        }
+    }
+    return write_loaded_const_bits(ctx: ctx, vid: vid, ty: ty, bits: bits);
+}
+
+function try_fold_immutable_global_load(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst, ca: CanonAddr): Bool {
+    if (ca.offset < 0i64) { return false; }
+    const uoff = UInt64.bit_cast(value: ca.offset);
+    if (ca.kind is .Rodata) {
+        if (USize(value: ca.base_id) >= ctx.ir_mod.rodata.len()) { return false; }
+        const rbytes = ctx.ir_mod.rodata.as_slice()[USize(value: ca.base_id)].data.as_slice();
+        if let .Some(bits) = read_le_bytes_scalar(bytes: rbytes, off: uoff, sz: inst.ty.size_bytes()) {
+            return write_loaded_const_bits(ctx: ctx, vid: vid, ty: inst.ty, bits: bits);
+        }
+        return false;
+    }
+    if (!(ca.kind is .Sym) || !ctx.has_interner) { return false; }
+    const sname = ctx.interner.get(id: ca.base_id);
+    var gi = 0usize;
+    for (gi < ctx.ir_mod.globals.len()) {
+        const g = &ctx.ir_mod.globals.as_slice()[gi];
+        if (g.sym_name.as_bytes() == sname) {
+            return try_fold_global_data_load(ctx: ctx, vid: vid, ty: inst.ty, g: g, uoff: uoff);
+        }
+        gi++;
+    }
+    return false;
+}
+
+function addrs_exact_equal(a: CanonAddr, b: CanonAddr): Bool {
+    if ((a.kind is .Stack) && (b.kind is .Stack)) { return a.base_id == b.base_id && a.offset == b.offset; }
+    if ((a.kind is .Sym) && (b.kind is .Sym)) { return a.base_id == b.base_id && a.offset == b.offset; }
+    if ((a.kind is .Rodata) && (b.kind is .Rodata)) { return a.base_id == b.base_id && a.offset == b.offset; }
+    return (a.kind is .Unknown) && (b.kind is .Unknown) && a.base_id == b.base_id && a.offset == b.offset;
+}
+
+function ranges_overlap(off_a: Int64, sz_a: UInt64, off_b: Int64, sz_b: UInt64): Bool {
+    if (off_a < 0i64 || off_b < 0i64) { return true; }
+    const ua = UInt64.bit_cast(value: off_a);
+    const ub = UInt64.bit_cast(value: off_b);
+    return ua < ub + sz_b && ub < ua + sz_a;
+}
+
+function addrs_may_alias(ctx: *const AeCtx, a: CanonAddr, sz_a: UInt64, b: CanonAddr, sz_b: UInt64): Bool {
+    if ((a.kind is .Rodata) || (b.kind is .Rodata)) { return false; }
+    if ((a.kind is .Stack) && (b.kind is .Stack)) {
+        if (a.base_id != b.base_id) { return false; }
+        return ranges_overlap(off_a: a.offset, sz_a: sz_a, off_b: b.offset, sz_b: sz_b);
+    }
+    if ((a.kind is .Sym) && (b.kind is .Sym)) {
+        if (a.base_id != b.base_id) { return false; }
+        return ranges_overlap(off_a: a.offset, sz_a: sz_a, off_b: b.offset, sz_b: sz_b);
+    }
+    if ((a.kind is .Stack) && (b.kind is .Sym)) { return false; }
+    if ((a.kind is .Sym) && (b.kind is .Stack)) { return false; }
+    if (a.kind is .Stack) {
+        return USize(value: a.base_id) >= ctx.slot_escaped.len() || ctx.slot_escaped.as_slice()[USize(value: a.base_id)];
+    }
+    if (b.kind is .Stack) {
+        return USize(value: b.base_id) >= ctx.slot_escaped.len() || ctx.slot_escaped.as_slice()[USize(value: b.base_id)];
+    }
+    return true;
+}
+
+function kill_aliasing_mem_facts(ctx: *AeCtx, addr: CanonAddr, sz: UInt64) {
+    var write_i = 0usize;
+    var i = 0usize;
+    for (i < ctx.mem_facts.len()) {
+        const mf = ctx.mem_facts.as_slice()[i];
+        if (!addrs_may_alias(ctx: ctx, a: mf.addr, sz_a: mf.size, b: addr, sz_b: sz)) {
+            ctx.mem_facts.as_mut_slice()[write_i] = mf;
+            write_i++;
+        }
+        i++;
+    }
+    ctx.mem_facts.truncate(new_len: write_i);
+}
+
+function kill_call_clobbered_mem_facts(ctx: *AeCtx) {
+    var write_i = 0usize;
+    var i = 0usize;
+    for (i < ctx.mem_facts.len()) {
+        const mf = ctx.mem_facts.as_slice()[i];
+        const keep_unaliased_stack = (mf.addr.kind is .Stack)
+            && USize(value: mf.addr.base_id) < ctx.slot_escaped.len()
+            && !ctx.slot_escaped.as_slice()[USize(value: mf.addr.base_id)];
+        if (keep_unaliased_stack || (mf.addr.kind is .Rodata)) {
+            ctx.mem_facts.as_mut_slice()[write_i] = mf;
+            write_i++;
+        }
+        i++;
+    }
+    ctx.mem_facts.truncate(new_len: write_i);
+}
+
+function filter_mem_facts_for_merge_block(ctx: *AeCtx, child_bb: UInt32) {
+    if (ctx.pred_counts.as_slice()[USize(value: child_bb)] <= 1usize) { return; }
+    var write_i = 0usize;
+    var i = 0usize;
+    for (i < ctx.mem_facts.len()) {
+        const mf = ctx.mem_facts.as_slice()[i];
+        var keep = mf.addr.kind is .Rodata;
+        if (mf.addr.kind is .Stack) {
+            const su = USize(value: mf.addr.base_id);
+            if (su < ctx.slot_escaped.len() && !ctx.slot_escaped.as_slice()[su]) {
+                if (ctx.slot_store_cnt.as_slice()[su] == 0usize) {
+                    keep = true;
+                } else if (ctx.slot_store_cnt.as_slice()[su] == 1usize && ctx.slot_single_bb.as_slice()[su] == mf.def_bb && mf.def_bb != child_bb) {
+                    keep = true;
+                }
+            }
+        }
+        if (keep) {
+            ctx.mem_facts.as_mut_slice()[write_i] = mf;
+            write_i++;
+        }
+        i++;
+    }
+    ctx.mem_facts.truncate(new_len: write_i);
+}
+
+function mark_val_slot_escaped(ctx: *AeCtx, direct_stack_val: []const UInt32, v: UInt32) {
+    const r = ir_opt.resolve_copy(f: ctx.f, v: v);
+    if (r == ir.NO_VAL || USize(value: r) >= len(value: direct_stack_val)) { return; }
+    const sl = direct_stack_val[USize(value: r)];
+    if (sl != ir.NO_SLOT && USize(value: sl) < ctx.slot_escaped.len()) {
+        ctx.slot_escaped.as_mut_slice()[USize(value: sl)] = true;
+    }
+}
+
+function analyze_one_inst_slot_escape(ctx: *AeCtx, bbu: UInt32, inst: ir.IrInst, direct_stack_val: []const UInt32) {
+    switch (inst.op) {
+        case .Load(addr: a, is_volatile: vol): {
+            if (vol) { mark_val_slot_escaped(ctx: ctx, direct_stack_val: direct_stack_val, v: a); }
+        }
+        case .Store(addr: a, val: v, val_ty: _, is_volatile: vol): {
+            mark_val_slot_escaped(ctx: ctx, direct_stack_val: direct_stack_val, v: v);
+            const ar = ir_opt.resolve_copy(f: ctx.f, v: a);
+            const asl = direct_stack_val[USize(value: ar)];
+            if (asl != ir.NO_SLOT && USize(value: asl) < ctx.slot_escaped.len()) {
+                if (vol) { ctx.slot_escaped.as_mut_slice()[USize(value: asl)] = true; }
+                ctx.slot_store_cnt.as_mut_slice()[USize(value: asl)] += 1usize;
+                ctx.slot_single_bb.as_mut_slice()[USize(value: asl)] = bbu;
+            }
+        }
+        case .StackAddr(_, _), .SlotLive(_), .SlotDead(_): {}
+        default: {
+            const u = ir.op_uses(op: inst.op);
+            var k = 0usize;
+            for (k < USize(value: u.count)) {
+                mark_val_slot_escaped(ctx: ctx, direct_stack_val: direct_stack_val, v: u.vals[k]);
+                k++;
+            }
+            if (u.has_arg_range) {
+                var ak = 0usize;
+                for (ak < USize(value: u.arg_range.count)) {
+                    mark_val_slot_escaped(ctx: ctx, direct_stack_val: direct_stack_val, v: ctx.f.arg_pool.as_slice()[USize(value: u.arg_range.start) + ak]);
+                    ak++;
+                }
+            }
+        }
+    }
+}
+
+function analyze_slot_escapes_and_stores(ctx: *AeCtx) {
+    var direct_stack_val = collections.vec_empty<UInt32>();
+    defer direct_stack_val.deinit(alloc: ctx.alloc);
+    if (direct_stack_val.resize(alloc: ctx.alloc, new_len: ctx.f.insts.len(), fill: ir.NO_SLOT).is_err()) { return; }
+
+    var vi = 0usize;
+    for (vi < ctx.f.insts.len()) {
+        const inst = ctx.f.insts.as_slice()[vi];
+        if (!inst.dead) {
+            if let .StackAddr(slot: sl, offset: _) = inst.op {
+                direct_stack_val.as_mut_slice()[vi] = sl;
+            }
+        }
+        vi++;
+    }
+    var bi = 0usize;
+    for (bi < ctx.f.blocks.len()) {
+        const bbu = UInt32.truncate(value: bi);
+        for (const iv in ctx.f.blocks.as_slice()[bi].insts.as_slice()) {
+            const inst = ctx.f.insts.as_slice()[USize(value: iv)];
+            if (!inst.dead) {
+                analyze_one_inst_slot_escape(ctx: ctx, bbu: bbu, inst: inst, direct_stack_val: direct_stack_val.as_slice());
+            }
+        }
+        bi++;
+    }
+}
+
+function try_fold_stack_addr_disp(ctx: *AeCtx, vid: UInt32, ptr_v: UInt32, off_u: UInt64): Bool {
+    if let .StackAddr(slot: sl, offset: off) = ctx.f.insts.as_slice()[USize(value: ptr_v)].op {
+        if (USize(value: sl) >= ctx.f.slots.len() || ctx.f.slots.as_slice()[USize(value: sl)].is_dead) { return false; }
+        const sv = Int64.bit_cast(value: off_u);
+        if (sv < -65536i64 || sv > 65536i64) { return false; }
+        const noff = Int64(value: off) + sv;
+        const sl_sz = ctx.f.slots.as_slice()[USize(value: sl)].size;
+        if (noff >= 0i64 && UInt64.bit_cast(value: noff) <= sl_sz) {
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .StackAddr(slot: sl, offset: Int32.truncate(value: noff));
+            return true;
+        }
+    }
+    return false;
+}
+
+function rewrite_to_copy_ec(ctx: *AeCtx, vid: UInt32, want_ty: ir.IrTy, target_v: UInt32): result.Result<Void, mem.AllocError> {
+    const rep = best_rep_for_ty(ctx: ctx, v: target_v, want_ty: want_ty);
+    if (rep != ir.NO_VAL && same_word_or_eq(a: want_ty, b: ctx.f.insts.as_slice()[USize(value: rep)].ty)) {
+        ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Copy(val: rep);
+        const ec = ensure_eclass(ctx: ctx, v: rep)?;
+        set_val_ec_scoped(ctx: ctx, vid: vid, ec: ec)?;
+        ctx.folds += 1usize;
+    }
+    return .Ok(());
+}
+
+function register_or_match_gvn(
+    ctx: *AeCtx,
+    vid: UInt32,
+    ty: ir.IrTy,
+    tag: UInt8,
+    extra: UInt32,
+    a_ec: UInt32,
+    b_ec: UInt32,
+    c_ec: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const tc = ty_code(ty: ty);
+    if (tc != 255u8) {
+        const hit = lookup_gvn(ctx: ctx, tag: tag, ty_tag: tc, extra: extra, a_ec: a_ec, b_ec: b_ec, c_ec: c_ec);
+        if (hit != NO_EC) {
+            const cls = ctx.eclasses.as_slice()[USize(value: hit)];
+            const rep = best_rep_for_ty(ctx: ctx, v: cls.best_val, want_ty: ty);
+            if (same_word_or_eq(a: ty, b: ctx.f.insts.as_slice()[USize(value: rep)].ty)) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Copy(val: rep);
+                set_val_ec_scoped(ctx: ctx, vid: vid, ec: hit)?;
+                ctx.folds += 1usize;
+                return .Ok(hit);
+            }
+        }
+    }
+    const ec = ensure_eclass(ctx: ctx, v: vid)?;
+    attach_val_to_eclass(ctx: ctx, vid: vid, ec: ec)?;
+    insert_gvn(ctx: ctx, tag: tag, ty_tag: tc, extra: extra, a_ec: a_ec, b_ec: b_ec, c_ec: c_ec, ec: ec)?;
+    return .Ok(ec);
+}
+
+function rewrite_to_const_int_gvn(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, c: UInt64): result.Result<Void, mem.AllocError> {
+    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: c);
+    ctx.folds += 1usize;
+    _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: ty, tag: 1u8, extra: UInt32.truncate(value: c >> 32u64), a_ec: UInt32.truncate(value: c), b_ec: 0u32, c_ec: 0u32)?;
+    return .Ok(());
+}
+
+function visit_checked_add_inst(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, a_in: UInt32, b_in: UInt32, sgn: Bool): result.Result<Void, mem.AllocError> {
+    var a = a_in;
+    var b = b_in;
+    const ca = get_const_int(ctx: ctx, v: a);
+    const cb = get_const_int(ctx: ctx, v: b);
+    if (ca.is_some() && cb.is_some()) {
+        if let .Ok(val: r) = ir_sccp.eval_checked_add(ty: ty, va_raw: ca.expect(message: "a"), vb_raw: cb.expect(message: "b"), signed: sgn) {
+            return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: r);
+        }
+    }
+    if (cb.is_some() && cb.expect(message: "b") == 0u64) { return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a); }
+    if (ca.is_some() && ca.expect(message: "a") == 0u64) { return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: b); }
+    if (ca.is_some() && !cb.is_some()) { const t = a; a = b; b = t; }
+    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .CheckedAdd(a: a, b: b, signed: sgn);
+    var ea = ensure_eclass(ctx: ctx, v: a)?;
+    var eb = ensure_eclass(ctx: ctx, v: b)?;
+    if (ea > eb) { const t = ea; ea = eb; eb = t; }
+    const ec = register_or_match_gvn(ctx: ctx, vid: vid, ty: ty, tag: 30u8, extra: if (sgn) { 1u32 } else { 0u32 }, a_ec: ea, b_ec: eb, c_ec: 0u32)?;
+    return insert_gvn(ctx: ctx, tag: 10u8, ty_tag: ty_code(ty: ty), extra: 0u32, a_ec: ea, b_ec: eb, c_ec: 0u32, ec: ec);
+}
+
+function visit_checked_sub_inst(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, a: UInt32, b: UInt32, sgn: Bool): result.Result<Void, mem.AllocError> {
+    const ca = get_const_int(ctx: ctx, v: a);
+    const cb = get_const_int(ctx: ctx, v: b);
+    if (ca.is_some() && cb.is_some()) {
+        if let .Ok(val: r) = ir_sccp.eval_checked_sub(ty: ty, va_raw: ca.expect(message: "a"), vb_raw: cb.expect(message: "b"), signed: sgn) {
+            return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: r);
+        }
+    }
+    const ea = ensure_eclass(ctx: ctx, v: a)?;
+    const eb = ensure_eclass(ctx: ctx, v: b)?;
+    if (ea == eb) { return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: 0u64); }
+    if (cb.is_some() && cb.expect(message: "b") == 0u64) { return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a); }
+    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .CheckedSub(a: a, b: b, signed: sgn);
+    const ec = register_or_match_gvn(ctx: ctx, vid: vid, ty: ty, tag: 31u8, extra: if (sgn) { 1u32 } else { 0u32 }, a_ec: ea, b_ec: eb, c_ec: 0u32)?;
+    return insert_gvn(ctx: ctx, tag: 11u8, ty_tag: ty_code(ty: ty), extra: 0u32, a_ec: ea, b_ec: eb, c_ec: 0u32, ec: ec);
+}
+
+function visit_checked_mul_inst(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, a_in: UInt32, b_in: UInt32, sgn: Bool): result.Result<Void, mem.AllocError> {
+    var a = a_in;
+    var b = b_in;
+    const ca = get_const_int(ctx: ctx, v: a);
+    const cb = get_const_int(ctx: ctx, v: b);
+    if (ca.is_some() && cb.is_some()) {
+        if let .Ok(val: r) = ir_sccp.eval_checked_mul(ty: ty, va_raw: ca.expect(message: "a"), vb_raw: cb.expect(message: "b"), signed: sgn) {
+            return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: r);
+        }
+    }
+    if ((cb.is_some() && cb.expect(message: "b") == 0u64) || (ca.is_some() && ca.expect(message: "a") == 0u64)) {
+        return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: 0u64);
+    }
+    if (cb.is_some() && cb.expect(message: "b") == 1u64) { return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a); }
+    if (ca.is_some() && ca.expect(message: "a") == 1u64) { return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: b); }
+    if (ca.is_some() && !cb.is_some()) { const t = a; a = b; b = t; }
+    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .CheckedMul(a: a, b: b, signed: sgn);
+    var ea = ensure_eclass(ctx: ctx, v: a)?;
+    var eb = ensure_eclass(ctx: ctx, v: b)?;
+    if (ea > eb) { const t = ea; ea = eb; eb = t; }
+    const ec = register_or_match_gvn(ctx: ctx, vid: vid, ty: ty, tag: 32u8, extra: if (sgn) { 1u32 } else { 0u32 }, a_ec: ea, b_ec: eb, c_ec: 0u32)?;
+    return insert_gvn(ctx: ctx, tag: 12u8, ty_tag: ty_code(ty: ty), extra: 0u32, a_ec: ea, b_ec: eb, c_ec: 0u32, ec: ec);
+}
+
+function visit_checked_bin_inst(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst): result.Result<Void, mem.AllocError> {
+    const uses = ir.op_uses(op: inst.op);
+    const a = best_rep(ctx: ctx, v: uses.vals[0usize]);
+    const b = best_rep(ctx: ctx, v: uses.vals[1usize]);
+    switch (inst.op) {
+        case .CheckedAdd(a: _, b: _, signed: sgn): { return visit_checked_add_inst(ctx: ctx, vid: vid, ty: inst.ty, a_in: a, b_in: b, sgn: sgn); }
+        case .CheckedSub(a: _, b: _, signed: sgn): { return visit_checked_sub_inst(ctx: ctx, vid: vid, ty: inst.ty, a: a, b: b, sgn: sgn); }
+        case .CheckedMul(a: _, b: _, signed: sgn): { return visit_checked_mul_inst(ctx: ctx, vid: vid, ty: inst.ty, a_in: a, b_in: b, sgn: sgn); }
+        default: { return .Ok(()); }
+    }
+}
+
+function is_comm_int_bin(op: ir.IrOp): Bool {
+    switch (op) {
+        case .Add(_, _), .Mul(_, _), .UMulHi(_, _), .SMulHi(_, _), .And(_, _), .Or(_, _), .Xor(_, _): { return true; }
+        default: { return false; }
+    }
+}
+
+function int_bin_gvn_tag(op: ir.IrOp): UInt8 {
+    return switch (op) {
+        case .Add(_, _): 10u8
+        case .Sub(_, _): 11u8
+        case .Mul(_, _): 12u8
+        case .UMulHi(_, _): 13u8
+        case .SMulHi(_, _): 14u8
+        case .And(_, _): 15u8
+        case .Or(_, _): 16u8
+        case .Xor(_, _): 17u8
+        case .Shl(_, _): 18u8
+        case .LShr(_, _): 19u8
+        case .AShr(_, _): 20u8
+        case .UDiv(_, _): 21u8
+        case .URem(_, _): 22u8
+        case .SDiv(_, _): 23u8
+        case .SRem(_, _): 24u8
+        default: 0u8
+    };
+}
+
+function rebuild_int_bin_op(op: ir.IrOp, a: UInt32, b: UInt32): ir.IrOp {
+    return switch (op) {
+        case .Add(_, _): .Add(a: a, b: b)
+        case .Sub(_, _): .Sub(a: a, b: b)
+        case .Mul(_, _): .Mul(a: a, b: b)
+        case .UMulHi(_, _): .UMulHi(a: a, b: b)
+        case .SMulHi(_, _): .SMulHi(a: a, b: b)
+        case .And(_, _): .And(a: a, b: b)
+        case .Or(_, _): .Or(a: a, b: b)
+        case .Xor(_, _): .Xor(a: a, b: b)
+        case .Shl(_, _): .Shl(a: a, b: b)
+        case .LShr(_, _): .LShr(a: a, b: b)
+        case .AShr(_, _): .AShr(a: a, b: b)
+        case .UDiv(_, _): .UDiv(a: a, b: b)
+        case .URem(_, _): .URem(a: a, b: b)
+        case .SDiv(_, _): .SDiv(a: a, b: b)
+        case .SRem(_, _): .SRem(a: a, b: b)
+        default: op
+    };
+}
+
+function try_algebraic_add_sub_mul(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, op: ir.IrOp, a: UInt32, ea: UInt32, eb: UInt32, cb: UInt64, has_cb: Bool): result.Result<Bool, mem.AllocError> {
+    switch (op) {
+        case .Add(_, _): {
+            if (!has_cb) { return .Ok(false); }
+            if (cb == 0u64) { rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?; return .Ok(true); }
+            if (try_fold_stack_addr_disp(ctx: ctx, vid: vid, ptr_v: a, off_u: cb)) {
+                ctx.folds += 1usize;
+                _ = ensure_eclass(ctx: ctx, v: vid)?;
+                return .Ok(true);
+            }
+        }
+        case .Sub(_, _): {
+            if (ea == eb) { rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: 0u64)?; return .Ok(true); }
+            if (has_cb && cb == 0u64) { rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?; return .Ok(true); }
+        }
+        case .Mul(_, _): {
+            if (!has_cb) { return .Ok(false); }
+            if (cb == 0u64) { rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: 0u64)?; return .Ok(true); }
+            if (cb == 1u64) { rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?; return .Ok(true); }
+        }
+        default: {}
+    }
+    return .Ok(false);
+}
+
+function try_algebraic_arith_bin(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, op: ir.IrOp, a: UInt32, ea: UInt32, eb: UInt32, cb_opt: option.Option<UInt64>): result.Result<Bool, mem.AllocError> {
+    const has_cb = cb_opt.is_some();
+    const cb = if (has_cb) { cb_opt.expect(message: "b") } else { 0u64 };
+    if (try_algebraic_add_sub_mul(ctx: ctx, vid: vid, ty: ty, op: op, a: a, ea: ea, eb: eb, cb: cb, has_cb: has_cb)?) {
+        return .Ok(true);
+    }
+    if (has_cb && cb == 1u64) {
+        if ((op is .UDiv(_, _)) || (op is .SDiv(_, _))) {
+            rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?;
+            return .Ok(true);
+        }
+        if ((op is .URem(_, _)) || (op is .SRem(_, _))) {
+            rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: 0u64)?;
+            return .Ok(true);
+        }
+    }
+    return .Ok(false);
+}
+
+function try_algebraic_bitwise_bin(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, op: ir.IrOp, a: UInt32, ea: UInt32, eb: UInt32, cb: UInt64, has_cb: Bool): result.Result<Bool, mem.AllocError> {
+    const all_ones = ir_opt.ir_ty_bit_mask(ty: ty);
+    switch (op) {
+        case .And(_, _): {
+            if (ea == eb || (has_cb && ty.is_int() && cb == all_ones)) { rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?; return .Ok(true); }
+            if (has_cb && cb == 0u64) { rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: 0u64)?; return .Ok(true); }
+        }
+        case .Or(_, _): {
+            if (ea == eb || (has_cb && cb == 0u64)) { rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?; return .Ok(true); }
+            if (has_cb && ty.is_int() && cb == all_ones) { rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: all_ones)?; return .Ok(true); }
+        }
+        case .Xor(_, _): {
+            if (ea == eb) { rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: ty, c: 0u64)?; return .Ok(true); }
+            if (has_cb && cb == 0u64) { rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?; return .Ok(true); }
+        }
+        default: {}
+    }
+    return .Ok(false);
+}
+
+function try_algebraic_bit_or_shift_bin(ctx: *AeCtx, vid: UInt32, ty: ir.IrTy, op: ir.IrOp, a: UInt32, ea: UInt32, eb: UInt32, cb_opt: option.Option<UInt64>): result.Result<Bool, mem.AllocError> {
+    const has_cb = cb_opt.is_some();
+    const cb = if (has_cb) { cb_opt.expect(message: "b") } else { 0u64 };
+    if (try_algebraic_bitwise_bin(ctx: ctx, vid: vid, ty: ty, op: op, a: a, ea: ea, eb: eb, cb: cb, has_cb: has_cb)?) {
+        return .Ok(true);
+    }
+    if (has_cb && ((op is .Shl(_, _)) || (op is .LShr(_, _)) || (op is .AShr(_, _)))) {
+        const sh_mask: UInt64 = if (ty.size_bytes() <= 4u64) { 31u64 } else { 63u64 };
+        if ((cb & sh_mask) == 0u64) {
+            rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: ty, target_v: a)?;
+            return .Ok(true);
+        }
+    }
+    return .Ok(false);
+}
+
+function visit_int_bin_inst(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst): result.Result<Void, mem.AllocError> {
+    const uses = ir.op_uses(op: inst.op);
+    var a = best_rep(ctx: ctx, v: uses.vals[0usize]);
+    var b = best_rep(ctx: ctx, v: uses.vals[1usize]);
+    if (is_comm_int_bin(op: inst.op)) {
+        if (get_const_int(ctx: ctx, v: a).is_some() && !get_const_int(ctx: ctx, v: b).is_some()) {
+            const t = a; a = b; b = t;
+        }
+    }
+    if (inst.ty.is_int()) {
+        const ca = get_const_int(ctx: ctx, v: a);
+        const cb = get_const_int(ctx: ctx, v: b);
+        if (ca.is_some() && cb.is_some()) {
+            if let .Some(res) = ir_sccp.eval_pure_int_bin(op: inst.op, ty: inst.ty, va_raw: ca.expect(message: "a"), vb_raw: cb.expect(message: "b")) {
+                return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: inst.ty, c: res);
+            }
+        }
+    }
+    var ea = ensure_eclass(ctx: ctx, v: a)?;
+    var eb = ensure_eclass(ctx: ctx, v: b)?;
+    const cb_opt = get_const_int(ctx: ctx, v: b);
+    if (try_algebraic_arith_bin(ctx: ctx, vid: vid, ty: inst.ty, op: inst.op, a: a, ea: ea, eb: eb, cb_opt: cb_opt)?) {
+        return .Ok(());
+    }
+    if (try_algebraic_bit_or_shift_bin(ctx: ctx, vid: vid, ty: inst.ty, op: inst.op, a: a, ea: ea, eb: eb, cb_opt: cb_opt)?) {
+        return .Ok(());
+    }
+    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = rebuild_int_bin_op(op: inst.op, a: a, b: b);
+    if (is_comm_int_bin(op: inst.op) && ea > eb) {
+        const t = ea; ea = eb; eb = t;
+    }
+    _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: int_bin_gvn_tag(op: inst.op), extra: 0u32, a_ec: ea, b_ec: eb, c_ec: 0u32)?;
+    return .Ok(());
+}
+
+function visit_float_bin_or_cmp(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst): result.Result<Void, mem.AllocError> {
+    const uses = ir.op_uses(op: inst.op);
+    const a = best_rep(ctx: ctx, v: uses.vals[0usize]);
+    const b = best_rep(ctx: ctx, v: uses.vals[1usize]);
+    const fa = get_const_float(ctx: ctx, v: a);
+    const fb = get_const_float(ctx: ctx, v: b);
+    if let .FCmp(pred: p, a: _, b: _) = inst.op {
+        if (fa.is_some() && fb.is_some()) {
+            const aty = ctx.f.insts.as_slice()[USize(value: a)].ty;
+            if let .Some(r) = ir_sccp.eval_fcmp_bits(pred: p, aty: aty, ba_raw: fa.expect(message: "fa"), bb_raw: fb.expect(message: "fb")) {
+                return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: inst.ty, c: r);
+            }
+        }
+        ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .FCmp(pred: p, a: a, b: b);
+        const ea = ensure_eclass(ctx: ctx, v: a)?;
+        const eb = ensure_eclass(ctx: ctx, v: b)?;
+        _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 45u8, extra: pred_code(p: p), a_ec: ea, b_ec: eb, c_ec: 0u32)?;
+        return .Ok(());
+    }
+    if (fa.is_some() && fb.is_some()) {
+        if let .Some(bits) = ir_sccp.eval_float_bin(op: inst.op, ty: inst.ty, ba_raw: fa.expect(message: "fa"), bb_raw: fb.expect(message: "fb")) {
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstFloat(bits: bits);
+            ctx.folds += 1usize;
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 2u8, extra: UInt32.truncate(value: bits >> 32u64), a_ec: UInt32.truncate(value: bits), b_ec: 0u32, c_ec: 0u32)?;
+            return .Ok(());
+        }
+    }
+    var ea = ensure_eclass(ctx: ctx, v: a)?;
+    var eb = ensure_eclass(ctx: ctx, v: b)?;
+    var tag = 40u8;
+    switch (inst.op) {
+        case .FAdd(_, _): {
+            tag = 40u8;
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .FAdd(a: a, b: b);
+            if (ea > eb) { const t = ea; ea = eb; eb = t; }
+        }
+        case .FSub(_, _): { tag = 41u8; ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .FSub(a: a, b: b); }
+        case .FMul(_, _): {
+            tag = 42u8;
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .FMul(a: a, b: b);
+            if (ea > eb) { const t = ea; ea = eb; eb = t; }
+        }
+        default: { tag = 43u8; ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .FDiv(a: a, b: b); }
+    }
+    _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: tag, extra: 0u32, a_ec: ea, b_ec: eb, c_ec: 0u32)?;
+    return .Ok(());
+}
+
+function visit_icmp_inst(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst, pred_in: ir.CmpPred, a_in: UInt32, b_in: UInt32): result.Result<Void, mem.AllocError> {
+    var p = pred_in;
+    var a = best_rep(ctx: ctx, v: a_in);
+    var b = best_rep(ctx: ctx, v: b_in);
+    if (get_const_int(ctx: ctx, v: a).is_some() && !get_const_int(ctx: ctx, v: b).is_some()) {
+        const t = a; a = b; b = t;
+        p = swap_cmp_pred(p: p);
+    }
+    const ca = get_const_int(ctx: ctx, v: a);
+    const cb = get_const_int(ctx: ctx, v: b);
+    if (ca.is_some() && cb.is_some()) {
+        const aty = ctx.f.insts.as_slice()[USize(value: a)].ty;
+        if let .Some(r) = ir_sccp.eval_icmp_bits(pred: p, aty: aty, va: ca.expect(message: "a"), vb: cb.expect(message: "b")) {
+            return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: inst.ty, c: r);
+        }
+    }
+    var ea = ensure_eclass(ctx: ctx, v: a)?;
+    var eb = ensure_eclass(ctx: ctx, v: b)?;
+    if (ea == eb) {
+        const r: UInt64 = switch (p) {
+            case .Eq, .SLe, .SGe, .ULe, .UGe: 1u64
+            default: 0u64
+        };
+        return rewrite_to_const_int_gvn(ctx: ctx, vid: vid, ty: inst.ty, c: r);
+    }
+    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ICmp(pred: p, a: a, b: b);
+    if (((p is .Eq) || (p is .Ne)) && ea > eb) { const t = ea; ea = eb; eb = t; }
+    _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 28u8, extra: pred_code(p: p), a_ec: ea, b_ec: eb, c_ec: 0u32)?;
+    return .Ok(());
+}
+
+function try_fold_const_int_unary_cast(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst, aty: ir.IrTy, ca: UInt64): Bool {
+    switch (inst.op) {
+        case .Neg(_): {
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: ir_opt.mask_ir_int(val: (0u64).wrapping_sub(other: ca), ty: inst.ty));
+            return true;
+        }
+        case .BitNot(_): {
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: ir_opt.mask_ir_int(val: ca ^ 0xffffffffffffffffu64, ty: inst.ty));
+            return true;
+        }
+        case .ZExt(_): {
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: ca & ir_opt.ir_ty_bit_mask(ty: aty));
+            return true;
+        }
+        case .SExt(_): {
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: ir_opt.mask_ir_int(val: UInt64.bit_cast(value: ir_sccp.sext_ir_to_i64(val: ca, ty: aty)), ty: inst.ty));
+            return true;
+        }
+        case .Trunc(_): {
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: ir_opt.mask_ir_int(val: ca, ty: inst.ty));
+            return true;
+        }
+        case .IntToFloat(a: _, signed: sgn): {
+            if let .Some(r) = ir_sccp.eval_int_to_float_bits(src_ty: aty, dst_ty: inst.ty, raw: ca, signed: sgn) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstFloat(bits: r);
+                return true;
+            }
+        }
+        case .BitCast(_): {
+            if (inst.ty.is_float()) {
+                if let .Some(r) = ir_sccp.eval_bitcast_bits(src_ty: aty, dst_ty: inst.ty, raw: ca) {
+                    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstFloat(bits: r);
+                    return true;
+                }
+            } else if (inst.ty.is_int()) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: ir_opt.mask_ir_int(val: ca, ty: inst.ty));
+                return true;
+            }
+        }
+        default: {}
+    }
+    return false;
+}
+
+function try_fold_const_float_unary_cast(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst, aty: ir.IrTy, fa: UInt64): Bool {
+    switch (inst.op) {
+        case .FNeg(_): {
+            if let .Some(r) = ir_sccp.eval_fneg_bits(ty: inst.ty, ba_raw: fa) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstFloat(bits: r);
+                return true;
+            }
+        }
+        case .FloatToInt(a: _, signed: sgn): {
+            if let .Some(r) = ir_sccp.eval_float_to_int_bits(src_ty: aty, dst_ty: inst.ty, raw: fa, signed: sgn) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: r);
+                return true;
+            }
+        }
+        case .FloatConv(_): {
+            if let .Some(r) = ir_sccp.eval_float_conv_bits(src_ty: aty, dst_ty: inst.ty, raw: fa) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstFloat(bits: r);
+                return true;
+            }
+        }
+        case .BitCast(_): {
+            if (inst.ty.is_int()) {
+                if let .Some(r) = ir_sccp.eval_bitcast_bits(src_ty: aty, dst_ty: inst.ty, raw: fa) {
+                    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: r);
+                    return true;
+                }
+            }
+        }
+        default: {}
+    }
+    return false;
+}
+
+function try_fold_const_unary_or_cast(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst, a: UInt32): Bool {
+    const aty = ctx.f.insts.as_slice()[USize(value: a)].ty;
+    if let .Some(ca) = get_const_int(ctx: ctx, v: a) {
+        return try_fold_const_int_unary_cast(ctx: ctx, vid: vid, inst: inst, aty: aty, ca: ca);
+    }
+    if let .Some(fa) = get_const_float(ctx: ctx, v: a) {
+        return try_fold_const_float_unary_cast(ctx: ctx, vid: vid, inst: inst, aty: aty, fa: fa);
+    }
+    return false;
+}
+
+function find_unary_or_cast_involution_target(ctx: *const AeCtx, inst: ir.IrInst, a: UInt32): UInt32 {
+    const inner = ctx.f.insts.as_slice()[USize(value: a)];
+    switch (inst.op) {
+        case .Neg(_): {
+            if let .Neg(a: x) = inner.op { return x; }
+        }
+        case .BitNot(_): {
+            if let .BitNot(a: x) = inner.op { return x; }
+        }
+        case .FNeg(_): {
+            if let .FNeg(a: x) = inner.op { return x; }
+        }
+        case .Trunc(_): {
+            if let .ZExt(a: x) = inner.op {
+                if (ctx.f.insts.as_slice()[USize(value: x)].ty.eq(other: inst.ty)) { return x; }
+            }
+            if let .SExt(a: x) = inner.op {
+                if (ctx.f.insts.as_slice()[USize(value: x)].ty.eq(other: inst.ty)) { return x; }
+            }
+        }
+        case .BitCast(_): {
+            if (inner.ty.eq(other: inst.ty)) { return a; }
+            if let .BitCast(a: x) = inner.op {
+                if (ctx.f.insts.as_slice()[USize(value: x)].ty.eq(other: inst.ty)) { return x; }
+            }
+        }
+        default: {}
+    }
+    return ir.NO_VAL;
+}
+
+function rebuild_unary_or_cast_gvn_info(op: ir.IrOp, a: UInt32): (ir.IrOp, UInt8, UInt32) {
+    return switch (op) {
+        case .Neg(_): (ir.IrOp.Neg(a: a), 50u8, 0u32)
+        case .BitNot(_): (ir.IrOp.BitNot(a: a), 51u8, 0u32)
+        case .FNeg(_): (ir.IrOp.FNeg(a: a), 52u8, 0u32)
+        case .ZExt(_): (ir.IrOp.ZExt(a: a), 53u8, 0u32)
+        case .SExt(_): (ir.IrOp.SExt(a: a), 54u8, 0u32)
+        case .Trunc(_): (ir.IrOp.Trunc(a: a), 55u8, 0u32)
+        case .IntToFloat(a: _, signed: sgn): (ir.IrOp.IntToFloat(a: a, signed: sgn), 56u8, if (sgn) { 1u32 } else { 0u32 })
+        case .FloatToInt(a: _, signed: sgn): (ir.IrOp.FloatToInt(a: a, signed: sgn), 57u8, if (sgn) { 1u32 } else { 0u32 })
+        case .FloatConv(_): (ir.IrOp.FloatConv(a: a), 58u8, 0u32)
+        default: (ir.IrOp.BitCast(a: a), 59u8, 0u32)
+    };
+}
+
+function visit_unary_or_cast_inst(ctx: *AeCtx, vid: UInt32, inst: ir.IrInst): result.Result<Void, mem.AllocError> {
+    const uses = ir.op_uses(op: inst.op);
+    const a = best_rep(ctx: ctx, v: uses.vals[0usize]);
+    if (try_fold_const_unary_or_cast(ctx: ctx, vid: vid, inst: inst, a: a)) {
+        ctx.folds += 1usize;
+        const folded = ctx.f.insts.as_slice()[USize(value: vid)];
+        if let .ConstInt(val: c) = folded.op {
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 1u8, extra: UInt32.truncate(value: c >> 32u64), a_ec: UInt32.truncate(value: c), b_ec: 0u32, c_ec: 0u32)?;
+        } else if let .ConstFloat(bits: b) = folded.op {
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 2u8, extra: UInt32.truncate(value: b >> 32u64), a_ec: UInt32.truncate(value: b), b_ec: 0u32, c_ec: 0u32)?;
+        }
+        return .Ok(());
+    }
+    const inv = find_unary_or_cast_involution_target(ctx: ctx, inst: inst, a: a);
+    if (inv != ir.NO_VAL) {
+        return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: inst.ty, target_v: inv);
+    }
+    const (nop, tag, extra) = rebuild_unary_or_cast_gvn_info(op: inst.op, a: a);
+    ctx.f.insts.as_mut_slice()[USize(value: vid)].op = nop;
+    const ea = ensure_eclass(ctx: ctx, v: a)?;
+    _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: tag, extra: extra, a_ec: ea, b_ec: 0u32, c_ec: 0u32)?;
+    return .Ok(());
+}
+
+function visit_mem_or_effect_inst(ctx: *AeCtx, bb: UInt32, vid: UInt32, inst: ir.IrInst): result.Result<Void, mem.AllocError> {
+    switch (inst.op) {
+        case .Load(addr: a0, is_volatile: vol): {
+            const a = best_rep_for_ty(ctx: ctx, v: a0, want_ty: ctx.f.insts.as_slice()[USize(value: a0)].ty);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Load(addr: a, is_volatile: vol);
+            if (!vol) {
+                const ca = canonicalize_addr(ctx: ctx, addr_v: a);
+                if (try_fold_immutable_global_load(ctx: ctx, vid: vid, inst: inst, ca: ca)) {
+                    ctx.folds += 1usize;
+                    _ = ensure_eclass(ctx: ctx, v: vid)?;
+                    return .Ok(());
+                }
+                const sz = inst.ty.size_bytes();
+                var fi = ctx.mem_facts.len();
+                for (fi > 0usize) {
+                    fi--;
+                    const mf = ctx.mem_facts.as_slice()[fi];
+                    if (mf.size == sz && same_word_or_eq(a: inst.ty, b: mf.ty) && addrs_exact_equal(a: mf.addr, b: ca)) {
+                        return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: inst.ty, target_v: mf.val);
+                    }
+                }
+                const ec = ensure_eclass(ctx: ctx, v: vid)?;
+                attach_val_to_eclass(ctx: ctx, vid: vid, ec: ec)?;
+                if (sz > 0u64 && !(inst.ty is .Aggregate(_, _, _))) {
+                    _ = ctx.mem_facts.push(alloc: ctx.alloc, value: MemFact(addr: ca, size: sz, ty: inst.ty, val: vid, def_bb: bb))?;
+                }
+                return .Ok(());
+            }
+            _ = ensure_eclass(ctx: ctx, v: vid)?;
+        }
+        case .Store(addr: a0, val: v0, val_ty: vt, is_volatile: vol): {
+            const a = best_rep_for_ty(ctx: ctx, v: a0, want_ty: ctx.f.insts.as_slice()[USize(value: a0)].ty);
+            const v = best_rep_for_ty(ctx: ctx, v: v0, want_ty: vt);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Store(addr: a, val: v, val_ty: vt, is_volatile: vol);
+            const ca = canonicalize_addr(ctx: ctx, addr_v: a);
+            const sz = vt.size_bytes();
+            kill_aliasing_mem_facts(ctx: ctx, addr: ca, sz: sz);
+            if (!vol && sz > 0u64 && !(vt is .Aggregate(_, _, _))) {
+                _ = ctx.mem_facts.push(alloc: ctx.alloc, value: MemFact(addr: ca, size: sz, ty: vt, val: v, def_bb: bb))?;
+            }
+        }
+        case .MemCopy(dst: d0, src: s0, size: sz): {
+            const d = best_rep_for_ty(ctx: ctx, v: d0, want_ty: ctx.f.insts.as_slice()[USize(value: d0)].ty);
+            const s = best_rep_for_ty(ctx: ctx, v: s0, want_ty: ctx.f.insts.as_slice()[USize(value: s0)].ty);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .MemCopy(dst: d, src: s, size: sz);
+            kill_aliasing_mem_facts(ctx: ctx, addr: canonicalize_addr(ctx: ctx, addr_v: d), sz: sz);
+        }
+        case .MemSet(dst: d0, fill_byte: fb0, size: sz): {
+            const d = best_rep_for_ty(ctx: ctx, v: d0, want_ty: ctx.f.insts.as_slice()[USize(value: d0)].ty);
+            const fb = best_rep(ctx: ctx, v: fb0);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .MemSet(dst: d, fill_byte: fb, size: sz);
+            kill_aliasing_mem_facts(ctx: ctx, addr: canonicalize_addr(ctx: ctx, addr_v: d), sz: sz);
+        }
+        case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
+            rewrite_arg_range_reps(ctx: ctx, ar: ar);
+            kill_call_clobbered_mem_facts(ctx: ctx);
+            _ = ensure_eclass(ctx: ctx, v: vid)?;
+        }
+        case .IndirectCall(callee_ptr: cp0, args: ar): {
+            const cp = best_rep_for_ty(ctx: ctx, v: cp0, want_ty: ctx.f.insts.as_slice()[USize(value: cp0)].ty);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .IndirectCall(callee_ptr: cp, args: ar);
+            rewrite_arg_range_reps(ctx: ctx, ar: ar);
+            kill_call_clobbered_mem_facts(ctx: ctx);
+            _ = ensure_eclass(ctx: ctx, v: vid)?;
+        }
+        case .AtomicLoad(_, _), .AtomicStore(_, _, _), .AtomicRmw(_, _, _, _), .AtomicCmpXchg(_, _, _, _), .AtomicFence(_): {
+            kill_call_clobbered_mem_facts(ctx: ctx);
+            _ = ensure_eclass(ctx: ctx, v: vid)?;
+        }
+        default: { _ = ensure_eclass(ctx: ctx, v: vid)?; }
+    }
+    return .Ok(());
+}
+
+function visit_single_inst(ctx: *AeCtx, bb: UInt32, vid: UInt32): result.Result<Void, mem.AllocError> {
+    const inst = ctx.f.insts.as_slice()[USize(value: vid)];
+    if (inst.dead) { return .Ok(()); }
+    switch (inst.op) {
+        case .ConstInt(val: v): {
+            const m = ir_opt.mask_ir_int(val: v, ty: inst.ty);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: m);
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 1u8, extra: UInt32.truncate(value: m >> 32u64), a_ec: UInt32.truncate(value: m), b_ec: 0u32, c_ec: 0u32)?;
+        }
+        case .ConstFloat(bits: b): {
+            const m = ir_sccp.mask_float_bits(bits: b, ty: inst.ty);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstFloat(bits: m);
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 2u8, extra: UInt32.truncate(value: m >> 32u64), a_ec: UInt32.truncate(value: m), b_ec: 0u32, c_ec: 0u32)?;
+        }
+        case .ConstSym(sym_name: s): {
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 3u8, extra: 0u32, a_ec: s, b_ec: 0u32, c_ec: 0u32)?;
+        }
+        case .ConstData(rodata_idx: r): {
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 4u8, extra: 0u32, a_ec: r, b_ec: 0u32, c_ec: 0u32)?;
+        }
+        case .StackAddr(slot: sl, offset: off): {
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 5u8, extra: UInt32.bit_cast(value: off), a_ec: sl, b_ec: 0u32, c_ec: 0u32)?;
+        }
+        case .AggExtract(agg: a0, offset: off): {
+            const a = best_rep(ctx: ctx, v: a0);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .AggExtract(agg: a, offset: off);
+            const ea = ensure_eclass(ctx: ctx, v: a)?;
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 61u8, extra: off, a_ec: ea, b_ec: 0u32, c_ec: 0u32)?;
+        }
+        case .AggInsert(agg: a0, val: v0, offset: off): {
+            const a = best_rep(ctx: ctx, v: a0);
+            const v = best_rep(ctx: ctx, v: v0);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .AggInsert(agg: a, val: v, offset: off);
+            _ = ensure_eclass(ctx: ctx, v: vid)?;
+        }
+        case .Copy(val: x): {
+            const rep = best_rep_for_ty(ctx: ctx, v: x, want_ty: inst.ty);
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Copy(val: rep);
+            const ec = ensure_eclass(ctx: ctx, v: rep)?;
+            ctx.val_ec.as_mut_slice()[USize(value: vid)] = ec;
+        }
+        case .CheckedAdd(_, _, _), .CheckedSub(_, _, _), .CheckedMul(_, _, _): {
+            visit_checked_bin_inst(ctx: ctx, vid: vid, inst: inst)?;
+        }
+        case .Add(_, _), .Sub(_, _), .Mul(_, _), .UMulHi(_, _), .SMulHi(_, _),
+             .And(_, _), .Or(_, _), .Xor(_, _), .Shl(_, _), .LShr(_, _), .AShr(_, _),
+             .UDiv(_, _), .URem(_, _), .SDiv(_, _), .SRem(_, _): {
+            visit_int_bin_inst(ctx: ctx, vid: vid, inst: inst)?;
+        }
+        case .FAdd(_, _), .FSub(_, _), .FMul(_, _), .FDiv(_, _), .FCmp(_, _, _): {
+            visit_float_bin_or_cmp(ctx: ctx, vid: vid, inst: inst)?;
+        }
+        case .ICmp(pred: p, a: a, b: b): {
+            visit_icmp_inst(ctx: ctx, vid: vid, inst: inst, pred_in: p, a_in: a, b_in: b)?;
+        }
+        case .Neg(_), .BitNot(_), .FNeg(_), .ZExt(_), .SExt(_), .Trunc(_),
+             .IntToFloat(_, _), .FloatToInt(_, _), .FloatConv(_), .BitCast(_): {
+            visit_unary_or_cast_inst(ctx: ctx, vid: vid, inst: inst)?;
+        }
+        case .Select(cond: c0, tval: t0, fval: f0): {
+            const c = best_rep(ctx: ctx, v: c0);
+            const t = best_rep_for_ty(ctx: ctx, v: t0, want_ty: inst.ty);
+            const fv = best_rep_for_ty(ctx: ctx, v: f0, want_ty: inst.ty);
+            if let .Some(cv) = get_const_int(ctx: ctx, v: c) {
+                return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: inst.ty, target_v: if (cv != 0u64) { t } else { fv });
+            }
+            const et = ensure_eclass(ctx: ctx, v: t)?;
+            const ef = ensure_eclass(ctx: ctx, v: fv)?;
+            if (et == ef) {
+                return rewrite_to_copy_ec(ctx: ctx, vid: vid, want_ty: inst.ty, target_v: t);
+            }
+            ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Select(cond: c, tval: t, fval: fv);
+            const ec_c = ensure_eclass(ctx: ctx, v: c)?;
+            _ = register_or_match_gvn(ctx: ctx, vid: vid, ty: inst.ty, tag: 60u8, extra: 0u32, a_ec: ec_c, b_ec: et, c_ec: ef)?;
+        }
+        default: {
+            visit_mem_or_effect_inst(ctx: ctx, bb: bb, vid: vid, inst: inst)?;
+        }
+    }
+    return .Ok(());
+}
+
+function rewrite_arg_range_reps(ctx: *AeCtx, ar: tmz_front.ast.IdxRange) {
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        const idx = USize(value: ar.start) + k;
+        const v = ctx.f.arg_pool.as_slice()[idx];
+        ctx.f.arg_pool.as_mut_slice()[idx] = best_rep(ctx: ctx, v: v);
+        k++;
+    }
+}
+
+function simplify_block_term_reps(ctx: *AeCtx, bb: UInt32): Bool {
+    const bi = USize(value: bb);
+    switch (ctx.f.blocks.as_slice()[bi].term) {
+        case .Jmp(target: _, args: ar), .TailCall(callee_sym: _, args: ar): {
+            rewrite_arg_range_reps(ctx: ctx, ar: ar);
+        }
+        case .IndirectTailCall(callee_ptr: cp, args: ar): {
+            rewrite_arg_range_reps(ctx: ctx, ar: ar);
+            ctx.f.blocks.as_mut_slice()[bi].term = .IndirectTailCall(callee_ptr: best_rep(ctx: ctx, v: cp), args: ar);
+        }
+        case .Ret(val: v1, val2: v2): {
+            const nv1 = if (v1 != ir.NO_VAL) { best_rep_for_ty(ctx: ctx, v: v1, want_ty: ctx.f.ret_ty) } else { ir.NO_VAL };
+            const nv2 = if (v2 != ir.NO_VAL) { best_rep_for_ty(ctx: ctx, v: v2, want_ty: ctx.f.ret_ty2) } else { ir.NO_VAL };
+            ctx.f.blocks.as_mut_slice()[bi].term = .Ret(val: nv1, val2: nv2);
+        }
+        case .Br(cond: c0, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+            rewrite_arg_range_reps(ctx: ctx, ar: ta);
+            rewrite_arg_range_reps(ctx: ctx, ar: ea);
+            const c = best_rep(ctx: ctx, v: c0);
+            if let .Some(cv) = get_const_int(ctx: ctx, v: c) {
+                ctx.f.blocks.as_mut_slice()[bi].term = if (cv != 0u64) { ir.IrTerm.Jmp(target: tb, args: ta) } else { ir.IrTerm.Jmp(target: eb, args: ea) };
+                ctx.folds += 1usize;
+                return true;
+            }
+            ctx.f.blocks.as_mut_slice()[bi].term = .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea);
+        }
+        case .SwitchInt(discr: d0, cases: cr, default_bb: db, default_args: da): {
+            rewrite_arg_range_reps(ctx: ctx, ar: da);
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                rewrite_arg_range_reps(ctx: ctx, ar: ctx.f.switch_cases.as_slice()[USize(value: cr.start) + ci].args);
+                ci++;
+            }
+            const d = best_rep(ctx: ctx, v: d0);
+            if let .Some(dv) = get_const_int(ctx: ctx, v: d) {
+                const mask = ir_opt.ir_ty_bit_mask(ty: ctx.f.insts.as_slice()[USize(value: d)].ty);
+                var tgt = db;
+                var ar = da;
+                ci = 0usize;
+                for (ci < USize(value: cr.count)) {
+                    const sc = ctx.f.switch_cases.as_slice()[USize(value: cr.start) + ci];
+                    if ((sc.val & mask) == (dv & mask)) { tgt = sc.target_bb; ar = sc.args; break; }
+                    ci++;
+                }
+                ctx.f.blocks.as_mut_slice()[bi].term = .Jmp(target: tgt, args: ar);
+                ctx.folds += 1usize;
+                return true;
+            }
+            ctx.f.blocks.as_mut_slice()[bi].term = .SwitchInt(discr: d, cases: cr, default_bb: db, default_args: da);
+        }
+        default: {}
+    }
+    return false;
+}
+
+function restore_aegraph_scope(ctx: *AeCtx, ec_mark: USize, ec_undo_mark: USize, vec_undo_mark: USize) {
+    for (ctx.val_ec_undo.len() > vec_undo_mark) {
+        const u = ctx.val_ec_undo.pop().expect(message: "vec_undo");
+        ctx.val_ec.as_mut_slice()[USize(value: u.vid)] = u.prev_ec;
+    }
+    for (ctx.ec_undo.len() > ec_undo_mark) {
+        const u = ctx.ec_undo.pop().expect(message: "ec_undo");
+        if (USize(value: u.ec_id) < ctx.eclasses.len()) {
+            ctx.eclasses.as_mut_slice()[USize(value: u.ec_id)] = u.prev;
+        }
+    }
+    ctx.eclasses.truncate(new_len: ec_mark);
+}
+
+function walk_dom_aegraph(ctx: *AeCtx, bb: UInt32, folded_term: *Bool): result.Result<Void, mem.AllocError> {
+    const gvn_mark = ctx.gvn_table.len();
+    const ec_mark = ctx.eclasses.len();
+    const ec_undo_mark = ctx.ec_undo.len();
+    const vec_undo_mark = ctx.val_ec_undo.len();
+    var saved_mem = collections.vec_empty<MemFact>();
+    defer saved_mem.deinit(alloc: ctx.alloc);
+    _ = saved_mem.extend_from_slice(alloc: ctx.alloc, slice: ctx.mem_facts.as_slice())?;
+
+    filter_mem_facts_for_merge_block(ctx: ctx, child_bb: bb);
+
+    const bi = USize(value: bb);
+    var pi = 0usize;
+    for (pi < ctx.f.blocks.as_slice()[bi].params.len()) {
+        _ = ensure_eclass(ctx: ctx, v: ctx.f.blocks.as_slice()[bi].params.as_slice()[pi])?;
+        pi++;
+    }
+    var ii = 0usize;
+    const ilen = ctx.f.blocks.as_slice()[bi].insts.len();
+    for (ii < ilen) {
+        const vid = ctx.f.blocks.as_slice()[bi].insts.as_slice()[ii];
+        visit_single_inst(ctx: ctx, bb: bb, vid: vid)?;
+        ii++;
+    }
+    if (simplify_block_term_reps(ctx: ctx, bb: bb)) {
+        folded_term.* = true;
+    }
+
+    var ki = ctx.dom_offs.as_slice()[bi];
+    const kend = ctx.dom_offs.as_slice()[bi + 1usize];
+    for (ki < kend) {
+        walk_dom_aegraph(ctx: ctx, bb: ctx.dom_kids.as_slice()[ki], folded_term: folded_term)?;
+        ki++;
+    }
+
+    ctx.gvn_table.truncate(new_len: gvn_mark);
+    restore_aegraph_scope(ctx: ctx, ec_mark: ec_mark, ec_undo_mark: ec_undo_mark, vec_undo_mark: vec_undo_mark);
+    ctx.mem_facts.clear();
+    _ = ctx.mem_facts.extend_from_slice(alloc: ctx.alloc, slice: saved_mem.as_slice())?;
+    return .Ok(());
+}
+
+function count_dom_kids_and_preds(
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+    rpo_idx: []const UInt32,
+    idom: []const UInt32,
+    pred_counts: *collections.Vec<USize>,
+    dom_offs: *collections.Vec<USize>,
+): result.Result<Void, mem.AllocError> {
+    const nb = f.blocks.len();
+    var succs = collections.vec_empty<UInt32>();
+    defer succs.deinit(alloc: alloc);
+    var bi = 0usize;
+    for (bi < nb) {
+        if (rpo_idx[bi] != 0xffffffffu32) {
+            ir_verify.collect_term_succs(f: f, term: f.blocks.as_slice()[bi].term, alloc: alloc, out: &succs)?;
+            for (const sv in succs.as_slice()) {
+                if (USize(value: sv) < nb) { pred_counts.as_mut_slice()[USize(value: sv)] += 1usize; }
+            }
+            if (bi > 0usize && idom[bi] != 0xffffffffu32 && USize(value: idom[bi]) < nb) {
+                dom_offs.as_mut_slice()[USize(value: idom[bi]) + 1usize] += 1usize;
+            }
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+function build_dom_children_and_preds(
+    alloc: mem.Allocator,
+    f: *const ir.IrFunc,
+    rpo_idx: []const UInt32,
+    idom: []const UInt32,
+    pred_counts: *collections.Vec<USize>,
+    dom_offs: *collections.Vec<USize>,
+    dom_kids: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    const nb = f.blocks.len();
+    _ = pred_counts.resize(alloc: alloc, new_len: nb, fill: 0usize)?;
+    _ = dom_offs.resize(alloc: alloc, new_len: nb + 1usize, fill: 0usize)?;
+    count_dom_kids_and_preds(alloc: alloc, f: f, rpo_idx: rpo_idx, idom: idom, pred_counts: pred_counts, dom_offs: dom_offs)?;
+
+    var bi = 0usize;
+    for (bi < nb) {
+        dom_offs.as_mut_slice()[bi + 1usize] += dom_offs.as_slice()[bi];
+        bi++;
+    }
+    var cur = collections.vec_empty<USize>();
+    defer cur.deinit(alloc: alloc);
+    _ = cur.extend_from_slice(alloc: alloc, slice: dom_offs.as_slice())?;
+    _ = dom_kids.resize(alloc: alloc, new_len: dom_offs.as_slice()[nb], fill: 0u32)?;
+    bi = 1usize;
+    for (bi < nb) {
+        if (rpo_idx[bi] != 0xffffffffu32 && idom[bi] != 0xffffffffu32 && USize(value: idom[bi]) < nb) {
+            const p = USize(value: idom[bi]);
+            const pos = cur.as_slice()[p];
+            dom_kids.as_mut_slice()[pos] = UInt32.truncate(value: bi);
+            cur.as_mut_slice()[p] = pos + 1usize;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+type UnsignedMagic64 struct {
+    magic: UInt64
+    add_ind: Bool
+    shift: UInt64
+}
+
+type SignedMagic64 struct {
+    magic: UInt64
+    shift: UInt64
+}
+
+function compute_unsigned_magic64(d: UInt64): UnsignedMagic64 {
+    const two63 = 0x8000000000000000u64;
+    const rem_max = 0xffffffffffffffffu64 % d;
+    const nc = 0xffffffffffffffffu64 - rem_max - 1u64;
+    var p = 63u64;
+    var q1 = two63 / nc;
+    var r1 = two63 - q1 * nc;
+    var q2 = (two63 - 1u64) / d;
+    var r2 = (two63 - 1u64) - q2 * d;
+    var add_ind = false;
+    for (p < 128u64) {
+        p += 1u64;
+        if (r1 >= nc - r1) {
+            q1 = q1.wrapping_mul(other: 2u64).wrapping_add(other: 1u64);
+            r1 = r1.wrapping_mul(other: 2u64).wrapping_sub(other: nc);
+        } else {
+            q1 = q1.wrapping_mul(other: 2u64);
+            r1 = r1.wrapping_mul(other: 2u64);
+        }
+        if (r2 + 1u64 >= d - r2) {
+            if (q2 >= 0x7fffffffffffffffu64) { add_ind = true; }
+            q2 = q2.wrapping_mul(other: 2u64).wrapping_add(other: 1u64);
+            r2 = r2.wrapping_mul(other: 2u64).wrapping_add(other: 1u64).wrapping_sub(other: d);
+        } else {
+            if (q2 >= two63) { add_ind = true; }
+            q2 = q2.wrapping_mul(other: 2u64);
+            r2 = r2.wrapping_mul(other: 2u64).wrapping_add(other: 1u64);
+        }
+        const delta = d - 1u64 - r2;
+        if (q1 > delta || (q1 == delta && r1 != 0u64)) { break; }
+    }
+    return UnsignedMagic64(magic: q2.wrapping_add(other: 1u64), add_ind: add_ind, shift: p - 64u64);
+}
+
+function compute_signed_magic64(d: Int64): SignedMagic64 {
+    const two63 = 0x8000000000000000u64;
+    const ud = UInt64.bit_cast(value: d);
+    const ad: UInt64 = if (d < 0i64) { (0u64).wrapping_sub(other: ud) } else { ud };
+    const t = two63 + (ud >> 63u64);
+    const anc = t - 1u64 - (t % ad);
+    var p = 63u64;
+    var q1 = two63 / anc;
+    var r1 = two63 - q1 * anc;
+    var q2 = two63 / ad;
+    var r2 = two63 - q2 * ad;
+    for (p < 128u64) {
+        p += 1u64;
+        if (r1 >= anc - r1) {
+            q1 = q1.wrapping_mul(other: 2u64).wrapping_add(other: 1u64);
+            r1 = r1.wrapping_mul(other: 2u64).wrapping_sub(other: anc);
+        } else {
+            q1 = q1.wrapping_mul(other: 2u64);
+            r1 = r1.wrapping_mul(other: 2u64);
+        }
+        if (r2 >= ad - r2) {
+            q2 = q2.wrapping_mul(other: 2u64).wrapping_add(other: 1u64);
+            r2 = r2.wrapping_mul(other: 2u64).wrapping_sub(other: ad);
+        } else {
+            q2 = q2.wrapping_mul(other: 2u64);
+            r2 = r2.wrapping_mul(other: 2u64);
+        }
+        const delta = ad - r2;
+        if (q1 > delta || (q1 == delta && r1 != 0u64)) { break; }
+    }
+    var m = q2.wrapping_add(other: 1u64);
+    if (d < 0i64) { m = (0u64).wrapping_sub(other: m); }
+    return SignedMagic64(magic: m, shift: p - 64u64);
+}
+
+function is_pow2(v: UInt64): Bool {
+    return v != 0u64 && (v & (v - 1u64)) == 0u64;
+}
+
+function log2_pow2(v: UInt64): UInt64 {
+    var sh = 0u64;
+    var cur = v;
+    for ((cur & 1u64) == 0u64 && sh < 63u64) {
+        cur = cur >> 1u64;
+        sh += 1u64;
+    }
+    return sh;
+}
+
+function push_helper_inst(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    out: *collections.Vec<UInt32>,
+    ty: ir.IrTy,
+    op: ir.IrOp,
+): result.Result<UInt32, mem.AllocError> {
+    const id = UInt32.truncate(value: f.insts.len());
+    _ = f.insts.push(alloc: alloc, value: ir.IrInst(id: id, ty: ty, op: op, dead: false))?;
+    _ = out.push(alloc: alloc, value: id)?;
+    return .Ok(id);
+}
+
+function emit_udiv_quotient(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    out: *collections.Vec<UInt32>,
+    ty: ir.IrTy,
+    n: UInt32,
+    d: UInt64,
+): result.Result<ir.IrOp, mem.AllocError> {
+    if (d == 1u64) { return .Ok(.Copy(val: n)); }
+    if (is_pow2(v: d)) {
+        const csh = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: log2_pow2(v: d)))?;
+        return .Ok(.LShr(a: n, b: csh));
+    }
+    if (ty.size_bytes() < 8u64) {
+        const (q64, _) = ir_sccp.udiv128_by_64(hi: 1u64, lo: 0u64, d: d);
+        const m64 = q64.wrapping_add(other: 1u64);
+        const n64 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ZExt(a: n))?;
+        const cm = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: m64))?;
+        const hi = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .UMulHi(a: n64, b: cm))?;
+        return .Ok(.Trunc(a: hi));
+    }
+    if ((d >> 63u64) != 0u64) {
+        const cd = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: d))?;
+        const cmp = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I8, op: .ICmp(pred: .UGe, a: n, b: cd))?;
+        return .Ok(.ZExt(a: cmp));
+    }
+    const um = compute_unsigned_magic64(d: d);
+    const cm = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: um.magic))?;
+    if (!um.add_ind) {
+        if (um.shift == 0u64) { return .Ok(.UMulHi(a: n, b: cm)); }
+        const hi = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .UMulHi(a: n, b: cm))?;
+        const csh = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: um.shift))?;
+        return .Ok(.LShr(a: hi, b: csh));
+    }
+    const t1 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .UMulHi(a: n, b: cm))?;
+    const t2 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .Sub(a: n, b: t1))?;
+    const c1 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: 1u64))?;
+    const t3 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .LShr(a: t2, b: c1))?;
+    if (um.shift <= 1u64) { return .Ok(.Add(a: t1, b: t3)); }
+    const t4 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .Add(a: t1, b: t3))?;
+    const csh = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: um.shift - 1u64))?;
+    return .Ok(.LShr(a: t4, b: csh));
+}
+
+function emit_sdiv_quotient(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    out: *collections.Vec<UInt32>,
+    ty: ir.IrTy,
+    n: UInt32,
+    sd: Int64,
+): result.Result<ir.IrOp, mem.AllocError> {
+    if (sd == 1i64) { return .Ok(.Copy(val: n)); }
+    const bw = ty.size_bytes() * 8u64;
+    const smin = ir_sccp.signed_min_i64(ty: ty);
+    if (sd == smin) {
+        const cmin = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: ir_opt.mask_ir_int(val: UInt64.bit_cast(value: smin), ty: ty)))?;
+        if (ty is .I8) { return .Ok(.ICmp(pred: .Eq, a: n, b: cmin)); }
+        const cmp = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I8, op: .ICmp(pred: .Eq, a: n, b: cmin))?;
+        return .Ok(.ZExt(a: cmp));
+    }
+    const ad: UInt64 = if (sd < 0i64) { (0u64).wrapping_sub(other: UInt64.bit_cast(value: sd)) } else { UInt64.bit_cast(value: sd) };
+    if (is_pow2(v: ad)) {
+        const k = log2_pow2(v: ad);
+        const c_wm1 = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: bw - 1u64))?;
+        const smask = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .AShr(a: n, b: c_wm1))?;
+        const c_wmk = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: bw - k))?;
+        const bias = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .LShr(a: smask, b: c_wmk))?;
+        const adj = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .Add(a: n, b: bias))?;
+        const ck = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: k))?;
+        if (sd > 0i64) { return .Ok(.AShr(a: adj, b: ck)); }
+        const qpos = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .AShr(a: adj, b: ck))?;
+        return .Ok(.Neg(a: qpos));
+    }
+    if (bw < 64u64) {
+        const (q64, _) = ir_sccp.udiv128_by_64(hi: 1u64, lo: 0u64, d: ad);
+        const m64 = q64.wrapping_add(other: 1u64);
+        const n64 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .SExt(a: n))?;
+        const cm = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: m64))?;
+        const hi = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .SMulHi(a: n64, b: cm))?;
+        const c63 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: 63u64))?;
+        const sbit = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .LShr(a: n64, b: c63))?;
+        const qabs = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .Add(a: hi, b: sbit))?;
+        const q64_v = if (sd < 0i64) { push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .Neg(a: qabs))? } else { qabs };
+        return .Ok(.Trunc(a: q64_v));
+    }
+    const sm = compute_signed_magic64(d: sd);
+    const ms = Int64.bit_cast(value: sm.magic);
+    const cm = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: sm.magic))?;
+    var q = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .SMulHi(a: n, b: cm))?;
+    if (sd > 0i64 && ms < 0i64) {
+        q = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .Add(a: q, b: n))?;
+    } else if (sd < 0i64 && ms > 0i64) {
+        q = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .Sub(a: q, b: n))?;
+    }
+    if (sm.shift > 0u64) {
+        const csh = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: sm.shift))?;
+        q = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .AShr(a: q, b: csh))?;
+    }
+    const c63 = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .ConstInt(val: 63u64))?;
+    const qsgn = push_helper_inst(alloc: alloc, f: f, out: out, ty: .I64, op: .LShr(a: q, b: c63))?;
+    return .Ok(.Add(a: q, b: qsgn));
+}
+
+function try_reduce_unsigned_div_rem(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    out: *collections.Vec<UInt32>,
+    vid: UInt32,
+    ty: ir.IrTy,
+    a0: UInt32,
+    b0: UInt32,
+    is_rem: Bool,
+): result.Result<Bool, mem.AllocError> {
+    const n = ir_opt.resolve_copy(f: f, v: a0);
+    const br = ir_opt.resolve_copy(f: f, v: b0);
+    const d_raw = switch (f.insts.as_slice()[USize(value: br)].op) {
+        case .ConstInt(val: c): c
+        default: { return .Ok(false); }
+    };
+    const d = ir_opt.mask_ir_int(val: d_raw, ty: ty);
+    if (d == 0u64) { return .Ok(false); }
+    if (!is_rem) {
+        const q_op = emit_udiv_quotient(alloc: alloc, f: f, out: out, ty: ty, n: n, d: d)?;
+        f.insts.as_mut_slice()[USize(value: vid)].op = q_op;
+        return .Ok(true);
+    }
+    if (d == 1u64) {
+        f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: 0u64);
+        return .Ok(true);
+    }
+    if (is_pow2(v: d)) {
+        const cmask = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: d - 1u64))?;
+        f.insts.as_mut_slice()[USize(value: vid)].op = .And(a: n, b: cmask);
+        return .Ok(true);
+    }
+    const q_op = emit_udiv_quotient(alloc: alloc, f: f, out: out, ty: ty, n: n, d: d)?;
+    const q_v = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: q_op)?;
+    const cd = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: d))?;
+    const prod = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .Mul(a: q_v, b: cd))?;
+    f.insts.as_mut_slice()[USize(value: vid)].op = .Sub(a: n, b: prod);
+    return .Ok(true);
+}
+
+function try_reduce_signed_div_rem(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    out: *collections.Vec<UInt32>,
+    vid: UInt32,
+    ty: ir.IrTy,
+    a0: UInt32,
+    b0: UInt32,
+    is_rem: Bool,
+): result.Result<Bool, mem.AllocError> {
+    const n = ir_opt.resolve_copy(f: f, v: a0);
+    const br = ir_opt.resolve_copy(f: f, v: b0);
+    const d_raw = switch (f.insts.as_slice()[USize(value: br)].op) {
+        case .ConstInt(val: c): c
+        default: { return .Ok(false); }
+    };
+    const sd = ir_sccp.sext_ir_to_i64(val: d_raw, ty: ty);
+    if (sd == 0i64 || sd == -1i64) { return .Ok(false); }
+    if (!is_rem) {
+        const q_op = emit_sdiv_quotient(alloc: alloc, f: f, out: out, ty: ty, n: n, sd: sd)?;
+        f.insts.as_mut_slice()[USize(value: vid)].op = q_op;
+        return .Ok(true);
+    }
+    if (sd == 1i64) {
+        f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: 0u64);
+        return .Ok(true);
+    }
+    const q_op = emit_sdiv_quotient(alloc: alloc, f: f, out: out, ty: ty, n: n, sd: sd)?;
+    const q_v = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: q_op)?;
+    const cd = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .ConstInt(val: ir_opt.mask_ir_int(val: d_raw, ty: ty)))?;
+    const prod = push_helper_inst(alloc: alloc, f: f, out: out, ty: ty, op: .Mul(a: q_v, b: cd))?;
+    f.insts.as_mut_slice()[USize(value: vid)].op = .Sub(a: n, b: prod);
+    return .Ok(true);
+}
+
+function try_reduce_div_rem_inst(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    out: *collections.Vec<UInt32>,
+    vid: UInt32,
+): result.Result<Bool, mem.AllocError> {
+    const inst = f.insts.as_slice()[USize(value: vid)];
+    if (inst.dead || !inst.ty.is_int()) { return .Ok(false); }
+    switch (inst.op) {
+        case .UDiv(a: a0, b: b0): {
+            return try_reduce_unsigned_div_rem(alloc: alloc, f: f, out: out, vid: vid, ty: inst.ty, a0: a0, b0: b0, is_rem: false);
+        }
+        case .URem(a: a0, b: b0): {
+            return try_reduce_unsigned_div_rem(alloc: alloc, f: f, out: out, vid: vid, ty: inst.ty, a0: a0, b0: b0, is_rem: true);
+        }
+        case .SDiv(a: a0, b: b0): {
+            return try_reduce_signed_div_rem(alloc: alloc, f: f, out: out, vid: vid, ty: inst.ty, a0: a0, b0: b0, is_rem: false);
+        }
+        case .SRem(a: a0, b: b0): {
+            return try_reduce_signed_div_rem(alloc: alloc, f: f, out: out, vid: vid, ty: inst.ty, a0: a0, b0: b0, is_rem: true);
+        }
+        default: { return .Ok(false); }
+    }
+}
+
+function strength_reduce_const_div_rem(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    var reduced = 0usize;
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        var new_insts = collections.vec_empty<UInt32>();
+        defer new_insts.deinit(alloc: alloc);
+        var changed = false;
+        const blen = f.blocks.as_slice()[bi].insts.len();
+        var ii = 0usize;
+        for (ii < blen) {
+            const vid = f.blocks.as_slice()[bi].insts.as_slice()[ii];
+            if (try_reduce_div_rem_inst(alloc: alloc, f: f, out: &new_insts, vid: vid)?) {
+                changed = true;
+                reduced += 1usize;
+            }
+            _ = new_insts.push(alloc: alloc, value: vid)?;
+            ii++;
+        }
+        if (changed) {
+            if let .Some(bp) = f.blocks.get_mut_ptr(index: bi) {
+                bp.insts.clear();
+                _ = bp.insts.extend_from_slice(alloc: alloc, slice: new_insts.as_slice())?;
+            }
+        }
+        bi++;
+    }
+    return .Ok(reduced);
+}
+
+public function pass_aegraph_gvn(
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+): result.Result<USize, mem.AllocError> {
+    if (f.is_extern || f.blocks.len() == 0usize || f.insts.len() == 0usize) {
+        return .Ok(0usize);
+    }
+    var rpo = collections.vec_empty<UInt32>();
+    defer rpo.deinit(alloc: alloc);
+    var rpo_idx = collections.vec_empty<UInt32>();
+    defer rpo_idx.deinit(alloc: alloc);
+    var idom = collections.vec_empty<UInt32>();
+    defer idom.deinit(alloc: alloc);
+    ir_verify.compute_rpo_and_idom(alloc: alloc, f: f, rpo_out: &rpo, rpo_idx_out: &rpo_idx, idom_out: &idom)?;
+
+    var ctx = AeCtx(
+        alloc: alloc,
+        ir_mod: ir_mod,
+        interner: interner,
+        has_interner: has_interner,
+        f: f,
+        eclasses: collections.vec_empty<AeClass>(),
+        val_ec: collections.vec_empty<UInt32>(),
+        ec_undo: collections.vec_empty<AeClassUndo>(),
+        val_ec_undo: collections.vec_empty<ValEcUndo>(),
+        gvn_table: collections.vec_empty<GvnEntry>(),
+        mem_facts: collections.vec_empty<MemFact>(),
+        pred_counts: collections.vec_empty<USize>(),
+        slot_escaped: collections.vec_empty<Bool>(),
+        slot_store_cnt: collections.vec_empty<USize>(),
+        slot_single_bb: collections.vec_empty<UInt32>(),
+        dom_offs: collections.vec_empty<USize>(),
+        dom_kids: collections.vec_empty<UInt32>(),
+        folds: 0usize,
+    );
+    defer ctx.deinit();
+
+    _ = ctx.val_ec.resize(alloc: alloc, new_len: f.insts.len(), fill: NO_EC)?;
+    _ = ctx.slot_escaped.resize(alloc: alloc, new_len: f.slots.len(), fill: false)?;
+    _ = ctx.slot_store_cnt.resize(alloc: alloc, new_len: f.slots.len(), fill: 0usize)?;
+    _ = ctx.slot_single_bb.resize(alloc: alloc, new_len: f.slots.len(), fill: 0xffffffffu32)?;
+    analyze_slot_escapes_and_stores(ctx: &ctx);
+    build_dom_children_and_preds(
+        alloc: alloc, f: f, rpo_idx: rpo_idx.as_slice(), idom: idom.as_slice(),
+        pred_counts: &ctx.pred_counts, dom_offs: &ctx.dom_offs, dom_kids: &ctx.dom_kids,
+    )?;
+
+    var folded_term = false;
+    walk_dom_aegraph(ctx: &ctx, bb: 0u32, folded_term: &folded_term)?;
+    if (folded_term) {
+        ir_opt.pass_rpo_order(alloc: alloc, f: f)?;
+    }
+    const div_reduced = strength_reduce_const_div_rem(alloc: alloc, f: f)?;
+    return .Ok(ctx.folds + div_reduced);
+}
+
+public function pass_aegraph_gvn_func(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    var dummy_mod = ir.IrModule.init();
+    defer dummy_mod.deinit(alloc: alloc);
+    var dummy_int = tmz_core.intern.Interner.init(alloc: alloc)?;
+    defer dummy_int.deinit(alloc: alloc);
+    return pass_aegraph_gvn(alloc: alloc, ir_mod: &dummy_mod, interner: &dummy_int, has_interner: false, f: f);
+}
+
+function eval_straight_op(f: *const ir.IrFunc, vals: []const UInt64, inst: ir.IrInst, arg0: UInt64): UInt64 {
+    switch (inst.op) {
+        case .FuncParam(_): { return ir_opt.mask_ir_int(val: arg0, ty: inst.ty); }
+        case .ConstInt(val: c): { return ir_opt.mask_ir_int(val: c, ty: inst.ty); }
+        case .Copy(val: x): { return ir_opt.mask_ir_int(val: vals[USize(value: x)], ty: inst.ty); }
+        case .ZExt(a: a): { return vals[USize(value: a)] & ir_opt.ir_ty_bit_mask(ty: f.insts.as_slice()[USize(value: a)].ty); }
+        case .SExt(a: a): {
+            const aty = f.insts.as_slice()[USize(value: a)].ty;
+            return ir_opt.mask_ir_int(val: UInt64.bit_cast(value: ir_sccp.sext_ir_to_i64(val: vals[USize(value: a)], ty: aty)), ty: inst.ty);
+        }
+        case .Trunc(a: a): { return ir_opt.mask_ir_int(val: vals[USize(value: a)], ty: inst.ty); }
+        case .Neg(a: a): { return ir_opt.mask_ir_int(val: (0u64).wrapping_sub(other: vals[USize(value: a)]), ty: inst.ty); }
+        case .ICmp(pred: p, a: a, b: b): {
+            const aty = f.insts.as_slice()[USize(value: a)].ty;
+            return ir_sccp.eval_icmp_bits(pred: p, aty: aty, va: vals[USize(value: a)], vb: vals[USize(value: b)]).unwrap_or(fallback: 0u64);
+        }
+        default: {
+            const u = ir.op_uses(op: inst.op);
+            if (u.count == 2u8) {
+                return ir_sccp.eval_pure_int_bin(op: inst.op, ty: inst.ty, va_raw: vals[USize(value: u.vals[0usize])], vb_raw: vals[USize(value: u.vals[1usize])]).unwrap_or(fallback: 0u64);
+            }
+            return 0u64;
+        }
+    }
+}
+
+function eval_straight_fn(alloc: mem.Allocator, f: *const ir.IrFunc, arg0: UInt64): UInt64 {
+    var vals = collections.vec_empty<UInt64>();
+    defer vals.deinit(alloc: alloc);
+    _ = vals.resize(alloc: alloc, new_len: f.insts.len(), fill: 0u64).expect(message: "vals");
+    for (const vid in f.blocks.as_slice()[0usize].insts.as_slice()) {
+        const inst = f.insts.as_slice()[USize(value: vid)];
+        if (!inst.dead) {
+            vals.as_mut_slice()[USize(value: vid)] = eval_straight_op(f: f, vals: vals.as_slice(), inst: inst, arg0: arg0);
+        }
+    }
+    if let .Ret(val: rv, val2: _) = f.blocks.as_slice()[0usize].term {
+        return ir_opt.mask_ir_int(val: vals.as_slice()[USize(value: rv)], ty: f.ret_ty);
+    }
+    return 0u64;
+}
+
+function check_granlund_case(alloc: mem.Allocator, ty: ir.IrTy, d_raw: UInt64, signed: Bool, is_rem: Bool, samples: []const UInt64) {
+    var mod_ir = ir.IrModule.init();
+    defer mod_ir.deinit(alloc: alloc);
+    var f = ir.IrFunc.init(alloc: alloc, link_name: "gm", ret_ty: ty).expect(message: "fn");
+    _ = f.param_tys.push(alloc: alloc, value: ty).expect(message: "pty");
+    const b0 = f.add_block(alloc: alloc).expect(message: "b0");
+    const pn = f.emit(alloc: alloc, bb: b0, ty: ty, op: .FuncParam(param_idx: 0u32)).expect(message: "pn");
+    const cd = f.emit(alloc: alloc, bb: b0, ty: ty, op: .ConstInt(val: d_raw)).expect(message: "cd");
+    const op: ir.IrOp = if (signed && is_rem) {
+        ir.IrOp.SRem(a: pn, b: cd)
+    } else if (signed) {
+        ir.IrOp.SDiv(a: pn, b: cd)
+    } else if (is_rem) {
+        ir.IrOp.URem(a: pn, b: cd)
+    } else {
+        ir.IrOp.UDiv(a: pn, b: cd)
+    };
+    const dv = f.emit(alloc: alloc, bb: b0, ty: ty, op: op).expect(message: "dv");
+    f.blocks.as_mut_slice()[USize(value: b0)].term = .Ret(val: dv, val2: ir.NO_VAL);
+    _ = pass_aegraph_gvn_func(alloc: alloc, f: &f).expect(message: "gvn");
+
+    const dop = f.insts.as_slice()[USize(value: dv)].op;
+    const still_div = (dop is .UDiv(_, _)) || (dop is .URem(_, _)) || (dop is .SDiv(_, _)) || (dop is .SRem(_, _));
+    testing.expect_true(cond: !still_div, message: "Granlund-Montgomery eliminated hardware div/rem");
+
+    _ = mod_ir.funcs.push(alloc: alloc, value: f).expect(message: "pf");
+    var vbag = tmz_core.diag.Bag.init();
+    defer vbag.deinit(alloc: alloc);
+    testing.expect_true(cond: ir_verify.verify_ir_module(alloc: alloc, ir_mod: &mod_ir, bag: &vbag).expect(message: "v") && !vbag.has_errors(), message: "GM IR verifies");
+
+    var si = 0usize;
+    for (si < len(value: samples)) {
+        const n = ir_opt.mask_ir_int(val: samples[si], ty: ty);
+        const actual = eval_straight_fn(alloc: alloc, f: &mod_ir.funcs.as_slice()[0usize], arg0: n);
+        const expected = ir_sccp.eval_pure_int_bin(op: op, ty: ty, va_raw: n, vb_raw: d_raw).expect(message: "exp");
+        testing.expect_eq_u64(actual: actual, expected: expected, message: "Granlund-Montgomery matches exact division/remainder");
+        si++;
+    }
+}
+
+@test
+function test_t22_aegraph_checked_gvn_and_granlund_montgomery(tc: *testing.TestContext) {
+    const alloc = tc.allocator();
+    var f = ir.IrFunc.init(alloc: alloc, link_name: "chk_gvn", ret_ty: .I64).expect(message: "fn");
+    defer f.deinit(alloc: alloc);
+    _ = f.param_tys.push(alloc: alloc, value: .I64).expect(message: "p0");
+    _ = f.param_tys.push(alloc: alloc, value: .I64).expect(message: "p1");
+    const b0 = f.add_block(alloc: alloc).expect(message: "b0");
+    const b1 = f.add_block(alloc: alloc).expect(message: "b1");
+    const pa = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .FuncParam(param_idx: 0u32)).expect(message: "pa");
+    const pb = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .FuncParam(param_idx: 1u32)).expect(message: "pb");
+    const ca1 = f.emit(alloc: alloc, bb: b0, ty: .I64, op: .CheckedAdd(a: pa, b: pb, signed: true)).expect(message: "ca1");
+    f.blocks.as_mut_slice()[USize(value: b0)].term = .Jmp(target: b1, args: tmz_front.ast.IdxRange.empty());
+    const ca2 = f.emit(alloc: alloc, bb: b1, ty: .I64, op: .CheckedAdd(a: pb, b: pa, signed: true)).expect(message: "ca2");
+    const ua3 = f.emit(alloc: alloc, bb: b1, ty: .I64, op: .Add(a: pb, b: pa)).expect(message: "ua3");
+    const res = f.emit(alloc: alloc, bb: b1, ty: .I64, op: .Xor(a: ca2, b: ua3)).expect(message: "res");
+    f.blocks.as_mut_slice()[USize(value: b1)].term = .Ret(val: res, val2: ir.NO_VAL);
+    _ = pass_aegraph_gvn_func(alloc: alloc, f: &f).expect(message: "gvn");
+    testing.expect_true(cond: f.insts.as_slice()[USize(value: ca1)].op is .CheckedAdd(_, _, _), message: "dominating CheckedAdd kept");
+    const ca2_ok = switch (f.insts.as_slice()[USize(value: ca2)].op) { case .Copy(val: cv): cv == ca1 default: false };
+    const ua3_ok = switch (f.insts.as_slice()[USize(value: ua3)].op) { case .Copy(val: cv): cv == ca1 default: false };
+    const res_ok = switch (f.insts.as_slice()[USize(value: res)].op) { case .ConstInt(val: cv): cv == 0u64 default: false };
+    testing.expect_true(cond: ca2_ok, message: "dominated commuted CheckedAdd deduplicated");
+    testing.expect_true(cond: ua3_ok, message: "dominated unchecked Add reuses CheckedAdd e-class");
+    testing.expect_true(cond: res_ok, message: "Xor of equivalent e-classes folded to 0");
+
+    const samples = [18usize]UInt64{
+        0u64, 1u64, 2u64, 3u64, 6u64, 7u64, 8u64, 127u64, 128u64, 255u64,
+        0x7fffffffu64, 0x80000000u64, 0xffffffffu64,
+        0x7fffffffffffffffu64, 0x8000000000000000u64, 0x8000000000000001u64,
+        0xfffffffffffffffeu64, 0xffffffffffffffffu64,
+    };
+    const ss = samples[0usize:18usize];
+    check_granlund_case(alloc: alloc, ty: .I8, d_raw: 3u64, signed: false, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I8, d_raw: 7u64, signed: false, is_rem: true, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I8, d_raw: UInt64.bit_cast(value: -7i64), signed: true, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I32, d_raw: 7u64, signed: false, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I32, d_raw: UInt64.bit_cast(value: -3i64), signed: true, is_rem: true, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: 3u64, signed: false, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: 7u64, signed: false, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: 7u64, signed: false, is_rem: true, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: 0x8000000000000001u64, signed: false, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: 3u64, signed: true, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: 7u64, signed: true, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: UInt64.bit_cast(value: -3i64), signed: true, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: UInt64.bit_cast(value: -7i64), signed: true, is_rem: false, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: UInt64.bit_cast(value: -7i64), signed: true, is_rem: true, samples: ss);
+    check_granlund_case(alloc: alloc, ty: .I64, d_raw: 0x8000000000000000u64, signed: true, is_rem: false, samples: ss);
+}

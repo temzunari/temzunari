@@ -1,0 +1,328 @@
+import std.option;
+import tmz_core;
+import tmz_front;
+import tmz_middle.ir;
+import tmz_middle.ir_opt;
+
+type SymOffset struct {
+    has_val: Bool
+    sym_id: UInt32
+    offset: Int64
+}
+
+function no_sym_offset(): SymOffset {
+    return SymOffset(has_val: false, sym_id: 0u32, offset: 0i64);
+}
+
+function same_or_word_ty(a: ir.IrTy, b: ir.IrTy): Bool {
+    if (a.eq(other: b)) { return true; }
+    return ((a is .I64) && (b is .Ptr)) || ((a is .Ptr) && (b is .I64));
+}
+
+function const_int_of(f: *const ir.IrFunc, v: UInt32): option.Option<UInt64> {
+    const rv = ir_opt.resolve_copy(f: f, v: v);
+    if (rv == ir.NO_VAL || USize(value: rv) >= f.insts.len()) { return .None; }
+    const inst = f.insts.as_slice()[USize(value: rv)];
+    if let .ConstInt(val: c) = inst.op {
+        return .Some(ir_opt.mask_ir_int(val: c, ty: inst.ty));
+    }
+    return .None;
+}
+
+function trace_agg_field(f: *const ir.IrFunc, agg_v: UInt32, want_off: UInt32, want_sz: UInt64): UInt32 {
+    var cur = ir_opt.resolve_copy(f: f, v: agg_v);
+    var steps = 0usize;
+    for (cur != ir.NO_VAL && USize(value: cur) < f.insts.len() && steps < 24usize) {
+        if let .AggInsert(agg: base, val: fv, offset: off) = f.insts.as_slice()[USize(value: cur)].op {
+            const fsz = f.insts.as_slice()[USize(value: fv)].ty.size_bytes();
+            if (off == want_off && fsz == want_sz) {
+                return ir_opt.resolve_copy(f: f, v: fv);
+            }
+            const disjoint = UInt64(value: off) + fsz <= UInt64(value: want_off)
+                || UInt64(value: want_off) + want_sz <= UInt64(value: off);
+            if (!disjoint) { return ir.NO_VAL; }
+            cur = ir_opt.resolve_copy(f: f, v: base);
+            steps++;
+        } else {
+            break;
+        }
+    }
+    return ir.NO_VAL;
+}
+
+function resolve_sym_offset(f: *const ir.IrFunc, v_in: UInt32): SymOffset {
+    var cur = ir_opt.resolve_copy(f: f, v: v_in);
+    var acc_off = 0i64;
+    var depth = 0usize;
+    for (cur != ir.NO_VAL && USize(value: cur) < f.insts.len() && depth < 16usize) {
+        const inst = f.insts.as_slice()[USize(value: cur)];
+        switch (inst.op) {
+            case .ConstSym(sym_name: s): {
+                return SymOffset(has_val: true, sym_id: s, offset: acc_off);
+            }
+            case .Copy(val: inner): {
+                cur = ir_opt.resolve_copy(f: f, v: inner);
+                depth++;
+            }
+            case .BitCast(a: inner): {
+                if (inst.ty.size_bytes() != 8u64) { return no_sym_offset(); }
+                cur = ir_opt.resolve_copy(f: f, v: inner);
+                depth++;
+            }
+            case .AggExtract(agg: a, offset: off): {
+                const fv = trace_agg_field(f: f, agg_v: a, want_off: off, want_sz: inst.ty.size_bytes());
+                if (fv == ir.NO_VAL) { return no_sym_offset(); }
+                cur = fv;
+                depth++;
+            }
+            case .Add(a: a, b: b): {
+                if let .Some(cb) = const_int_of(f: f, v: b) {
+                    acc_off = acc_off.wrapping_add(other: Int64.bit_cast(value: cb));
+                    cur = ir_opt.resolve_copy(f: f, v: a);
+                    depth++;
+                } else if let .Some(ca) = const_int_of(f: f, v: a) {
+                    acc_off = acc_off.wrapping_add(other: Int64.bit_cast(value: ca));
+                    cur = ir_opt.resolve_copy(f: f, v: b);
+                    depth++;
+                } else {
+                    return no_sym_offset();
+                }
+            }
+            case .Sub(a: a, b: b): {
+                if let .Some(cb) = const_int_of(f: f, v: b) {
+                    acc_off = acc_off.wrapping_sub(other: Int64.bit_cast(value: cb));
+                    cur = ir_opt.resolve_copy(f: f, v: a);
+                    depth++;
+                } else {
+                    return no_sym_offset();
+                }
+            }
+            default: { return no_sym_offset(); }
+        }
+    }
+    return no_sym_offset();
+}
+
+function lookup_vtable_reloc_target(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    vt_sym: UInt32,
+    byte_off: Int64,
+): option.Option<UInt32> {
+    if (!has_interner || byte_off < 0i64) { return .None; }
+    const vt_name = interner.get(id: vt_sym);
+    if (len(value: vt_name) == 0usize) { return .None; }
+    const uoff = UInt64.bit_cast(value: byte_off);
+    const gs = ir_mod.globals.as_slice();
+    var gi = 0usize;
+    for (gi < len(value: gs)) {
+        const g = &gs[gi];
+        if (g.sym_name.as_bytes() == vt_name) {
+            if (g.is_mut || g.is_thread_local || uoff > g.size || 8u64 > g.size - uoff) {
+                return .None;
+            }
+            var ri = 0usize;
+            for (ri < g.relocs.len()) {
+                const gr = &g.relocs.as_slice()[ri];
+                if (gr.offset == uoff && gr.addend == 0i64) {
+                    return interner.lookup(s: gr.target_sym.as_bytes());
+                }
+                ri++;
+            }
+            return .None;
+        }
+        gi++;
+    }
+    return .None;
+}
+
+function find_func_by_sym(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    sym_id: UInt32,
+): option.Option<*const ir.IrFunc^{ir_mod}> {
+    if (!has_interner) { return .None; }
+    const sname = interner.get(id: sym_id);
+    if (len(value: sname) == 0usize) { return .None; }
+    const fs = ir_mod.funcs.as_slice();
+    var i = 0usize;
+    for (i < len(value: fs)) {
+        if (fs[i].link_name.as_bytes() == sname) {
+            return .Some(&fs[i]);
+        }
+        i++;
+    }
+    return .None;
+}
+
+function callee_args_compatible(f: *const ir.IrFunc, callee: *const ir.IrFunc, ar: tmz_front.ast.IdxRange): Bool {
+    if (USize(value: ar.count) != callee.param_tys.len()) { return false; }
+    var pi = 0usize;
+    for (pi < callee.param_tys.len()) {
+        const av = f.arg_pool.as_slice()[USize(value: ar.start) + pi];
+        const aty = f.insts.as_slice()[USize(value: av)].ty;
+        if (!same_or_word_ty(a: aty, b: callee.param_tys.as_slice()[pi])) { return false; }
+        const pmsz = callee.param_mem_size(pidx: UInt32.truncate(value: pi));
+        if (pmsz > 0u32) {
+            if let .ByVal(addr: _, size: bsz) = f.insts.as_slice()[USize(value: av)].op {
+                if (bsz != pmsz) { return false; }
+            } else {
+                return false;
+            }
+        }
+        pi++;
+    }
+    return true;
+}
+
+function can_promote_to_direct(
+    ir_mod: *const ir.IrModule,
+    f: *const ir.IrFunc,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    fn_sym: UInt32,
+    ar: tmz_front.ast.IdxRange,
+    ret_ty: ir.IrTy,
+    check_ret2: Bool,
+    want_ret2: ir.IrTy,
+): Bool {
+    if let .Some(callee) = find_func_by_sym(ir_mod: ir_mod, interner: interner, has_interner: has_interner, sym_id: fn_sym) {
+        if (check_ret2 && !same_or_word_ty(a: callee.ret_ty2, b: want_ret2)) { return false; }
+        if (callee.is_extern && callee.param_tys.len() == 0usize) {
+            return same_or_word_ty(a: ret_ty, b: callee.ret_ty);
+        }
+        if (!same_or_word_ty(a: ret_ty, b: callee.ret_ty)) { return false; }
+        return callee_args_compatible(f: f, callee: callee, ar: ar);
+    }
+    return true;
+}
+
+function next_live_extract_ret2_ty(f: *const ir.IrFunc, blk_insts: []const UInt32, start_ii: USize, call_vid: UInt32): (Bool, ir.IrTy) {
+    var k = start_ii;
+    for (k < len(value: blk_insts)) {
+        const nvid = blk_insts[k];
+        const ninst = f.insts.as_slice()[USize(value: nvid)];
+        if (!ninst.dead) {
+            if let .ExtractRet2(call_val: cv) = ninst.op {
+                if (cv == call_vid) { return (true, ninst.ty); }
+            }
+            return (false, .Void);
+        }
+        k++;
+    }
+    return (false, .Void);
+}
+
+function devirt_vtable_loads_in_func(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+): USize {
+    var changes = 0usize;
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        for (const vid in f.blocks.as_slice()[bi].insts.as_slice()) {
+            changes += try_devirt_one_vtable_load(ir_mod: ir_mod, interner: interner, has_interner: has_interner, f: f, vid: vid);
+        }
+        bi++;
+    }
+    return changes;
+}
+
+function try_devirt_one_vtable_load(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+    vid: UInt32,
+): USize {
+    const inst = f.insts.as_slice()[USize(value: vid)];
+    if (inst.dead || !(inst.ty is .Ptr)) { return 0usize; }
+    if let .Load(addr: a, is_volatile: vol) = inst.op {
+        if (!vol) {
+            const so = resolve_sym_offset(f: f, v_in: a);
+            if (so.has_val) {
+                if let .Some(tsym) = lookup_vtable_reloc_target(ir_mod: ir_mod, interner: interner, has_interner: has_interner, vt_sym: so.sym_id, byte_off: so.offset) {
+                    f.insts.as_mut_slice()[USize(value: vid)].op = .ConstSym(sym_name: tsym);
+                    return 1usize;
+                }
+            }
+        }
+    }
+    return 0usize;
+}
+
+function try_promote_block_indirect_calls(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+    bi: USize,
+): USize {
+    var changes = 0usize;
+    const binsts = f.blocks.as_slice()[bi].insts.as_slice();
+    var ii = 0usize;
+    for (ii < len(value: binsts)) {
+        const vid = binsts[ii];
+        const inst = f.insts.as_slice()[USize(value: vid)];
+        if (!inst.dead) {
+            if let .IndirectCall(callee_ptr: cp, args: ar) = inst.op {
+                const so = resolve_sym_offset(f: f, v_in: cp);
+                const (has_ext, ext_ty) = next_live_extract_ret2_ty(f: f, blk_insts: binsts, start_ii: ii + 1usize, call_vid: vid);
+                if (so.has_val && so.offset == 0i64 && can_promote_to_direct(
+                    ir_mod: ir_mod, f: f, interner: interner, has_interner: has_interner,
+                    fn_sym: so.sym_id, ar: ar, ret_ty: inst.ty, check_ret2: has_ext, want_ret2: ext_ty,
+                )) {
+                    f.insts.as_mut_slice()[USize(value: vid)].op = .Call(callee_sym: so.sym_id, args: ar);
+                    changes++;
+                }
+            }
+        }
+        ii++;
+    }
+    if let .IndirectTailCall(callee_ptr: cp, args: ar) = f.blocks.as_slice()[bi].term {
+        const so = resolve_sym_offset(f: f, v_in: cp);
+        if (so.has_val && so.offset == 0i64 && can_promote_to_direct(
+            ir_mod: ir_mod, f: f, interner: interner, has_interner: has_interner,
+            fn_sym: so.sym_id, ar: ar, ret_ty: f.ret_ty, check_ret2: true, want_ret2: f.ret_ty2,
+        )) {
+            f.blocks.as_mut_slice()[bi].term = .TailCall(callee_sym: so.sym_id, args: ar);
+            changes++;
+        }
+    }
+    return changes;
+}
+
+public function pass_devirt_func(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+): USize {
+    if (f.is_extern || f.blocks.len() == 0usize) { return 0usize; }
+    var changes = devirt_vtable_loads_in_func(ir_mod: ir_mod, interner: interner, has_interner: has_interner, f: f);
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        changes += try_promote_block_indirect_calls(ir_mod: ir_mod, interner: interner, has_interner: has_interner, f: f, bi: bi);
+        bi++;
+    }
+    return changes;
+}
+
+public function pass_devirt(
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+): USize {
+    var total = 0usize;
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        const f_mut: *ir.IrFunc = &ir_mod.funcs.as_mut_slice()[fi];
+        total += pass_devirt_func(ir_mod: ir_mod, interner: interner, has_interner: has_interner, f: f_mut);
+        fi++;
+    }
+    return total;
+}

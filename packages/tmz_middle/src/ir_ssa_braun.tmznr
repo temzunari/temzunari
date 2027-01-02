@@ -1,0 +1,533 @@
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_front;
+import tmz_middle.ir;
+
+package type CfgEdge struct {
+    package src_bb: UInt32
+    package dst_bb: UInt32
+    package args: collections.Vec<UInt32>
+}
+
+implement CfgEdge {
+    package function deinit(self: *Self, alloc: mem.Allocator) {
+        self.args.deinit(alloc: alloc);
+    }
+}
+
+package type SwitchCaseEdge struct {
+    package val: UInt64
+    package edge_id: UInt32
+}
+
+package type PendingTerm enum {
+    Unreachable,
+    Ret(v1: UInt32, v2: UInt32),
+    Jmp(edge_id: UInt32),
+    Br(cond: UInt32, then_edge: UInt32, else_edge: UInt32),
+    SwitchInt(discr: UInt32, cases_start: UInt32, cases_count: UInt32, def_edge: UInt32),
+}
+
+package type BraunEngine struct {
+    package num_vars: USize
+    package var_tys: collections.Vec<ir.IrTy>
+    package defs: collections.Vec<UInt32>
+    package sealed: collections.Vec<Bool>
+    package phi_vars: collections.Vec<collections.Vec<UInt32>>
+    package phi_filled: collections.Vec<collections.Vec<Bool>>
+    package block_in_edges: collections.Vec<collections.Vec<UInt32>>
+    package edges: collections.Vec<CfgEdge>
+    package pending_terms: collections.Vec<PendingTerm>
+    package switch_pool: collections.Vec<SwitchCaseEdge>
+}
+
+package function emit_zero_val(
+    irf: *ir.IrFunc,
+    alloc: mem.Allocator,
+    bb: UInt32,
+    ty: ir.IrTy,
+): result.Result<UInt32, mem.AllocError> {
+    switch (ty) {
+        case .Void: { return .Ok(ir.NO_VAL); }
+        case .I8, .I16, .I32, .I64, .Ptr: {
+            return irf.emit(alloc: alloc, bb: bb, ty: ty, op: .ConstInt(val: 0u64));
+        }
+        case .F32, .F64: {
+            return irf.emit(alloc: alloc, bb: bb, ty: ty, op: .ConstFloat(bits: 0u64));
+        }
+        case .Aggregate(_, _, _): {
+            return irf.emit(alloc: alloc, bb: bb, ty: ty, op: .AggZero);
+        }
+        case .V128: {
+            const slot = irf.add_slot(alloc: alloc, size: 16u64, align: 16u64, is_sret: false)?;
+            const addr = irf.emit(alloc: alloc, bb: bb, ty: .Ptr, op: .StackAddr(slot: slot, offset: 0i32))?;
+            const zb = irf.emit(alloc: alloc, bb: bb, ty: .I8, op: .ConstInt(val: 0u64))?;
+            _ = irf.emit(alloc: alloc, bb: bb, ty: .Void, op: .MemSet(dst: addr, fill_byte: zb, size: 16u64))?;
+            return irf.emit(alloc: alloc, bb: bb, ty: .V128, op: .Load(addr: addr, is_volatile: false));
+        }
+    }
+}
+
+function chase_repl(repl: []const UInt32, v_in: UInt32): UInt32 {
+    if (v_in == ir.NO_VAL || USize(value: v_in) >= len(value: repl)) { return v_in; }
+    var cur = v_in;
+    var guard = 0usize;
+    for (USize(value: cur) < len(value: repl) && repl[USize(value: cur)] != cur && guard < 1024usize) {
+        cur = repl[USize(value: cur)];
+        guard++;
+    }
+    return cur;
+}
+
+function remap_inst_operands(f: *ir.IrFunc, repl: []const UInt32) {
+    var i = 0usize;
+    for (i < f.insts.len()) {
+        if (!f.insts.as_slice()[i].dead) {
+            const op = f.insts.as_slice()[i].op;
+            const new_op = remap_single_op(f: f, op: op, repl: repl);
+            f.insts.as_mut_slice()[i].op = new_op;
+        }
+        i++;
+    }
+}
+
+function remap_arg_range_in_place(f: *ir.IrFunc, ar: tmz_front.ast.IdxRange, repl: []const UInt32) {
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        const idx = USize(value: ar.start) + k;
+        f.arg_pool.as_mut_slice()[idx] = chase_repl(repl: repl, v_in: f.arg_pool.as_slice()[idx]);
+        k++;
+    }
+}
+
+function remap_single_op(f: *ir.IrFunc, op: ir.IrOp, repl: []const UInt32): ir.IrOp {
+    switch (op) {
+        case .Load(addr: a, is_volatile: vol): { return .Load(addr: chase_repl(repl: repl, v_in: a), is_volatile: vol); }
+        case .Store(addr: a, val: v, val_ty: vt, is_volatile: vol): {
+            return .Store(addr: chase_repl(repl: repl, v_in: a), val: chase_repl(repl: repl, v_in: v), val_ty: vt, is_volatile: vol);
+        }
+        case .MemCopy(dst: d, src: s, size: sz): {
+            return .MemCopy(dst: chase_repl(repl: repl, v_in: d), src: chase_repl(repl: repl, v_in: s), size: sz);
+        }
+        case .MemSet(dst: d, fill_byte: fb, size: sz): {
+            return .MemSet(dst: chase_repl(repl: repl, v_in: d), fill_byte: chase_repl(repl: repl, v_in: fb), size: sz);
+        }
+        case .Add(a: a, b: b): { return .Add(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .Sub(a: a, b: b): { return .Sub(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .Mul(a: a, b: b): { return .Mul(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .UMulHi(a: a, b: b): { return .UMulHi(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .SMulHi(a: a, b: b): { return .SMulHi(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .SDiv(a: a, b: b): { return .SDiv(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .UDiv(a: a, b: b): { return .UDiv(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .SRem(a: a, b: b): { return .SRem(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .URem(a: a, b: b): { return .URem(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .CheckedAdd(a: a, b: b, signed: s): { return .CheckedAdd(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b), signed: s); }
+        case .CheckedSub(a: a, b: b, signed: s): { return .CheckedSub(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b), signed: s); }
+        case .CheckedMul(a: a, b: b, signed: s): { return .CheckedMul(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b), signed: s); }
+        case .And(a: a, b: b): { return .And(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .Or(a: a, b: b): { return .Or(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .Xor(a: a, b: b): { return .Xor(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .Shl(a: a, b: b): { return .Shl(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .LShr(a: a, b: b): { return .LShr(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .AShr(a: a, b: b): { return .AShr(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        default: { return remap_single_op_rest(f: f, op: op, repl: repl); }
+    }
+}
+
+function remap_single_op_rest(f: *ir.IrFunc, op: ir.IrOp, repl: []const UInt32): ir.IrOp {
+    switch (op) {
+        case .Neg(a: a): { return .Neg(a: chase_repl(repl: repl, v_in: a)); }
+        case .BitNot(a: a): { return .BitNot(a: chase_repl(repl: repl, v_in: a)); }
+        case .FAdd(a: a, b: b): { return .FAdd(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .FSub(a: a, b: b): { return .FSub(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .FMul(a: a, b: b): { return .FMul(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .FDiv(a: a, b: b): { return .FDiv(a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .FNeg(a: a): { return .FNeg(a: chase_repl(repl: repl, v_in: a)); }
+        case .ICmp(pred: p, a: a, b: b): { return .ICmp(pred: p, a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .FCmp(pred: p, a: a, b: b): { return .FCmp(pred: p, a: chase_repl(repl: repl, v_in: a), b: chase_repl(repl: repl, v_in: b)); }
+        case .ZExt(a: a): { return .ZExt(a: chase_repl(repl: repl, v_in: a)); }
+        case .SExt(a: a): { return .SExt(a: chase_repl(repl: repl, v_in: a)); }
+        case .Trunc(a: a): { return .Trunc(a: chase_repl(repl: repl, v_in: a)); }
+        case .IntToFloat(a: a, signed: s): { return .IntToFloat(a: chase_repl(repl: repl, v_in: a), signed: s); }
+        case .FloatToInt(a: a, signed: s): { return .FloatToInt(a: chase_repl(repl: repl, v_in: a), signed: s); }
+        case .FloatConv(a: a): { return .FloatConv(a: chase_repl(repl: repl, v_in: a)); }
+        case .BitCast(a: a): { return .BitCast(a: chase_repl(repl: repl, v_in: a)); }
+        case .Select(cond: c, tval: tv, fval: fv): {
+            return .Select(cond: chase_repl(repl: repl, v_in: c), tval: chase_repl(repl: repl, v_in: tv), fval: chase_repl(repl: repl, v_in: fv));
+        }
+        case .AggExtract(agg: a, offset: off): { return .AggExtract(agg: chase_repl(repl: repl, v_in: a), offset: off); }
+        case .AggInsert(agg: a, val: v, offset: off): { return .AggInsert(agg: chase_repl(repl: repl, v_in: a), val: chase_repl(repl: repl, v_in: v), offset: off); }
+        case .AtomicLoad(addr: a, order: ord): { return .AtomicLoad(addr: chase_repl(repl: repl, v_in: a), order: ord); }
+        case .AtomicStore(addr: a, val: v, order: ord): { return .AtomicStore(addr: chase_repl(repl: repl, v_in: a), val: chase_repl(repl: repl, v_in: v), order: ord); }
+        case .AtomicRmw(rmw_op: rop, addr: a, val: v, order: ord): { return .AtomicRmw(rmw_op: rop, addr: chase_repl(repl: repl, v_in: a), val: chase_repl(repl: repl, v_in: v), order: ord); }
+        case .AtomicCmpXchg(addr: a, expected: e, desired: d, order: ord): {
+            return .AtomicCmpXchg(addr: chase_repl(repl: repl, v_in: a), expected: chase_repl(repl: repl, v_in: e), desired: chase_repl(repl: repl, v_in: d), order: ord);
+        }
+        case .Call(callee_sym: cs, args: ar): { remap_arg_range_in_place(f: f, ar: ar, repl: repl); return .Call(callee_sym: cs, args: ar); }
+        case .IndirectCall(callee_ptr: cp, args: ar): { remap_arg_range_in_place(f: f, ar: ar, repl: repl); return .IndirectCall(callee_ptr: chase_repl(repl: repl, v_in: cp), args: ar); }
+        case .ByVal(addr: a, size: sz): { return .ByVal(addr: chase_repl(repl: repl, v_in: a), size: sz); }
+        case .ExtractRet2(call_val: cv): { return .ExtractRet2(call_val: chase_repl(repl: repl, v_in: cv)); }
+        case .Syscall(args: ar): { remap_arg_range_in_place(f: f, ar: ar, repl: repl); return .Syscall(args: ar); }
+        case .Copy(val: v): { return .Copy(val: chase_repl(repl: repl, v_in: v)); }
+        default: { return op; }
+    }
+}
+
+implement BraunEngine {
+    package function init(alloc: mem.Allocator, var_tys: []const ir.IrTy, init_blocks: USize): result.Result<BraunEngine, mem.AllocError> {
+        var vt = collections.vec_empty<ir.IrTy>();
+        errdefer vt.deinit(alloc: alloc);
+        _ = vt.extend_from_slice(alloc: alloc, slice: var_tys)?;
+        var eng = BraunEngine(
+            num_vars: len(value: var_tys),
+            var_tys: vt,
+            defs: collections.vec_empty<UInt32>(),
+            sealed: collections.vec_empty<Bool>(),
+            phi_vars: collections.vec_empty<collections.Vec<UInt32>>(),
+            phi_filled: collections.vec_empty<collections.Vec<Bool>>(),
+            block_in_edges: collections.vec_empty<collections.Vec<UInt32>>(),
+            edges: collections.vec_empty<CfgEdge>(),
+            pending_terms: collections.vec_empty<PendingTerm>(),
+            switch_pool: collections.vec_empty<SwitchCaseEdge>(),
+        );
+        errdefer eng.deinit(alloc: alloc);
+        eng.ensure_blocks(alloc: alloc, total_blocks: init_blocks)?;
+        return .Ok(eng);
+    }
+
+    package function deinit(self: *Self, alloc: mem.Allocator) {
+        self.var_tys.deinit(alloc: alloc);
+        self.defs.deinit(alloc: alloc);
+        self.sealed.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < self.phi_vars.len()) {
+            self.phi_vars.as_mut_slice()[i].deinit(alloc: alloc);
+            self.phi_filled.as_mut_slice()[i].deinit(alloc: alloc);
+            self.block_in_edges.as_mut_slice()[i].deinit(alloc: alloc);
+            i++;
+        }
+        self.phi_vars.deinit(alloc: alloc);
+        self.phi_filled.deinit(alloc: alloc);
+        self.block_in_edges.deinit(alloc: alloc);
+        i = 0usize;
+        for (i < self.edges.len()) {
+            self.edges.as_mut_slice()[i].deinit(alloc: alloc);
+            i++;
+        }
+        self.edges.deinit(alloc: alloc);
+        self.pending_terms.deinit(alloc: alloc);
+        self.switch_pool.deinit(alloc: alloc);
+    }
+
+    package function ensure_blocks(self: *Self, alloc: mem.Allocator, total_blocks: USize): result.Result<Void, mem.AllocError> {
+        const cur = self.sealed.len();
+        if (total_blocks <= cur) { return .Ok(()); }
+        if (self.num_vars > 0usize) {
+            _ = self.defs.resize(alloc: alloc, new_len: total_blocks * self.num_vars, fill: ir.NO_VAL)?;
+        }
+        _ = self.sealed.resize(alloc: alloc, new_len: total_blocks, fill: false)?;
+        _ = self.pending_terms.resize(alloc: alloc, new_len: total_blocks, fill: .Unreachable)?;
+        var b = cur;
+        for (b < total_blocks) {
+            _ = self.phi_vars.push(alloc: alloc, value: collections.vec_empty<UInt32>())?;
+            _ = self.phi_filled.push(alloc: alloc, value: collections.vec_empty<Bool>())?;
+            _ = self.block_in_edges.push(alloc: alloc, value: collections.vec_empty<UInt32>())?;
+            b++;
+        }
+        return .Ok(());
+    }
+
+    package function write_var(self: *Self, var_id: UInt32, bb: UInt32, val: UInt32) {
+        const vu = USize(value: var_id);
+        const bu = USize(value: bb);
+        if (vu < self.num_vars && bu < self.sealed.len()) {
+            self.defs.as_mut_slice()[bu * self.num_vars + vu] = val;
+        }
+    }
+
+    package function add_cfg_edge(self: *Self, alloc: mem.Allocator, src_bb: UInt32, dst_bb: UInt32): result.Result<UInt32, mem.AllocError> {
+        self.ensure_blocks(alloc: alloc, total_blocks: USize(value: if (src_bb > dst_bb) { src_bb } else { dst_bb }) + 1usize)?;
+        const eid = UInt32.truncate(value: self.edges.len());
+        var eargs = collections.vec_empty<UInt32>();
+        errdefer eargs.deinit(alloc: alloc);
+        const nparams = self.phi_vars.as_slice()[USize(value: dst_bb)].len();
+        if (nparams > 0usize) {
+            _ = eargs.resize(alloc: alloc, new_len: nparams, fill: ir.NO_VAL)?;
+        }
+        _ = self.edges.push(alloc: alloc, value: CfgEdge(src_bb: src_bb, dst_bb: dst_bb, args: eargs))?;
+        _ = self.block_in_edges.as_mut_slice()[USize(value: dst_bb)].push(alloc: alloc, value: eid)?;
+        return .Ok(eid);
+    }
+
+    package function set_term(self: *Self, alloc: mem.Allocator, bb: UInt32, term: PendingTerm): result.Result<Void, mem.AllocError> {
+        self.ensure_blocks(alloc: alloc, total_blocks: USize(value: bb) + 1usize)?;
+        self.pending_terms.as_mut_slice()[USize(value: bb)] = term;
+        return .Ok(());
+    }
+
+    package function read_var(self: *Self, irf: *ir.IrFunc, alloc: mem.Allocator, var_id: UInt32, bb: UInt32): result.Result<UInt32, mem.AllocError> {
+        self.ensure_blocks(alloc: alloc, total_blocks: USize(value: bb) + 1usize)?;
+        const vu = USize(value: var_id);
+        if (vu >= self.num_vars) { return .Ok(ir.NO_VAL); }
+        const ty = self.var_tys.as_slice()[vu];
+        if (ty is .Void) { return .Ok(ir.NO_VAL); }
+        const cached = self.defs.as_slice()[USize(value: bb) * self.num_vars + vu];
+        if (cached != ir.NO_VAL) { return .Ok(cached); }
+        return self.read_var_recursive(irf: irf, alloc: alloc, var_id: var_id, bb: bb);
+    }
+
+    function read_var_recursive(self: *Self, irf: *ir.IrFunc, alloc: mem.Allocator, var_id: UInt32, bb: UInt32): result.Result<UInt32, mem.AllocError> {
+        const bu = USize(value: bb);
+        const ty = self.var_tys.as_slice()[USize(value: var_id)];
+        if (bu == 0usize) {
+            const z0 = emit_zero_val(irf: irf, alloc: alloc, bb: 0u32, ty: ty)?;
+            self.write_var(var_id: var_id, bb: 0u32, val: z0);
+            return .Ok(z0);
+        }
+        if (!self.sealed.as_slice()[bu]) {
+            const phi = irf.add_block_param(alloc: alloc, bb: bb, ty: ty)?;
+            _ = self.phi_vars.as_mut_slice()[bu].push(alloc: alloc, value: var_id)?;
+            _ = self.phi_filled.as_mut_slice()[bu].push(alloc: alloc, value: false)?;
+            self.write_var(var_id: var_id, bb: bb, val: phi);
+            return .Ok(phi);
+        }
+        const in_len = self.block_in_edges.as_slice()[bu].len();
+        if (in_len == 0usize) {
+            const z = emit_zero_val(irf: irf, alloc: alloc, bb: 0u32, ty: ty)?;
+            self.write_var(var_id: var_id, bb: bb, val: z);
+            return .Ok(z);
+        }
+        if (in_len == 1usize) {
+            const eid = self.block_in_edges.as_slice()[bu].as_slice()[0usize];
+            const pred_bb = self.edges.as_slice()[USize(value: eid)].src_bb;
+            const v = self.read_var(irf: irf, alloc: alloc, var_id: var_id, bb: pred_bb)?;
+            self.write_var(var_id: var_id, bb: bb, val: v);
+            return .Ok(v);
+        }
+        const pidx = self.phi_vars.as_slice()[bu].len();
+        const phi = irf.add_block_param(alloc: alloc, bb: bb, ty: ty)?;
+        _ = self.phi_vars.as_mut_slice()[bu].push(alloc: alloc, value: var_id)?;
+        _ = self.phi_filled.as_mut_slice()[bu].push(alloc: alloc, value: true)?;
+        self.write_var(var_id: var_id, bb: bb, val: phi);
+        self.fill_phi_operands(irf: irf, alloc: alloc, bb: bb, pidx: pidx, var_id: var_id)?;
+        return .Ok(phi);
+    }
+
+    function fill_phi_operands(self: *Self, irf: *ir.IrFunc, alloc: mem.Allocator, bb: UInt32, pidx: USize, var_id: UInt32): result.Result<Void, mem.AllocError> {
+        const bu = USize(value: bb);
+        const in_len = self.block_in_edges.as_slice()[bu].len();
+        var ei = 0usize;
+        for (ei < in_len) {
+            const eid = self.block_in_edges.as_slice()[bu].as_slice()[ei];
+            const pred_bb = self.edges.as_slice()[USize(value: eid)].src_bb;
+            const pval = self.read_var(irf: irf, alloc: alloc, var_id: var_id, bb: pred_bb)?;
+            if (self.edges.as_slice()[USize(value: eid)].args.len() <= pidx) {
+                _ = self.edges.as_mut_slice()[USize(value: eid)].args.resize(alloc: alloc, new_len: pidx + 1usize, fill: ir.NO_VAL)?;
+            }
+            self.edges.as_mut_slice()[USize(value: eid)].args.as_mut_slice()[pidx] = pval;
+            ei++;
+        }
+        return .Ok(());
+    }
+
+    package function seal_block(self: *Self, irf: *ir.IrFunc, alloc: mem.Allocator, bb: UInt32): result.Result<Void, mem.AllocError> {
+        self.ensure_blocks(alloc: alloc, total_blocks: USize(value: bb) + 1usize)?;
+        const bu = USize(value: bb);
+        if (self.sealed.as_slice()[bu]) { return .Ok(()); }
+        self.sealed.as_mut_slice()[bu] = true;
+        var pidx = 0usize;
+        for (pidx < self.phi_vars.as_slice()[bu].len()) {
+            if (!self.phi_filled.as_slice()[bu].as_slice()[pidx]) {
+                self.phi_filled.as_mut_slice()[bu].as_mut_slice()[pidx] = true;
+                const vid = self.phi_vars.as_slice()[bu].as_slice()[pidx];
+                self.fill_phi_operands(irf: irf, alloc: alloc, bb: bb, pidx: pidx, var_id: vid)?;
+            }
+            pidx++;
+        }
+        return .Ok(());
+    }
+
+    function try_find_trivial_phi_replacement(
+        self: *Self,
+        irf: *ir.IrFunc,
+        alloc: mem.Allocator,
+        bu: USize,
+        pidx: USize,
+        phi_vid: UInt32,
+        repl: []const UInt32,
+    ): result.Result<(Bool, UInt32), mem.AllocError> {
+        const in_len = self.block_in_edges.as_slice()[bu].len();
+        if (in_len == 0usize) {
+            const ty = irf.insts.as_slice()[USize(value: phi_vid)].ty;
+            const z = emit_zero_val(irf: irf, alloc: alloc, bb: 0u32, ty: ty)?;
+            return .Ok((true, z));
+        }
+        var same = ir.NO_VAL;
+        var ei = 0usize;
+        for (ei < in_len) {
+            const eid = self.block_in_edges.as_slice()[bu].as_slice()[ei];
+            const raw_a = if (pidx < self.edges.as_slice()[USize(value: eid)].args.len()) {
+                self.edges.as_slice()[USize(value: eid)].args.as_slice()[pidx]
+            } else {
+                ir.NO_VAL
+            };
+            const op = chase_repl(repl: repl, v_in: raw_a);
+            if (op != phi_vid && op != same) {
+                if (same != ir.NO_VAL) { return .Ok((false, ir.NO_VAL)); }
+                same = op;
+            }
+            ei++;
+        }
+        if (same == ir.NO_VAL) {
+            const ty = irf.insts.as_slice()[USize(value: phi_vid)].ty;
+            same = emit_zero_val(irf: irf, alloc: alloc, bb: 0u32, ty: ty)?;
+        }
+        return .Ok((true, same));
+    }
+
+    function remove_block_param_at(self: *Self, irf: *ir.IrFunc, bu: USize, pidx: USize) {
+        const old_len = irf.blocks.as_slice()[bu].params.len();
+        var k = pidx;
+        for (k + 1usize < old_len) {
+            const moved_vid = irf.blocks.as_slice()[bu].params.as_slice()[k + 1usize];
+            irf.blocks.as_mut_slice()[bu].params.as_mut_slice()[k] = moved_vid;
+            irf.insts.as_mut_slice()[USize(value: moved_vid)].op = .BlockParam(block_id: UInt32.truncate(value: bu), param_idx: UInt32.truncate(value: k));
+            k++;
+        }
+        irf.blocks.as_mut_slice()[bu].params.truncate(new_len: old_len - 1usize);
+
+        const in_len = self.block_in_edges.as_slice()[bu].len();
+        var ei = 0usize;
+        for (ei < in_len) {
+            const eid = USize(value: self.block_in_edges.as_slice()[bu].as_slice()[ei]);
+            const alen = self.edges.as_slice()[eid].args.len();
+            if (pidx < alen) {
+                var ak = pidx;
+                for (ak + 1usize < alen) {
+                    self.edges.as_mut_slice()[eid].args.as_mut_slice()[ak] = self.edges.as_slice()[eid].args.as_slice()[ak + 1usize];
+                    ak++;
+                }
+                self.edges.as_mut_slice()[eid].args.truncate(new_len: alen - 1usize);
+            }
+            ei++;
+        }
+    }
+
+    function prune_all_trivial_phis(self: *Self, irf: *ir.IrFunc, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+        var repl = collections.vec_empty<UInt32>();
+        defer repl.deinit(alloc: alloc);
+        var i = 0usize;
+        for (i < irf.insts.len()) {
+            _ = repl.push(alloc: alloc, value: UInt32.truncate(value: i))?;
+            i++;
+        }
+        var any_removed = false;
+        var changed = true;
+        for (changed) {
+            changed = false;
+            var bu = 1usize;
+            for (bu < irf.blocks.len()) {
+                var pidx = 0usize;
+                for (pidx < irf.blocks.as_slice()[bu].params.len()) {
+                    const phi_vid = irf.blocks.as_slice()[bu].params.as_slice()[pidx];
+                    const (is_triv, same) = self.try_find_trivial_phi_replacement(irf: irf, alloc: alloc, bu: bu, pidx: pidx, phi_vid: phi_vid, repl: repl.as_slice())?;
+                    for (repl.len() < irf.insts.len()) {
+                        _ = repl.push(alloc: alloc, value: UInt32.truncate(value: repl.len()))?;
+                    }
+                    if (is_triv) {
+                        repl.as_mut_slice()[USize(value: phi_vid)] = same;
+                        irf.insts.as_mut_slice()[USize(value: phi_vid)].dead = true;
+                        self.remove_block_param_at(irf: irf, bu: bu, pidx: pidx);
+                        changed = true;
+                        any_removed = true;
+                    } else {
+                        pidx++;
+                    }
+                }
+                bu++;
+            }
+        }
+        if (!any_removed) { return .Ok(()); }
+        remap_inst_operands(f: irf, repl: repl.as_slice());
+        var ei = 0usize;
+        for (ei < self.edges.len()) {
+            var ak = 0usize;
+            for (ak < self.edges.as_slice()[ei].args.len()) {
+                self.edges.as_mut_slice()[ei].args.as_mut_slice()[ak] = chase_repl(repl: repl.as_slice(), v_in: self.edges.as_slice()[ei].args.as_slice()[ak]);
+                ak++;
+            }
+            ei++;
+        }
+        var bi = 0usize;
+        for (bi < self.pending_terms.len()) {
+            switch (self.pending_terms.as_slice()[bi]) {
+                case .Ret(v1: a, v2: b): {
+                    self.pending_terms.as_mut_slice()[bi] = .Ret(v1: chase_repl(repl: repl.as_slice(), v_in: a), v2: chase_repl(repl: repl.as_slice(), v_in: b));
+                }
+                case .Br(cond: c, then_edge: te, else_edge: ee): {
+                    self.pending_terms.as_mut_slice()[bi] = .Br(cond: chase_repl(repl: repl.as_slice(), v_in: c), then_edge: te, else_edge: ee);
+                }
+                case .SwitchInt(discr: d, cases_start: cs, cases_count: cc, def_edge: de): {
+                    self.pending_terms.as_mut_slice()[bi] = .SwitchInt(discr: chase_repl(repl: repl.as_slice(), v_in: d), cases_start: cs, cases_count: cc, def_edge: de);
+                }
+                default: {}
+            }
+            bi++;
+        }
+        return .Ok(());
+    }
+
+    function push_edge_args(self: *const Self, irf: *ir.IrFunc, alloc: mem.Allocator, eid: UInt32): result.Result<(UInt32, tmz_front.ast.IdxRange), mem.AllocError> {
+        const e = &self.edges.as_slice()[USize(value: eid)];
+        const ar = irf.push_args(alloc: alloc, vals: e.args.as_slice())?;
+        return .Ok((e.dst_bb, ar));
+    }
+
+    package function finalize(self: *Self, irf: *ir.IrFunc, alloc: mem.Allocator): result.Result<Void, mem.AllocError> {
+        self.ensure_blocks(alloc: alloc, total_blocks: irf.blocks.len())?;
+        var b = 0usize;
+        for (b < irf.blocks.len()) {
+            if (!self.sealed.as_slice()[b]) {
+                self.seal_block(irf: irf, alloc: alloc, bb: UInt32.truncate(value: b))?;
+            }
+            b++;
+        }
+        self.prune_all_trivial_phis(irf: irf, alloc: alloc)?;
+
+        b = 0usize;
+        for (b < irf.blocks.len()) {
+            const pterm = self.pending_terms.as_slice()[b];
+            const final_term: ir.IrTerm = switch (pterm) {
+                case .Unreachable: .Unreachable
+                case .Ret(v1: v1, v2: v2): .Ret(val: v1, val2: v2)
+                case .Jmp(edge_id: eid): {
+                    const (dst, ar) = self.push_edge_args(irf: irf, alloc: alloc, eid: eid)?;
+                    ir.IrTerm.Jmp(target: dst, args: ar)
+                }
+                case .Br(cond: c, then_edge: te, else_edge: ee): {
+                    const (tb, ta) = self.push_edge_args(irf: irf, alloc: alloc, eid: te)?;
+                    const (eb, ea) = self.push_edge_args(irf: irf, alloc: alloc, eid: ee)?;
+                    ir.IrTerm.Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea)
+                }
+                case .SwitchInt(discr: d, cases_start: cs, cases_count: cc, def_edge: de): {
+                    var sc_vec = collections.vec_empty<ir.IrSwitchCase>();
+                    defer sc_vec.deinit(alloc: alloc);
+                    var k = 0usize;
+                    for (k < USize(value: cc)) {
+                        const sce = self.switch_pool.as_slice()[USize(value: cs) + k];
+                        const (tbb, tar) = self.push_edge_args(irf: irf, alloc: alloc, eid: sce.edge_id)?;
+                        _ = sc_vec.push(alloc: alloc, value: ir.IrSwitchCase(val: sce.val, target_bb: tbb, args: tar))?;
+                        k++;
+                    }
+                    const cr = irf.push_switch_cases(alloc: alloc, items: sc_vec.as_slice())?;
+                    const (dbb, dar) = self.push_edge_args(irf: irf, alloc: alloc, eid: de)?;
+                    ir.IrTerm.SwitchInt(discr: d, cases: cr, default_bb: dbb, default_args: dar)
+                }
+            };
+            irf.blocks.as_mut_slice()[b].term = final_term;
+            b++;
+        }
+        return .Ok(());
+    }
+}

@@ -1,0 +1,623 @@
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_middle.ir;
+import tmz_middle.ir_cfg_adce;
+import tmz_middle.ir_opt;
+
+function same_or_word_ty(a: ir.IrTy, b: ir.IrTy): Bool {
+    if (a.eq(other: b)) { return true; }
+    return ((a is .I64) && (b is .Ptr)) || ((a is .Ptr) && (b is .I64));
+}
+
+function has_mem_params(f: *const ir.IrFunc): Bool {
+    var i = 0usize;
+    for (i < f.param_mem_sizes.len()) {
+        if (f.param_mem_sizes.as_slice()[i] > 0u32) { return true; }
+        i++;
+    }
+    return false;
+}
+
+function val_is_derived_from_stack_addr(f: *const ir.IrFunc, v_in: UInt32): Bool {
+    var cur = ir_opt.resolve_copy(f: f, v: v_in);
+    var d = 0usize;
+    for (cur != ir.NO_VAL && USize(value: cur) < f.insts.len() && d < 12usize) {
+        switch (f.insts.as_slice()[USize(value: cur)].op) {
+            case .StackAddr(_, _), .ByVal(_, _): { return true; }
+            case .Add(a: a, b: b): {
+                const ra = ir_opt.resolve_copy(f: f, v: a);
+                if (val_is_direct_stack_addr(f: f, v: b) || (ra != ir.NO_VAL && (f.insts.as_slice()[USize(value: ra)].op is .ConstInt(_)))) {
+                    cur = ir_opt.resolve_copy(f: f, v: b);
+                } else {
+                    cur = ra;
+                }
+                d++;
+            }
+            case .Sub(a: a, b: _), .BitCast(a: a), .Copy(val: a): {
+                cur = ir_opt.resolve_copy(f: f, v: a);
+                d++;
+            }
+            default: { return false; }
+        }
+    }
+    return false;
+}
+
+function val_is_direct_stack_addr(f: *const ir.IrFunc, v: UInt32): Bool {
+    const rv = ir_opt.resolve_copy(f: f, v: v);
+    if (rv == ir.NO_VAL || USize(value: rv) >= f.insts.len()) { return false; }
+    return f.insts.as_slice()[USize(value: rv)].op is .StackAddr(_, _);
+}
+
+function inst_leaks_stack_addr(f: *const ir.IrFunc, op: ir.IrOp): Bool {
+    switch (op) {
+        case .Store(addr: _, val: v, val_ty: _, is_volatile: _),
+             .AtomicStore(addr: _, val: v, order: _),
+             .AtomicRmw(rmw_op: _, addr: _, val: v, order: _),
+             .AggInsert(agg: _, val: v, offset: _): {
+            return val_is_derived_from_stack_addr(f: f, v_in: v);
+        }
+        case .AtomicCmpXchg(addr: _, expected: e, desired: d, order: _),
+             .Select(cond: _, tval: e, fval: d): {
+            return val_is_derived_from_stack_addr(f: f, v_in: e) || val_is_derived_from_stack_addr(f: f, v_in: d);
+        }
+        case .Call(callee_sym: _, args: ar), .Syscall(args: ar): {
+            return call_args_leak_stack_addr(f: f, ar: ar);
+        }
+        case .IndirectCall(callee_ptr: cp, args: ar): {
+            return val_is_derived_from_stack_addr(f: f, v_in: cp) || call_args_leak_stack_addr(f: f, ar: ar);
+        }
+        default: { return false; }
+    }
+}
+
+function term_leaks_stack_addr(f: *const ir.IrFunc, term: ir.IrTerm): Bool {
+    switch (term) {
+        case .Jmp(target: _, args: ar), .TailCall(callee_sym: _, args: ar): {
+            return call_args_leak_stack_addr(f: f, ar: ar);
+        }
+        case .IndirectTailCall(callee_ptr: cp, args: ar): {
+            return val_is_derived_from_stack_addr(f: f, v_in: cp) || call_args_leak_stack_addr(f: f, ar: ar);
+        }
+        case .Br(cond: _, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+            return call_args_leak_stack_addr(f: f, ar: ta) || call_args_leak_stack_addr(f: f, ar: ea);
+        }
+        case .SwitchInt(discr: _, cases: cr, default_bb: _, default_args: da): {
+            if (call_args_leak_stack_addr(f: f, ar: da)) { return true; }
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                if (call_args_leak_stack_addr(f: f, ar: f.switch_cases.as_slice()[USize(value: cr.start) + ci].args)) { return true; }
+                ci++;
+            }
+            return false;
+        }
+        case .Ret(val: v1, val2: v2): {
+            return val_is_derived_from_stack_addr(f: f, v_in: v1) || val_is_derived_from_stack_addr(f: f, v_in: v2);
+        }
+        case .Unreachable: { return false; }
+    }
+}
+
+function func_leaks_stack_addr_to_memory_or_call(f: *const ir.IrFunc, ignore_call_vid: UInt32): Bool {
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const blk = &f.blocks.as_slice()[bi];
+        for (const vid in blk.insts.as_slice()) {
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (!inst.dead && vid != ignore_call_vid && inst_leaks_stack_addr(f: f, op: inst.op)) {
+                return true;
+            }
+        }
+        if (term_leaks_stack_addr(f: f, term: blk.term)) {
+            return true;
+        }
+        bi++;
+    }
+    return false;
+}
+
+function call_args_leak_stack_addr(f: *const ir.IrFunc, ar: tmz_front.ast.IdxRange): Bool {
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        if (val_is_derived_from_stack_addr(f: f, v_in: f.arg_pool.as_slice()[USize(value: ar.start) + k])) {
+            return true;
+        }
+        k++;
+    }
+    return false;
+}
+
+function compute_live_use_counts(alloc: mem.Allocator, f: *const ir.IrFunc, counts: *collections.Vec<USize>): result.Result<Void, mem.AllocError> {
+    const ni = f.insts.len();
+    counts.clear();
+    _ = counts.resize(alloc: alloc, new_len: ni, fill: 0usize)?;
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        const blk = &f.blocks.as_slice()[bi];
+        for (const vid in blk.insts.as_slice()) {
+            const inst = f.insts.as_slice()[USize(value: vid)];
+            if (!inst.dead) {
+                const u = ir.op_uses(op: inst.op);
+                var i = 0usize;
+                for (i < USize(value: u.count)) {
+                    if (u.vals[i] != ir.NO_VAL && USize(value: u.vals[i]) < ni) { counts.as_mut_slice()[USize(value: u.vals[i])] += 1usize; }
+                    i++;
+                }
+                if (u.has_arg_range) { bump_range_uses(f: f, ar: u.arg_range, counts: counts); }
+            }
+        }
+        bump_term_uses(f: f, term: blk.term, counts: counts);
+        bi++;
+    }
+    return .Ok(());
+}
+
+function bump_range_uses(f: *const ir.IrFunc, ar: tmz_front.ast.IdxRange, counts: *collections.Vec<USize>) {
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        const av = f.arg_pool.as_slice()[USize(value: ar.start) + k];
+        if (av != ir.NO_VAL && USize(value: av) < counts.len()) { counts.as_mut_slice()[USize(value: av)] += 1usize; }
+        k++;
+    }
+}
+
+function bump_term_uses(f: *const ir.IrFunc, term: ir.IrTerm, counts: *collections.Vec<USize>) {
+    const ni = counts.len();
+    switch (term) {
+        case .Jmp(target: _, args: ar), .TailCall(callee_sym: _, args: ar): { bump_range_uses(f: f, ar: ar, counts: counts); }
+        case .IndirectTailCall(callee_ptr: cp, args: ar): {
+            if (cp != ir.NO_VAL && USize(value: cp) < ni) { counts.as_mut_slice()[USize(value: cp)] += 1usize; }
+            bump_range_uses(f: f, ar: ar, counts: counts);
+        }
+        case .Br(cond: c, then_bb: _, then_args: ta, else_bb: _, else_args: ea): {
+            if (c != ir.NO_VAL && USize(value: c) < ni) { counts.as_mut_slice()[USize(value: c)] += 1usize; }
+            bump_range_uses(f: f, ar: ta, counts: counts);
+            bump_range_uses(f: f, ar: ea, counts: counts);
+        }
+        case .SwitchInt(discr: d, cases: cr, default_bb: _, default_args: da): {
+            if (d != ir.NO_VAL && USize(value: d) < ni) { counts.as_mut_slice()[USize(value: d)] += 1usize; }
+            bump_range_uses(f: f, ar: da, counts: counts);
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                bump_range_uses(f: f, ar: f.switch_cases.as_slice()[USize(value: cr.start) + ci].args, counts: counts);
+                ci++;
+            }
+        }
+        case .Ret(val: v1, val2: v2): {
+            if (v1 != ir.NO_VAL && USize(value: v1) < ni) { counts.as_mut_slice()[USize(value: v1)] += 1usize; }
+            if (v2 != ir.NO_VAL && USize(value: v2) < ni) { counts.as_mut_slice()[USize(value: v2)] += 1usize; }
+        }
+        case .Unreachable: {}
+    }
+}
+
+function scan_last_noncopy_inst_before_ret(f: *const ir.IrFunc, insts: []const UInt32, use_counts: []const USize): UInt32 {
+    var idx = len(value: insts);
+    for (idx > 0usize) {
+        idx--;
+        const vid = insts[idx];
+        const inst = f.insts.as_slice()[USize(value: vid)];
+        if (inst.dead || (inst.op is .SlotDead(_)) || (inst.op is .Nop)) { continue; }
+        if (inst.op is .Copy(_)) {
+            if (use_counts[USize(value: vid)] != 1usize) { return ir.NO_VAL; }
+            continue;
+        }
+        return vid;
+    }
+    return ir.NO_VAL;
+}
+
+function find_self_tail_call_in_block(
+    f: *const ir.IrFunc,
+    bi: USize,
+    self_sym: UInt32,
+    use_counts: []const USize,
+): option.Option<(UInt32, tmz_front.ast.IdxRange)> {
+    const blk = &f.blocks.as_slice()[bi];
+    var rv1 = ir.NO_VAL;
+    if let .Ret(val: v1, val2: v2) = blk.term {
+        if (v2 != ir.NO_VAL) { return .None; }
+        rv1 = v1;
+    } else {
+        return .None;
+    }
+
+    const vid = scan_last_noncopy_inst_before_ret(f: f, insts: blk.insts.as_slice(), use_counts: use_counts);
+    if (vid == ir.NO_VAL) { return .None; }
+    if let .Call(callee_sym: cs, args: ar) = f.insts.as_slice()[USize(value: vid)].op {
+        if (cs != self_sym || USize(value: ar.count) != f.param_tys.len()) { return .None; }
+        const ret_ok = if (f.ret_ty is .Void) {
+            rv1 == ir.NO_VAL && use_counts[USize(value: vid)] == 0usize
+        } else {
+            rv1 != ir.NO_VAL && ir_opt.resolve_copy(f: f, v: rv1) == vid && use_counts[USize(value: vid)] == 1usize
+        };
+        if (!ret_ok || call_args_leak_stack_addr(f: f, ar: ar) || func_leaks_stack_addr_to_memory_or_call(f: f, ignore_call_vid: vid)) {
+            return .None;
+        }
+        return .Some((vid, ar));
+    }
+    return .None;
+}
+
+function shift_term_targets_plus_one(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    term: ir.IrTerm,
+    loop_param_ar: tmz_front.ast.IdxRange,
+): result.Result<ir.IrTerm, mem.AllocError> {
+    _ = alloc;
+    switch (term) {
+        case .Jmp(target: t, args: ar): {
+            const nar = if (t == 0u32 && ar.count == 0u32) { loop_param_ar } else { ar };
+            return .Ok(.Jmp(target: t + 1u32, args: nar));
+        }
+        case .Br(cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+            const nta = if (tb == 0u32 && ta.count == 0u32) { loop_param_ar } else { ta };
+            const nea = if (eb == 0u32 && ea.count == 0u32) { loop_param_ar } else { ea };
+            return .Ok(.Br(cond: c, then_bb: tb + 1u32, then_args: nta, else_bb: eb + 1u32, else_args: nea));
+        }
+        case .SwitchInt(discr: d, cases: cr, default_bb: db, default_args: da): {
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                const idx = USize(value: cr.start) + ci;
+                const ot = f.switch_cases.as_slice()[idx].target_bb;
+                if (ot == 0u32 && f.switch_cases.as_slice()[idx].args.count == 0u32) {
+                    f.switch_cases.as_mut_slice()[idx].args = loop_param_ar;
+                }
+                f.switch_cases.as_mut_slice()[idx].target_bb = ot + 1u32;
+                ci++;
+            }
+            const nda = if (db == 0u32 && da.count == 0u32) { loop_param_ar } else { da };
+            return .Ok(.SwitchInt(discr: d, cases: cr, default_bb: db + 1u32, default_args: nda));
+        }
+        default: { return .Ok(term); }
+    }
+}
+
+function kill_tail_call_and_trailing_copies(f: *ir.IrFunc, bb: USize, call_vid: UInt32) {
+    var after = false;
+    for (const vid in f.blocks.as_slice()[bb].insts.as_slice()) {
+        if (vid == call_vid) {
+            f.insts.as_mut_slice()[USize(value: vid)].dead = true;
+            after = true;
+        } else if (after && (f.insts.as_slice()[USize(value: vid)].op is .Copy(_))) {
+            f.insts.as_mut_slice()[USize(value: vid)].dead = true;
+        }
+    }
+}
+
+function prepend_new_entry_and_shift_blocks(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<Void, mem.AllocError> {
+    const old_nb = f.blocks.len();
+    var new_blocks = collections.vec_empty<ir.IrBlock>();
+    errdefer new_blocks.deinit(alloc: alloc);
+    _ = new_blocks.push(alloc: alloc, value: ir.IrBlock.init(id: 0u32))?;
+    var bi = 0usize;
+    for (bi < old_nb) {
+        var b = f.blocks.as_slice()[bi];
+        b.id = UInt32.truncate(value: bi + 1usize);
+        for (const pv in b.params.as_slice()) {
+            if let .BlockParam(block_id: _, param_idx: pidx) = f.insts.as_slice()[USize(value: pv)].op {
+                f.insts.as_mut_slice()[USize(value: pv)].op = .BlockParam(block_id: b.id, param_idx: pidx);
+            }
+        }
+        _ = new_blocks.push(alloc: alloc, value: b)?;
+        bi++;
+    }
+    f.blocks.deinit(alloc: alloc);
+    f.blocks = new_blocks;
+    return .Ok(());
+}
+
+function wire_tco_entry_and_loop_params(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<tmz_front.ast.IdxRange, mem.AllocError> {
+    var entry_fps = collections.vec_empty<UInt32>();
+    defer entry_fps.deinit(alloc: alloc);
+    var loop_bps = collections.vec_empty<UInt32>();
+    defer loop_bps.deinit(alloc: alloc);
+    var pi = 0usize;
+    for (pi < f.param_tys.len()) {
+        const pty = f.param_tys.as_slice()[pi];
+        const fp = f.emit(alloc: alloc, bb: 0u32, ty: pty, op: .FuncParam(param_idx: UInt32.truncate(value: pi)))?;
+        const bp = f.add_block_param(alloc: alloc, bb: 1u32, ty: pty)?;
+        _ = entry_fps.push(alloc: alloc, value: fp)?;
+        _ = loop_bps.push(alloc: alloc, value: bp)?;
+        pi++;
+    }
+    for (const iv in f.blocks.as_slice()[1usize].insts.as_slice()) {
+        if (!f.insts.as_slice()[USize(value: iv)].dead) {
+            if let .FuncParam(param_idx: pidx) = f.insts.as_slice()[USize(value: iv)].op {
+                if (USize(value: pidx) < loop_bps.len()) {
+                    f.insts.as_mut_slice()[USize(value: iv)].op = .Copy(val: loop_bps.as_slice()[USize(value: pidx)]);
+                }
+            }
+        }
+    }
+    const entry_ar = if (entry_fps.len() == 0usize) { tmz_front.ast.IdxRange.empty() } else { f.push_args(alloc: alloc, vals: entry_fps.as_slice())? };
+    const loop_bp_ar = if (loop_bps.len() == 0usize) { tmz_front.ast.IdxRange.empty() } else { f.push_args(alloc: alloc, vals: loop_bps.as_slice())? };
+    f.blocks.as_mut_slice()[0usize].term = .Jmp(target: 1u32, args: entry_ar);
+    return .Ok(loop_bp_ar);
+}
+
+public function pass_self_tco_func(
+    alloc: mem.Allocator,
+    f: *ir.IrFunc,
+    self_sym: UInt32,
+): result.Result<USize, mem.AllocError> {
+    if (f.is_extern || f.blocks.len() == 0usize || f.has_sret || !(f.ret_ty2 is .Void) || has_mem_params(f: f)) {
+        return .Ok(0usize);
+    }
+    _ = ir_cfg_adce.fold_jmp_to_trivial_ret(alloc: alloc, f: f)?;
+    var use_counts = collections.vec_empty<USize>();
+    defer use_counts.deinit(alloc: alloc);
+    compute_live_use_counts(alloc: alloc, f: f, counts: &use_counts)?;
+
+    var tail_bbs = collections.vec_empty<USize>();
+    defer tail_bbs.deinit(alloc: alloc);
+    var tail_vids = collections.vec_empty<UInt32>();
+    defer tail_vids.deinit(alloc: alloc);
+    var tail_ars = collections.vec_empty<tmz_front.ast.IdxRange>();
+    defer tail_ars.deinit(alloc: alloc);
+
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        if let .Some((cvid, car)) = find_self_tail_call_in_block(f: f, bi: bi, self_sym: self_sym, use_counts: use_counts.as_slice()) {
+            _ = tail_bbs.push(alloc: alloc, value: bi)?;
+            _ = tail_vids.push(alloc: alloc, value: cvid)?;
+            _ = tail_ars.push(alloc: alloc, value: car)?;
+        }
+        bi++;
+    }
+    if (tail_bbs.len() == 0usize) { return .Ok(0usize); }
+
+    const old_nb = f.blocks.len();
+    prepend_new_entry_and_shift_blocks(alloc: alloc, f: f)?;
+    const loop_bp_ar = wire_tco_entry_and_loop_params(alloc: alloc, f: f)?;
+
+    bi = 1usize;
+    for (bi <= old_nb) {
+        f.blocks.as_mut_slice()[bi].term = shift_term_targets_plus_one(alloc: alloc, f: f, term: f.blocks.as_slice()[bi].term, loop_param_ar: loop_bp_ar)?;
+        bi++;
+    }
+
+    var ti = 0usize;
+    for (ti < tail_bbs.len()) {
+        const sbb = tail_bbs.as_slice()[ti] + 1usize;
+        kill_tail_call_and_trailing_copies(f: f, bb: sbb, call_vid: tail_vids.as_slice()[ti]);
+        f.blocks.as_mut_slice()[sbb].term = .Jmp(target: 1u32, args: tail_ars.as_slice()[ti]);
+        ti++;
+    }
+    return .Ok(tail_bbs.len());
+}
+
+public function pass_self_tco(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+): result.Result<USize, mem.AllocError> {
+    if (!has_interner) { return .Ok(0usize); }
+    var total = 0usize;
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        if let .Some(sid) = interner.lookup(s: ir_mod.funcs.as_slice()[fi].link_name.as_bytes()) {
+            const f_mut: *ir.IrFunc = &ir_mod.funcs.as_mut_slice()[fi];
+            total += pass_self_tco_func(alloc: alloc, f: f_mut, self_sym: sid)?;
+        }
+        fi++;
+    }
+    return .Ok(total);
+}
+
+function args_fit_sysv_registers(f: *const ir.IrFunc, ar: tmz_front.ast.IdxRange): Bool {
+    var gpr = 0usize;
+    var xmm = 0usize;
+    var k = 0usize;
+    for (k < USize(value: ar.count)) {
+        const av = f.arg_pool.as_slice()[USize(value: ar.start) + k];
+        const inst = f.insts.as_slice()[USize(value: av)];
+        if (inst.op is .ByVal(_, _)) { return false; }
+        if ((inst.ty is .Aggregate(_, _, _)) || (inst.ty is .V128) || (inst.ty is .Void)) { return false; }
+        if (inst.ty.is_float()) {
+            xmm++;
+        } else {
+            gpr++;
+        }
+        k++;
+    }
+    return gpr <= 6usize && xmm <= 8usize;
+}
+
+function find_callee_func(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    csym: UInt32,
+): option.Option<*const ir.IrFunc^{ir_mod}> {
+    if (!has_interner) { return .None; }
+    const sname = interner.get(id: csym);
+    if (len(value: sname) == 0usize) { return .None; }
+    const fs = ir_mod.funcs.as_slice();
+    var i = 0usize;
+    for (i < len(value: fs)) {
+        if (fs[i].link_name.as_bytes() == sname) { return .Some(&fs[i]); }
+        i++;
+    }
+    return .None;
+}
+
+function direct_callee_tail_abi_ok(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    caller: *const ir.IrFunc,
+    csym: UInt32,
+    ar: tmz_front.ast.IdxRange,
+): Bool {
+    if let .Some(callee) = find_callee_func(ir_mod: ir_mod, interner: interner, has_interner: has_interner, csym: csym) {
+        if (callee.has_sret || has_mem_params(f: callee)) { return false; }
+        if (!same_or_word_ty(a: callee.ret_ty, b: caller.ret_ty) || !same_or_word_ty(a: callee.ret_ty2, b: caller.ret_ty2)) {
+            return false;
+        }
+        if (callee.is_extern && callee.param_tys.len() == 0usize) { return true; }
+        return USize(value: ar.count) == callee.param_tys.len();
+    }
+    return true;
+}
+
+function match_tail_extract_ret2(
+    f: *const ir.IrFunc,
+    vid: UInt32,
+    inst: ir.IrInst,
+    rv2: UInt32,
+    use_counts: []const USize,
+): UInt32 {
+    if let .ExtractRet2(call_val: cv) = inst.op {
+        const ok2 = rv2 != ir.NO_VAL && ir_opt.resolve_copy(f: f, v: rv2) == vid
+            && use_counts[USize(value: vid)] == 1usize && same_or_word_ty(a: inst.ty, b: f.ret_ty2);
+        if (ok2) { return cv; }
+    }
+    return ir.NO_VAL;
+}
+
+function locate_sibling_tail_call_pair(
+    f: *const ir.IrFunc,
+    insts: []const UInt32,
+    rv2: UInt32,
+    use_counts: []const USize,
+): (UInt32, UInt32) {
+    var ext_vid = ir.NO_VAL;
+    var call_vid = ir.NO_VAL;
+    var idx = len(value: insts);
+    for (idx > 0usize) {
+        idx--;
+        const vid = insts[idx];
+        const inst = f.insts.as_slice()[USize(value: vid)];
+        if (inst.dead || (inst.op is .SlotDead(_)) || (inst.op is .Nop)) { continue; }
+        if (inst.op is .Copy(_)) {
+            if (use_counts[USize(value: vid)] != 1usize) { return (ir.NO_VAL, ir.NO_VAL); }
+            continue;
+        }
+        if (ext_vid == ir.NO_VAL && !(f.ret_ty2 is .Void)) {
+            call_vid = match_tail_extract_ret2(f: f, vid: vid, inst: inst, rv2: rv2, use_counts: use_counts);
+            if (call_vid == ir.NO_VAL) { return (ir.NO_VAL, ir.NO_VAL); }
+            ext_vid = vid;
+            continue;
+        }
+        if ((inst.op is .Call(_, _)) || (inst.op is .IndirectCall(_, _))) {
+            if (!(f.ret_ty2 is .Void) && vid != call_vid) { return (ir.NO_VAL, ir.NO_VAL); }
+            return (vid, ext_vid);
+        }
+        return (ir.NO_VAL, ir.NO_VAL);
+    }
+    return (ir.NO_VAL, ir.NO_VAL);
+}
+
+function commit_sibling_tail_term(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+    bi: USize,
+    call_vid: UInt32,
+    ext_vid: UInt32,
+): Bool {
+    switch (f.insts.as_slice()[USize(value: call_vid)].op) {
+        case .Call(callee_sym: cs, args: ar): {
+            if (!args_fit_sysv_registers(f: f, ar: ar) || call_args_leak_stack_addr(f: f, ar: ar)) { return false; }
+            if (!direct_callee_tail_abi_ok(ir_mod: ir_mod, interner: interner, has_interner: has_interner, caller: f, csym: cs, ar: ar)) { return false; }
+            kill_tail_call_and_trailing_copies(f: f, bb: bi, call_vid: call_vid);
+            if (ext_vid != ir.NO_VAL) { f.insts.as_mut_slice()[USize(value: ext_vid)].dead = true; }
+            f.blocks.as_mut_slice()[bi].term = .TailCall(callee_sym: cs, args: ar);
+            return true;
+        }
+        case .IndirectCall(callee_ptr: cp, args: ar): {
+            if (!args_fit_sysv_registers(f: f, ar: ar) || call_args_leak_stack_addr(f: f, ar: ar) || val_is_derived_from_stack_addr(f: f, v_in: cp)) {
+                return false;
+            }
+            kill_tail_call_and_trailing_copies(f: f, bb: bi, call_vid: call_vid);
+            if (ext_vid != ir.NO_VAL) { f.insts.as_mut_slice()[USize(value: ext_vid)].dead = true; }
+            f.blocks.as_mut_slice()[bi].term = .IndirectTailCall(callee_ptr: cp, args: ar);
+            return true;
+        }
+        default: { return false; }
+    }
+}
+
+function try_promote_block_sibling_tail_call(
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+    bi: USize,
+    use_counts: []const USize,
+): Bool {
+    const blk = &f.blocks.as_slice()[bi];
+    var rv1 = ir.NO_VAL;
+    var rv2 = ir.NO_VAL;
+    if let .Ret(val: v1, val2: v2) = blk.term {
+        rv1 = v1;
+        rv2 = v2;
+    } else {
+        return false;
+    }
+
+    const (call_vid, ext_vid) = locate_sibling_tail_call_pair(f: f, insts: blk.insts.as_slice(), rv2: rv2, use_counts: use_counts);
+    if (call_vid == ir.NO_VAL) { return false; }
+
+    const cinst = f.insts.as_slice()[USize(value: call_vid)];
+    const expected_call_uses: USize = if (f.ret_ty is .Void) { 0usize } else if (f.ret_ty2 is .Void) { 1usize } else { 2usize };
+    const ret1_ok = if (f.ret_ty is .Void) {
+        (cinst.ty is .Void) && rv1 == ir.NO_VAL
+    } else {
+        rv1 != ir.NO_VAL && ir_opt.resolve_copy(f: f, v: rv1) == call_vid && same_or_word_ty(a: cinst.ty, b: f.ret_ty)
+    };
+    if (!ret1_ok || use_counts[USize(value: call_vid)] != expected_call_uses || func_leaks_stack_addr_to_memory_or_call(f: f, ignore_call_vid: call_vid)) {
+        return false;
+    }
+    return commit_sibling_tail_term(ir_mod: ir_mod, interner: interner, has_interner: has_interner, f: f, bi: bi, call_vid: call_vid, ext_vid: ext_vid);
+}
+
+public function pass_sibling_tco_func(
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+    f: *ir.IrFunc,
+): result.Result<USize, mem.AllocError> {
+    if (f.is_extern || f.blocks.len() == 0usize || f.has_sret || (f.ret_ty is .Aggregate(_, _, _)) || (f.ret_ty is .V128)) {
+        return .Ok(0usize);
+    }
+    _ = ir_cfg_adce.fold_jmp_to_trivial_ret(alloc: alloc, f: f)?;
+    var use_counts = collections.vec_empty<USize>();
+    defer use_counts.deinit(alloc: alloc);
+    compute_live_use_counts(alloc: alloc, f: f, counts: &use_counts)?;
+
+    var promoted = 0usize;
+    var bi = 0usize;
+    for (bi < f.blocks.len()) {
+        if (try_promote_block_sibling_tail_call(ir_mod: ir_mod, interner: interner, has_interner: has_interner, f: f, bi: bi, use_counts: use_counts.as_slice())) {
+            promoted++;
+        }
+        bi++;
+    }
+    return .Ok(promoted);
+}
+
+public function pass_sibling_tco(
+    alloc: mem.Allocator,
+    ir_mod: *ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    has_interner: Bool,
+): result.Result<USize, mem.AllocError> {
+    var total = 0usize;
+    var fi = 0usize;
+    for (fi < ir_mod.funcs.len()) {
+        const f_mut: *ir.IrFunc = &ir_mod.funcs.as_mut_slice()[fi];
+        total += pass_sibling_tco_func(alloc: alloc, ir_mod: ir_mod, interner: interner, has_interner: has_interner, f: f_mut)?;
+        fi++;
+    }
+    return .Ok(total);
+}

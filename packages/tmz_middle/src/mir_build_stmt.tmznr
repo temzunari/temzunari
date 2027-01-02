@@ -1,0 +1,977 @@
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_front;
+import tmz_middle.mir;
+import tmz_middle.mir_build;
+import tmz_middle.mir_build_dest;
+import tmz_middle.mir_build_pat;
+import tmz_sema;
+
+package function compound_to_binop(op: tmz_front.ast.AssignOp): tmz_front.ast.BinaryOp {
+    return switch (op) {
+        case .AddAssign: .Add
+        case .SubAssign: .Sub
+        case .MulAssign: .Mul
+        case .DivAssign: .Div
+        case .RemAssign: .Rem
+        case .ShlAssign: .Shl
+        case .ShrAssign: .Shr
+        case .BitAndAssign: .BitAnd
+        case .BitOrAssign: .BitOr
+        case .BitXorAssign: .BitXor
+        default: .Add
+    };
+}
+
+function collect_filtered_defer_chain(
+    b: *const mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    start_defer: UInt32,
+    stop_defer: UInt32,
+    is_err_exit: Bool,
+    chain_out: *collections.Vec<UInt32>,
+): result.Result<Void, mem.AllocError> {
+    var cur = start_defer;
+    var guard = 0usize;
+    for (cur != stop_defer && cur != mir_build.NO_DEFER && USize(value: cur) < b.defer_nodes.len() && guard < 4096usize) {
+        const nd = &b.defer_nodes.as_slice()[USize(value: cur)];
+        if (!nd.is_err || is_err_exit) {
+            _ = chain_out.push(alloc: alloc, value: cur)?;
+        }
+        cur = nd.parent_defer;
+        guard++;
+    }
+    return .Ok(());
+}
+
+function materialize_defer_node(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    did: UInt32,
+): result.Result<Void, mem.AllocError> {
+    if (b.defer_nodes.as_slice()[USize(value: did)].built) { return .Ok(()); }
+    const entry_bb = b.fn_out.add_block(alloc: alloc)?;
+    const stmt_idx = b.defer_nodes.as_slice()[USize(value: did)].stmt_idx;
+    if let .Some(np) = b.defer_nodes.get_mut_ptr(index: USize(value: did)) {
+        np.built = true;
+        np.entry_bb = entry_bb;
+        np.exit_bb = entry_bb;
+    }
+
+    var saved_syms = collections.vec_empty<mir_build.ScopeUndo>();
+    defer saved_syms.deinit(alloc: alloc);
+    b.capture_sym_snapshot(alloc: alloc, out: &saved_syms)?;
+
+    b.sym_to_local.clear();
+    const snap_len = b.defer_nodes.as_slice()[USize(value: did)].scope_snap.len();
+    var si = 0usize;
+    for (si < snap_len) {
+        const su = b.defer_nodes.as_slice()[USize(value: did)].scope_snap.as_slice()[si];
+        _ = b.sym_to_local.insert(alloc: alloc, key: su.name, value: su.prev_local)?;
+        si++;
+    }
+
+    const prev_bb = b.cur_bb;
+    const prev_defer = b.active_defer;
+    const smark = b.scope_undo.len();
+    const lmark = b.scope_locals.len();
+    const tmark = b.temp_locals.len();
+
+    b.cur_bb = entry_bb;
+    b.active_defer = mir_build.NO_DEFER;
+    lower_stmt(b: b, alloc: alloc, stmt_idx: stmt_idx)?;
+
+    if (!b.cur_is_terminated()) {
+        const span = b.prog.modules.as_slice()[USize(value: b.mod_id)].ast.stmts.as_slice()[USize(value: stmt_idx)].span;
+        b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+        if (b.active_defer != mir_build.NO_DEFER) {
+            const cont_bb = b.fn_out.add_block(alloc: alloc)?;
+            unwind_defers_and_goto(
+                b: b, alloc: alloc, stop_defer: mir_build.NO_DEFER, target_local_mark: lmark,
+                is_err_exit: false, final_bb: cont_bb, span: span,
+            )?;
+            b.cur_bb = cont_bb;
+        } else {
+            b.emit_storage_dead_range(alloc: alloc, from: lmark, to: b.scope_locals.len(), span: span)?;
+        }
+    }
+
+    const exit_bb = b.cur_bb;
+    const term_done = b.cur_is_terminated();
+    if let .Some(np2) = b.defer_nodes.get_mut_ptr(index: USize(value: did)) {
+        np2.exit_bb = exit_bb;
+        np2.body_terminated = term_done;
+    }
+
+    b.scope_undo.truncate(new_len: smark);
+    b.scope_locals.truncate(new_len: lmark);
+    b.temp_locals.truncate(new_len: tmark);
+    b.sym_to_local.clear();
+    var ri = 0usize;
+    for (ri < saved_syms.len()) {
+        const sv = saved_syms.as_slice()[ri];
+        _ = b.sym_to_local.insert(alloc: alloc, key: sv.name, value: sv.prev_local)?;
+        ri++;
+    }
+    b.active_defer = prev_defer;
+    b.cur_bb = prev_bb;
+    return .Ok(());
+}
+
+function find_or_register_defer_route(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    chain: []const UInt32,
+    stop_defer: UInt32,
+    target_local_mark: USize,
+    is_err_exit: Bool,
+    final_actual_bb: UInt32,
+): result.Result<UInt32, mem.AllocError> {
+    const first_d = chain[0usize];
+    var ri = 0usize;
+    for (ri < b.route_sigs.len()) {
+        const rs = b.route_sigs.as_slice()[ri];
+        if (rs.first_defer == first_d && rs.stop_defer == stop_defer && rs.is_err == is_err_exit && rs.final_bb == final_actual_bb && rs.target_local_mark == target_local_mark) {
+            return .Ok(rs.route_id);
+        }
+        ri++;
+    }
+    const route_id = UInt32.truncate(value: b.route_sigs.len() + 1usize);
+    _ = b.route_sigs.push(alloc: alloc, value: mir_build.RouteSig(
+        first_defer: first_d, stop_defer: stop_defer, is_err: is_err_exit,
+        final_bb: final_actual_bb, target_local_mark: target_local_mark, route_id: route_id,
+    ))?;
+
+    var k = 0usize;
+    for (k < len(value: chain)) {
+        const cur_d = chain[k];
+        const cur_mark = b.defer_nodes.as_slice()[USize(value: cur_d)].local_mark;
+        const raw_next_mark = if (k + 1usize < len(value: chain)) {
+            b.defer_nodes.as_slice()[USize(value: chain[k + 1usize])].local_mark
+        } else {
+            target_local_mark
+        };
+        const dead_lo = if (raw_next_mark <= cur_mark) { raw_next_mark } else { cur_mark };
+        const next_bb = if (k + 1usize < len(value: chain)) {
+            b.defer_nodes.as_slice()[USize(value: chain[k + 1usize])].entry_bb
+        } else {
+            final_actual_bb
+        };
+        if let .Some(np) = b.defer_nodes.get_mut_ptr(index: USize(value: cur_d)) {
+            _ = np.exits.push(alloc: alloc, value: mir_build.DeferExitEdge(route_id: route_id, next_bb: next_bb, dead_lo: dead_lo))?;
+        }
+        k++;
+    }
+    return .Ok(route_id);
+}
+
+package function unwind_defers_and_goto(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    stop_defer: UInt32,
+    target_local_mark: USize,
+    is_err_exit: Bool,
+    final_bb: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    if (b.cur_is_terminated()) { return .Ok(()); }
+    var chain = collections.vec_empty<UInt32>();
+    defer chain.deinit(alloc: alloc);
+    collect_filtered_defer_chain(b: b, alloc: alloc, start_defer: b.active_defer, stop_defer: stop_defer, is_err_exit: is_err_exit, chain_out: &chain)?;
+
+    if (chain.len() == 0usize) {
+        b.emit_storage_dead_range(alloc: alloc, from: target_local_mark, to: b.scope_locals.len(), span: span)?;
+        if (final_bb == mir.NO_BB) {
+            b.terminate(term: mir.MirTerm(span: span, kind: .Return));
+        } else {
+            b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: final_bb)));
+        }
+        return .Ok(());
+    }
+
+    const first_mark = b.defer_nodes.as_slice()[USize(value: chain.as_slice()[0usize])].local_mark;
+    b.emit_storage_dead_range(alloc: alloc, from: first_mark, to: b.scope_locals.len(), span: span)?;
+
+    var ki = 0usize;
+    for (ki < chain.len()) {
+        materialize_defer_node(b: b, alloc: alloc, did: chain.as_slice()[ki])?;
+        ki++;
+    }
+
+    const final_actual_bb = if (final_bb == mir.NO_BB) {
+        b.ensure_shared_ret_bb(alloc: alloc, span: span)?
+    } else {
+        final_bb
+    };
+    const route_id = find_or_register_defer_route(
+        b: b, alloc: alloc, chain: chain.as_slice(), stop_defer: stop_defer,
+        target_local_mark: target_local_mark, is_err_exit: is_err_exit, final_actual_bb: final_actual_bb,
+    )?;
+    const rloc = b.ensure_cleanup_route_local(alloc: alloc, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: mir.MirPlace.of_local(local: rloc, ty: tmz_sema.types.TY_U32),
+        rval: .Use(op: .ConstInt(val: UInt64(value: route_id), ty: tmz_sema.types.TY_U32)),
+    )))?;
+    const first_entry = b.defer_nodes.as_slice()[USize(value: chain.as_slice()[0usize])].entry_bb;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: first_entry)));
+    return .Ok(());
+}
+
+function emit_dead_from_snapshot(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    snap: []const UInt32,
+    from: USize,
+    to: USize,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    var i = if (to <= len(value: snap)) { to } else { len(value: snap) };
+    for (i > from) {
+        i--;
+        const lid = snap[i];
+        if (lid != 0u32 && lid != mir.NO_LOCAL) {
+            b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .StorageDead(local: lid)))?;
+        }
+    }
+    return .Ok(());
+}
+
+function emit_multi_exit_defer_router(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    exit_bb: UInt32,
+    edges: []const mir_build.DeferExitEdge,
+    loc_snap: []const UInt32,
+    common_dead_lo: USize,
+    dspan: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    b.cur_bb = exit_bb;
+    emit_dead_from_snapshot(b: b, alloc: alloc, snap: loc_snap, from: common_dead_lo, to: len(value: loc_snap), span: dspan)?;
+    var sw_targets = collections.vec_empty<mir.MirSwitchTarget>();
+    defer sw_targets.deinit(alloc: alloc);
+    var last_bb = edges[len(value: edges) - 1usize].next_bb;
+    var k = 0usize;
+    for (k < len(value: edges)) {
+        const e = edges[k];
+        var tgt_bb = e.next_bb;
+        if (e.dead_lo < common_dead_lo) {
+            tgt_bb = b.fn_out.add_block(alloc: alloc)?;
+            b.cur_bb = tgt_bb;
+            emit_dead_from_snapshot(b: b, alloc: alloc, snap: loc_snap, from: e.dead_lo, to: common_dead_lo, span: dspan)?;
+            b.terminate(term: mir.MirTerm(span: dspan, kind: .Goto(target: e.next_bb)));
+        }
+        if (k + 1usize < len(value: edges)) {
+            _ = sw_targets.push(alloc: alloc, value: mir.MirSwitchTarget(val: UInt64(value: e.route_id), bb: tgt_bb))?;
+        } else {
+            last_bb = tgt_bb;
+        }
+        k++;
+    }
+    b.cur_bb = exit_bb;
+    const tr = b.fn_out.push_switch_targets(alloc: alloc, items: sw_targets.as_slice())?;
+    b.terminate(term: mir.MirTerm(span: dspan, kind: .SwitchInt(
+        discr: .Copy(place: mir.MirPlace.of_local(local: b.cleanup_route_local, ty: tmz_sema.types.TY_U32)),
+        targets: tr,
+        default_bb: last_bb,
+    )));
+    return .Ok(());
+}
+
+function finalize_one_defer_router(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    di: USize,
+): result.Result<Void, mem.AllocError> {
+    const built = b.defer_nodes.as_slice()[di].built;
+    const term_done = b.defer_nodes.as_slice()[di].body_terminated;
+    const ecnt = b.defer_nodes.as_slice()[di].exits.len();
+    if (!built || term_done || ecnt == 0usize) { return .Ok(()); }
+
+    const exit_bb = b.defer_nodes.as_slice()[di].exit_bb;
+    const dspan = b.prog.modules.as_slice()[USize(value: b.mod_id)].ast.stmts.as_slice()[USize(value: b.defer_nodes.as_slice()[di].stmt_idx)].span;
+    var edges = collections.vec_empty<mir_build.DeferExitEdge>();
+    defer edges.deinit(alloc: alloc);
+    _ = edges.extend_from_slice(alloc: alloc, slice: b.defer_nodes.as_slice()[di].exits.as_slice())?;
+    var loc_snap = collections.vec_empty<UInt32>();
+    defer loc_snap.deinit(alloc: alloc);
+    _ = loc_snap.extend_from_slice(alloc: alloc, slice: b.defer_nodes.as_slice()[di].locals_before.as_slice())?;
+
+    var all_same = true;
+    var common_dead_lo = edges.as_slice()[0usize].dead_lo;
+    var ei = 1usize;
+    for (ei < edges.len()) {
+        const e = edges.as_slice()[ei];
+        if (e.next_bb != edges.as_slice()[0usize].next_bb || e.dead_lo != edges.as_slice()[0usize].dead_lo) {
+            all_same = false;
+        }
+        if (e.dead_lo > common_dead_lo) { common_dead_lo = e.dead_lo; }
+        ei++;
+    }
+
+    if (all_same) {
+        b.cur_bb = exit_bb;
+        emit_dead_from_snapshot(b: b, alloc: alloc, snap: loc_snap.as_slice(), from: edges.as_slice()[0usize].dead_lo, to: loc_snap.len(), span: dspan)?;
+        b.terminate(term: mir.MirTerm(span: dspan, kind: .Goto(target: edges.as_slice()[0usize].next_bb)));
+        return .Ok(());
+    }
+    return emit_multi_exit_defer_router(
+        b: b, alloc: alloc, exit_bb: exit_bb, edges: edges.as_slice(),
+        loc_snap: loc_snap.as_slice(), common_dead_lo: common_dead_lo, dspan: dspan,
+    );
+}
+
+package function finalize_defer_routers(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    fn_span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const saved_bb = b.cur_bb;
+    var di = 0usize;
+    for (di < b.defer_nodes.len()) {
+        finalize_one_defer_router(b: b, alloc: alloc, di: di)?;
+        di++;
+    }
+    if (b.shared_ret_bb != mir.NO_BB) {
+        b.cur_bb = b.shared_ret_bb;
+        b.terminate(term: mir.MirTerm(span: fn_span, kind: .Return));
+    }
+    b.cur_bb = saved_bb;
+    return .Ok(());
+}
+
+function register_defer_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    is_err: Bool,
+    body_stmt: UInt32,
+): result.Result<Void, mem.AllocError> {
+    var snap = collections.vec_empty<mir_build.ScopeUndo>();
+    errdefer snap.deinit(alloc: alloc);
+    b.capture_sym_snapshot(alloc: alloc, out: &snap)?;
+
+    var locs_before = collections.vec_empty<UInt32>();
+    errdefer locs_before.deinit(alloc: alloc);
+    _ = locs_before.extend_from_slice(alloc: alloc, slice: b.scope_locals.as_slice())?;
+
+    const did = UInt32.truncate(value: b.defer_nodes.len());
+    _ = b.defer_nodes.push(alloc: alloc, value: mir_build.DeferNode(
+        stmt_idx: body_stmt,
+        is_err: is_err,
+        parent_defer: b.active_defer,
+        scope_snap: snap,
+        locals_before: locs_before,
+        local_mark: b.scope_locals.len(),
+        entry_bb: mir.NO_BB,
+        exit_bb: mir.NO_BB,
+        body_terminated: false,
+        built: false,
+        exits: collections.vec_empty<mir_build.DeferExitEdge>(),
+    ))?;
+    b.active_defer = did;
+    return .Ok(());
+}
+
+function has_active_errdefer(b: *const mir_build.FuncBuilder): Bool {
+    var cur = b.active_defer;
+    var guard = 0usize;
+    for (cur != mir_build.NO_DEFER && USize(value: cur) < b.defer_nodes.len() && guard < 4096usize) {
+        if (b.defer_nodes.as_slice()[USize(value: cur)].is_err) { return true; }
+        cur = b.defer_nodes.as_slice()[USize(value: cur)].parent_defer;
+        guard++;
+    }
+    return false;
+}
+
+function lower_local_decl(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    stmt_idx: UInt32,
+    name: UInt32,
+    pat: UInt32,
+    init_e: UInt32,
+    is_mut: Bool,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const tmark = b.temp_locals.len();
+    const raw_vty = if let .Some(sym_id) = b.prog.modules.as_slice()[USize(value: b.mod_id)].stmt_syms.get(key: stmt_idx) {
+        b.prog.symbols.as_slice()[USize(value: sym_id)].ty
+    } else if (init_e != tmz_front.ast.NO_IDX) {
+        b.prog.modules.as_slice()[USize(value: b.mod_id)].expr_types.as_slice()[USize(value: init_e)]
+    } else {
+        tmz_sema.types.TY_I64
+    };
+    const vty = b.subst_ty(alloc: alloc, ty: raw_vty)?;
+
+    if (stmt_idx == b.nrvo_stmt_idx) {
+        const ret_pl = mir.MirPlace.of_local(local: 0u32, ty: vty);
+        if (init_e != tmz_front.ast.NO_IDX) {
+            mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: init_e, dest: ret_pl)?;
+        } else {
+            b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: ret_pl, rval: .ZeroInit(ty: vty))))?;
+        }
+        if (name != tmz_core.intern.STR_EMPTY) {
+            b.bind_local_name(alloc: alloc, name: name, lid: 0u32)?;
+        }
+        b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: 0u32, span: span)?;
+        return .Ok(());
+    }
+
+    const lid = b.fn_out.add_local(alloc: alloc, local: mir.MirLocal(
+        id: 0u32, name: name, ty: vty, is_mut: is_mut, is_param: false, is_ret: false, is_addr_taken: false, span: span,
+    ))?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .StorageLive(local: lid)))?;
+    _ = b.scope_locals.push(alloc: alloc, value: lid)?;
+    const dst_pl = mir.MirPlace.of_local(local: lid, ty: vty);
+    if (init_e != tmz_front.ast.NO_IDX) {
+        mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: init_e, dest: dst_pl)?;
+    } else {
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: dst_pl, rval: .ZeroInit(ty: vty))))?;
+    }
+    if (name != tmz_core.intern.STR_EMPTY) {
+        b.bind_local_name(alloc: alloc, name: name, lid: lid)?;
+    }
+    if (pat != tmz_front.ast.NO_IDX) {
+        _ = mir_build_pat.lower_pattern_match(b: b, alloc: alloc, pat_idx: pat, scrutinee: dst_pl, span: span)?;
+    }
+    b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: lid, span: span)?;
+    return .Ok(());
+}
+
+function lower_return_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    val: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const tmark = b.temp_locals.len();
+    if (val != tmz_front.ast.NO_IDX && !mir_build_dest.is_direct_local_zero_expr(b: b, expr_idx: val)) {
+        const ret_pl = mir.MirPlace.of_local(local: 0u32, ty: b.fn_out.ret_ty);
+        mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: val, dest: ret_pl)?;
+    }
+    b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: 0u32, span: span)?;
+    if (b.cur_is_terminated()) { return .Ok(()); }
+
+    const err_tag_opt = if (has_active_errdefer(b: b)) { b.find_err_variant_tag(ty: b.fn_out.ret_ty) } else { .None };
+    if let .Some(err_tag) = err_tag_opt {
+        const dloc = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_I32, span: span)?;
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: dloc, ty: tmz_sema.types.TY_I32),
+            rval: .Discriminant(place: mir.MirPlace.of_local(local: 0u32, ty: b.fn_out.ret_ty)),
+        )))?;
+        const is_err_loc = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: is_err_loc, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: dloc, ty: tmz_sema.types.TY_I32)), rhs: .ConstInt(val: UInt64(value: err_tag), ty: tmz_sema.types.TY_I32), checked: false),
+        )))?;
+        const err_bb = b.fn_out.add_block(alloc: alloc)?;
+        const ok_bb = b.fn_out.add_block(alloc: alloc)?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Branch(
+            cond: .Copy(place: mir.MirPlace.of_local(local: is_err_loc, ty: tmz_sema.types.TY_BOOL)),
+            then_bb: err_bb, else_bb: ok_bb,
+        )));
+        b.cur_bb = err_bb;
+        unwind_defers_and_goto(b: b, alloc: alloc, stop_defer: mir_build.NO_DEFER, target_local_mark: 0usize, is_err_exit: true, final_bb: mir.NO_BB, span: span)?;
+        b.cur_bb = ok_bb;
+        return unwind_defers_and_goto(b: b, alloc: alloc, stop_defer: mir_build.NO_DEFER, target_local_mark: 0usize, is_err_exit: false, final_bb: mir.NO_BB, span: span);
+    }
+    return unwind_defers_and_goto(b: b, alloc: alloc, stop_defer: mir_build.NO_DEFER, target_local_mark: 0usize, is_err_exit: false, final_bb: mir.NO_BB, span: span);
+}
+
+function lower_if_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    pat: UInt32,
+    cond_e: UInt32,
+    then_b: UInt32,
+    else_s: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const smark = b.scope_undo.len();
+    const lmark = b.scope_locals.len();
+    const tmark = b.temp_locals.len();
+    var cop = mir.MirOperand.ConstBool(val: true);
+    if (pat != tmz_front.ast.NO_IDX) {
+        const cty = b.expr_ty(alloc: alloc, expr_idx: cond_e)?;
+        const scrut_loc = b.new_scoped_temp(alloc: alloc, ty: cty, span: span)?;
+        const scrut_pl = mir.MirPlace.of_local(local: scrut_loc, ty: cty);
+        mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: cond_e, dest: scrut_pl)?;
+        cop = mir_build_pat.lower_pattern_match(b: b, alloc: alloc, pat_idx: pat, scrutinee: scrut_pl, span: span)?;
+    } else {
+        cop = mir_build_dest.lower_expr(b: b, alloc: alloc, expr_idx: cond_e)?;
+    }
+    const then_bb = b.fn_out.add_block(alloc: alloc)?;
+    const else_bb = b.fn_out.add_block(alloc: alloc)?;
+    const join_bb = b.fn_out.add_block(alloc: alloc)?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: cop, then_bb: then_bb, else_bb: else_bb)));
+
+    b.cur_bb = then_bb;
+    lower_stmt(b: b, alloc: alloc, stmt_idx: then_b)?;
+    if (!b.cur_is_terminated()) {
+        b.emit_storage_dead_range(alloc: alloc, from: lmark, to: b.scope_locals.len(), span: span)?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: join_bb)));
+    }
+    b.restore_scope_bindings_only(alloc: alloc, mark: smark, local_mark: lmark, temp_mark: b.temp_locals.len())?;
+
+    b.cur_bb = else_bb;
+    if (else_s != tmz_front.ast.NO_IDX) {
+        lower_stmt(b: b, alloc: alloc, stmt_idx: else_s)?;
+    }
+    if (!b.cur_is_terminated()) {
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: join_bb)));
+    }
+    b.cur_bb = join_bb;
+    b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+    return .Ok(());
+}
+
+function inherit_unnamed_loop_result(b: *const mir_build.FuncBuilder): (mir.MirPlace, Bool) {
+    if (b.loops.len() > 0usize) {
+        const top_l = b.loops.as_slice()[b.loops.len() - 1usize];
+        if (top_l.has_result && top_l.label == tmz_core.intern.STR_EMPTY && top_l.cont_bb == mir.NO_BB) {
+            return (top_l.result_place, true);
+        }
+    }
+    return (mir.MirPlace.of_local(local: mir.NO_LOCAL, ty: tmz_sema.types.TY_VOID), false);
+}
+
+function lower_while_let_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    lbl: UInt32,
+    pat: UInt32,
+    expr_i: UInt32,
+    body_s: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const smark = b.scope_undo.len();
+    const lmark = b.scope_locals.len();
+    const tmark = b.temp_locals.len();
+    const cond_bb = b.fn_out.add_block(alloc: alloc)?;
+    const body_bb = b.fn_out.add_block(alloc: alloc)?;
+    const exit_bb = b.fn_out.add_block(alloc: alloc)?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb)));
+
+    b.cur_bb = cond_bb;
+    const cty = b.expr_ty(alloc: alloc, expr_idx: expr_i)?;
+    const scrut_loc = b.new_scoped_temp(alloc: alloc, ty: cty, span: span)?;
+    const scrut_pl = mir.MirPlace.of_local(local: scrut_loc, ty: cty);
+    mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: expr_i, dest: scrut_pl)?;
+    const cop = mir_build_pat.lower_pattern_match(b: b, alloc: alloc, pat_idx: pat, scrutinee: scrut_pl, span: span)?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: cop, then_bb: body_bb, else_bb: exit_bb)));
+
+    const (rpl, has_r) = inherit_unnamed_loop_result(b: b);
+    _ = b.loops.push(alloc: alloc, value: mir_build.LoopTargets(
+        label: lbl, break_bb: exit_bb, cont_bb: cond_bb,
+        defer_top: b.active_defer, local_mark: b.scope_locals.len(),
+        result_place: rpl, has_result: has_r,
+    ))?;
+    b.cur_bb = body_bb;
+    lower_stmt(b: b, alloc: alloc, stmt_idx: body_s)?;
+    if (!b.cur_is_terminated()) {
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb)));
+    }
+    _ = b.loops.pop();
+    b.cur_bb = exit_bb;
+    b.emit_storage_dead_range(alloc: alloc, from: lmark, to: b.scope_locals.len(), span: span)?;
+    b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+    b.restore_scope_bindings_only(alloc: alloc, mark: smark, local_mark: lmark, temp_mark: tmark)?;
+    return .Ok(());
+}
+
+function lower_for_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    lbl: UInt32,
+    init_s: UInt32,
+    cond_e: UInt32,
+    post_s: UInt32,
+    body_s: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const smark = b.scope_undo.len();
+    const lmark = b.scope_locals.len();
+    const tmark = b.temp_locals.len();
+    const outer_defer = b.active_defer;
+    if (init_s != tmz_front.ast.NO_IDX) { lower_stmt(b: b, alloc: alloc, stmt_idx: init_s)?; }
+    const cond_bb = b.fn_out.add_block(alloc: alloc)?;
+    const body_bb = b.fn_out.add_block(alloc: alloc)?;
+    const post_bb = b.fn_out.add_block(alloc: alloc)?;
+    const exit_bb = b.fn_out.add_block(alloc: alloc)?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb)));
+
+    b.cur_bb = cond_bb;
+    if (cond_e != tmz_front.ast.NO_IDX) {
+        const ctmark = b.temp_locals.len();
+        const cop = mir_build_dest.lower_expr(b: b, alloc: alloc, expr_idx: cond_e)?;
+        b.end_temp_scope(alloc: alloc, temp_mark: ctmark, keep_local: mir.NO_LOCAL, span: span)?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: cop, then_bb: body_bb, else_bb: exit_bb)));
+    } else {
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: body_bb)));
+    }
+
+    const (rpl, has_r) = inherit_unnamed_loop_result(b: b);
+    _ = b.loops.push(alloc: alloc, value: mir_build.LoopTargets(
+        label: lbl, break_bb: exit_bb, cont_bb: post_bb,
+        defer_top: b.active_defer, local_mark: b.scope_locals.len(),
+        result_place: rpl, has_result: has_r,
+    ))?;
+    b.cur_bb = body_bb;
+    lower_stmt(b: b, alloc: alloc, stmt_idx: body_s)?;
+    if (!b.cur_is_terminated()) { b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: post_bb))); }
+    _ = b.loops.pop();
+
+    b.cur_bb = post_bb;
+    if (post_s != tmz_front.ast.NO_IDX) { lower_stmt(b: b, alloc: alloc, stmt_idx: post_s)?; }
+    if (!b.cur_is_terminated()) { b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb))); }
+
+    b.cur_bb = exit_bb;
+    b.active_defer = outer_defer;
+    b.emit_storage_dead_range(alloc: alloc, from: lmark, to: b.scope_locals.len(), span: span)?;
+    b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+    b.restore_scope_bindings_only(alloc: alloc, mark: smark, local_mark: lmark, temp_mark: tmark)?;
+    return .Ok(());
+}
+
+function lower_for_in_seq(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    lbl: UInt32,
+    vname: UInt32,
+    it_pl: mir.MirPlace,
+    elem_ty: UInt32,
+    body_s: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const len_loc = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_USIZE, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: mir.MirPlace.of_local(local: len_loc, ty: tmz_sema.types.TY_USIZE),
+        rval: .Len(operand: .Copy(place: it_pl)),
+    )))?;
+    const idx_loc = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_USIZE, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: mir.MirPlace.of_local(local: idx_loc, ty: tmz_sema.types.TY_USIZE),
+        rval: .Use(op: .ConstInt(val: 0u64, ty: tmz_sema.types.TY_USIZE)),
+    )))?;
+    const cond_bb = b.fn_out.add_block(alloc: alloc)?;
+    const body_bb = b.fn_out.add_block(alloc: alloc)?;
+    const post_bb = b.fn_out.add_block(alloc: alloc)?;
+    const exit_bb = b.fn_out.add_block(alloc: alloc)?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb)));
+
+    b.cur_bb = cond_bb;
+    const cmp_loc = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL),
+        rval: .Binary(op: .Lt, lhs: .Copy(place: mir.MirPlace.of_local(local: idx_loc, ty: tmz_sema.types.TY_USIZE)), rhs: .Copy(place: mir.MirPlace.of_local(local: len_loc, ty: tmz_sema.types.TY_USIZE)), checked: false),
+    )))?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL)), then_bb: body_bb, else_bb: exit_bb)));
+
+    b.cur_bb = body_bb;
+    const body_lmark = b.scope_locals.len();
+    const vloc = b.add_scoped_local(alloc: alloc, name: vname, ty: elem_ty, is_mut: false, span: span)?;
+    const elem_pl = b.append_proj(alloc: alloc, base: it_pl, extra: .Index(idx_local: idx_loc, elem_ty: elem_ty), new_ty: elem_ty)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: vloc, ty: elem_ty), rval: .Use(op: .Copy(place: elem_pl)))))?;
+    const (rpl, has_r) = inherit_unnamed_loop_result(b: b);
+    _ = b.loops.push(alloc: alloc, value: mir_build.LoopTargets(
+        label: lbl, break_bb: exit_bb, cont_bb: post_bb,
+        defer_top: b.active_defer, local_mark: body_lmark,
+        result_place: rpl, has_result: has_r,
+    ))?;
+    lower_stmt(b: b, alloc: alloc, stmt_idx: body_s)?;
+    if (!b.cur_is_terminated()) {
+        b.emit_storage_dead_range(alloc: alloc, from: body_lmark, to: b.scope_locals.len(), span: span)?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: post_bb)));
+    }
+    _ = b.loops.pop();
+
+    b.cur_bb = post_bb;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: mir.MirPlace.of_local(local: idx_loc, ty: tmz_sema.types.TY_USIZE),
+        rval: .Binary(op: .Add, lhs: .Copy(place: mir.MirPlace.of_local(local: idx_loc, ty: tmz_sema.types.TY_USIZE)), rhs: .ConstInt(val: 1u64, ty: tmz_sema.types.TY_USIZE), checked: false),
+    )))?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb)));
+    b.cur_bb = exit_bb;
+    return .Ok(());
+}
+
+function lower_for_in_range(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    lbl: UInt32,
+    vname: UInt32,
+    it_pl: mir.MirPlace,
+    it_ty: UInt32,
+    is_incl: Bool,
+    r_elem: UInt32,
+    body_s: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const rlid = switch (b.lay.layout_id_of(alloc: alloc, prog: b.prog, ty: it_ty)) {
+        case .Ok(id): id
+        case .Err(_): { return .Ok(()); }
+    };
+    const f0 = switch (b.lay.layouts_slice()[USize(value: rlid)].field_by_decl_idx(decl_idx: 0u32)) {
+        case .Some(f): f
+        case .None: b.lay.layouts_slice()[USize(value: rlid)].fields.as_slice()[0usize]
+    };
+    const f1 = switch (b.lay.layouts_slice()[USize(value: rlid)].field_by_decl_idx(decl_idx: 1u32)) {
+        case .Some(f): f
+        case .None: b.lay.layouts_slice()[USize(value: rlid)].fields.as_slice()[1usize]
+    };
+    const start_pl = b.append_proj(alloc: alloc, base: it_pl, extra: .Field(field_idx: f0.decl_index, offset: f0.offset, field_ty: f0.ty), new_ty: r_elem)?;
+    const end_pl = b.append_proj(alloc: alloc, base: it_pl, extra: .Field(field_idx: f1.decl_index, offset: f1.offset, field_ty: f1.ty), new_ty: r_elem)?;
+    const cur_loc = b.new_scoped_temp(alloc: alloc, ty: r_elem, span: span)?;
+    const end_loc = b.new_scoped_temp(alloc: alloc, ty: r_elem, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: cur_loc, ty: r_elem), rval: .Use(op: .Copy(place: start_pl)))))?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: end_loc, ty: r_elem), rval: .Use(op: .Copy(place: end_pl)))))?;
+    const cond_bb = b.fn_out.add_block(alloc: alloc)?;
+    const body_bb = b.fn_out.add_block(alloc: alloc)?;
+    const post_bb = b.fn_out.add_block(alloc: alloc)?;
+    const exit_bb = b.fn_out.add_block(alloc: alloc)?;
+    if (is_incl) {
+        const init_ok = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: init_ok, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(op: .Le, lhs: .Copy(place: mir.MirPlace.of_local(local: cur_loc, ty: r_elem)), rhs: .Copy(place: mir.MirPlace.of_local(local: end_loc, ty: r_elem)), checked: false),
+        )))?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: init_ok, ty: tmz_sema.types.TY_BOOL)), then_bb: body_bb, else_bb: exit_bb)));
+    } else {
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb)));
+    }
+
+    b.cur_bb = cond_bb;
+    const cmp_loc = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL),
+        rval: .Binary(op: .Lt, lhs: .Copy(place: mir.MirPlace.of_local(local: cur_loc, ty: r_elem)), rhs: .Copy(place: mir.MirPlace.of_local(local: end_loc, ty: r_elem)), checked: false),
+    )))?;
+    b.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: cmp_loc, ty: tmz_sema.types.TY_BOOL)), then_bb: body_bb, else_bb: exit_bb)));
+
+    b.cur_bb = body_bb;
+    const body_lmark = b.scope_locals.len();
+    const vloc = b.add_scoped_local(alloc: alloc, name: vname, ty: r_elem, is_mut: false, span: span)?;
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: mir.MirPlace.of_local(local: vloc, ty: r_elem), rval: .Use(op: .Copy(place: mir.MirPlace.of_local(local: cur_loc, ty: r_elem))))))?;
+    const (rpl, has_r) = inherit_unnamed_loop_result(b: b);
+    _ = b.loops.push(alloc: alloc, value: mir_build.LoopTargets(
+        label: lbl, break_bb: exit_bb, cont_bb: post_bb,
+        defer_top: b.active_defer, local_mark: body_lmark,
+        result_place: rpl, has_result: has_r,
+    ))?;
+    lower_stmt(b: b, alloc: alloc, stmt_idx: body_s)?;
+    if (!b.cur_is_terminated()) {
+        b.emit_storage_dead_range(alloc: alloc, from: body_lmark, to: b.scope_locals.len(), span: span)?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: post_bb)));
+    }
+    _ = b.loops.pop();
+
+    b.cur_bb = post_bb;
+    if (is_incl) {
+        const done_c = b.new_scoped_temp(alloc: alloc, ty: tmz_sema.types.TY_BOOL, span: span)?;
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: done_c, ty: tmz_sema.types.TY_BOOL),
+            rval: .Binary(op: .Eq, lhs: .Copy(place: mir.MirPlace.of_local(local: cur_loc, ty: r_elem)), rhs: .Copy(place: mir.MirPlace.of_local(local: end_loc, ty: r_elem)), checked: false),
+        )))?;
+        const inc_bb = b.fn_out.add_block(alloc: alloc)?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Branch(cond: .Copy(place: mir.MirPlace.of_local(local: done_c, ty: tmz_sema.types.TY_BOOL)), then_bb: exit_bb, else_bb: inc_bb)));
+        b.cur_bb = inc_bb;
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: cur_loc, ty: r_elem),
+            rval: .Binary(op: .Add, lhs: .Copy(place: mir.MirPlace.of_local(local: cur_loc, ty: r_elem)), rhs: .ConstInt(val: 1u64, ty: r_elem), checked: false),
+        )))?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: body_bb)));
+    } else {
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+            dest: mir.MirPlace.of_local(local: cur_loc, ty: r_elem),
+            rval: .Binary(op: .Add, lhs: .Copy(place: mir.MirPlace.of_local(local: cur_loc, ty: r_elem)), rhs: .ConstInt(val: 1u64, ty: r_elem), checked: false),
+        )))?;
+        b.terminate(term: mir.MirTerm(span: span, kind: .Goto(target: cond_bb)));
+    }
+    b.cur_bb = exit_bb;
+    return .Ok(());
+}
+
+function lower_for_in_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    lbl: UInt32,
+    vname: UInt32,
+    iter_e: UInt32,
+    body_s: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const smark = b.scope_undo.len();
+    const lmark = b.scope_locals.len();
+    const tmark = b.temp_locals.len();
+    const it_ty = b.expr_ty(alloc: alloc, expr_idx: iter_e)?;
+    const it_loc = b.new_scoped_temp(alloc: alloc, ty: it_ty, span: span)?;
+    const it_pl = mir.MirPlace.of_local(local: it_loc, ty: it_ty);
+    mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: iter_e, dest: it_pl)?;
+
+    switch (b.prog.types.get(id: it_ty)) {
+        case .Slice(elem: e, is_const: _), .Array(elem: e, length: _): {
+            lower_for_in_seq(b: b, alloc: alloc, lbl: lbl, vname: vname, it_pl: it_pl, elem_ty: e, body_s: body_s, span: span)?;
+        }
+        case .Struct(def_id: sdid, type_args: star): {
+            const sname = b.interner.get(id: b.prog.structs.as_slice()[USize(value: sdid)].name);
+            if ((sname == "Range" || sname == "RangeInclusive") && star.count >= 1u32) {
+                const r_elem = b.prog.types.type_pool.as_slice()[USize(value: star.start)];
+                lower_for_in_range(b: b, alloc: alloc, lbl: lbl, vname: vname, it_pl: it_pl, it_ty: it_ty, is_incl: sname == "RangeInclusive", r_elem: r_elem, body_s: body_s, span: span)?;
+            }
+        }
+        default: {}
+    }
+    b.emit_storage_dead_range(alloc: alloc, from: lmark, to: b.scope_locals.len(), span: span)?;
+    b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+    b.restore_scope_bindings_only(alloc: alloc, mark: smark, local_mark: lmark, temp_mark: tmark)?;
+    return .Ok(());
+}
+
+function is_wildcard_target_expr(b: *const mir_build.FuncBuilder, expr_idx: UInt32): Bool {
+    if (expr_idx == tmz_front.ast.NO_IDX) { return true; }
+    const ek = b.prog.modules.as_slice()[USize(value: b.mod_id)].ast.exprs.as_slice()[USize(value: expr_idx)].kind;
+    switch (ek) {
+        case .Paren(inner: inn): { return is_wildcard_target_expr(b: b, expr_idx: inn); }
+        case .Ident(name: nm): { return b.interner.get(id: nm) == "_"; }
+        default: { return false; }
+    }
+}
+
+function lower_assign_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    op: tmz_front.ast.AssignOp,
+    tgt: UInt32,
+    val: UInt32,
+    span: tmz_core.source.Span,
+): result.Result<Void, mem.AllocError> {
+    const tmark = b.temp_locals.len();
+    if ((op is .Assign) && is_wildcard_target_expr(b: b, expr_idx: tgt)) {
+        mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: val, dest: mir.MirPlace.of_local(local: mir.NO_LOCAL, ty: tmz_sema.types.TY_VOID))?;
+        b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+        return .Ok(());
+    }
+    const dst = mir_build_dest.lower_place(b: b, alloc: alloc, expr_idx: tgt)?;
+    if (op is .Assign) {
+        const can_inplace = !b.place_has_deref_proj(pl: dst) && !mir_build_dest.expr_may_read_local(b: b, expr_idx: val, target_local: dst.local);
+        if (can_inplace) {
+            mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: val, dest: dst)?;
+        } else {
+            const rhs = mir_build_dest.lower_expr(b: b, alloc: alloc, expr_idx: val)?;
+            b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(dest: dst, rval: .Use(op: rhs))))?;
+        }
+        b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+        return .Ok(());
+    }
+    const rhs = mir_build_dest.lower_expr(b: b, alloc: alloc, expr_idx: val)?;
+    const bop = compound_to_binop(op: op);
+    if (b.mode.safety_checks() && !b.prog.types.is_float(id: dst.ty) && (bop is .Div || bop is .Rem)) {
+        b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .DivZeroCheck(divisor: rhs)))?;
+        b.emit_signed_div_ovf_check(alloc: alloc, lhs_op: .Copy(place: dst), rhs_op: rhs, ty: dst.ty, span: span)?;
+    }
+    const checked = b.mode.safety_checks() && (bop is .Add || bop is .Sub || bop is .Mul || bop is .Div || bop is .Rem);
+    b.push_stmt(alloc: alloc, st: mir.MirStmt(span: span, kind: .Assign(
+        dest: dst, rval: .Binary(op: bop, lhs: .Copy(place: dst), rhs: rhs, checked: checked),
+    )))?;
+    b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: span)?;
+    return .Ok(());
+}
+
+package function lower_stmt(
+    b: *mir_build.FuncBuilder,
+    alloc: mem.Allocator,
+    stmt_idx: UInt32,
+): result.Result<Void, mem.AllocError> {
+    if (stmt_idx == tmz_front.ast.NO_IDX || b.cur_is_terminated()) { return .Ok(()); }
+    const st = b.prog.modules.as_slice()[USize(value: b.mod_id)].ast.stmts.as_slice()[USize(value: stmt_idx)];
+    switch (st.kind) {
+        case .Block(stmts: sr): {
+            const smark = b.scope_undo.len();
+            const lmark = b.scope_locals.len();
+            const tmark = b.temp_locals.len();
+            const outer_defer = b.active_defer;
+            var i = 0usize;
+            for (i < USize(value: sr.count)) {
+                if (b.cur_is_terminated()) { break; }
+                const sid = b.prog.modules.as_slice()[USize(value: b.mod_id)].ast.idx_pool.as_slice()[USize(value: sr.start) + i];
+                lower_stmt(b: b, alloc: alloc, stmt_idx: sid)?;
+                i++;
+            }
+            if (!b.cur_is_terminated()) {
+                if (b.active_defer != outer_defer) {
+                    const after_bb = b.fn_out.add_block(alloc: alloc)?;
+                    unwind_defers_and_goto(b: b, alloc: alloc, stop_defer: outer_defer, target_local_mark: lmark, is_err_exit: false, final_bb: after_bb, span: st.span)?;
+                    b.cur_bb = after_bb;
+                } else {
+                    b.emit_storage_dead_range(alloc: alloc, from: lmark, to: b.scope_locals.len(), span: st.span)?;
+                }
+            }
+            b.active_defer = outer_defer;
+            b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: st.span)?;
+            b.restore_scope_bindings_only(alloc: alloc, mark: smark, local_mark: lmark, temp_mark: tmark)?;
+        }
+        case .VarDecl(name: name, pat: pat, ty: _, init: init_e, is_meta: _): {
+            return lower_local_decl(b: b, alloc: alloc, stmt_idx: stmt_idx, name: name, pat: pat, init_e: init_e, is_mut: true, span: st.span);
+        }
+        case .ConstDecl(name: name, pat: pat, ty: _, init: init_e, is_meta: _): {
+            return lower_local_decl(b: b, alloc: alloc, stmt_idx: stmt_idx, name: name, pat: pat, init_e: init_e, is_mut: false, span: st.span);
+        }
+        case .Defer(is_err: is_err, body: body): {
+            return register_defer_stmt(b: b, alloc: alloc, is_err: is_err, body_stmt: body);
+        }
+        case .Return(value: val): {
+            return lower_return_stmt(b: b, alloc: alloc, val: val, span: st.span);
+        }
+        case .If(pat: pat, cond: cond_e, then_blk: then_b, else_stmt: else_s): {
+            return lower_if_stmt(b: b, alloc: alloc, pat: pat, cond_e: cond_e, then_b: then_b, else_s: else_s, span: st.span);
+        }
+        case .WhileLet(label: lbl, pat: pat, expr: expr_i, body: body_s): {
+            return lower_while_let_stmt(b: b, alloc: alloc, lbl: lbl, pat: pat, expr_i: expr_i, body_s: body_s, span: st.span);
+        }
+        case .Switch(target: tgt_e, cases: cases_r): {
+            return mir_build_pat.lower_switch_stmt(b: b, alloc: alloc, tgt_e: tgt_e, cases_r: cases_r, span: st.span);
+        }
+        case .For(label: lbl, init: init_s, cond: cond_e, post: post_s, body: body_s): {
+            return lower_for_stmt(b: b, alloc: alloc, lbl: lbl, init_s: init_s, cond_e: cond_e, post_s: post_s, body_s: body_s, span: st.span);
+        }
+        case .ForIn(label: lbl, var_name: vname, iter: iter_e, body: body_s): {
+            return lower_for_in_stmt(b: b, alloc: alloc, lbl: lbl, vname: vname, iter_e: iter_e, body_s: body_s, span: st.span);
+        }
+        case .Break(label: lbl, explicit_label: _, value: bval): {
+            if let .Some(lt) = b.find_loop(label: lbl) {
+                const tmark = b.temp_locals.len();
+                if (bval != tmz_front.ast.NO_IDX && lt.has_result) {
+                    mir_build_dest.lower_expr_into(b: b, alloc: alloc, expr_idx: bval, dest: lt.result_place)?;
+                }
+                b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: lt.result_place.local, span: st.span)?;
+                return unwind_defers_and_goto(b: b, alloc: alloc, stop_defer: lt.defer_top, target_local_mark: lt.local_mark, is_err_exit: false, final_bb: lt.break_bb, span: st.span);
+            }
+        }
+        case .Continue(label: lbl): {
+            if let .Some(lt) = b.find_loop_for_continue(label: lbl) {
+                return unwind_defers_and_goto(b: b, alloc: alloc, stop_defer: lt.defer_top, target_local_mark: lt.local_mark, is_err_exit: false, final_bb: lt.cont_bb, span: st.span);
+            }
+        }
+        case .Assign(op: op, target: tgt, value: val): {
+            return lower_assign_stmt(b: b, alloc: alloc, op: op, tgt: tgt, val: val, span: st.span);
+        }
+        case .IncDec(is_inc: is_inc, target: tgt): {
+            const tmark = b.temp_locals.len();
+            const dst = mir_build_dest.lower_place(b: b, alloc: alloc, expr_idx: tgt)?;
+            const one = mir.MirOperand.ConstInt(val: 1u64, ty: dst.ty);
+            const bop = if (is_inc) { tmz_front.ast.BinaryOp.Add } else { tmz_front.ast.BinaryOp.Sub };
+            b.push_stmt(alloc: alloc, st: mir.MirStmt(span: st.span, kind: .Assign(
+                dest: dst, rval: .Binary(op: bop, lhs: .Copy(place: dst), rhs: one, checked: b.mode.safety_checks()),
+            )))?;
+            b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: st.span)?;
+        }
+        case .ExprStmt(expr: e): {
+            const tmark = b.temp_locals.len();
+            _ = mir_build_dest.lower_expr(b: b, alloc: alloc, expr_idx: e)?;
+            b.end_temp_scope(alloc: alloc, temp_mark: tmark, keep_local: mir.NO_LOCAL, span: st.span)?;
+        }
+        default: {}
+    }
+    return .Ok(());
+}

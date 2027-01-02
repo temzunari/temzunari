@@ -1,0 +1,1194 @@
+import std.collections;
+import std.mem;
+import std.option;
+import std.result;
+import tmz_front;
+import tmz_middle.ir;
+import tmz_middle.ir_opt;
+import tmz_middle.ir_sccp;
+import tmz_middle.ir_verify;
+
+type ValRange struct {
+    u_min: UInt64
+    u_max: UInt64
+    s_min: Int64
+    s_max: Int64
+}
+
+type RelFact struct {
+    pred: ir.CmpPred
+    a: UInt32
+    b: UInt32
+}
+
+type RangeUndo struct {
+    vid: UInt32
+    old: ValRange
+}
+
+type VraCtx struct {
+    alloc: mem.Allocator
+    f: *ir.IrFunc
+    ranges: collections.Vec<ValRange>
+    undo_stk: collections.Vec<RangeUndo>
+    facts: collections.Vec<RelFact>
+    pred_counts: collections.Vec<USize>
+    single_pred: collections.Vec<UInt32>
+    dom_offs: collections.Vec<USize>
+    dom_kids: collections.Vec<UInt32>
+    changes: USize
+    folded_branches: USize
+}
+
+implement VraCtx {
+    function deinit(self: *Self) {
+        self.ranges.deinit(alloc: self.alloc);
+        self.undo_stk.deinit(alloc: self.alloc);
+        self.facts.deinit(alloc: self.alloc);
+        self.pred_counts.deinit(alloc: self.alloc);
+        self.single_pred.deinit(alloc: self.alloc);
+        self.dom_offs.deinit(alloc: self.alloc);
+        self.dom_kids.deinit(alloc: self.alloc);
+    }
+}
+
+function is_vra_ty(ty: ir.IrTy): Bool {
+    return ty.is_int() || (ty is .Ptr);
+}
+
+function full_range(ty: ir.IrTy): ValRange {
+    if (!is_vra_ty(ty: ty)) {
+        return ValRange(u_min: 0u64, u_max: 0u64, s_min: 0i64, s_max: 0i64);
+    }
+    return ValRange(
+        u_min: 0u64,
+        u_max: ir_opt.ir_ty_bit_mask(ty: ty),
+        s_min: ir_sccp.signed_min_i64(ty: ty),
+        s_max: ir_sccp.signed_max_i64(ty: ty),
+    );
+}
+
+function const_range(ty: ir.IrTy, raw: UInt64): ValRange {
+    const u = ir_opt.mask_ir_int(val: raw, ty: ty);
+    const s = ir_sccp.sext_ir_to_i64(val: u, ty: ty);
+    return ValRange(u_min: u, u_max: u, s_min: s, s_max: s);
+}
+
+function tighten_signed_from_unsigned(r_in: ValRange, ty: ir.IrTy): ValRange {
+    var r = r_in;
+    const usmax = UInt64.bit_cast(value: ir_sccp.signed_max_i64(ty: ty));
+    if (r.u_max <= usmax) {
+        const s0 = Int64.bit_cast(value: r.u_min);
+        const s1 = Int64.bit_cast(value: r.u_max);
+        if (s0 > r.s_min) { r.s_min = s0; }
+        if (s1 < r.s_max) { r.s_max = s1; }
+    } else if (r.u_min > usmax) {
+        const s0 = ir_sccp.sext_ir_to_i64(val: r.u_min, ty: ty);
+        const s1 = ir_sccp.sext_ir_to_i64(val: r.u_max, ty: ty);
+        if (s0 > r.s_min) { r.s_min = s0; }
+        if (s1 < r.s_max) { r.s_max = s1; }
+    }
+    return r;
+}
+
+function tighten_unsigned_from_signed(r_in: ValRange, ty: ir.IrTy): ValRange {
+    var r = r_in;
+    if (r.s_min >= 0i64) {
+        const u0 = UInt64.bit_cast(value: r.s_min);
+        const u1 = UInt64.bit_cast(value: r.s_max);
+        if (u0 > r.u_min) { r.u_min = u0; }
+        if (u1 < r.u_max) { r.u_max = u1; }
+    } else if (r.s_max < 0i64) {
+        const u0 = ir_opt.mask_ir_int(val: UInt64.bit_cast(value: r.s_min), ty: ty);
+        const u1 = ir_opt.mask_ir_int(val: UInt64.bit_cast(value: r.s_max), ty: ty);
+        if (u0 > r.u_min) { r.u_min = u0; }
+        if (u1 < r.u_max) { r.u_max = u1; }
+    }
+    return r;
+}
+
+function tighten_dual(r_in: ValRange, ty: ir.IrTy): ValRange {
+    if (!is_vra_ty(ty: ty)) { return r_in; }
+    if (r_in.u_min > r_in.u_max || r_in.s_min > r_in.s_max) { return full_range(ty: ty); }
+    const r1 = tighten_signed_from_unsigned(r_in: r_in, ty: ty);
+    if (r1.s_min > r1.s_max) { return r_in; }
+    const r2 = tighten_unsigned_from_signed(r_in: r1, ty: ty);
+    if (r2.u_min > r2.u_max || r2.s_min > r2.s_max) { return r_in; }
+    return r2;
+}
+
+function join_ranges(a: ValRange, b: ValRange): ValRange {
+    return ValRange(
+        u_min: if (a.u_min < b.u_min) { a.u_min } else { b.u_min },
+        u_max: if (a.u_max > b.u_max) { a.u_max } else { b.u_max },
+        s_min: if (a.s_min < b.s_min) { a.s_min } else { b.s_min },
+        s_max: if (a.s_max > b.s_max) { a.s_max } else { b.s_max },
+    );
+}
+
+function invert_cmp_pred(p: ir.CmpPred): ir.CmpPred {
+    return switch (p) {
+        case .Eq: .Ne
+        case .Ne: .Eq
+        case .ULt: .UGe
+        case .UGe: .ULt
+        case .ULe: .UGt
+        case .UGt: .ULe
+        case .SLt: .SGe
+        case .SGe: .SLt
+        case .SLe: .SGt
+        case .SGt: .SLe
+    };
+}
+
+function signed_add_fits(a: Int64, b: Int64, ty: ir.IrTy): option.Option<Int64> {
+    const ua = UInt64.bit_cast(value: a);
+    const ub = UInt64.bit_cast(value: b);
+    const ur = ua.wrapping_add(other: ub);
+    if (((ua ^ ur) & (ub ^ ur) & 0x8000000000000000u64) != 0u64) { return .None; }
+    const sr = Int64.bit_cast(value: ur);
+    if (sr < ir_sccp.signed_min_i64(ty: ty) || sr > ir_sccp.signed_max_i64(ty: ty)) { return .None; }
+    return .Some(sr);
+}
+
+function signed_sub_fits(a: Int64, b: Int64, ty: ir.IrTy): option.Option<Int64> {
+    const ua = UInt64.bit_cast(value: a);
+    const ub = UInt64.bit_cast(value: b);
+    const ur = ua.wrapping_sub(other: ub);
+    if (((ua ^ ub) & (ua ^ ur) & 0x8000000000000000u64) != 0u64) { return .None; }
+    const sr = Int64.bit_cast(value: ur);
+    if (sr < ir_sccp.signed_min_i64(ty: ty) || sr > ir_sccp.signed_max_i64(ty: ty)) { return .None; }
+    return .Some(sr);
+}
+
+function signed_mul_fits(a: Int64, b: Int64, ty: ir.IrTy): option.Option<Int64> {
+    if (a == 0i64 || b == 0i64) { return .Some(0i64); }
+    const smin64 = -9223372036854775807i64 - 1i64;
+    if ((a == smin64 && b == -1i64) || (b == smin64 && a == -1i64)) { return .None; }
+    const ur = UInt64.bit_cast(value: a).wrapping_mul(other: UInt64.bit_cast(value: b));
+    const sr = Int64.bit_cast(value: ur);
+    if ((sr / a) != b) { return .None; }
+    if (sr < ir_sccp.signed_min_i64(ty: ty) || sr > ir_sccp.signed_max_i64(ty: ty)) { return .None; }
+    return .Some(sr);
+}
+
+function signed_mul_range_fits(ra: ValRange, rb: ValRange, ty: ir.IrTy): option.Option<(Int64, Int64)> {
+    const p0 = switch (signed_mul_fits(a: ra.s_min, b: rb.s_min, ty: ty)) { case .Some(v): v case .None: { return .None; } };
+    const p1 = switch (signed_mul_fits(a: ra.s_min, b: rb.s_max, ty: ty)) { case .Some(v): v case .None: { return .None; } };
+    const p2 = switch (signed_mul_fits(a: ra.s_max, b: rb.s_min, ty: ty)) { case .Some(v): v case .None: { return .None; } };
+    const p3 = switch (signed_mul_fits(a: ra.s_max, b: rb.s_max, ty: ty)) { case .Some(v): v case .None: { return .None; } };
+    var lo = p0;
+    var hi = p0;
+    if (p1 < lo) { lo = p1; }
+    if (p1 > hi) { hi = p1; }
+    if (p2 < lo) { lo = p2; }
+    if (p2 > hi) { hi = p2; }
+    if (p3 < lo) { lo = p3; }
+    if (p3 > hi) { hi = p3; }
+    return .Some((lo, hi));
+}
+
+function eval_cast_inst_range(f: *const ir.IrFunc, ranges: []const ValRange, inst: ir.IrInst): ValRange {
+    var out = full_range(ty: inst.ty);
+    const umax_ty = ir_opt.ir_ty_bit_mask(ty: inst.ty);
+    switch (inst.op) {
+        case .ZExt(a: a0): {
+            const ra = ranges[USize(value: ir_opt.resolve_copy(f: f, v: a0))];
+            out.u_min = ra.u_min;
+            out.u_max = ra.u_max;
+            return tighten_dual(r_in: out, ty: inst.ty);
+        }
+        case .SExt(a: a0): {
+            const ra = ranges[USize(value: ir_opt.resolve_copy(f: f, v: a0))];
+            out.s_min = ra.s_min;
+            out.s_max = ra.s_max;
+            return tighten_dual(r_in: out, ty: inst.ty);
+        }
+        case .Trunc(a: a0): {
+            const ra = ranges[USize(value: ir_opt.resolve_copy(f: f, v: a0))];
+            if (ra.u_max <= umax_ty) { out.u_min = ra.u_min; out.u_max = ra.u_max; }
+            if (ra.s_min >= ir_sccp.signed_min_i64(ty: inst.ty) && ra.s_max <= ir_sccp.signed_max_i64(ty: inst.ty)) {
+                out.s_min = ra.s_min; out.s_max = ra.s_max;
+            }
+            return tighten_dual(r_in: out, ty: inst.ty);
+        }
+        case .BitCast(a: a0): {
+            const a = ir_opt.resolve_copy(f: f, v: a0);
+            const aty = f.insts.as_slice()[USize(value: a)].ty;
+            if (is_vra_ty(ty: aty) && aty.size_bytes() == inst.ty.size_bytes()) { return ranges[USize(value: a)]; }
+            return out;
+        }
+        default: { return out; }
+    }
+}
+
+function eval_bit_or_div_inst_range(f: *const ir.IrFunc, ranges: []const ValRange, inst: ir.IrInst): ValRange {
+    var out = full_range(ty: inst.ty);
+    const uses = ir.op_uses(op: inst.op);
+    const ra = ranges[USize(value: ir_opt.resolve_copy(f: f, v: uses.vals[0usize]))];
+    const rb = ranges[USize(value: ir_opt.resolve_copy(f: f, v: uses.vals[1usize]))];
+    switch (inst.op) {
+        case .And(_, _): {
+            out.u_min = 0u64;
+            out.u_max = if (ra.u_max < rb.u_max) { ra.u_max } else { rb.u_max };
+            return tighten_dual(r_in: out, ty: inst.ty);
+        }
+        case .LShr(_, _): {
+            if (rb.u_max < inst.ty.size_bytes() * 8u64) {
+                out.u_min = ra.u_min >> rb.u_max;
+                out.u_max = ra.u_max >> rb.u_min;
+                return tighten_dual(r_in: out, ty: inst.ty);
+            }
+        }
+        case .UDiv(_, _): {
+            if (rb.u_min >= 1u64) {
+                out.u_min = ra.u_min / rb.u_max;
+                out.u_max = ra.u_max / rb.u_min;
+                return tighten_dual(r_in: out, ty: inst.ty);
+            }
+        }
+        case .URem(_, _): {
+            if (rb.u_min >= 1u64) {
+                out.u_min = 0u64;
+                const lim = rb.u_max - 1u64;
+                out.u_max = if (ra.u_max < lim) { ra.u_max } else { lim };
+                return tighten_dual(r_in: out, ty: inst.ty);
+            }
+        }
+        default: {}
+    }
+    return out;
+}
+
+function eval_add_sub_mul_inst_range(f: *const ir.IrFunc, ranges: []const ValRange, inst: ir.IrInst): ValRange {
+    var out = full_range(ty: inst.ty);
+    const umax_ty = ir_opt.ir_ty_bit_mask(ty: inst.ty);
+    const uses = ir.op_uses(op: inst.op);
+    const ra = ranges[USize(value: ir_opt.resolve_copy(f: f, v: uses.vals[0usize]))];
+    const rb = ranges[USize(value: ir_opt.resolve_copy(f: f, v: uses.vals[1usize]))];
+    switch (inst.op) {
+        case .Add(_, _), .CheckedAdd(_, _, _): {
+            if (ra.u_max <= umax_ty - rb.u_max) {
+                out.u_min = ra.u_min + rb.u_min;
+                out.u_max = ra.u_max + rb.u_max;
+            }
+            const slo = signed_add_fits(a: ra.s_min, b: rb.s_min, ty: inst.ty);
+            const shi = signed_add_fits(a: ra.s_max, b: rb.s_max, ty: inst.ty);
+            if (slo.is_some() && shi.is_some()) {
+                out.s_min = slo.expect(message: "slo");
+                out.s_max = shi.expect(message: "shi");
+            }
+        }
+        case .Sub(_, _), .CheckedSub(_, _, _): {
+            if (ra.u_min >= rb.u_max) {
+                out.u_min = ra.u_min - rb.u_max;
+                out.u_max = ra.u_max - rb.u_min;
+            } else if let .CheckedSub(a: _, b: _, signed: sgn) = inst.op {
+                if (!sgn && ra.u_max >= rb.u_min) { out.u_min = 0u64; out.u_max = ra.u_max - rb.u_min; }
+            }
+            const slo = signed_sub_fits(a: ra.s_min, b: rb.s_max, ty: inst.ty);
+            const shi = signed_sub_fits(a: ra.s_max, b: rb.s_min, ty: inst.ty);
+            if (slo.is_some() && shi.is_some()) {
+                out.s_min = slo.expect(message: "slo");
+                out.s_max = shi.expect(message: "shi");
+            }
+        }
+        case .Mul(_, _), .CheckedMul(_, _, _): {
+            const (uhi_lo, uhi_hi) = ir_sccp.umul128(a: ra.u_max, b: rb.u_max);
+            if (uhi_hi == 0u64 && uhi_lo <= umax_ty) {
+                out.u_min = ra.u_min * rb.u_min;
+                out.u_max = uhi_lo;
+            }
+            if let .Some(sp) = signed_mul_range_fits(ra: ra, rb: rb, ty: inst.ty) {
+                out.s_min = sp.0;
+                out.s_max = sp.1;
+            }
+        }
+        default: {}
+    }
+    return tighten_dual(r_in: out, ty: inst.ty);
+}
+
+function eval_inst_range(f: *const ir.IrFunc, ranges: []const ValRange, inst: ir.IrInst): ValRange {
+    if (!is_vra_ty(ty: inst.ty)) { return full_range(ty: inst.ty); }
+    switch (inst.op) {
+        case .ConstInt(val: c): { return const_range(ty: inst.ty, raw: c); }
+        case .Copy(val: a): {
+            const r = ir_opt.resolve_copy(f: f, v: a);
+            return if (r != ir.NO_VAL && USize(value: r) < len(value: ranges)) { ranges[USize(value: r)] } else { full_range(ty: inst.ty) };
+        }
+        case .ICmp(_, _, _), .FCmp(_, _, _): {
+            return ValRange(u_min: 0u64, u_max: 1u64, s_min: 0i64, s_max: 1i64);
+        }
+        case .ZExt(_), .SExt(_), .Trunc(_), .BitCast(_): {
+            return eval_cast_inst_range(f: f, ranges: ranges, inst: inst);
+        }
+        case .And(_, _), .LShr(_, _), .UDiv(_, _), .URem(_, _): {
+            return eval_bit_or_div_inst_range(f: f, ranges: ranges, inst: inst);
+        }
+        case .Add(_, _), .CheckedAdd(_, _, _), .Sub(_, _), .CheckedSub(_, _, _), .Mul(_, _), .CheckedMul(_, _, _): {
+            return eval_add_sub_mul_inst_range(f: f, ranges: ranges, inst: inst);
+        }
+        case .Select(cond: _, tval: tv, fval: fv): {
+            const rt = ranges[USize(value: ir_opt.resolve_copy(f: f, v: tv))];
+            const rf = ranges[USize(value: ir_opt.resolve_copy(f: f, v: fv))];
+            return tighten_dual(r_in: join_ranges(a: rt, b: rf), ty: inst.ty);
+        }
+        default: { return full_range(ty: inst.ty); }
+    }
+}
+
+function header_guards_iv_before_backedge(
+    f: *const ir.IrFunc,
+    hdr_bb: UInt32,
+    back_src_bb: UInt32,
+    pvid: UInt32,
+    want_signed: Bool,
+    idom: []const UInt32,
+): Bool {
+    if let .Br(cond: c0, then_bb: tb, then_args: _, else_bb: eb, else_args: _) = f.blocks.as_slice()[USize(value: hdr_bb)].term {
+        if (tb == eb) { return false; }
+        const c = ir_opt.resolve_copy(f: f, v: c0);
+        if let .ICmp(pred: pr, a: a0, b: b0) = f.insts.as_slice()[USize(value: c)].op {
+            const a = ir_opt.resolve_copy(f: f, v: a0);
+            const b = ir_opt.resolve_copy(f: f, v: b0);
+            var body_bb = 0xffffffffu32;
+            var eff = pr;
+            if (ir_verify.dom_dominates(idom: idom, a: tb, b_in: back_src_bb)) {
+                body_bb = tb;
+            } else if (ir_verify.dom_dominates(idom: idom, a: eb, b_in: back_src_bb)) {
+                body_bb = eb;
+                eff = invert_cmp_pred(p: pr);
+            }
+            if (body_bb == 0xffffffffu32) { return false; }
+            if (want_signed) {
+                return (a == pvid && (eff is .SLt)) || (b == pvid && (eff is .SGt));
+            }
+            return (a == pvid && (eff is .ULt)) || (b == pvid && (eff is .UGt));
+        }
+    }
+    return false;
+}
+
+function extract_other_const_addend(f: *const ir.IrFunc, pvid: UInt32, a0: UInt32, b0: UInt32): option.Option<UInt64> {
+    const a = ir_opt.resolve_copy(f: f, v: a0);
+    const b = ir_opt.resolve_copy(f: f, v: b0);
+    const other = if (a == pvid) { b } else if (b == pvid) { a } else { ir.NO_VAL };
+    if (other == ir.NO_VAL) { return .None; }
+    if let .ConstInt(val: c) = f.insts.as_slice()[USize(value: other)].op { return .Some(c); }
+    return .None;
+}
+
+function check_monotone_back_val(
+    f: *const ir.IrFunc,
+    hdr_bb: UInt32,
+    back_src_bb: UInt32,
+    pvid: UInt32,
+    pty: ir.IrTy,
+    back_val: UInt32,
+    idom: []const UInt32,
+): (Bool, Bool) {
+    const bv = ir_opt.resolve_copy(f: f, v: back_val);
+    if (bv == pvid) { return (true, true); }
+    switch (f.insts.as_slice()[USize(value: bv)].op) {
+        case .CheckedAdd(a: a0, b: b0, signed: sgn): {
+            if let .Some(c) = extract_other_const_addend(f: f, pvid: pvid, a0: a0, b0: b0) {
+                if (!sgn) { return (true, false); }
+                return (false, ir_sccp.sext_ir_to_i64(val: c, ty: pty) >= 0i64);
+            }
+        }
+        case .Add(a: a0, b: b0): {
+            if let .Some(c) = extract_other_const_addend(f: f, pvid: pvid, a0: a0, b0: b0) {
+                if (ir_opt.mask_ir_int(val: c, ty: pty) == 1u64) {
+                    const u_ok = header_guards_iv_before_backedge(f: f, hdr_bb: hdr_bb, back_src_bb: back_src_bb, pvid: pvid, want_signed: false, idom: idom);
+                    const s_ok = header_guards_iv_before_backedge(f: f, hdr_bb: hdr_bb, back_src_bb: back_src_bb, pvid: pvid, want_signed: true, idom: idom);
+                    return (u_ok, s_ok);
+                }
+            }
+        }
+        default: {}
+    }
+    return (false, false);
+}
+
+type IncomingParamEdge struct {
+    src_bb: UInt32
+    arg_val: UInt32
+}
+
+function append_term_param_edges(
+    f: *const ir.IrFunc,
+    src_bb: UInt32,
+    tgt_bb: UInt32,
+    ar: tmz_front.ast.IdxRange,
+    buckets: *collections.Vec<collections.Vec<IncomingParamEdge>>,
+    bp_base: []const USize,
+    alloc: mem.Allocator,
+): result.Result<Void, mem.AllocError> {
+    const tu = USize(value: tgt_bb);
+    if (tu >= f.blocks.len()) { return .Ok(()); }
+    const plen = f.blocks.as_slice()[tu].params.len();
+    var k = 0usize;
+    for (k < plen && k < USize(value: ar.count)) {
+        const av = ir_opt.resolve_copy(f: f, v: f.arg_pool.as_slice()[USize(value: ar.start) + k]);
+        if let .Some(bk) = buckets.get_mut_ptr(index: bp_base[tu] + k) {
+            _ = bk.push(alloc: alloc, value: IncomingParamEdge(src_bb: src_bb, arg_val: av))?;
+        }
+        k++;
+    }
+    return .Ok(());
+}
+
+function collect_block_incoming_edges(
+    ctx: *const VraCtx,
+    bi: USize,
+    bp_base: []const USize,
+    buckets: *collections.Vec<collections.Vec<IncomingParamEdge>>,
+): result.Result<Void, mem.AllocError> {
+    const sbb = UInt32.truncate(value: bi);
+    switch (ctx.f.blocks.as_slice()[bi].term) {
+        case .Jmp(target: t, args: ar): {
+            return append_term_param_edges(f: ctx.f, src_bb: sbb, tgt_bb: t, ar: ar, buckets: buckets, bp_base: bp_base, alloc: ctx.alloc);
+        }
+        case .Br(cond: _, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea): {
+            append_term_param_edges(f: ctx.f, src_bb: sbb, tgt_bb: tb, ar: ta, buckets: buckets, bp_base: bp_base, alloc: ctx.alloc)?;
+            return append_term_param_edges(f: ctx.f, src_bb: sbb, tgt_bb: eb, ar: ea, buckets: buckets, bp_base: bp_base, alloc: ctx.alloc);
+        }
+        case .SwitchInt(discr: _, cases: cr, default_bb: db, default_args: da): {
+            append_term_param_edges(f: ctx.f, src_bb: sbb, tgt_bb: db, ar: da, buckets: buckets, bp_base: bp_base, alloc: ctx.alloc)?;
+            var ci = 0usize;
+            for (ci < USize(value: cr.count)) {
+                const sc = ctx.f.switch_cases.as_slice()[USize(value: cr.start) + ci];
+                append_term_param_edges(f: ctx.f, src_bb: sbb, tgt_bb: sc.target_bb, ar: sc.args, buckets: buckets, bp_base: bp_base, alloc: ctx.alloc)?;
+                ci++;
+            }
+            return .Ok(());
+        }
+        default: { return .Ok(()); }
+    }
+}
+
+function eval_one_block_param_range(
+    ctx: *VraCtx,
+    bb: UInt32,
+    pvid: UInt32,
+    edges: []const IncomingParamEdge,
+    rpo_idx: []const UInt32,
+    idom: []const UInt32,
+) {
+    const pty = ctx.f.insts.as_slice()[USize(value: pvid)].ty;
+    if (!is_vra_ty(ty: pty)) { return; }
+    const bu = USize(value: bb);
+    var has_fwd = false;
+    var fwd_r = full_range(ty: pty);
+    var has_back = false;
+    var all_u_mono = true;
+    var all_s_mono = true;
+    var ei = 0usize;
+    for (ei < len(value: edges)) {
+        const e = edges[ei];
+        if (rpo_idx[USize(value: e.src_bb)] < rpo_idx[bu]) {
+            const er = ctx.ranges.as_slice()[USize(value: e.arg_val)];
+            fwd_r = if (!has_fwd) { er } else { join_ranges(a: fwd_r, b: er) };
+            has_fwd = true;
+        } else {
+            has_back = true;
+            const (um, sm) = check_monotone_back_val(f: ctx.f, hdr_bb: bb, back_src_bb: e.src_bb, pvid: pvid, pty: pty, back_val: e.arg_val, idom: idom);
+            if (!um) { all_u_mono = false; }
+            if (!sm) { all_s_mono = false; }
+        }
+        ei++;
+    }
+    if (has_fwd && !has_back) {
+        ctx.ranges.as_mut_slice()[USize(value: pvid)] = tighten_dual(r_in: fwd_r, ty: pty);
+    } else if (has_fwd && has_back && (all_u_mono || all_s_mono)) {
+        var iv_r = full_range(ty: pty);
+        if (all_u_mono) { iv_r.u_min = fwd_r.u_min; }
+        if (all_s_mono) { iv_r.s_min = fwd_r.s_min; }
+        ctx.ranges.as_mut_slice()[USize(value: pvid)] = tighten_dual(r_in: iv_r, ty: pty);
+    }
+}
+
+function compute_initial_rpo_ranges(
+    ctx: *VraCtx,
+    rpo: []const UInt32,
+    rpo_idx: []const UInt32,
+    idom: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    const nb = ctx.f.blocks.len();
+    var bp_base = collections.vec_empty<USize>();
+    defer bp_base.deinit(alloc: ctx.alloc);
+    _ = bp_base.resize(alloc: ctx.alloc, new_len: nb, fill: 0usize)?;
+    var total_bp = 0usize;
+    var bi = 0usize;
+    for (bi < nb) {
+        bp_base.as_mut_slice()[bi] = total_bp;
+        total_bp += ctx.f.blocks.as_slice()[bi].params.len();
+        bi++;
+    }
+    var buckets = collections.vec_empty<collections.Vec<IncomingParamEdge>>();
+    defer {
+        var i = 0usize;
+        for (i < buckets.len()) {
+            if let .Some(b) = buckets.get_mut_ptr(index: i) { b.deinit(alloc: ctx.alloc); }
+            i++;
+        }
+        buckets.deinit(alloc: ctx.alloc);
+    }
+    var i = 0usize;
+    for (i < total_bp) { _ = buckets.push(alloc: ctx.alloc, value: collections.vec_empty<IncomingParamEdge>())?; i++; }
+
+    bi = 0usize;
+    for (bi < nb) {
+        if (rpo_idx[bi] != 0xffffffffu32) {
+            collect_block_incoming_edges(ctx: ctx, bi: bi, bp_base: bp_base.as_slice(), buckets: &buckets)?;
+        }
+        bi++;
+    }
+
+    var ri = 0usize;
+    for (ri < len(value: rpo)) {
+        const bb = rpo[ri];
+        const bu = USize(value: bb);
+        var pk = 0usize;
+        for (pk < ctx.f.blocks.as_slice()[bu].params.len()) {
+            const pvid = ctx.f.blocks.as_slice()[bu].params.as_slice()[pk];
+            const edges = buckets.as_slice()[bp_base.as_slice()[bu] + pk].as_slice();
+            eval_one_block_param_range(ctx: ctx, bb: bb, pvid: pvid, edges: edges, rpo_idx: rpo_idx, idom: idom);
+            pk++;
+        }
+        for (const vid in ctx.f.blocks.as_slice()[bu].insts.as_slice()) {
+            const inst = ctx.f.insts.as_slice()[USize(value: vid)];
+            if (!inst.dead && is_vra_ty(ty: inst.ty)) {
+                ctx.ranges.as_mut_slice()[USize(value: vid)] = eval_inst_range(f: ctx.f, ranges: ctx.ranges.as_slice(), inst: inst);
+            }
+        }
+        ri++;
+    }
+    return .Ok(());
+}
+
+function set_scoped_range(ctx: *VraCtx, vid: UInt32, nr: ValRange): result.Result<Void, mem.AllocError> {
+    const vu = USize(value: vid);
+    if (vu >= ctx.ranges.len()) { return .Ok(()); }
+    const old = ctx.ranges.as_slice()[vu];
+    if (old.u_min == nr.u_min && old.u_max == nr.u_max && old.s_min == nr.s_min && old.s_max == nr.s_max) {
+        return .Ok(());
+    }
+    _ = ctx.undo_stk.push(alloc: ctx.alloc, value: RangeUndo(vid: vid, old: old))?;
+    ctx.ranges.as_mut_slice()[vu] = nr;
+    return .Ok(());
+}
+
+function strip_nonneg_ext_or_cast(ctx: *const VraCtx, v_in: UInt32): UInt32 {
+    var cur = ir_opt.resolve_copy(f: ctx.f, v: v_in);
+    var depth = 0usize;
+    for (cur != ir.NO_VAL && USize(value: cur) < ctx.f.insts.len() && depth < 4usize) {
+        switch (ctx.f.insts.as_slice()[USize(value: cur)].op) {
+            case .ZExt(a: inner): {
+                cur = ir_opt.resolve_copy(f: ctx.f, v: inner);
+                depth++;
+            }
+            case .SExt(a: inner): {
+                const ri = ir_opt.resolve_copy(f: ctx.f, v: inner);
+                if (ctx.ranges.as_slice()[USize(value: ri)].s_min >= 0i64) {
+                    cur = ri;
+                    depth++;
+                } else {
+                    break;
+                }
+            }
+            case .BitCast(a: inner): {
+                const ri = ir_opt.resolve_copy(f: ctx.f, v: inner);
+                const t0 = ctx.f.insts.as_slice()[USize(value: cur)].ty;
+                const t1 = ctx.f.insts.as_slice()[USize(value: ri)].ty;
+                if (is_vra_ty(ty: t0) && is_vra_ty(ty: t1) && t0.size_bytes() == t1.size_bytes()) {
+                    cur = ri;
+                    depth++;
+                } else {
+                    break;
+                }
+            }
+            default: { break; }
+        }
+    }
+    return cur;
+}
+
+function narrow_unsigned_pair(pred: ir.CmpPred, ra_in: ValRange, rb_in: ValRange, umax: UInt64): (ValRange, ValRange) {
+    var ra = ra_in;
+    var rb = rb_in;
+    switch (pred) {
+        case .ULt: {
+            if (rb.u_max == 0u64) { return (ra_in, rb_in); }
+            if (rb.u_max - 1u64 < ra.u_max) { ra.u_max = rb.u_max - 1u64; }
+            if (ra.u_min < umax && ra.u_min + 1u64 > rb.u_min) { rb.u_min = ra.u_min + 1u64; }
+        }
+        case .ULe: {
+            if (rb.u_max < ra.u_max) { ra.u_max = rb.u_max; }
+            if (ra.u_min > rb.u_min) { rb.u_min = ra.u_min; }
+        }
+        case .UGt: {
+            if (ra.u_max == 0u64) { return (ra_in, rb_in); }
+            if (ra.u_max - 1u64 < rb.u_max) { rb.u_max = ra.u_max - 1u64; }
+            if (rb.u_min < umax && rb.u_min + 1u64 > ra.u_min) { ra.u_min = rb.u_min + 1u64; }
+        }
+        case .UGe: {
+            if (ra.u_max < rb.u_max) { rb.u_max = ra.u_max; }
+            if (rb.u_min > ra.u_min) { ra.u_min = rb.u_min; }
+        }
+        default: {}
+    }
+    return (ra, rb);
+}
+
+function narrow_eq_ne_pair(is_eq: Bool, ra_in: ValRange, rb_in: ValRange): (ValRange, ValRange) {
+    var ra = ra_in;
+    var rb = rb_in;
+    if (is_eq) {
+        if (rb.u_min > ra.u_min) { ra.u_min = rb.u_min; }
+        if (rb.u_max < ra.u_max) { ra.u_max = rb.u_max; }
+        if (rb.s_min > ra.s_min) { ra.s_min = rb.s_min; }
+        if (rb.s_max < ra.s_max) { ra.s_max = rb.s_max; }
+        return (ra, ra);
+    }
+    if (rb.u_min == rb.u_max && ra.u_min < ra.u_max) {
+        if (ra.u_min == rb.u_min) { ra.u_min += 1u64; }
+        else if (ra.u_max == rb.u_min) { ra.u_max -= 1u64; }
+    }
+    if (ra.u_min == ra.u_max && rb.u_min < rb.u_max) {
+        if (rb.u_min == ra.u_min) { rb.u_min += 1u64; }
+        else if (rb.u_max == ra.u_min) { rb.u_max -= 1u64; }
+    }
+    return (ra, rb);
+}
+
+function narrow_signed_or_eq_pair(pred: ir.CmpPred, ra_in: ValRange, rb_in: ValRange, smin: Int64, smax: Int64): (ValRange, ValRange) {
+    if ((pred is .Eq) || (pred is .Ne)) {
+        return narrow_eq_ne_pair(is_eq: pred is .Eq, ra_in: ra_in, rb_in: rb_in);
+    }
+    var ra = ra_in;
+    var rb = rb_in;
+    switch (pred) {
+        case .SLt: {
+            if (rb.s_max == smin) { return (ra_in, rb_in); }
+            if (rb.s_max - 1i64 < ra.s_max) { ra.s_max = rb.s_max - 1i64; }
+            if (ra.s_min < smax && ra.s_min + 1i64 > rb.s_min) { rb.s_min = ra.s_min + 1i64; }
+        }
+        case .SLe: {
+            if (rb.s_max < ra.s_max) { ra.s_max = rb.s_max; }
+            if (ra.s_min > rb.s_min) { rb.s_min = ra.s_min; }
+        }
+        case .SGt: {
+            if (ra.s_max == smin) { return (ra_in, rb_in); }
+            if (ra.s_max - 1i64 < rb.s_max) { rb.s_max = ra.s_max - 1i64; }
+            if (rb.s_min < smax && rb.s_min + 1i64 > ra.s_min) { ra.s_min = rb.s_min + 1i64; }
+        }
+        case .SGe: {
+            if (ra.s_max < rb.s_max) { rb.s_max = ra.s_max; }
+            if (rb.s_min > ra.s_min) { ra.s_min = rb.s_min; }
+        }
+        default: {}
+    }
+    return (ra, rb);
+}
+
+function apply_branch_fact(ctx: *VraCtx, pred: ir.CmpPred, a_raw: UInt32, b_raw: UInt32): result.Result<Void, mem.AllocError> {
+    const a = ir_opt.resolve_copy(f: ctx.f, v: a_raw);
+    const b = ir_opt.resolve_copy(f: ctx.f, v: b_raw);
+    if (a == ir.NO_VAL || b == ir.NO_VAL) { return .Ok(()); }
+    const aty = ctx.f.insts.as_slice()[USize(value: a)].ty;
+    if (!is_vra_ty(ty: aty)) { return .Ok(()); }
+
+    _ = ctx.facts.push(alloc: ctx.alloc, value: RelFact(pred: pred, a: a, b: b))?;
+    const sa = strip_nonneg_ext_or_cast(ctx: ctx, v_in: a);
+    const sb = strip_nonneg_ext_or_cast(ctx: ctx, v_in: b);
+    if (sa != a || sb != b) {
+        _ = ctx.facts.push(alloc: ctx.alloc, value: RelFact(pred: pred, a: sa, b: sb))?;
+    }
+
+    const ra0 = ctx.ranges.as_slice()[USize(value: a)];
+    const rb0 = ctx.ranges.as_slice()[USize(value: b)];
+    const (ra1, rb1) = switch (pred) {
+        case .ULt, .ULe, .UGt, .UGe: narrow_unsigned_pair(pred: pred, ra_in: ra0, rb_in: rb0, umax: ir_opt.ir_ty_bit_mask(ty: aty))
+        default: narrow_signed_or_eq_pair(pred: pred, ra_in: ra0, rb_in: rb0, smin: ir_sccp.signed_min_i64(ty: aty), smax: ir_sccp.signed_max_i64(ty: aty))
+    };
+    if (ra1.u_min <= ra1.u_max && ra1.s_min <= ra1.s_max) {
+        set_scoped_range(ctx: ctx, vid: a, nr: tighten_dual(r_in: ra1, ty: aty))?;
+    }
+    const bty = ctx.f.insts.as_slice()[USize(value: b)].ty;
+    if (rb1.u_min <= rb1.u_max && rb1.s_min <= rb1.s_max) {
+        set_scoped_range(ctx: ctx, vid: b, nr: tighten_dual(r_in: rb1, ty: bty))?;
+    }
+    return .Ok(());
+}
+
+function same_vra_val(f: *const ir.IrFunc, a: UInt32, b: UInt32): Bool {
+    if (a == b) { return true; }
+    if (a == ir.NO_VAL || b == ir.NO_VAL) { return false; }
+    if let .AggExtract(agg: g1, offset: o1) = f.insts.as_slice()[USize(value: a)].op {
+        if let .AggExtract(agg: g2, offset: o2) = f.insts.as_slice()[USize(value: b)].op {
+            return o1 == o2 && ir_opt.resolve_copy(f: f, v: g1) == ir_opt.resolve_copy(f: f, v: g2);
+        }
+    }
+    return false;
+}
+
+function single_fact_implies_ule(f: *const ir.IrFunc, pred: ir.CmpPred, fa: UInt32, fb: UInt32, x: UInt32, y: UInt32, x_nonneg: Bool): Bool {
+    if (same_vra_val(f: f, a: fa, b: x) && same_vra_val(f: f, a: fb, b: y)) {
+        if ((pred is .ULt) || (pred is .ULe) || (pred is .Eq)) { return true; }
+        return x_nonneg && ((pred is .SLt) || (pred is .SLe));
+    }
+    if (same_vra_val(f: f, a: fa, b: y) && same_vra_val(f: f, a: fb, b: x)) {
+        if ((pred is .UGt) || (pred is .UGe) || (pred is .Eq)) { return true; }
+        return x_nonneg && ((pred is .SGt) || (pred is .SGe));
+    }
+    return false;
+}
+
+function fact_implies_ule(ctx: *const VraCtx, x_in: UInt32, y_in: UInt32): Bool {
+    const x = strip_nonneg_ext_or_cast(ctx: ctx, v_in: x_in);
+    const y = strip_nonneg_ext_or_cast(ctx: ctx, v_in: y_in);
+    if (same_vra_val(f: ctx.f, a: x, b: y)) { return true; }
+    const x_nonneg = ctx.ranges.as_slice()[USize(value: x)].s_min >= 0i64;
+    var i = ctx.facts.len();
+    for (i > 0usize) {
+        i--;
+        const fc = ctx.facts.as_slice()[i];
+        const fa = strip_nonneg_ext_or_cast(ctx: ctx, v_in: fc.a);
+        const fb = strip_nonneg_ext_or_cast(ctx: ctx, v_in: fc.b);
+        if (single_fact_implies_ule(f: ctx.f, pred: fc.pred, fa: fa, fb: fb, x: x, y: y, x_nonneg: x_nonneg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function fact_implies_ult(ctx: *const VraCtx, x_in: UInt32, y_in: UInt32): Bool {
+    const x = strip_nonneg_ext_or_cast(ctx: ctx, v_in: x_in);
+    const y = strip_nonneg_ext_or_cast(ctx: ctx, v_in: y_in);
+    const x_nonneg = ctx.ranges.as_slice()[USize(value: x)].s_min >= 0i64;
+    var i = ctx.facts.len();
+    for (i > 0usize) {
+        i--;
+        const fc = ctx.facts.as_slice()[i];
+        const fa = strip_nonneg_ext_or_cast(ctx: ctx, v_in: fc.a);
+        const fb = strip_nonneg_ext_or_cast(ctx: ctx, v_in: fc.b);
+        if (same_vra_val(f: ctx.f, a: fa, b: x) && same_vra_val(f: ctx.f, a: fb, b: y) && ((fc.pred is .ULt) || (x_nonneg && (fc.pred is .SLt)))) { return true; }
+        if (same_vra_val(f: ctx.f, a: fa, b: y) && same_vra_val(f: ctx.f, a: fb, b: x) && ((fc.pred is .UGt) || (x_nonneg && (fc.pred is .SGt)))) { return true; }
+    }
+    return false;
+}
+
+function extract_var_plus_const(ctx: *const VraCtx, idx: UInt32): (UInt32, UInt64) {
+    switch (ctx.f.insts.as_slice()[USize(value: idx)].op) {
+        case .Add(a: a0, b: b0), .CheckedAdd(a: a0, b: b0, signed: _): {
+            const a = ir_opt.resolve_copy(f: ctx.f, v: a0);
+            const b = ir_opt.resolve_copy(f: ctx.f, v: b0);
+            if let .ConstInt(val: c) = ctx.f.insts.as_slice()[USize(value: b)].op {
+                return (strip_nonneg_ext_or_cast(ctx: ctx, v_in: a), c);
+            }
+            if let .ConstInt(val: c) = ctx.f.insts.as_slice()[USize(value: a)].op {
+                return (strip_nonneg_ext_or_cast(ctx: ctx, v_in: b), c);
+            }
+        }
+        default: {}
+    }
+    return (ir.NO_VAL, 0u64);
+}
+
+function bound_is_len_minus_at_least_k(ctx: *const VraCtx, bound_v: UInt32, ln: UInt32, k_const: UInt64): Bool {
+    switch (ctx.f.insts.as_slice()[USize(value: bound_v)].op) {
+        case .CheckedSub(a: la, b: lb, signed: sgn): {
+            if (!sgn && strip_nonneg_ext_or_cast(ctx: ctx, v_in: la) == ln) {
+                if let .ConstInt(val: sub_k) = ctx.f.insts.as_slice()[USize(value: ir_opt.resolve_copy(f: ctx.f, v: lb))].op {
+                    return sub_k >= k_const;
+                }
+            }
+        }
+        case .Sub(a: la, b: lb): {
+            if (strip_nonneg_ext_or_cast(ctx: ctx, v_in: la) == ln && ctx.ranges.as_slice()[USize(value: ln)].u_min >= k_const) {
+                if let .ConstInt(val: sub_k) = ctx.f.insts.as_slice()[USize(value: ir_opt.resolve_copy(f: ctx.f, v: lb))].op {
+                    return sub_k == k_const;
+                }
+            }
+        }
+        default: {}
+    }
+    return false;
+}
+
+function check_shifted_offset_ult(ctx: *const VraCtx, idx_v: UInt32, len_v: UInt32): Bool {
+    const idx = strip_nonneg_ext_or_cast(ctx: ctx, v_in: idx_v);
+    const ln = strip_nonneg_ext_or_cast(ctx: ctx, v_in: len_v);
+    const (base, k_const) = extract_var_plus_const(ctx: ctx, idx: idx);
+    if (base == ir.NO_VAL || k_const == 0u64) { return false; }
+    var i = ctx.facts.len();
+    for (i > 0usize) {
+        i--;
+        const fc = ctx.facts.as_slice()[i];
+        const fa = strip_nonneg_ext_or_cast(ctx: ctx, v_in: fc.a);
+        const fb = strip_nonneg_ext_or_cast(ctx: ctx, v_in: fc.b);
+        if (fa == base && (fc.pred is .ULt) && bound_is_len_minus_at_least_k(ctx: ctx, bound_v: fb, ln: ln, k_const: k_const)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function eval_unsigned_icmp_range(ctx: *const VraCtx, pred: ir.CmpPred, a: UInt32, b: UInt32, ra: ValRange, rb: ValRange): option.Option<UInt64> {
+    switch (pred) {
+        case .ULt: {
+            if (ra.u_max < rb.u_min || fact_implies_ult(ctx: ctx, x_in: a, y_in: b) || check_shifted_offset_ult(ctx: ctx, idx_v: a, len_v: b)) { return .Some(1u64); }
+            if (ra.u_min >= rb.u_max || fact_implies_ule(ctx: ctx, x_in: b, y_in: a)) { return .Some(0u64); }
+        }
+        case .ULe: {
+            if (ra.u_max <= rb.u_min || fact_implies_ule(ctx: ctx, x_in: a, y_in: b)) { return .Some(1u64); }
+            if (ra.u_min > rb.u_max || fact_implies_ult(ctx: ctx, x_in: b, y_in: a)) { return .Some(0u64); }
+        }
+        case .UGt: {
+            if (ra.u_min > rb.u_max || fact_implies_ult(ctx: ctx, x_in: b, y_in: a)) { return .Some(1u64); }
+            if (ra.u_max <= rb.u_min || fact_implies_ule(ctx: ctx, x_in: a, y_in: b)) { return .Some(0u64); }
+        }
+        case .UGe: {
+            if (ra.u_min >= rb.u_max || fact_implies_ule(ctx: ctx, x_in: b, y_in: a)) { return .Some(1u64); }
+            if (ra.u_max < rb.u_min || fact_implies_ult(ctx: ctx, x_in: a, y_in: b)) { return .Some(0u64); }
+        }
+        default: {}
+    }
+    return .None;
+}
+
+function eval_eq_ne_icmp_range(ctx: *const VraCtx, is_eq: Bool, a: UInt32, b: UInt32, ra: ValRange, rb: ValRange): option.Option<UInt64> {
+    const same_pt = ra.u_min == ra.u_max && rb.u_min == rb.u_max && ra.u_min == rb.u_min;
+    if (same_pt) { return .Some(if (is_eq) { 1u64 } else { 0u64 }); }
+    const disjoint = ra.u_max < rb.u_min || rb.u_max < ra.u_min || ra.s_max < rb.s_min || rb.s_max < ra.s_min;
+    const strict_lt = fact_implies_ult(ctx: ctx, x_in: a, y_in: b) || fact_implies_ult(ctx: ctx, x_in: b, y_in: a);
+    if (disjoint || strict_lt) { return .Some(if (is_eq) { 0u64 } else { 1u64 }); }
+    return .None;
+}
+
+function eval_signed_or_eq_icmp_range(ctx: *const VraCtx, pred: ir.CmpPred, a: UInt32, b: UInt32, ra: ValRange, rb: ValRange): option.Option<UInt64> {
+    if ((pred is .Eq) || (pred is .Ne)) {
+        return eval_eq_ne_icmp_range(ctx: ctx, is_eq: pred is .Eq, a: a, b: b, ra: ra, rb: rb);
+    }
+    switch (pred) {
+        case .SLt: {
+            if (ra.s_max < rb.s_min) { return .Some(1u64); }
+            if (ra.s_min >= rb.s_max) { return .Some(0u64); }
+        }
+        case .SLe: {
+            if (ra.s_max <= rb.s_min) { return .Some(1u64); }
+            if (ra.s_min > rb.s_max) { return .Some(0u64); }
+        }
+        case .SGt: {
+            if (ra.s_min > rb.s_max) { return .Some(1u64); }
+            if (ra.s_max <= rb.s_min) { return .Some(0u64); }
+        }
+        case .SGe: {
+            if (ra.s_min >= rb.s_max) { return .Some(1u64); }
+            if (ra.s_max < rb.s_min) { return .Some(0u64); }
+        }
+        default: {}
+    }
+    return .None;
+}
+
+function eq_ne_result(want_eq: Bool, actual_eq: Bool): option.Option<UInt64> {
+    if (!want_eq) { return .None; }
+    return .Some(if (actual_eq) { 1u64 } else { 0u64 });
+}
+
+function single_direct_fact_implies(fc: RelFact, pred: ir.CmpPred, a: UInt32, b: UInt32): option.Option<UInt64> {
+    const is_eq_ne = (pred is .Eq) || (pred is .Ne);
+    if (fc.a == a && fc.b == b) {
+        if (fc.pred is .Eq) { return eq_ne_result(want_eq: is_eq_ne, actual_eq: pred is .Eq); }
+        if (fc.pred is .Ne) { return eq_ne_result(want_eq: is_eq_ne, actual_eq: pred is .Ne); }
+        if ((fc.pred is .SLt) && ((pred is .SLt) || (pred is .SLe) || (pred is .Ne))) { return .Some(1u64); }
+        if ((fc.pred is .SLe) && (pred is .SLe)) { return .Some(1u64); }
+    } else if (fc.a == b && fc.b == a && (fc.pred is .Ne)) {
+        return eq_ne_result(want_eq: is_eq_ne, actual_eq: pred is .Ne);
+    }
+    return .None;
+}
+
+function eval_direct_fact_icmp(ctx: *const VraCtx, pred: ir.CmpPred, a: UInt32, b: UInt32): option.Option<UInt64> {
+    var i = ctx.facts.len();
+    for (i > 0usize) {
+        i--;
+        if let .Some(r) = single_direct_fact_implies(fc: ctx.facts.as_slice()[i], pred: pred, a: a, b: b) {
+            return .Some(r);
+        }
+    }
+    return .None;
+}
+
+function eval_icmp_from_ranges_and_facts(ctx: *const VraCtx, pred: ir.CmpPred, a0: UInt32, b0: UInt32): option.Option<UInt64> {
+    const a = ir_opt.resolve_copy(f: ctx.f, v: a0);
+    const b = ir_opt.resolve_copy(f: ctx.f, v: b0);
+    if (a == b) {
+        return .Some(switch (pred) {
+            case .Eq, .ULe, .UGe, .SLe, .SGe: 1u64
+            default: 0u64
+        });
+    }
+    const ra = ctx.ranges.as_slice()[USize(value: a)];
+    const rb = ctx.ranges.as_slice()[USize(value: b)];
+    if let .Some(v) = eval_unsigned_icmp_range(ctx: ctx, pred: pred, a: a, b: b, ra: ra, rb: rb) {
+        return .Some(v);
+    }
+    if let .Some(v) = eval_signed_or_eq_icmp_range(ctx: ctx, pred: pred, a: a, b: b, ra: ra, rb: rb) {
+        return .Some(v);
+    }
+    return eval_direct_fact_icmp(ctx: ctx, pred: pred, a: a, b: b);
+}
+
+function is_checked_bin_non_overflowing(ctx: *const VraCtx, vid: UInt32, ty: ir.IrTy, op: ir.IrOp, a: UInt32, b: UInt32): Bool {
+    const ra = ctx.ranges.as_slice()[USize(value: a)];
+    const rb = ctx.ranges.as_slice()[USize(value: b)];
+    const umax = ir_opt.ir_ty_bit_mask(ty: ty);
+    switch (op) {
+        case .CheckedAdd(a: _, b: _, signed: sgn): {
+            if (!sgn) { return ra.u_max <= umax - rb.u_max || check_shifted_offset_ult(ctx: ctx, idx_v: vid, len_v: a); }
+            return signed_add_fits(a: ra.s_min, b: rb.s_min, ty: ty).is_some() && signed_add_fits(a: ra.s_max, b: rb.s_max, ty: ty).is_some();
+        }
+        case .CheckedSub(a: _, b: _, signed: sgn): {
+            if (!sgn) { return ra.u_min >= rb.u_max || fact_implies_ule(ctx: ctx, x_in: b, y_in: a); }
+            return signed_sub_fits(a: ra.s_min, b: rb.s_max, ty: ty).is_some() && signed_sub_fits(a: ra.s_max, b: rb.s_min, ty: ty).is_some();
+        }
+        case .CheckedMul(a: _, b: _, signed: sgn): {
+            if (!sgn) {
+                const (lo, hi) = ir_sccp.umul128(a: ra.u_max, b: rb.u_max);
+                return hi == 0u64 && lo <= umax;
+            }
+            return signed_mul_range_fits(ra: ra, rb: rb, ty: ty).is_some();
+        }
+        default: { return false; }
+    }
+}
+
+function try_demote_or_fold_inst(ctx: *VraCtx, vid: UInt32): result.Result<Void, mem.AllocError> {
+    const inst = ctx.f.insts.as_slice()[USize(value: vid)];
+    if (inst.dead || !is_vra_ty(ty: inst.ty)) { return .Ok(()); }
+
+    switch (inst.op) {
+        case .CheckedAdd(a: a0, b: b0, signed: _): {
+            const a = ir_opt.resolve_copy(f: ctx.f, v: a0);
+            const b = ir_opt.resolve_copy(f: ctx.f, v: b0);
+            if (is_checked_bin_non_overflowing(ctx: ctx, vid: vid, ty: inst.ty, op: inst.op, a: a, b: b)) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Add(a: a, b: b);
+                ctx.changes += 1usize;
+            }
+        }
+        case .CheckedSub(a: a0, b: b0, signed: sgn): {
+            const a = ir_opt.resolve_copy(f: ctx.f, v: a0);
+            const b = ir_opt.resolve_copy(f: ctx.f, v: b0);
+            if (is_checked_bin_non_overflowing(ctx: ctx, vid: vid, ty: inst.ty, op: inst.op, a: a, b: b)) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Sub(a: a, b: b);
+                ctx.changes += 1usize;
+            } else if (!sgn) {
+                _ = ctx.facts.push(alloc: ctx.alloc, value: RelFact(pred: .ULe, a: b, b: a))?;
+            }
+        }
+        case .CheckedMul(a: a0, b: b0, signed: _): {
+            const a = ir_opt.resolve_copy(f: ctx.f, v: a0);
+            const b = ir_opt.resolve_copy(f: ctx.f, v: b0);
+            if (is_checked_bin_non_overflowing(ctx: ctx, vid: vid, ty: inst.ty, op: inst.op, a: a, b: b)) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .Mul(a: a, b: b);
+                ctx.changes += 1usize;
+            }
+        }
+        case .ICmp(pred: p, a: a0, b: b0): {
+            if let .Some(res) = eval_icmp_from_ranges_and_facts(ctx: ctx, pred: p, a0: a0, b0: b0) {
+                ctx.f.insts.as_mut_slice()[USize(value: vid)].op = .ConstInt(val: res);
+                ctx.changes += 1usize;
+            }
+        }
+        case .URem(a: _, b: b0): {
+            const b = ir_opt.resolve_copy(f: ctx.f, v: b0);
+            if (ctx.ranges.as_slice()[USize(value: b)].u_min >= 1u64) {
+                _ = ctx.facts.push(alloc: ctx.alloc, value: RelFact(pred: .ULt, a: vid, b: b))?;
+            }
+        }
+        default: {}
+    }
+
+    const updated = ctx.f.insts.as_slice()[USize(value: vid)];
+    const nr = eval_inst_range(f: ctx.f, ranges: ctx.ranges.as_slice(), inst: updated);
+    return set_scoped_range(ctx: ctx, vid: vid, nr: nr);
+}
+
+function enter_edge_facts_if_single_pred(ctx: *VraCtx, bb: UInt32): result.Result<Void, mem.AllocError> {
+    const bu = USize(value: bb);
+    if (bu == 0usize || ctx.pred_counts.as_slice()[bu] != 1usize) { return .Ok(()); }
+    const p = ctx.single_pred.as_slice()[bu];
+    if (p == 0xffffffffu32) { return .Ok(()); }
+    if let .Br(cond: c0, then_bb: tb, then_args: _, else_bb: eb, else_args: _) = ctx.f.blocks.as_slice()[USize(value: p)].term {
+        if (tb == eb) { return .Ok(()); }
+        const c = ir_opt.resolve_copy(f: ctx.f, v: c0);
+        const cty = ctx.f.insts.as_slice()[USize(value: c)].ty;
+        if (is_vra_ty(ty: cty)) {
+            if (bb == tb) {
+                var r_true = ctx.ranges.as_slice()[USize(value: c)];
+                if (r_true.u_min == 0u64 && r_true.u_max >= 1u64) { r_true.u_min = 1u64; }
+                set_scoped_range(ctx: ctx, vid: c, nr: tighten_dual(r_in: r_true, ty: cty))?;
+            } else {
+                set_scoped_range(ctx: ctx, vid: c, nr: const_range(ty: cty, raw: 0u64))?;
+            }
+        }
+        if let .ICmp(pred: pr, a: lhs, b: rhs) = ctx.f.insts.as_slice()[USize(value: c)].op {
+            const eff = if (bb == tb) { pr } else { invert_cmp_pred(p: pr) };
+            apply_branch_fact(ctx: ctx, pred: eff, a_raw: lhs, b_raw: rhs)?;
+        }
+    }
+    return .Ok(());
+}
+
+function try_fold_vra_branch_term(ctx: *VraCtx, bb: UInt32) {
+    const bi = USize(value: bb);
+    if let .Br(cond: c0, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea) = ctx.f.blocks.as_slice()[bi].term {
+        const c = ir_opt.resolve_copy(f: ctx.f, v: c0);
+        const rc = ctx.ranges.as_slice()[USize(value: c)];
+        if (rc.u_max == 0u64) {
+            ctx.f.blocks.as_mut_slice()[bi].term = .Jmp(target: eb, args: ea);
+            ctx.changes += 1usize;
+            ctx.folded_branches += 1usize;
+        } else if (rc.u_min >= 1u64) {
+            ctx.f.blocks.as_mut_slice()[bi].term = .Jmp(target: tb, args: ta);
+            ctx.changes += 1usize;
+            ctx.folded_branches += 1usize;
+        }
+    }
+}
+
+function walk_dom_vra(ctx: *VraCtx, bb: UInt32): result.Result<Void, mem.AllocError> {
+    const undo_mark = ctx.undo_stk.len();
+    const fact_mark = ctx.facts.len();
+
+    enter_edge_facts_if_single_pred(ctx: ctx, bb: bb)?;
+
+    const bi = USize(value: bb);
+    const ilen = ctx.f.blocks.as_slice()[bi].insts.len();
+    var ii = 0usize;
+    for (ii < ilen) {
+        const vid = ctx.f.blocks.as_slice()[bi].insts.as_slice()[ii];
+        try_demote_or_fold_inst(ctx: ctx, vid: vid)?;
+        ii++;
+    }
+    try_fold_vra_branch_term(ctx: ctx, bb: bb);
+
+    var ki = ctx.dom_offs.as_slice()[bi];
+    const kend = ctx.dom_offs.as_slice()[bi + 1usize];
+    for (ki < kend) {
+        walk_dom_vra(ctx: ctx, bb: ctx.dom_kids.as_slice()[ki])?;
+        ki++;
+    }
+
+    ctx.facts.truncate(new_len: fact_mark);
+    for (ctx.undo_stk.len() > undo_mark) {
+        const u = ctx.undo_stk.pop().expect(message: "undo");
+        ctx.ranges.as_mut_slice()[USize(value: u.vid)] = u.old;
+    }
+    return .Ok(());
+}
+
+function count_preds_and_dom_children(ctx: *VraCtx, rpo_idx: []const UInt32, idom: []const UInt32): result.Result<Void, mem.AllocError> {
+    const nb = ctx.f.blocks.len();
+    var succs = collections.vec_empty<UInt32>();
+    defer succs.deinit(alloc: ctx.alloc);
+    var bi = 0usize;
+    for (bi < nb) {
+        if (rpo_idx[bi] != 0xffffffffu32) {
+            const bbu = UInt32.truncate(value: bi);
+            ir_verify.collect_term_succs(f: ctx.f, term: ctx.f.blocks.as_slice()[bi].term, alloc: ctx.alloc, out: &succs)?;
+            for (const sv in succs.as_slice()) {
+                const su = USize(value: sv);
+                if (su < nb) {
+                    ctx.pred_counts.as_mut_slice()[su] += 1usize;
+                    ctx.single_pred.as_mut_slice()[su] = bbu;
+                }
+            }
+            if (bi > 0usize && idom[bi] != 0xffffffffu32 && USize(value: idom[bi]) < nb) {
+                ctx.dom_offs.as_mut_slice()[USize(value: idom[bi]) + 1usize] += 1usize;
+            }
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+function init_preds_and_dom_tree(
+    ctx: *VraCtx,
+    rpo_idx: []const UInt32,
+    idom: []const UInt32,
+): result.Result<Void, mem.AllocError> {
+    const nb = ctx.f.blocks.len();
+    _ = ctx.pred_counts.resize(alloc: ctx.alloc, new_len: nb, fill: 0usize)?;
+    _ = ctx.single_pred.resize(alloc: ctx.alloc, new_len: nb, fill: 0xffffffffu32)?;
+    _ = ctx.dom_offs.resize(alloc: ctx.alloc, new_len: nb + 1usize, fill: 0usize)?;
+    count_preds_and_dom_children(ctx: ctx, rpo_idx: rpo_idx, idom: idom)?;
+
+    var bi = 0usize;
+    for (bi < nb) {
+        ctx.dom_offs.as_mut_slice()[bi + 1usize] += ctx.dom_offs.as_slice()[bi];
+        bi++;
+    }
+    var cur = collections.vec_empty<USize>();
+    defer cur.deinit(alloc: ctx.alloc);
+    _ = cur.extend_from_slice(alloc: ctx.alloc, slice: ctx.dom_offs.as_slice())?;
+    _ = ctx.dom_kids.resize(alloc: ctx.alloc, new_len: ctx.dom_offs.as_slice()[nb], fill: 0u32)?;
+    bi = 1usize;
+    for (bi < nb) {
+        if (rpo_idx[bi] != 0xffffffffu32 && idom[bi] != 0xffffffffu32 && USize(value: idom[bi]) < nb) {
+            const p = USize(value: idom[bi]);
+            const pos = cur.as_slice()[p];
+            ctx.dom_kids.as_mut_slice()[pos] = UInt32.truncate(value: bi);
+            cur.as_mut_slice()[p] = pos + 1usize;
+        }
+        bi++;
+    }
+    return .Ok(());
+}
+
+public function pass_vra_bce(alloc: mem.Allocator, f: *ir.IrFunc): result.Result<USize, mem.AllocError> {
+    if (f.is_extern || f.blocks.len() == 0usize || f.insts.len() == 0usize) {
+        return .Ok(0usize);
+    }
+    var rpo = collections.vec_empty<UInt32>();
+    defer rpo.deinit(alloc: alloc);
+    var rpo_idx = collections.vec_empty<UInt32>();
+    defer rpo_idx.deinit(alloc: alloc);
+    var idom = collections.vec_empty<UInt32>();
+    defer idom.deinit(alloc: alloc);
+    ir_verify.compute_rpo_and_idom(alloc: alloc, f: f, rpo_out: &rpo, rpo_idx_out: &rpo_idx, idom_out: &idom)?;
+
+    var ctx = VraCtx(
+        alloc: alloc,
+        f: f,
+        ranges: collections.vec_empty<ValRange>(),
+        undo_stk: collections.vec_empty<RangeUndo>(),
+        facts: collections.vec_empty<RelFact>(),
+        pred_counts: collections.vec_empty<USize>(),
+        single_pred: collections.vec_empty<UInt32>(),
+        dom_offs: collections.vec_empty<USize>(),
+        dom_kids: collections.vec_empty<UInt32>(),
+        changes: 0usize,
+        folded_branches: 0usize,
+    );
+    defer ctx.deinit();
+
+    var vi = 0usize;
+    for (vi < f.insts.len()) {
+        _ = ctx.ranges.push(alloc: alloc, value: full_range(ty: f.insts.as_slice()[vi].ty))?;
+        vi++;
+    }
+
+    init_preds_and_dom_tree(ctx: &ctx, rpo_idx: rpo_idx.as_slice(), idom: idom.as_slice())?;
+    compute_initial_rpo_ranges(ctx: &ctx, rpo: rpo.as_slice(), rpo_idx: rpo_idx.as_slice(), idom: idom.as_slice())?;
+    walk_dom_vra(ctx: &ctx, bb: 0u32)?;
+
+    if (ctx.folded_branches > 0usize) {
+        ir_opt.pass_rpo_order(alloc: alloc, f: f)?;
+    }
+    return .Ok(ctx.changes);
+}

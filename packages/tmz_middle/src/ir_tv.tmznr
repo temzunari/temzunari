@@ -1,0 +1,410 @@
+import std.collections;
+import std.mem;
+import std.result;
+import tmz_core;
+import tmz_middle.ir;
+import tmz_middle.ir_eval;
+import tmz_middle.ir_opt;
+import tmz_middle.ir_text;
+import tmz_middle.ir_verify;
+
+public type TvInputSet struct {
+    public cases_off: collections.Vec<USize>
+    public all_args: collections.Vec<ir_eval.EvalArg>
+}
+
+implement TvInputSet {
+    public function init(): TvInputSet {
+        return TvInputSet(cases_off: collections.vec_empty<USize>(), all_args: collections.vec_empty<ir_eval.EvalArg>());
+    }
+
+    public function case_count(self: *const Self): USize {
+        if (self.cases_off.len() <= 1usize) { return 0usize; }
+        return self.cases_off.len() - 1usize;
+    }
+
+    public function case_args(self: *const Self, idx: USize): []const ir_eval.EvalArg {
+        const s = self.cases_off.as_slice()[idx];
+        const e = self.cases_off.as_slice()[idx + 1usize];
+        return self.all_args.as_slice()[s:e];
+    }
+
+    public function deinit(self: *Self, alloc: mem.Allocator) {
+        var i = 0usize;
+        for (i < self.all_args.len()) {
+            self.all_args.as_mut_slice()[i].deinit(alloc: alloc);
+            i++;
+        }
+        self.all_args.deinit(alloc: alloc);
+        self.cases_off.deinit(alloc: alloc);
+    }
+}
+
+function splitmix64(state: *UInt64): UInt64 {
+    state.* = state.*.wrapping_add(other: 0x9e3779b97f4a7c15u64);
+    var z = state.*;
+    z = (z ^ (z >> 30u64)).wrapping_mul(other: 0xbf58476d1ce4e5b9u64);
+    z = (z ^ (z >> 27u64)).wrapping_mul(other: 0x94d049bb133111ebu64);
+    return z ^ (z >> 31u64);
+}
+
+function boundary_scalar_bits(ty: ir.IrTy, case_idx: USize, rng: *UInt64): UInt64 {
+    const rnd = splitmix64(state: rng);
+    if (ty is .F32) {
+        const f32_tbl: [8usize]UInt64 = [8usize]UInt64{
+            0x00000000u64, 0x80000000u64, 0x3f800000u64, 0xbf800000u64,
+            0x40500000u64, 0x42280000u64, 0x3e800000u64, 0xc1200000u64,
+        };
+        if (case_idx < 8usize) { return f32_tbl[case_idx]; }
+        return f32_tbl[USize.truncate(value: rnd & 7u64)];
+    }
+    if (ty is .F64) {
+        const f64_tbl: [8usize]UInt64 = [8usize]UInt64{
+            0x0000000000000000u64, 0x8000000000000000u64, 0x3ff0000000000000u64, 0xbff0000000000000u64,
+            0x400a000000000000u64, 0x4045000000000000u64, 0x3fd0000000000000u64, 0xc024000000000000u64,
+        };
+        if (case_idx < 8usize) { return f64_tbl[case_idx]; }
+        return f64_tbl[USize.truncate(value: rnd & 7u64)];
+    }
+    const bw = ty.size_bytes() * 8u64;
+    const smin: UInt64 = if (bw >= 64u64) { 0x8000000000000000u64 } else { 1u64 << (bw - 1u64) };
+    const smax: UInt64 = smin - 1u64;
+    const umax = ir_opt.ir_ty_bit_mask(ty: ty);
+    const int_tbl: [8usize]UInt64 = [8usize]UInt64{ 0u64, 1u64, umax, smin, smax, 7u64, 31u64, 42u64 };
+    if (case_idx < 8usize) { return int_tbl[case_idx] & umax; }
+    return rnd & umax;
+}
+
+function make_tv_arg_for_ty(
+    alloc: mem.Allocator,
+    ty: ir.IrTy,
+    case_idx: USize,
+    rng: *UInt64,
+): result.Result<ir_eval.EvalArg, mem.AllocError> {
+    const sz = USize.truncate(value: ty.size_bytes());
+    if (sz <= 8usize && !(ty is .Aggregate(_, _, _))) {
+        const bits = boundary_scalar_bits(ty: ty, case_idx: case_idx, rng: rng);
+        return ir_eval.EvalArg.from_u64(alloc: alloc, val: bits, size: sz);
+    }
+    var b = collections.vec_empty<Byte>();
+    errdefer b.deinit(alloc: alloc);
+    var d = collections.vec_empty<Byte>();
+    errdefer d.deinit(alloc: alloc);
+    var off = 0usize;
+    for (off < sz) {
+        const w = splitmix64(state: rng);
+        var k = 0usize;
+        for (k < 8usize && off + k < sz) {
+            const bv = if (case_idx == 0usize) { 0u8 } else { Byte.truncate(value: (w >> UInt64(value: k * 8usize)) & 0xffu64) };
+            _ = b.push(alloc: alloc, value: bv)?;
+            _ = d.push(alloc: alloc, value: 1u8)?;
+            k++;
+        }
+        off += 8usize;
+    }
+    return .Ok(ir_eval.EvalArg(bytes: b, def_mask: d));
+}
+
+public function build_tv_inputs(
+    alloc: mem.Allocator,
+    param_tys: []const ir.IrTy,
+    seed: UInt64,
+    num_cases: USize,
+): result.Result<TvInputSet, mem.AllocError> {
+    var set = TvInputSet.init();
+    errdefer set.deinit(alloc: alloc);
+    var rng = seed ^ 0x54565f5345454431u64;
+
+    var ci = 0usize;
+    for (ci < num_cases) {
+        _ = set.cases_off.push(alloc: alloc, value: set.all_args.len())?;
+        var pi = 0usize;
+        for (pi < len(value: param_tys)) {
+            const arg = make_tv_arg_for_ty(alloc: alloc, ty: param_tys[pi], case_idx: (ci + pi) % num_cases, rng: &rng)?;
+            _ = set.all_args.push(alloc: alloc, value: arg)?;
+            pi++;
+        }
+        ci++;
+    }
+    _ = set.cases_off.push(alloc: alloc, value: set.all_args.len())?;
+    return .Ok(set);
+}
+
+function is_f32_nan(b: []const Byte): Bool {
+    if (len(value: b) != 4usize) { return false; }
+    const bits = UInt32(value: b[0usize]) | (UInt32(value: b[1usize]) << 8u32) | (UInt32(value: b[2usize]) << 16u32) | (UInt32(value: b[3usize]) << 24u32);
+    return (bits & 0x7f800000u32) == 0x7f800000u32 && (bits & 0x007fffffu32) != 0u32;
+}
+
+function is_f64_nan(b: []const Byte): Bool {
+    if (len(value: b) != 8usize) { return false; }
+    var bits = 0u64;
+    var k = 0usize;
+    for (k < 8usize) { bits = bits | (UInt64(value: b[k]) << UInt64(value: k * 8usize)); k++; }
+    return (bits & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 && (bits & 0x000fffffffffffffu64) != 0u64;
+}
+
+function value_bytes_refine(
+    ret_ty: ir.IrTy,
+    src_b: []const Byte,
+    src_d: []const Byte,
+    tgt_b: []const Byte,
+    tgt_d: []const Byte,
+): Bool {
+    if (len(value: src_b) != len(value: tgt_b) || len(value: src_d) != len(value: tgt_d)) {
+        return false;
+    }
+    if ((ret_ty is .F32) && is_f32_nan(b: src_b) && is_f32_nan(b: tgt_b)) {
+        return tgt_d[0usize] != 0u8 && tgt_d[1usize] != 0u8 && tgt_d[2usize] != 0u8 && tgt_d[3usize] != 0u8;
+    }
+    if ((ret_ty is .F64) && is_f64_nan(b: src_b) && is_f64_nan(b: tgt_b)) {
+        var k = 0usize;
+        for (k < 8usize) { if (tgt_d[k] == 0u8) { return false; } k++; }
+        return true;
+    }
+    var i = 0usize;
+    for (i < len(value: src_b)) {
+        if (src_d[i] != 0u8 && (tgt_d[i] == 0u8 || tgt_b[i] != src_b[i])) { return false; }
+        i++;
+    }
+    return true;
+}
+
+function mutable_globals_refine(src_m: *const ir_eval.EvalMachine, tgt_m: *const ir_eval.EvalMachine): Bool {
+    var gi = 0usize;
+    for (gi < src_m.ir_mod.globals.len()) {
+        if (src_m.ir_mod.globals.as_slice()[gi].is_mut) {
+            const spid = src_m.global_provs.as_slice()[gi];
+            const gname = src_m.ir_mod.globals.as_slice()[gi].sym_name.as_bytes();
+            var tgi = 0usize;
+            for (tgi < tgt_m.ir_mod.globals.len()) {
+                if (tgt_m.ir_mod.globals.as_slice()[tgi].sym_name.as_bytes() == gname) { break; }
+                tgi++;
+            }
+            if (tgi >= tgt_m.ir_mod.globals.len()) { return false; }
+            const tpid = tgt_m.global_provs.as_slice()[tgi];
+            const sb = src_m.blocks.as_slice()[USize(value: spid)].data.as_slice();
+            const sd = src_m.blocks.as_slice()[USize(value: spid)].init_mask.as_slice();
+            const tb = tgt_m.blocks.as_slice()[USize(value: tpid)].data.as_slice();
+            const td = tgt_m.blocks.as_slice()[USize(value: tpid)].init_mask.as_slice();
+            if (!value_bytes_refine(ret_ty: .Void, src_b: sb, src_d: sd, tgt_b: tb, tgt_d: td)) {
+                return false;
+            }
+        }
+        gi++;
+    }
+    return true;
+}
+
+public function check_refinement_single_input(
+    alloc: mem.Allocator,
+    src_mod: *const ir.IrModule,
+    tgt_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    entry_name: []const Byte,
+    logical_param_tys: []const ir.IrTy,
+    logical_ret_ty: ir.IrTy,
+    args: []const ir_eval.EvalArg,
+    exact_traps: Bool,
+    require_src_ub_free: Bool,
+): result.Result<Bool, mem.AllocError> {
+    var src_m = ir_eval.init_eval_machine(alloc: alloc, ir_mod: src_mod, interner: interner, has_interner: true, step_budget: 4096usize)?;
+    defer src_m.deinit();
+    var src_out = ir_eval.eval_entry_logical(
+        m: &src_m, func_name: entry_name,
+        logical_param_tys: logical_param_tys, logical_ret_ty: logical_ret_ty, logical_args: args,
+    )?;
+    defer src_out.deinit(alloc: alloc);
+
+    if (src_out.kind is .MemUb) { return .Ok(!require_src_ub_free); }
+    if (src_out.kind is .StepLimit) { return .Ok(true); }
+
+    var tgt_m = ir_eval.init_eval_machine(alloc: alloc, ir_mod: tgt_mod, interner: interner, has_interner: true, step_budget: 16384usize)?;
+    defer tgt_m.deinit();
+    var tgt_out = ir_eval.eval_entry_logical(
+        m: &tgt_m, func_name: entry_name,
+        logical_param_tys: logical_param_tys, logical_ret_ty: logical_ret_ty, logical_args: args,
+    )?;
+    defer tgt_out.deinit(alloc: alloc);
+
+    if (tgt_out.kind is .MemUb) { return .Ok(false); }
+    if (src_out.kind is .Trap) {
+        if (!exact_traps && src_out.trap_code == ir.TRAP_INT_OVERFLOW) { return .Ok(true); }
+        return .Ok((tgt_out.kind is .Trap) && tgt_out.trap_code == src_out.trap_code);
+    }
+    if (!(tgt_out.kind is .Value)) { return .Ok(false); }
+    if (!value_bytes_refine(ret_ty: logical_ret_ty, src_b: src_out.bytes.as_slice(), src_d: src_out.def_mask.as_slice(), tgt_b: tgt_out.bytes.as_slice(), tgt_d: tgt_out.def_mask.as_slice())) {
+        return .Ok(false);
+    }
+    return .Ok(mutable_globals_refine(src_m: &src_m, tgt_m: &tgt_m));
+}
+
+public function validate_module_refinement(
+    alloc: mem.Allocator,
+    src_mod: *const ir.IrModule,
+    tgt_mod: *const ir.IrModule,
+    interner: *const tmz_core.intern.Interner,
+    entry_name: []const Byte,
+    logical_param_tys: []const ir.IrTy,
+    logical_ret_ty: ir.IrTy,
+    inputs: *const TvInputSet,
+    exact_traps: Bool,
+    require_src_ub_free: Bool,
+): result.Result<Bool, mem.AllocError> {
+    var ci = 0usize;
+    for (ci < inputs.case_count()) {
+        const ok = check_refinement_single_input(
+            alloc: alloc, src_mod: src_mod, tgt_mod: tgt_mod, interner: interner,
+            entry_name: entry_name, logical_param_tys: logical_param_tys, logical_ret_ty: logical_ret_ty,
+            args: inputs.case_args(idx: ci), exact_traps: exact_traps, require_src_ub_free: require_src_ub_free,
+        )?;
+        if (!ok) { return .Ok(false); }
+        ci++;
+    }
+    return .Ok(true);
+}
+
+public function clone_module_via_lossless_text(
+    alloc: mem.Allocator,
+    ir_mod: *const ir.IrModule,
+    interner: *tmz_core.intern.Interner,
+): result.Result<(Bool, ir.IrModule), mem.AllocError> {
+    var txt1 = ir_text.format_ir_with_interner(alloc: alloc, ir_mod: ir_mod, interner: interner)?;
+    defer txt1.deinit(alloc: alloc);
+    var parsed = switch (ir_text.parse_ir_with_interner(alloc: alloc, text: txt1.as_bytes(), interner: interner)) {
+        case .Ok(m): m
+        case .Err(_): { return .Ok((false, ir.IrModule.init())); }
+    };
+    var txt2 = ir_text.format_ir_with_interner(alloc: alloc, ir_mod: &parsed, interner: interner)?;
+    defer txt2.deinit(alloc: alloc);
+    if (txt1.as_bytes() != txt2.as_bytes()) {
+        parsed.deinit(alloc: alloc);
+        return .Ok((false, ir.IrModule.init()));
+    }
+    return .Ok((true, parsed));
+}
+
+function validate_individual_pass_sequence(
+    alloc: mem.Allocator,
+    orig_mod: *const ir.IrModule,
+    interner: *tmz_core.intern.Interner,
+    entry_name: []const Byte,
+    lparams: []const ir.IrTy,
+    lret: ir.IrTy,
+    inputs: *const TvInputSet,
+): result.Result<Bool, mem.AllocError> {
+    const (rt_ok, step_mod0) = clone_module_via_lossless_text(alloc: alloc, ir_mod: orig_mod, interner: interner)?;
+    if (!rt_ok) { return .Ok(false); }
+    var cur_mod = step_mod0;
+    defer cur_mod.deinit(alloc: alloc);
+
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+
+    const pass_seq: [15usize][]const Byte = [15usize][]const Byte{
+        "sroa", "sccp", "aegraph-gvn", "vra-bce", "devirt", "inline",
+        "dead-fn-gc", "sroa", "licm", "simplify-cfg", "adce",
+        "self-tco", "slot-color", "abi-lower", "sibling-tco",
+    };
+    var pi = 0usize;
+    for (pi < 15usize) {
+        const (cok, next_m0) = clone_module_via_lossless_text(alloc: alloc, ir_mod: &cur_mod, interner: interner)?;
+        if (!cok) { return .Ok(false); }
+        var next_m = next_m0;
+        const pok = switch (ir_opt.run_passes_csv(alloc: alloc, ir_mod: &next_m, interner: interner, has_interner: true, passes_csv: pass_seq[pi], bag: &bag)) {
+            case .Ok(v): v && !bag.has_errors()
+            case .Err(_): false
+        };
+        if (!pok || !validate_module_refinement(
+            alloc: alloc, src_mod: &cur_mod, tgt_mod: &next_m, interner: interner,
+            entry_name: entry_name, logical_param_tys: lparams, logical_ret_ty: lret,
+            inputs: inputs, exact_traps: true, require_src_ub_free: pi == 0usize,
+        )?) {
+            next_m.deinit(alloc: alloc);
+            return .Ok(false);
+        }
+        cur_mod.deinit(alloc: alloc);
+        cur_mod = next_m;
+        pi++;
+    }
+    return .Ok(true);
+}
+
+function validate_build_modes_equivalence(
+    alloc: mem.Allocator,
+    orig_mod: *const ir.IrModule,
+    interner: *tmz_core.intern.Interner,
+    entry_name: []const Byte,
+    lparams: []const ir.IrTy,
+    lret: ir.IrTy,
+    inputs: *const TvInputSet,
+): result.Result<Bool, mem.AllocError> {
+    const (dok, dbg_m0) = clone_module_via_lossless_text(alloc: alloc, ir_mod: orig_mod, interner: interner)?;
+    if (!dok) { return .Ok(false); }
+    var dbg_m = dbg_m0;
+    defer dbg_m.deinit(alloc: alloc);
+    _ = ir_opt.optimize_module(alloc: alloc, ir_mod: &dbg_m, interner: interner, mode: .Debug)?;
+
+    const (sok, safe_m0) = clone_module_via_lossless_text(alloc: alloc, ir_mod: orig_mod, interner: interner)?;
+    if (!sok) { return .Ok(false); }
+    var safe_m = safe_m0;
+    defer safe_m.deinit(alloc: alloc);
+    _ = ir_opt.optimize_module(alloc: alloc, ir_mod: &safe_m, interner: interner, mode: .ReleaseSafe)?;
+
+    if (!validate_module_refinement(alloc: alloc, src_mod: orig_mod, tgt_mod: &dbg_m, interner: interner, entry_name: entry_name, logical_param_tys: lparams, logical_ret_ty: lret, inputs: inputs, exact_traps: true, require_src_ub_free: true)?) {
+        return .Ok(false);
+    }
+    if (!validate_module_refinement(alloc: alloc, src_mod: &dbg_m, tgt_mod: &safe_m, interner: interner, entry_name: entry_name, logical_param_tys: lparams, logical_ret_ty: lret, inputs: inputs, exact_traps: true, require_src_ub_free: true)?) {
+        return .Ok(false);
+    }
+    if (!validate_module_refinement(alloc: alloc, src_mod: &safe_m, tgt_mod: &dbg_m, interner: interner, entry_name: entry_name, logical_param_tys: lparams, logical_ret_ty: lret, inputs: inputs, exact_traps: true, require_src_ub_free: true)?) {
+        return .Ok(false);
+    }
+
+    const (fok, fast_m0) = clone_module_via_lossless_text(alloc: alloc, ir_mod: orig_mod, interner: interner)?;
+    if (!fok) { return .Ok(false); }
+    var fast_m = fast_m0;
+    defer fast_m.deinit(alloc: alloc);
+    _ = ir_opt.optimize_module(alloc: alloc, ir_mod: &fast_m, interner: interner, mode: .ReleaseFast)?;
+    return validate_module_refinement(
+        alloc: alloc, src_mod: &dbg_m, tgt_mod: &fast_m, interner: interner,
+        entry_name: entry_name, logical_param_tys: lparams, logical_ret_ty: lret,
+        inputs: inputs, exact_traps: false, require_src_ub_free: true,
+    );
+}
+
+public function validate_all_individual_passes_and_modes(
+    alloc: mem.Allocator,
+    orig_mod: *const ir.IrModule,
+    interner: *tmz_core.intern.Interner,
+    entry_name: []const Byte,
+    seed: UInt64,
+    num_cases: USize,
+): result.Result<Bool, mem.AllocError> {
+    var entry_fi = orig_mod.funcs.len();
+    var fi = 0usize;
+    for (fi < orig_mod.funcs.len()) {
+        if (orig_mod.funcs.as_slice()[fi].link_name.as_bytes() == entry_name) { entry_fi = fi; break; }
+        fi++;
+    }
+    if (entry_fi >= orig_mod.funcs.len()) { return .Ok(false); }
+
+    var bag = tmz_core.diag.Bag.init();
+    defer bag.deinit(alloc: alloc);
+    if (!ir_verify.verify_ir_module_with_interner(alloc: alloc, ir_mod: orig_mod, interner: interner, has_interner: true, bag: &bag)? || bag.has_errors()) {
+        return .Ok(false);
+    }
+
+    var lparams = collections.vec_empty<ir.IrTy>();
+    defer lparams.deinit(alloc: alloc);
+    _ = lparams.extend_from_slice(alloc: alloc, slice: orig_mod.funcs.as_slice()[entry_fi].param_tys.as_slice())?;
+    const lret = orig_mod.funcs.as_slice()[entry_fi].ret_ty;
+
+    var inputs = build_tv_inputs(alloc: alloc, param_tys: lparams.as_slice(), seed: seed, num_cases: num_cases)?;
+    defer inputs.deinit(alloc: alloc);
+
+    if (!validate_individual_pass_sequence(alloc: alloc, orig_mod: orig_mod, interner: interner, entry_name: entry_name, lparams: lparams.as_slice(), lret: lret, inputs: &inputs)?) {
+        return .Ok(false);
+    }
+    return validate_build_modes_equivalence(alloc: alloc, orig_mod: orig_mod, interner: interner, entry_name: entry_name, lparams: lparams.as_slice(), lret: lret, inputs: &inputs);
+}
